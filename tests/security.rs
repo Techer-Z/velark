@@ -132,3 +132,26 @@ async fn transfer() {
         .unwrap();
     assert!(matches!(event,Event::Data(m) if m.payload==b"audio"[..]));
 }
+#[tokio::test]
+async fn malformed_then_valid() {
+    let (_c, _s, a, b) = pair().await;
+    let (_, mut rx) = split(b);
+    a.send_datagram(vec![17, 0].into()).unwrap();
+    let limit = std::time::Duration::from_secs(2);
+    assert!(matches!(
+        tokio::time::timeout(limit, rx.recv())
+            .await
+            .unwrap()
+            .unwrap(),
+        Event::Malformed(_)
+    ));
+    let mut tx = Sender::new(a);
+    tx.send(0, Mode::Latest, b"ok").unwrap();
+    assert!(matches!(
+        tokio::time::timeout(limit, rx.recv())
+            .await
+            .unwrap()
+            .unwrap(),
+        Event::Data(_)
+    ));
+}
