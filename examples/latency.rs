@@ -45,5 +45,25 @@ async fn run() -> Result<(), Error> {
         }
     }
     report("udp", &samples);
+    direct().await?;
+    Ok(())
+}
+mod support;
+async fn direct() -> Result<(), Error> {
+    let (a, b) = support::pair().await?;
+    let mut samples = Vec::with_capacity(N);
+    for i in 0..N + WARMUP {
+        let data = payload(i);
+        let start = Instant::now();
+        a.send_datagram(bytes::Bytes::copy_from_slice(&data))?;
+        b.send_datagram(b.read_datagram().await?)?;
+        let reply = a.read_datagram().await?;
+        let elapsed = start.elapsed();
+        assert_eq!(reply.as_ref(), data);
+        if i >= WARMUP {
+            samples.push(elapsed)
+        }
+    }
+    report("quinn", &samples);
     Ok(())
 }
