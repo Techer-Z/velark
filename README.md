@@ -1,43 +1,42 @@
 # Velark
 
-Velark is a planned Rust UDP client library and custom wire protocol for multiplayer games, interactive video, voice, and other real-time applications.
+Velark is an experimental Rust library for games, voice, interactive video and remote desktop traffic. It runs a custom application protocol over QUIC on UDP. A single connection carries time-sensitive datagrams alongside reliable control streams.
 
-**Status — early prototype.** The Rust crate includes a `LatestSequence` tracker for ignoring duplicate and late updates on a single stream. Run `cargo test` to try the ordering tests. Networking and encryption are still planned.
+**Prototype status.** The client and reference listener run over real UDP. The included demos use synthetic data on loopback. Velark has no independent security audit or established performance advantage over other transports.
 
-## The design question
+## Run it locally
 
-What should happen when a packet arrives late? A game may already have a newer position for the same player. A video frame may have missed its playback deadline. A lobby message may still need to arrive in order.
+Use a current stable Rust toolchain with Cargo. The examples generate temporary localhost identities in memory and require no external server.
 
-Velark aims to let an application make that decision per channel while sharing a connection and a bandwidth budget.
+```sh
+cargo test --locked
+cargo run --locked --release --example realtime
+cargo run --locked --release --example latency
+```
 
-| Example traffic | Proposed delivery policy | What to do under pressure |
+The [real-time example](examples/realtime.rs) sends position snapshots, synthetic mono audio, two-way video payloads and desktop controls. Its final exercise queues audio, video and a cursor update together. The cursor goes first. The example never captures media or injects OS input.
+
+## Choose delivery per channel
+
+| Workload | Delivery | Behavior under pressure |
 | --- | --- | --- |
-| Player positions | Sequenced, latest value per entity | Replace queued updates with newer ones |
-| Voice packets | Deadline-based, unordered | Drop audio that would miss playback |
-| Interactive video | Prioritized, deadline-based | Favor decodable frames and limit repair traffic |
-| Lobby events | Reliable, ordered within the channel | Apply backpressure without blocking position updates |
+| Game state and absolute pointers | Latest | Replace unsent state and ignore old sequence numbers |
+| Voice and independent video frames | Unordered | Apply deadlines and bound fragment assembly |
+| Lobby messages and button transitions | Ordered streams | Use separate streams and enforce read and write deadlines |
 
-## Design goals
+Each direction supports 256 datagram channels. The six-byte Velark header leaves up to 1100 application bytes subject to path capacity. Applications can choose priorities, lifetimes, queue sizes, pacing and channel permissions. QUIC handles congestion control and transport encryption.
 
-- **Configurable delivery.** Provide game and streaming presets, then expose channel priorities, deadlines, ordering, retransmission limits, and queue sizes.
-- **Predictable latency.** Bound send and receive queues. Pace traffic across channels and adapt to congestion. Expose queue time, loss, jitter, and deadline misses to callers.
-- **Security by default.** Require authenticated encryption and peer authentication. Build on established cryptographic protocols and maintained Rust libraries. Keep custom protocol work focused on framing, scheduling, and delivery.
-- **Resilience.** Plan for replay protection, address validation, limits on unauthenticated work, bounded reassembly, and fuzz testing of packet parsers.
-- **Integration.** Start with a portable Rust API and a reference peer for interoperability tests. Consider RakNet compatibility later as a separate project milestone.
+## Integrate
 
-## How we'll measure latency
+1. Configure a client and listener with distinct identities and explicit trust roots. Check the peer certificate against application policy.
+2. Call `session::split` once per connection. Define a `profile::Map` and use `recv_checked` to restrict incoming datagram channels and modes. Validate payloads and reliable stream permissions separately.
+3. Use `Sender::send` for immediate datagrams, `send_until` for bounded local admission, or a `Queue` and `Pacer` for mixed workloads. A successful send cannot guarantee remote delivery.
+4. Measure useful delivery with receiver counters and latency samples. Track missing and expired work alongside p95 and p99.
 
-The performance goal is to beat existing real-time transports on useful delivery latency at comparable bandwidth and quality. A fast median can hide long stalls, and dropping more packets can make latency figures look better.
+Read the [channel guide](docs/profiles.md), [wire specification](docs/wire.md), [measurement notes](docs/metrics.md) and [security model](SECURITY.md). Build the API reference with `cargo doc --locked --no-deps`.
 
-1. Replay the same game and media traces through Velark, raw UDP, QUIC DATAGRAM, and comparable open-source transports such as ENet. Match delivery guarantees where possible and document differences.
-2. Vary round-trip time, jitter, reordering, burst loss, and available bandwidth. Include a test where video saturates the link while game input continues.
-3. Report application-to-application latency at p50, p95, and p99 alongside delivery rate, deadline misses, goodput, wire bytes, CPU, and peak memory. Use synchronized clocks for one-way measurements.
-4. Publish the harness, configurations, versions, and raw results. Treat raw UDP as an overhead baseline and distinguish transport measurements from full streaming pipelines.
+## Performance and remaining work
 
-## First milestones
+The [Termux loopback experiment](docs/loopback.md) measured a 99.924 µs median and a 268.230 µs p99 for Velark across 3000 round trips. Direct Quinn measured 99.923 µs and 142.461 µs respectively. These numbers cover small sequential echoes on one device.
 
-- [ ] Define the threat model, channel semantics, and measurable latency budgets.
-- [ ] Specify version negotiation, packet framing, and connection lifecycle.
-- [ ] Build a minimal Rust client and reference peer with one authenticated datagram channel.
-- [ ] Add a reproducible benchmark harness before expanding delivery modes.
-- [ ] Test mixed workloads, malformed packets, and resource limits before a public release.
+Before a release, follow [security validation](https://github.com/YVL113/velark/issues/9) and [realistic network comparisons](https://github.com/YVL113/velark/issues/10). Applications still need their own codecs, playout buffering, authorization, connection discovery and network traversal. RakNet compatibility is deferred.
