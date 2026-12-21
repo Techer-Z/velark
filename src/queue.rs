@@ -35,3 +35,43 @@ impl Pending {
         &self.data
     }
 }
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub enum Admission {
+    Queued,
+    Full,
+    Expired,
+    Replaced,
+}
+pub struct Queue {
+    slots: usize,
+    budget: usize,
+    bytes: usize,
+    items: std::collections::VecDeque<Pending>,
+}
+impl Queue {
+    pub fn new(slots: usize, budget: usize) -> Self {
+        Self {
+            slots,
+            budget,
+            bytes: 0,
+            items: Default::default(),
+        }
+    }
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+    pub fn depth(&self) -> usize {
+        self.items.len()
+    }
+    pub fn push(&mut self, item: Pending, now: Instant) -> Admission {
+        if item.deadline <= now {
+            return Admission::Expired;
+        }
+        if self.depth() >= self.slots || item.data.len() > self.budget - self.bytes {
+            return Admission::Full;
+        }
+        self.bytes += item.data.len();
+        self.items.push_back(item);
+        Admission::Queued
+    }
+}
