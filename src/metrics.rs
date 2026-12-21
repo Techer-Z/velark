@@ -94,3 +94,13 @@ impl Latencies {
         })
     }
 }
+#[derive(Default)]
+pub struct Jitter(f64);
+impl Jitter {
+    /// Supply consecutive intervals for the same ordered source.
+    pub fn observe(&mut self, source_gap: Duration, arrival_gap: Duration) -> Duration {
+        let diff = source_gap.abs_diff(arrival_gap).as_secs_f64();
+        self.0 += (diff - self.0) / 16.0;
+        Duration::try_from_secs_f64(self.0).unwrap_or(Duration::MAX)
+    }
+}
