@@ -91,7 +91,14 @@ impl Client {
     }
 }
 
-pub struct Listener(Bound);
+/// The default ceiling includes handshakes and draining sessions.
+pub const DEFAULT_CONNECTION_LIMIT: usize = 256;
+
+pub struct Listener {
+    bound: Bound,
+    limit: std::num::NonZeroUsize,
+    admission: std::sync::Mutex<()>,
+}
 impl Listener {
     /// Trust any TLS-valid client under the supplied roots.
     pub fn bind(
@@ -100,10 +107,14 @@ impl Listener {
         roots: Vec<CertificateDer<'static>>,
     ) -> Result<Self, Error> {
         let endpoint = Endpoint::server(tls::server(id, roots)?, addr)?;
-        Ok(Self(Bound {
-            endpoint,
-            peers: None,
-        }))
+        Ok(Self {
+            bound: Bound {
+                endpoint,
+                peers: None,
+            },
+            limit: std::num::NonZeroUsize::new(DEFAULT_CONNECTION_LIMIT).expect("positive default"),
+            admission: std::sync::Mutex::new(()),
+        })
     }
 
     /// Require an exact allowed client leaf before returning the session.
@@ -114,15 +125,20 @@ impl Listener {
         peers: PeerAllowlist,
     ) -> Result<Self, Error> {
         let mut listener = Self::bind(addr, id, roots)?;
-        listener.0.peers = Some(peers);
+        listener.bound.peers = Some(peers);
         Ok(listener)
     }
     pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
-        self.0.endpoint.local_addr()
+        self.bound.endpoint.local_addr()
     }
     pub async fn accept(&self) -> Result<quinn::Connection, Error> {
         loop {
-            let incoming = self.0.endpoint.accept().await.ok_or("listener closed")?;
+            let incoming = self
+                .bound
+                .endpoint
+                .accept()
+                .await
+                .ok_or("listener closed")?;
             if !incoming.remote_address_validated() {
                 if incoming.may_retry() {
                     incoming.retry().map_err(|_| "retry failed")?;
@@ -131,7 +147,8 @@ impl Listener {
                 }
                 continue;
             }
-            return self.0.handshake(incoming.accept()?).await;
+            let connecting = self.admit(incoming)?;
+            return self.bound.handshake(connecting).await;
         }
     }
 }
@@ -143,4 +160,52 @@ pub fn peer_leaf(conn: &quinn::Connection) -> Option<CertificateDer<'static>> {
         .downcast::<Vec<CertificateDer<'static>>>()
         .ok()?;
     chain.first().cloned()
+}
+
+/// A validated incoming request was refused because the endpoint was full.
+#[derive(Debug)]
+pub struct AtCapacity;
+impl std::fmt::Display for AtCapacity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("listener at capacity")
+    }
+}
+impl std::error::Error for AtCapacity {}
+
+impl Listener {
+    /// Configure before sharing this listener. Reducing the limit leaves existing sessions alive.
+    pub fn with_connection_limit(mut self, limit: std::num::NonZeroUsize) -> Self {
+        self.limit = limit;
+        self
+    }
+
+    /// Includes handshakes and connections retained by the transport while draining.
+    pub fn open_connections(&self) -> usize {
+        self.bound.endpoint.open_connections()
+    }
+
+    fn admit(&self, incoming: quinn::Incoming) -> Result<quinn::Connecting, Error> {
+        // Registration in Quinn is synchronous. Serialize the check and registration
+        // across accept tasks, then release the guard before awaiting TLS.
+        let _guard = self
+            .admission
+            .lock()
+            .map_err(|_| "listener admission unavailable")?;
+        if self.open_connections() >= self.limit.get() {
+            incoming.refuse();
+            return Err(AtCapacity.into());
+        }
+        Ok(incoming.accept()?)
+    }
+
+    /// Bound the entire wait, including idle time, retries and the handshake.
+    pub async fn accept_until(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> Result<quinn::Connection, Error> {
+        if deadline <= tokio::time::Instant::now() {
+            return Err("accept deadline elapsed".into());
+        }
+        tokio::time::timeout_at(deadline, self.accept()).await?
+    }
 }
