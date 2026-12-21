@@ -228,3 +228,79 @@ mod shared_budget {
         assert_eq!(budget.available(), 2 * cost());
     }
 }
+
+mod audio {
+    use super::*;
+    use velark::playout::{Admission::*, MAX_SLOTS, Playout};
+    const STEP: Duration = Duration::from_millis(10);
+    fn block(frame: u32) -> Chunk<'static> {
+        Chunk {
+            frame,
+            count: 1,
+            data: b"pcm",
+            ..first()
+        }
+    }
+    #[test]
+    fn configuration() {
+        let n = Instant::now();
+        for cap in [0, MAX_SLOTS + 1, usize::MAX] {
+            assert!(Playout::new(0, n, STEP, cap).is_none())
+        }
+        for t in [Duration::ZERO, Duration::MAX] {
+            assert!(Playout::new(0, n, t, 1).is_none())
+        }
+        assert!(Playout::new(0, n, STEP, MAX_SLOTS).is_some());
+    }
+    #[test]
+    fn reordered_audio_wraps() {
+        let n = Instant::now();
+        let mut p = Playout::new(u32::MAX, n + STEP, STEP, 3).unwrap();
+        assert_eq!(p.insert(block(0), n), Buffered);
+        assert_eq!(p.insert(block(u32::MAX), n), Buffered);
+        assert_eq!(
+            p.insert(
+                Chunk {
+                    data: b"override",
+                    ..block(0)
+                },
+                n
+            ),
+            Duplicate
+        );
+        assert_eq!(p.insert(block(2), n), OutsideWindow);
+        assert!(p.poll(n).is_none());
+        let a = p.poll(n + STEP).unwrap();
+        assert_eq!(a.frame, u32::MAX);
+        assert!(a.sample.is_some());
+        assert_eq!(p.poll(n + STEP * 2).unwrap().sample.unwrap().data, b"pcm");
+        assert!(p.poll(n + STEP * 3).unwrap().sample.is_none());
+    }
+    #[test]
+    fn invalid_and_late_do_not_replace() {
+        let n = Instant::now();
+        let mut p = Playout::new(42, n, STEP, 2).unwrap();
+        assert_eq!(p.insert(first(), n), Invalid);
+        assert_eq!(p.insert(block(42), n), Late);
+        assert_eq!(p.insert(block(43), n), Buffered);
+        assert!(p.poll(n).unwrap().sample.is_none());
+        assert_eq!(p.insert(block(42), n), OutsideWindow);
+        assert_eq!(p.poll(n + STEP).unwrap().sample.unwrap().frame, 43);
+    }
+    #[test]
+    fn overdue_consumer_skips_without_clock_drift() {
+        let n = Instant::now();
+        let mut p = Playout::new(0, n + STEP, STEP, 4).unwrap();
+        for id in 0..4 {
+            p.insert(block(id), n);
+        }
+        let t = p.poll(n + STEP * 3 + Duration::from_millis(7)).unwrap();
+        assert_eq!((t.frame, t.skipped, t.sample.unwrap().frame), (2, 2, 2));
+        assert_eq!(p.next_deadline(), Some(n + STEP * 4));
+        assert_eq!(p.poll(n + STEP * 4).unwrap().frame, 3);
+        let t = p.poll(n + STEP * 100000).unwrap();
+        assert_eq!(t.frame, 99999);
+        assert!(t.sample.is_none());
+        assert_eq!(p.insert(block(100000), n + STEP * 100000), Buffered);
+    }
+}

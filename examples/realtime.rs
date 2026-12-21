@@ -65,6 +65,11 @@ async fn voice(a: quinn::Connection, b: quinn::Connection) -> Result<(), Error> 
     map.set(3, Some(Profile::VOICE));
     let mut clock = SampleClock::new(48000, 0).ok_or("bad clock")?;
     let mut interval = tokio::time::interval(clock.duration(480));
+    let step = clock.duration(480);
+    let capture = std::time::Instant::now();
+    let first_tick = capture + step * 2;
+    let mut playout =
+        velark::playout::Playout::new(0, first_tick, step, 8).ok_or("invalid schedule")?;
     for frame in 0..5 {
         interval.tick().await;
         let pcm: Vec<_> = (0..480)
@@ -92,6 +97,17 @@ async fn voice(a: quinn::Connection, b: quinn::Connection) -> Result<(), Error> 
         let part = Chunk::parse(&m.payload).ok_or("invalid audio")?;
         assert_eq!(part.timestamp, frame * 480);
         assert_eq!(part.data, pcm);
+        assert_eq!(
+            playout.insert(part, capture + step * frame),
+            velark::playout::Admission::Buffered
+        );
+    }
+    // Drive the local clock deterministically so scheduler jitter cannot alter this demo.
+    for frame in 0..5 {
+        let tick = playout
+            .poll(first_tick + step * frame)
+            .ok_or("missing tick")?;
+        assert_eq!(tick.sample.ok_or("audio gap")?.frame, frame);
     }
     println!("Audio delivered 2400 synthetic samples");
     Ok(())
