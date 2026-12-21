@@ -41,3 +41,20 @@ impl Sender {
         Ok(h)
     }
 }
+use crate::wire::{Frame, Invalid};
+#[derive(Debug)]
+pub struct Message {
+    pub header: Header,
+    pub payload: bytes::Bytes,
+}
+#[derive(Default)]
+pub struct Decoder(crate::Channels);
+impl Decoder {
+    pub fn decode(&mut self, raw: bytes::Bytes) -> Result<Option<Message>, Invalid> {
+        let header = Frame::parse(&raw)?.header;
+        Ok(self.0.admit(header).then(|| Message {
+            header,
+            payload: raw.slice(HEADER..),
+        }))
+    }
+}
