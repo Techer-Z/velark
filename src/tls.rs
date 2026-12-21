@@ -19,7 +19,7 @@ pub fn trust(roots: Vec<CertificateDer<'static>>) -> Result<rustls::RootCertStor
     Ok(store)
 }
 use std::sync::Arc;
-const ALPN: &[u8] = b"velark/1";
+pub(crate) const ALPN: &[u8] = b"velark/1";
 pub fn client(
     id: Identity,
     roots: Vec<CertificateDer<'static>>,
