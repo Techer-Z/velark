@@ -39,3 +39,24 @@ async fn loopback() {
     let b = b.unwrap().unwrap();
     assert!(a.max_datagram_size().is_some() && b.peer_identity().is_some());
 }
+#[tokio::test]
+async fn wrong_name() {
+    let (c, s) = endpoints();
+    let (a, _) = tokio::join!(
+        c.connect(s.local_addr().unwrap(), "wrong.invalid"),
+        tokio::time::timeout(std::time::Duration::from_secs(7), s.accept())
+    );
+    assert!(a.is_err());
+}
+#[tokio::test]
+async fn wrong_client() {
+    let addr = "127.0.0.1:0".parse().unwrap();
+    let id = identity();
+    let c = Client::bind(addr, identity(), id.chain.clone()).unwrap();
+    let s = Listener::bind(addr, id, identity().chain).unwrap();
+    let (_, b) = tokio::join!(
+        c.connect(s.local_addr().unwrap(), "localhost"),
+        tokio::time::timeout(std::time::Duration::from_secs(7), s.accept())
+    );
+    assert!(b.unwrap().is_err());
+}
