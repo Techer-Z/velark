@@ -19,6 +19,7 @@ async fn demo() -> Result<(), Error> {
         video(b.clone(), a.clone(), 2)
     )?;
     desktop(a, b).await?;
+    mixed().await?;
     Ok(())
 }
 use velark::{
@@ -138,5 +139,46 @@ async fn desktop(a: quinn::Connection, b: quinn::Connection) -> Result<(), Error
     };
     assert_eq!(m.payload.as_ref(), [0, 42, 0, 24]);
     println!("Desktop controls and absolute pointer delivered");
+    Ok(())
+}
+async fn mixed() -> Result<(), Error> {
+    use velark::queue::{Pacer, Policy};
+    let (a, b) = support::pair().await?;
+    let (mut tx, _) = split(a);
+    let (_, mut rx) = split(b);
+    let mut q = Queue::new(6, 2000);
+    let now = std::time::Instant::now();
+    let mut map = Map::default();
+    for (ch, p) in [
+        (4, Profile::VIDEO),
+        (3, Profile::VOICE),
+        (2, Profile::CURSOR),
+    ] {
+        map.set(ch, Some(p));
+        q.push(p.packet(ch, &[ch], now).ok_or("invalid packet")?, now);
+    }
+    let mut pacer = Pacer::for_datagrams(100000, 1200, now).ok_or("invalid rate")?;
+    let first = tx.flush(&mut q, Policy::Priority, &mut pacer, 1).await?;
+    assert_eq!(first.sent, 1);
+    let Event::Data(m) = rx.recv_checked(&map).await? else {
+        return Err("input rejected".into());
+    };
+    assert_eq!(m.header.channel, 2);
+    assert_eq!(
+        tx.flush(&mut q, Policy::Priority, &mut pacer, 2)
+            .await?
+            .sent,
+        2
+    );
+    let mut channels = vec![];
+    for _ in 0..2 {
+        let Event::Data(m) = rx.recv_checked(&map).await? else {
+            return Err("media rejected".into());
+        };
+        channels.push(m.header.channel)
+    }
+    channels.sort_unstable();
+    assert_eq!(channels, [3, 4]);
+    println!("Mixed traffic delivered cursor first");
     Ok(())
 }
