@@ -18,6 +18,7 @@ async fn demo() -> Result<(), Error> {
         video(a.clone(), b.clone(), 1),
         video(b.clone(), a.clone(), 2)
     )?;
+    desktop(a, b).await?;
     Ok(())
 }
 use velark::{
@@ -115,4 +116,27 @@ async fn video(a: quinn::Connection, b: quinn::Connection, source: u8) -> Result
             return Ok(());
         }
     }
+}
+async fn desktop(a: quinn::Connection, b: quinn::Connection) -> Result<(), Error> {
+    use velark::control::{Reader, Writer};
+    let mut writer = Writer::open(&a, 9).await?;
+    writer.send(b"press").await?;
+    writer.send(b"release").await?;
+    writer.finish()?;
+    let (mut tx, _) = split(a);
+    let (_, mut rx) = split(b.clone());
+    let mut map = Map::default();
+    map.set(2, Some(Profile::CURSOR));
+    tx.send(2, Profile::CURSOR.mode, &[0, 42, 0, 24])?;
+    let mut controls = Reader::accept(&b).await?;
+    assert_eq!(controls.channel(), 9);
+    for expected in [b"press".as_slice(), b"release"] {
+        assert_eq!(controls.recv().await?.ok_or("missing event")?, expected)
+    }
+    let Event::Data(m) = rx.recv_checked(&map).await? else {
+        return Err("cursor rejected".into());
+    };
+    assert_eq!(m.payload.as_ref(), [0, 42, 0, 24]);
+    println!("Desktop controls and absolute pointer delivered");
+    Ok(())
 }
