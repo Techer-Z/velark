@@ -26,6 +26,7 @@ impl Path {
 }
 #[derive(Debug, Default, Copy, Clone)]
 pub struct Delivery {
+    pub forbidden: u64,
     pub accepted: u64,
     pub bytes: u64,
     pub stale: u64,
@@ -35,6 +36,7 @@ impl Delivery {
     pub fn observe(&mut self, event: &crate::session::Event) {
         use crate::session::Event;
         let count = match event {
+            Event::Forbidden => &mut self.forbidden,
             Event::Data(m) => {
                 self.bytes = self.bytes.saturating_add(m.payload.len() as u64);
                 &mut self.accepted

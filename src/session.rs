@@ -75,6 +75,7 @@ pub fn split(conn: quinn::Connection) -> (Sender, Receiver) {
 }
 #[derive(Debug)]
 pub enum Event {
+    Forbidden,
     Data(Message),
     Stale,
     Malformed(Invalid),
@@ -177,5 +178,20 @@ impl Decoder {
             header: h,
             payload: raw.slice(HEADER..),
         }))
+    }
+}
+impl Receiver {
+    pub async fn recv_checked(
+        &mut self,
+        map: &crate::profile::Map,
+    ) -> Result<Event, quinn::ConnectionError> {
+        let event = match self.decoder.checked(self.conn.read_datagram().await?, map) {
+            Ok(Some(m)) => Event::Data(m),
+            Ok(None) => Event::Stale,
+            Err(Reject::Invalid(i)) => Event::Malformed(i),
+            Err(Reject::Forbidden) => Event::Forbidden,
+        };
+        self.delivery.observe(&event);
+        Ok(event)
     }
 }
