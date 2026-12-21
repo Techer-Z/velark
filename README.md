@@ -2,7 +2,7 @@
 
 Velark is a planned Rust UDP client library and custom wire protocol for multiplayer games, interactive video, voice, and other real-time applications.
 
-**Status — design stage.** This repository currently contains the project brief. There is no implementation, stable wire format, security review, or benchmark data yet.
+**Status — early prototype.** The Rust crate includes a `LatestSequence` tracker for ignoring duplicate and late updates on a single stream. Run `cargo test` to try the ordering tests. Networking and encryption are still planned.
 
 ## The design question
 
