@@ -26,7 +26,7 @@ impl Client {
         Ok(Self(ep))
     }
     pub async fn connect(&self, addr: SocketAddr, name: &str) -> Result<quinn::Connection, Error> {
-        Ok(tokio::time::timeout(HANDSHAKE, self.0.connect(addr, name)?).await??)
+        validate(tokio::time::timeout(HANDSHAKE, self.0.connect(addr, name)?).await??)
     }
 }
 pub struct Listener(Endpoint);
@@ -52,7 +52,7 @@ impl Listener {
                 }
                 continue;
             }
-            return Ok(tokio::time::timeout(HANDSHAKE, incoming.accept()?).await??);
+            return validate(tokio::time::timeout(HANDSHAKE, incoming.accept()?).await??);
         }
     }
 }
@@ -63,4 +63,19 @@ pub fn peer_leaf(conn: &quinn::Connection) -> Option<CertificateDer<'static>> {
         .downcast::<Vec<CertificateDer<'static>>>()
         .ok()?;
     chain.first().cloned()
+}
+fn validate(conn: quinn::Connection) -> Result<quinn::Connection, Error> {
+    let data = conn
+        .handshake_data()
+        .ok_or("missing handshake")?
+        .downcast::<quinn::crypto::rustls::HandshakeData>()
+        .map_err(|_| "missing TLS metadata")?;
+    if data.protocol.as_deref() != Some(tls::ALPN)
+        || peer_leaf(&conn).is_none()
+        || conn.max_datagram_size().is_none()
+    {
+        conn.close(1u32.into(), b"incompatible session");
+        return Err("incompatible Velark peer".into());
+    }
+    Ok(conn)
 }
