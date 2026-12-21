@@ -1,4 +1,25 @@
-//! Delivery primitives for Velark.
+//! Real-time datagrams and control streams over mutually authenticated QUIC.
+//!
+//! Create one [transport::Client] and [transport::Listener] with separate
+//! identities and explicit trust roots. After the handshake, authorize the
+//! [transport::peer_leaf] and call [session::split] once on each connection.
+//! Use [session::Receiver::recv_checked] with a per-peer [profile::Map].
+//!
+//! Prepare a replaceable state snapshot with a finite local queue budget.
+//!
+//! ```
+//! use std::time::Instant;
+//! use velark::{profile::Profile, queue::{Admission, Queue}};
+//!
+//! let now = Instant::now();
+//! let mut q = Queue::new(8, 4096);
+//! let update = Profile::GAME_STATE.packet(1, b"position", now).unwrap();
+//! assert_eq!(q.push(update, now), Admission::Queued);
+//! assert_eq!(q.pop(now).unwrap().payload(), b"position");
+//! ```
+//!
+//! Use [control] for ordered records, [media] for independently decodable
+//! samples and [metrics] to measure delivery. The protocol remains experimental.
 #![forbid(unsafe_code)]
 
 /// Tracks the newest update for one sequenced stream.
@@ -37,12 +58,21 @@ impl Channels {
         self.0[channel as usize].accept(sequence)
     }
 }
+/// Reliable, ordered control records.
 pub mod control;
+/// Bounded media fragmentation, assembly and sample clocks.
 pub mod media;
+/// Delivery counters and path measurements.
 pub mod metrics;
+/// Workload presets and per-peer channel policy.
 pub mod profile;
+/// Bounded queues, scheduling and pacing.
 pub mod queue;
+/// Sending, receiving and policy checks for a single connection.
 pub mod session;
+/// Certificate chains and explicit trust configuration.
 pub mod tls;
+/// Authenticated QUIC client and listener.
 pub mod transport;
+/// Versioned datagram framing and channel numbering.
 pub mod wire;
