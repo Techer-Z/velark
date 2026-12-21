@@ -1,0 +1,237 @@
+//! Packet and frame layout. Every decoder is total: hostile input yields `None`.
+
+/// Largest UDP payload ever emitted. Fits the IPv6 minimum MTU.
+pub const MAX_DATAGRAM: usize = 1200;
+/// Application bytes carried by one data frame. Larger messages are fragmented.
+pub const MAX_FRAGMENT: usize = 1120;
+
+pub(crate) const HEADER: usize = 9;
+pub(crate) const TAG: usize = 16;
+/// End of the plaintext area inside a maximum-size datagram buffer.
+pub(crate) const PLAIN_END: usize = MAX_DATAGRAM - TAG;
+
+pub(crate) const PKT_INIT: u8 = 1;
+pub(crate) const PKT_COOKIE: u8 = 2;
+pub(crate) const PKT_RESPONSE: u8 = 3;
+pub(crate) const PKT_DATA: u8 = 0x40;
+
+pub(crate) const F_PING: u8 = 1;
+pub(crate) const F_CLOSE: u8 = 2;
+pub(crate) const F_ACK: u8 = 3;
+/// Data frame types are `mode << 4 | flags`.
+pub(crate) const HAS_LEN: u8 = 1;
+/// Unreliable: a fragment header follows. Reliable: more segments of this message follow.
+pub(crate) const FRAG: u8 = 2;
+
+pub(crate) const ACK_WORDS: usize = 4;
+pub(crate) const MAX_ACK: usize = 10 + 8 * ACK_WORDS;
+/// Largest data frame header: type, channel, sequence, index, count, length.
+pub(crate) const MAX_DATA_HEADER: usize = 12;
+
+const _: () = assert!(HEADER + MAX_ACK + MAX_DATA_HEADER + MAX_FRAGMENT <= PLAIN_END);
+
+/// Recover a full counter from its low 32 bits, choosing the value closest to `near`.
+pub(crate) fn expand(low: u32, near: u64) -> Option<u64> {
+    let diff = low.wrapping_sub(near as u32) as i32;
+    near.checked_add_signed(diff.into())
+}
+
+pub(crate) struct Reader<'a>(pub &'a [u8]);
+impl<'a> Reader<'a> {
+    pub fn bytes(&mut self, n: usize) -> Option<&'a [u8]> {
+        let (head, tail) = self.0.split_at_checked(n)?;
+        self.0 = tail;
+        Some(head)
+    }
+    pub fn array<const N: usize>(&mut self) -> Option<[u8; N]> {
+        self.bytes(N)?.try_into().ok()
+    }
+    pub fn u8(&mut self) -> Option<u8> {
+        self.array::<1>().map(|b| b[0])
+    }
+    pub fn u16(&mut self) -> Option<u16> {
+        self.array().map(u16::from_be_bytes)
+    }
+    pub fn u32(&mut self) -> Option<u32> {
+        self.array().map(u32::from_be_bytes)
+    }
+    pub fn u64(&mut self) -> Option<u64> {
+        self.array().map(u64::from_be_bytes)
+    }
+}
+
+/// Appends to a caller-sized datagram buffer. Callers check `room` first.
+pub(crate) struct Writer<'a> {
+    pub buf: &'a mut [u8],
+    pub at: usize,
+}
+impl Writer<'_> {
+    pub fn room(&self) -> usize {
+        PLAIN_END - self.at
+    }
+    pub fn put(&mut self, b: &[u8]) {
+        self.buf[self.at..self.at + b.len()].copy_from_slice(b);
+        self.at += b.len();
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Data<'a> {
+    pub mode: u8,
+    pub channel: u8,
+    pub seq: u32,
+    /// `(index, count)` of an unreliable fragment.
+    pub fragment: Option<(u16, u16)>,
+    /// Reliable message continues in the next segment.
+    pub more: bool,
+    pub payload: &'a [u8],
+}
+impl Data<'_> {
+    pub fn header_len(&self, with_len: bool) -> usize {
+        6 + if self.fragment.is_some() { 4 } else { 0 } + if with_len { 2 } else { 0 }
+    }
+    pub fn write(&self, w: &mut Writer<'_>, with_len: bool) {
+        let flag = self.more || self.fragment.is_some();
+        let s = self.seq.to_be_bytes();
+        let kind = self.mode << 4 | if flag { FRAG } else { 0 } | u8::from(with_len);
+        w.put(&[kind, self.channel, s[0], s[1], s[2], s[3]]);
+        if let Some((index, count)) = self.fragment {
+            w.put(&index.to_be_bytes());
+            w.put(&count.to_be_bytes());
+        }
+        if with_len {
+            w.put(&(self.payload.len() as u16).to_be_bytes());
+        }
+        w.put(self.payload);
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Ack {
+    pub largest: u32,
+    pub delay_us: u32,
+    pub words: [u64; ACK_WORDS],
+    pub len: usize,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Frame<'a> {
+    Ping,
+    Close(u16),
+    Ack(Ack),
+    Data(Data<'a>),
+}
+
+pub(crate) fn read_frame<'a>(r: &mut Reader<'a>) -> Option<Frame<'a>> {
+    let kind = r.u8()?;
+    Some(match kind {
+        F_PING => Frame::Ping,
+        F_CLOSE => Frame::Close(r.u16()?),
+        F_ACK => {
+            let (largest, delay_us, len) = (r.u32()?, r.u32()?, r.u8()? as usize);
+            let mut words = [0; ACK_WORDS];
+            for w in words.get_mut(..len).filter(|w| !w.is_empty())? {
+                *w = r.u64()?;
+            }
+            Frame::Ack(Ack {
+                largest,
+                delay_us,
+                words,
+                len,
+            })
+        }
+        0x10..=0x3f if kind & 0x0c == 0 => {
+            let mode = kind >> 4;
+            let flag = kind & FRAG != 0;
+            let (channel, seq) = (r.u8()?, r.u32()?);
+            let fragment = if flag && mode != 3 {
+                Some((r.u16()?, r.u16()?))
+            } else {
+                None
+            };
+            let n = if kind & HAS_LEN != 0 {
+                r.u16()? as usize
+            } else {
+                r.0.len()
+            };
+            if n > MAX_FRAGMENT {
+                return None;
+            }
+            Frame::Data(Data {
+                mode,
+                channel,
+                seq,
+                fragment,
+                more: flag && mode == 3,
+                payload: r.bytes(n)?,
+            })
+        }
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expands_across_wraps() {
+        assert_eq!(expand(5, 0), Some(5));
+        assert_eq!(expand(u32::MAX, 0), None);
+        assert_eq!(expand(2, u64::from(u32::MAX)), Some((1 << 32) + 2));
+        assert_eq!(expand(u32::MAX, 1 << 32), Some(u64::from(u32::MAX)));
+        assert_eq!(expand(0, u64::MAX), None);
+    }
+
+    #[test]
+    fn data_round_trips_in_every_shape() {
+        for (mode, fragment, more) in [
+            (1, None, false),
+            (2, Some((1, 3)), false),
+            (3, None, true),
+            (3, None, false),
+        ] {
+            for with_len in [false, true] {
+                let d = Data {
+                    mode,
+                    channel: 9,
+                    seq: 0x0102_0304,
+                    fragment,
+                    more,
+                    payload: b"hello",
+                };
+                let mut buf = [0; MAX_DATAGRAM];
+                let mut w = Writer {
+                    buf: &mut buf,
+                    at: 0,
+                };
+                d.write(&mut w, with_len);
+                let n = w.at;
+                assert_eq!(n, d.header_len(with_len) + 5);
+                let mut r = Reader(&buf[..n]);
+                assert_eq!(read_frame(&mut r), Some(Frame::Data(d)));
+                assert!(r.0.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_malformed_frames() {
+        for bad in [
+            &[][..],
+            &[0],
+            &[2, 0],
+            &[3, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            &[3, 0, 0, 0, 0, 0, 0, 0, 0, 5],
+            &[0x14, 0, 0, 0, 0, 0],
+            &[0x11, 0, 0, 0, 0, 0, 0, 9, 1],
+            &[0x12, 0, 0, 0, 0, 0, 0],
+            &[0x40, 0, 0, 0, 0, 0],
+        ] {
+            assert_eq!(read_frame(&mut Reader(bad)), None, "{bad:?}");
+        }
+        let mut big = vec![0x10; 6];
+        big.resize(6 + MAX_FRAGMENT + 1, 0);
+        assert_eq!(read_frame(&mut Reader(&big)), None);
+    }
+}
