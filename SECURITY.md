@@ -1,0 +1,17 @@
+# Security status
+
+Velark is an experimental transport. No independent audit has been completed. Keep it off sensitive production paths.
+
+## Trust model
+
+Use Client and Listener with separate local identities and private trust anchors for each role. The TLS provider here uses ring without post-quantum key exchange. The endpoints require TLS 1.3, ALPN velark/1 and a peer certificate. They disable resumption and early data. A client may finish its local handshake before it learns that the server rejected it. Wait for an application acknowledgment before reporting a successful login.
+
+Every trusted client certificate may reach the application. Use peer_leaf and an application allowlist before accepting input. Bind privileges to the authenticated session. Never grant remote keyboard control, media capture or screen access solely from a channel number or source address.
+
+## Operational limits
+
+Keep private keys outside the repository, restrict file permissions and rotate identities. Replace the trust store and close affected sessions when revoking access. There is no automatic revocation service. Keep clocks accurate.
+
+Address validation, pre-accept limits and bounded datagrams reduce some exposure. They do not prevent flooding. Bound concurrent connections, handshake tasks, application work and total memory across peers. Rate limit authenticated peers too. Treat payloads as hostile, especially at codec and input boundaries.
+
+Report suspected vulnerabilities privately to the maintainer. Avoid public issues containing credentials, personal data or exploitable details.
