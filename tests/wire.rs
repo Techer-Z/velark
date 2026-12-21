@@ -59,3 +59,13 @@ fn counters() {
         assert_eq!(s.next(ch, Mode::Latest).sequence, n);
     }
 }
+#[test]
+fn decode() {
+    let mut d = velark::session::Decoder::default();
+    let mut v = vec![];
+    sample().write(b"state", &mut v).unwrap();
+    let raw = bytes::Bytes::from(v);
+    let msg = d.decode(raw.clone()).unwrap().unwrap();
+    assert_eq!(msg.payload.as_ptr(), raw[HEADER..].as_ptr());
+    assert!(d.decode(raw).unwrap().is_none());
+}
