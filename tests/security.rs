@@ -342,3 +342,15 @@ async fn independent() {
     .await
     .unwrap();
 }
+#[tokio::test]
+async fn absent_stream() {
+    let (_c, _s, _a, b) = pair().await;
+    assert!(
+        Reader::accept_until(
+            &b,
+            tokio::time::Instant::now() + std::time::Duration::from_millis(10)
+        )
+        .await
+        .is_err()
+    );
+}
