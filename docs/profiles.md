@@ -20,3 +20,11 @@ Queue selection and expiration scan the queue. Use small queues. Strict priority
 Configure an empty queue with `reserve_interactive(slots, bytes)`. The method returns false for a nonempty queue or a reservation larger than either limit. Check that result. A 64-slot queue with 8 slots reserved will hold at most 56 non-interactive packets. The byte reserve works independently. Interactive packets can use all free capacity. A rejected replacement leaves the queued value intact.
 
 The application assigns priority locally. Never trust peer-supplied priority labels. Reserving queue space cannot guarantee network delivery. The optional policy scans queued items on non-interactive admissions. Keep queues small and pick a send policy appropriate for the workload.
+
+## Fixed-cadence microphone playout
+
+Use one `playout::Playout` per source. Set the expected first frame, its local playout instant, the block interval and a window of 1 to 256 samples. A 10 ms block at 48 kHz contains 480 mono frames. The block must fit one media chunk. Keep the initial delay within the chosen window.
+
+Call `insert` with a local monotonic arrival time. Poll at `next_deadline`. A missing sample signals a gap for the codec or application to conceal. The buffer never waits for missing packets. A stalled consumer gets the newest due tick and a skipped count. A new stream or sender counter reset needs a fresh buffer. Peer timestamps are metadata and cannot change the schedule.
+
+The storage ceiling is 256 times the media body limit per source plus bookkeeping. Bound the number of sources independently. The demo uses deterministic arrival and playout clocks around a live loopback transfer. It does not measure device audio latency.

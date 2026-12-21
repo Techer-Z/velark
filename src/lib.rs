@@ -64,6 +64,8 @@ pub mod control;
 pub mod media;
 /// Delivery counters and path measurements.
 pub mod metrics;
+/// Fixed-cadence audio delivery with bounded reordering.
+pub mod playout;
 /// Workload presets and per-peer channel policy.
 pub mod profile;
 /// Bounded queues, scheduling and pacing.
