@@ -14,3 +14,10 @@ For example, `11 03 01 02 03 04 6f 6b` carries `ok` on latest channel 3 with seq
 Reject unknown versions, unknown modes, truncation and oversized frames. Use one mode per channel per direction. The receiver accepts the first latest update, then only forward differences from 1 through 2147483647 modulo 2^32. Reset history on a new connection. Keep reordered updates within that half range. Unordered traffic bypasses this filter. Neither mode retransmits losses.
 
 Authenticate the connection and validate application permissions before acting on bytes. Sequence numbers only enforce freshness within a channel.
+## Optional media payload
+
+Use unordered delivery on a dedicated channel. Encode a 32-bit frame number, 32-bit capture timestamp, 16-bit zero-based part index and 16-bit total count, all big endian. Append 1 through 1088 bytes of encoded media. All parts in a frame share the same number, timestamp and count. Agree on codec, sample rate and timestamp origin out of band.
+
+The latest-frame reassembler accepts at most 256 parts, or 278528 bytes of payload per channel. Reconstruction temporarily needs a second buffer of the same size. Budget for all active channels and peers. A newer frame supersedes an incomplete older one. Use this for independently decodable frames. Inter-frame codecs need application handling for missing references.
+
+Run expire regularly during silence. The local timer begins with the first part. It does not measure time in transit. The sample clock counts frames per channel, so 480 stereo frames at 48 kHz advance it by 480 ticks. Use a separate playout buffer for audio that needs several pending frames.
