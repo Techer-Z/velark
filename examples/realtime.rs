@@ -12,12 +12,12 @@ async fn demo() -> Result<(), Error> {
         a.remote_address(),
         b.remote_address()
     );
-    game(a.clone(), b.clone()).await?;
-    voice(a.clone(), b.clone()).await?;
-    tokio::try_join!(
-        video(a.clone(), b.clone(), 1),
-        video(b.clone(), a.clone(), 2)
-    )?;
+    game(a, b).await?;
+    let (a, b) = support::pair().await?;
+    voice(a, b).await?;
+    let (a, b) = support::pair().await?;
+    tokio::try_join!(video(a.clone(), b.clone(), 1), video(b, a, 2))?;
+    let (a, b) = support::pair().await?;
     desktop(a, b).await?;
     mixed().await?;
     Ok(())
