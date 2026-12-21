@@ -12,6 +12,7 @@ Use a current stable Rust toolchain with Cargo. The examples generate temporary 
 cargo test --locked
 cargo run --locked --release --example realtime
 cargo run --locked --release --example latency
+cargo run --locked --release --example reconnect
 ```
 
 The [real-time example](examples/realtime.rs) sends position snapshots, synthetic mono audio, two-way video payloads and desktop controls. Its final exercise queues audio, video and a cursor update together. The cursor goes first. The example never captures media or injects OS input.
@@ -32,6 +33,7 @@ Each direction supports 256 datagram channels. The six-byte Velark header leaves
 2. Call `session::split` once per connection. Define a `profile::Map` and use `recv_checked` to restrict incoming datagram channels and modes. Use `ControlPolicy::accept_until` to authorize reliable streams and limit message sizes and counts. Validate application payloads separately.
 3. Use `Sender::send` for immediate datagrams, `send_until` for bounded local admission, or a `Queue` and `Pacer` for mixed workloads. A successful send cannot guarantee remote delivery.
 4. Measure useful delivery with receiver counters and latency samples. Track missing and expired work alongside p95 and p99.
+5. Use `recovery` to replace lost connections. See the [reconnect guide](docs/recovery.md).
 
 Read the [channel guide](docs/profiles.md), [wire specification](docs/wire.md), [measurement notes](docs/metrics.md) and [security model](SECURITY.md). Build the API reference with `cargo doc --locked --no-deps`.
 
