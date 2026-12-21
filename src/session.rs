@@ -158,3 +158,24 @@ impl Receiver {
         self.delivery
     }
 }
+#[derive(Debug, PartialEq, Eq)]
+pub enum Reject {
+    Invalid(Invalid),
+    Forbidden,
+}
+impl Decoder {
+    pub fn checked(
+        &mut self,
+        raw: bytes::Bytes,
+        map: &crate::profile::Map,
+    ) -> Result<Option<Message>, Reject> {
+        let h = Frame::parse(&raw).map_err(Reject::Invalid)?.header;
+        if !map.permits(h) {
+            return Err(Reject::Forbidden);
+        }
+        Ok(self.0.admit(h).then(|| Message {
+            header: h,
+            payload: raw.slice(HEADER..),
+        }))
+    }
+}

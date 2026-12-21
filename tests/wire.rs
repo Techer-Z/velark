@@ -78,3 +78,19 @@ fn control_sizes() {
     assert!(prefix(MAX_RECORD + 1).is_none());
     assert!(length([255, 255]).is_none());
 }
+#[test]
+fn forbidden() {
+    use velark::{
+        profile::{Map, Profile},
+        session::{Decoder, Reject},
+    };
+    let mut map = Map::default();
+    let mut d = Decoder::default();
+    let bytes = bytes::Bytes::copy_from_slice(&sample().encode());
+    assert!(matches!(
+        d.checked(bytes.clone(), &map),
+        Err(Reject::Forbidden)
+    ));
+    map.set(3, Some(Profile::GAME_STATE));
+    assert!(d.checked(bytes, &map).unwrap().is_some());
+}
