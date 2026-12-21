@@ -158,3 +158,48 @@ impl TimedFrame {
         self.inner.finish()
     }
 }
+#[derive(Debug, PartialEq, Eq)]
+pub struct Sample {
+    pub frame: u32,
+    pub timestamp: u32,
+    pub data: Vec<u8>,
+}
+pub struct Reassembler {
+    latest: crate::LatestSequence,
+    current: Option<TimedFrame>,
+    ttl: Duration,
+}
+impl Reassembler {
+    pub fn new(ttl: Duration) -> Self {
+        Self {
+            latest: Default::default(),
+            current: None,
+            ttl,
+        }
+    }
+    pub fn expire(&mut self, now: Instant) {
+        if self.current.as_ref().is_some_and(|x| x.expired(now)) {
+            self.current = None
+        }
+    }
+    pub fn push(&mut self, p: Chunk<'_>, now: Instant) -> Option<Sample> {
+        self.expire(now);
+        if !p.valid() {
+            return None;
+        }
+        if self.latest.accept(p.frame) {
+            self.current = TimedFrame::start(p, now, self.ttl)
+        } else if self.current.as_mut()?.insert(p, now)? != Part::Complete {
+            return None;
+        }
+        if self.current.as_ref()?.inner.remaining != 0 {
+            return None;
+        }
+        let data = self.current.take()?.finish(now)?;
+        Some(Sample {
+            frame: p.frame,
+            timestamp: p.timestamp,
+            data,
+        })
+    }
+}

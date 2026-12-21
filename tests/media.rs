@@ -75,3 +75,21 @@ fn loss() {
     );
     assert!(a.finish(n + ttl).is_none());
 }
+#[test]
+fn newest() {
+    let n = Instant::now();
+    let mut r = Reassembler::new(Duration::from_secs(1));
+    let old = Chunk {
+        frame: u32::MAX,
+        ..first()
+    };
+    let new = Chunk {
+        frame: 0,
+        count: 1,
+        ..first()
+    };
+    assert!(r.push(old, n).is_none());
+    assert_eq!(r.push(new, n).unwrap().frame, 0);
+    assert!(r.push(new, n).is_none());
+    assert!(r.push(old, n).is_none());
+}
