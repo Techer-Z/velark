@@ -416,3 +416,14 @@ async fn tick() {
     let tick = tx.flush(&mut q, Policy::Priority, &mut p, 1).await.unwrap();
     assert_eq!((tick.sent, q.depth()), (1, 1));
 }
+#[tokio::test]
+async fn expired_media() {
+    let (_c, _s, a, _b) = pair().await;
+    let mut tx = Sender::new(a);
+    assert!(
+        !tx.send_media(6, 1, 1, &[0; 2000], tokio::time::Instant::now())
+            .await
+            .unwrap()
+    );
+    assert_eq!(tx.send(6, Mode::Unordered, b"a").unwrap().sequence, 0);
+}
