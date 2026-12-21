@@ -34,3 +34,13 @@ fn percentiles() {
         (50, 95, 99)
     );
 }
+#[test]
+fn variation() {
+    let mut j = Jitter::default();
+    let t = Duration::from_millis(20);
+    assert_eq!(j.observe(t, t), Duration::ZERO);
+    assert_eq!(
+        j.observe(t, Duration::from_millis(36)),
+        Duration::from_millis(1)
+    );
+}
