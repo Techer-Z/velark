@@ -28,3 +28,11 @@ Start each unidirectional QUIC stream with one channel byte. Follow with zero or
 Ordering holds within a stream. Repeated channel labels on different streams imply no shared order. Assign each reader its own task with an authorization check and a bounded deadline. Limit simultaneous tasks and close peers that repeatedly stall. Use accept_until and recv_until with absolute Tokio deadlines. Cancelling a pending write or read can consume part of a record. Discard that stream and start another.
 
 A successful finish queues the end of a stream. Keep the connection alive until the application acknowledges important actions. Use transaction identifiers to deduplicate retries. Never send non-idempotent input as blind repeated datagrams.
+
+### Reliable channel permissions
+
+After authenticating a peer, configure a separate `ControlPolicy` for its reliable streams. Start with the default empty policy and grant specific labels with `allow`. For example, the desktop demo authorizes channel 9 for two records of at most seven bytes each and 12 bytes combined.
+
+Use `policy.accept_until` to authorize the channel label before consuming any records. Every returned reader checks the declared payload length before allocating a buffer. Both receive methods share the same counters, including a record charge for an empty message. A violation retires only that stream. The lower-level `Reader::accept` and `Reader::accept_until` bypass channel policy.
+
+Set read deadlines separately. Limits apply independently to each accepted stream. Cap stream creation rates and total work across the connection. Changing a policy affects future streams, so drop existing readers when withdrawing permissions. Check each command against application privileges before acting on it.
