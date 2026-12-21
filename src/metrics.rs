@@ -141,3 +141,19 @@ impl Admissions {
         *n = n.saturating_add(1)
     }
 }
+#[derive(Default)]
+pub struct Deadlines {
+    total: u64,
+    missed: u64,
+}
+impl Deadlines {
+    pub fn record(&mut self, elapsed: Option<Duration>, budget: Duration) {
+        self.total = self.total.saturating_add(1);
+        if elapsed.is_none_or(|d| d >= budget) {
+            self.missed = self.missed.saturating_add(1)
+        }
+    }
+    pub fn miss_fraction(&self) -> Option<f64> {
+        (self.total > 0).then(|| self.missed as f64 / self.total as f64)
+    }
+}
