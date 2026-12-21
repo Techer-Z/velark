@@ -82,3 +82,19 @@ async fn leaf() {
         Some(ac[0].clone())
     );
 }
+async fn pair() -> (Client, Listener, quinn::Connection, quinn::Connection) {
+    let (c, s) = endpoints();
+    let (a, b) = tokio::join!(
+        c.connect(s.local_addr().unwrap(), "localhost"),
+        tokio::time::timeout(std::time::Duration::from_secs(8), s.accept())
+    );
+    (c, s, a.unwrap(), b.unwrap().unwrap())
+}
+#[tokio::test]
+async fn capacity() {
+    let (_c, _s, a, _b) = pair().await;
+    let n = velark::session::payload_limit(&a).unwrap();
+    assert!(n > 0);
+    assert!(velark::session::check_size(&a, n).is_ok());
+    assert!(velark::session::check_size(&a, n + 1).is_err());
+}
