@@ -37,6 +37,6 @@ Read the [channel guide](docs/profiles.md), [wire specification](docs/wire.md), 
 
 ## Performance and remaining work
 
-The [Termux loopback experiment](docs/loopback.md) measured a 99.924 µs median and a 268.230 µs p99 for Velark across 3000 round trips. Direct Quinn measured 99.923 µs and 142.461 µs respectively. These numbers cover small sequential echoes on one device.
+The [Termux loopback experiment](docs/loopback.md) interleaves transports in random order. Velark added a few microseconds to the median of direct Quinn, about 110 µs, with no consistent p99 difference. Raw UDP took about 19 µs. These numbers cover small sequential echoes on one busy device. They replace an earlier result whose p99 gap came from the measurement order.
 
 Before a release, follow [security validation](https://github.com/YVL113/velark/issues/9) and [realistic network comparisons](https://github.com/YVL113/velark/issues/10). Applications still need their own codecs, audio loss concealment, authorization, connection discovery and network traversal. RakNet compatibility is deferred.
