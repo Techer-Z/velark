@@ -117,3 +117,12 @@ impl Sender {
         }
     }
 }
+impl Sender {
+    pub async fn send_pending(
+        &mut self,
+        p: crate::queue::Pending,
+    ) -> Result<Option<Header>, quinn::SendDatagramError> {
+        self.send_until(p.channel, p.mode, p.payload(), p.deadline.into())
+            .await
+    }
+}

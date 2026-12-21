@@ -179,3 +179,31 @@ async fn shutdown() {
             .is_err()
     );
 }
+#[tokio::test]
+async fn queued() {
+    use velark::queue::*;
+    let (_c, _s, a, b) = pair().await;
+    let (mut tx, _) = split(a);
+    let (_, mut rx) = split(b);
+    let mut q = Queue::new(1, 8);
+    let now = std::time::Instant::now();
+    for v in [b"old", b"new"] {
+        q.push(
+            Pending::new(
+                0,
+                Mode::Latest,
+                Priority::Interactive,
+                now + std::time::Duration::from_secs(2),
+                v,
+            )
+            .unwrap(),
+            now,
+        );
+    }
+    tx.send_pending(q.pop(now).unwrap()).await.unwrap().unwrap();
+    let event = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(event,Event::Data(m) if m.payload==b"new"[..]));
+}
