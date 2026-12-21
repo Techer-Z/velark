@@ -13,6 +13,7 @@ async fn demo() -> Result<(), Error> {
         b.remote_address()
     );
     game(a.clone(), b.clone()).await?;
+    voice(a.clone(), b.clone()).await?;
     Ok(())
 }
 use velark::{
@@ -44,5 +45,44 @@ async fn game(a: quinn::Connection, b: quinn::Connection) -> Result<(), Error> {
     assert_eq!(x, 12);
     assert_eq!(q.depth(), 0);
     println!("Game position {x}");
+    Ok(())
+}
+use velark::media::{Chunk, SampleClock};
+async fn voice(a: quinn::Connection, b: quinn::Connection) -> Result<(), Error> {
+    let (mut tx, _) = split(a);
+    let (_, mut rx) = split(b);
+    let mut map = Map::default();
+    map.set(3, Some(Profile::VOICE));
+    let mut clock = SampleClock::new(48000, 0).ok_or("bad clock")?;
+    let mut interval = tokio::time::interval(clock.duration(480));
+    for frame in 0..5 {
+        interval.tick().await;
+        let pcm: Vec<_> = (0..480)
+            .flat_map(|n| {
+                let s: i16 = if n % 48 < 24 { 500 } else { -500 };
+                s.to_le_bytes()
+            })
+            .collect();
+        let ts = clock.advance(480);
+        if !tx
+            .send_media(
+                3,
+                frame,
+                ts,
+                &pcm,
+                tokio::time::Instant::now() + Profile::VOICE.lifetime,
+            )
+            .await?
+        {
+            return Err("audio expired".into());
+        }
+        let Event::Data(m) = rx.recv_checked(&map).await? else {
+            return Err("audio rejected".into());
+        };
+        let part = Chunk::parse(&m.payload).ok_or("invalid audio")?;
+        assert_eq!(part.timestamp, frame * 480);
+        assert_eq!(part.data, pcm);
+    }
+    println!("Audio delivered 2400 synthetic samples");
     Ok(())
 }
