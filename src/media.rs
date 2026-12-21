@@ -166,43 +166,159 @@ pub struct Sample {
     pub timestamp: u32,
     pub data: Vec<u8>,
 }
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
+
+/// Shared across channels and connections by cloning the handle.
+/// Accounts for fragment payloads, slot storage and the contiguous output
+/// during reconstruction. Caller-held samples are outside this budget.
+#[derive(Clone)]
+pub struct ReassemblyBudget(Arc<AtomicUsize>);
+
+impl ReassemblyBudget {
+    pub fn new(bytes: usize) -> Self {
+        Self(Arc::new(AtomicUsize::new(bytes)))
+    }
+
+    pub fn available(&self) -> usize {
+        self.0.load(Ordering::Relaxed)
+    }
+
+    /// Reserve worst-case storage per declared part, even for short fragments.
+    pub fn cost(count: u16) -> Option<usize> {
+        if !(1..=MAX_PARTS).contains(&count) {
+            return None;
+        }
+        let per_part = 2 * BODY + std::mem::size_of::<Option<Box<[u8]>>>();
+        usize::from(count).checked_mul(per_part)
+    }
+
+    fn acquire(&self, count: u16) -> Result<Reservation, BudgetExhausted> {
+        let bytes = Self::cost(count).ok_or(BudgetExhausted)?;
+        // Only the counter is shared. Each assembly owns its payload buffers.
+        self.0
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |remaining| {
+                remaining.checked_sub(bytes)
+            })
+            .map_err(|_| BudgetExhausted)?;
+        Ok(Reservation {
+            budget: self.clone(),
+            bytes,
+        })
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct BudgetExhausted;
+impl std::fmt::Display for BudgetExhausted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("media reassembly budget exhausted")
+    }
+}
+impl std::error::Error for BudgetExhausted {}
+
+struct Reservation {
+    budget: ReassemblyBudget,
+    bytes: usize,
+}
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        self.budget.0.fetch_add(self.bytes, Ordering::Relaxed);
+    }
+}
+
+struct PendingFrame {
+    frame: TimedFrame,
+    _reservation: Option<Reservation>,
+}
+
 pub struct Reassembler {
     latest: crate::LatestSequence,
-    current: Option<TimedFrame>,
+    current: Option<PendingFrame>,
     ttl: Duration,
+    budget: Option<ReassemblyBudget>,
 }
 impl Reassembler {
+    /// Apply the protocol limits to one channel without an aggregate budget.
     pub fn new(ttl: Duration) -> Self {
         Self {
             latest: Default::default(),
             current: None,
             ttl,
+            budget: None,
         }
     }
+
+    pub fn with_budget(ttl: Duration, budget: ReassemblyBudget) -> Self {
+        Self {
+            budget: Some(budget),
+            ..Self::new(ttl)
+        }
+    }
+
     pub fn expire(&mut self, now: Instant) {
-        if self.current.as_ref().is_some_and(|x| x.expired(now)) {
+        if self.current.as_ref().is_some_and(|x| x.frame.expired(now)) {
             self.current = None
         }
     }
+
+    /// Returns None for dropped, incomplete or over-budget frames.
     pub fn push(&mut self, p: Chunk<'_>, now: Instant) -> Option<Sample> {
+        self.try_push(p, now).ok().flatten()
+    }
+
+    /// Admission failure drops the entire frame. Later parts of that frame
+    /// cannot restart allocation or extend a previous deadline.
+    pub fn try_push(
+        &mut self,
+        p: Chunk<'_>,
+        now: Instant,
+    ) -> Result<Option<Sample>, BudgetExhausted> {
         self.expire(now);
         if !p.valid() {
-            return None;
+            return Ok(None);
         }
         if self.latest.accept(p.frame) {
-            self.current = TimedFrame::start(p, now, self.ttl)
-        } else if self.current.as_mut()?.insert(p, now)? != Part::Complete {
-            return None;
+            // Release the superseded frame before claiming space for its replacement.
+            self.current = None;
+            let reservation = self
+                .budget
+                .as_ref()
+                .map(|b| b.acquire(p.count))
+                .transpose()?;
+            let Some(frame) = TimedFrame::start(p, now, self.ttl) else {
+                return Ok(None);
+            };
+            self.current = Some(PendingFrame {
+                frame,
+                _reservation: reservation,
+            });
+        } else {
+            let Some(active) = &mut self.current else {
+                return Ok(None);
+            };
+            if active.frame.insert(p, now) != Some(Part::Complete) {
+                return Ok(None);
+            }
         }
-        if self.current.as_ref()?.inner.remaining != 0 {
-            return None;
+        if self
+            .current
+            .as_ref()
+            .is_none_or(|f| f.frame.inner.remaining != 0)
+        {
+            return Ok(None);
         }
-        let data = self.current.take()?.finish(now)?;
-        Some(Sample {
+        let data = self
+            .current
+            .take()
+            .and_then(|active| active.frame.finish(now));
+        Ok(data.map(|data| Sample {
             frame: p.frame,
             timestamp: p.timestamp,
             data,
-        })
+        }))
     }
 }
 pub struct SampleClock {

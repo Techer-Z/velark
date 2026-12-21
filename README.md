@@ -21,7 +21,7 @@ The [real-time example](examples/realtime.rs) sends position snapshots, syntheti
 | Workload | Delivery | Behavior under pressure |
 | --- | --- | --- |
 | Game state and absolute pointers | Latest | Replace unsent state and ignore old sequence numbers |
-| Voice and independent video frames | Unordered | Apply deadlines and bound fragment assembly |
+| Voice and independent video frames | Unordered | Apply deadlines and share a reassembly budget across channels |
 | Lobby messages and button transitions | Ordered streams | Use separate streams and enforce read and write deadlines |
 
 Each direction supports 256 datagram channels. The six-byte Velark header leaves up to 1100 application bytes subject to path capacity. Applications can choose priorities, lifetimes, queue sizes, pacing and channel permissions. QUIC handles congestion control and transport encryption.

@@ -100,3 +100,131 @@ fn microphone() {
     c.advance(480);
     assert_eq!(c.advance(480), 479);
 }
+
+mod shared_budget {
+    use super::*;
+    const TTL: Duration = Duration::from_secs(1);
+
+    fn cost() -> usize {
+        ReassemblyBudget::cost(2).unwrap()
+    }
+
+    #[test]
+    fn bounds() {
+        assert_eq!(ReassemblyBudget::cost(0), None);
+        assert_eq!(ReassemblyBudget::cost(MAX_PARTS + 1), None);
+        let n = Instant::now();
+        let cap = ReassemblyBudget::cost(MAX_PARTS).unwrap();
+        let budget = ReassemblyBudget::new(cap - 1);
+        let mut r = Reassembler::with_budget(TTL, budget.clone());
+        assert_eq!(
+            r.try_push(
+                Chunk {
+                    count: MAX_PARTS,
+                    ..first()
+                },
+                n
+            ),
+            Err(BudgetExhausted)
+        );
+        assert_eq!(budget.available(), cap - 1);
+    }
+
+    #[test]
+    fn shared_admission_and_completion() {
+        let n = Instant::now();
+        let budget = ReassemblyBudget::new(cost());
+        let mut a = Reassembler::with_budget(TTL, budget.clone());
+        let mut b = Reassembler::with_budget(TTL, budget.clone());
+        assert_eq!(a.try_push(first(), n), Ok(None));
+        assert_eq!(budget.available(), 0);
+        assert_eq!(b.try_push(first(), n), Err(BudgetExhausted));
+        let last = Chunk {
+            index: 1,
+            data: b"b",
+            ..first()
+        };
+        assert_eq!(a.try_push(last, n).unwrap().unwrap().data, b"ab");
+        assert_eq!(budget.available(), cost());
+        assert_eq!(b.try_push(last, n), Ok(None));
+        assert_eq!(budget.available(), cost());
+        b.try_push(
+            Chunk {
+                frame: 43,
+                ..first()
+            },
+            n,
+        )
+        .unwrap();
+        assert_eq!(budget.available(), 0);
+        drop(b);
+        assert_eq!(budget.available(), cost());
+    }
+
+    #[test]
+    fn replacement_and_expiry_return_credit_once() {
+        let n = Instant::now();
+        let budget = ReassemblyBudget::new(cost());
+        let mut r = Reassembler::with_budget(TTL, budget.clone());
+        for frame in [41, 41, 42, 41, 43] {
+            assert_eq!(r.try_push(Chunk { frame, ..first() }, n), Ok(None));
+            assert_eq!(budget.available(), 0);
+        }
+        r.expire(n + TTL);
+        r.expire(n + TTL);
+        drop(r);
+        assert_eq!(budget.available(), cost());
+    }
+
+    #[test]
+    fn invalid_inputs_and_failed_setup_return_credit() {
+        let n = Instant::now();
+        let budget = ReassemblyBudget::new(cost());
+        let mut r = Reassembler::with_budget(Duration::ZERO, budget.clone());
+        assert_eq!(r.try_push(first(), n), Ok(None));
+        assert_eq!(budget.available(), cost());
+        let mut r = Reassembler::with_budget(TTL, budget.clone());
+        assert_eq!(
+            r.try_push(
+                Chunk {
+                    count: 0,
+                    ..first()
+                },
+                n
+            ),
+            Ok(None)
+        );
+        assert_eq!(budget.available(), cost());
+        assert!(
+            r.try_push(
+                Chunk {
+                    count: 1,
+                    ..first()
+                },
+                n
+            )
+            .unwrap()
+            .is_some()
+        );
+        assert_eq!(budget.available(), cost());
+    }
+
+    #[test]
+    fn concurrent_channels_share_one_cap() {
+        let budget = ReassemblyBudget::new(cost() * 2);
+        let workers: Vec<_> = (0..8)
+            .map(|_| {
+                let mut r = Reassembler::with_budget(TTL, budget.clone());
+                std::thread::spawn(move || {
+                    let accepted = r.try_push(first(), Instant::now()).is_ok();
+                    (r, accepted)
+                })
+            })
+            .collect();
+        let channels: Vec<_> = workers.into_iter().map(|w| w.join().unwrap()).collect();
+        assert_eq!(channels.iter().filter(|(_, admitted)| *admitted).count(), 2);
+        assert_eq!(budget.available(), 0);
+        drop(channels);
+        assert_eq!(budget.available(), 2 * cost());
+    }
+}
