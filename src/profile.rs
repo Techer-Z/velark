@@ -35,3 +35,15 @@ impl Profile {
         ..Self::GAME_STATE
     };
 }
+impl Profile {
+    pub const VOICE: Self = Self {
+        mode: Mode::Unordered,
+        priority: Priority::Audio,
+        lifetime: Duration::from_millis(40),
+    };
+    pub const VIDEO: Self = Self {
+        mode: Mode::Unordered,
+        priority: Priority::Video,
+        lifetime: Duration::from_millis(80),
+    };
+}
