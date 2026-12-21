@@ -242,3 +242,19 @@ async fn uni() {
     .await
     .unwrap();
 }
+use velark::control::Writer;
+#[tokio::test]
+async fn send_record() {
+    let (_c, _s, a, b) = pair().await;
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        let mut tx = Writer::open(&a, 3).await.unwrap();
+        tx.send(b"ok").await.unwrap();
+        tx.finish().unwrap();
+        assert_eq!(
+            b.accept_uni().await.unwrap().read_to_end(10).await.unwrap(),
+            [3, 0, 2, 111, 107]
+        );
+    })
+    .await
+    .unwrap();
+}
