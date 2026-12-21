@@ -36,3 +36,11 @@ After authenticating a peer, configure a separate `ControlPolicy` for its reliab
 Use `policy.accept_until` to authorize the channel label before consuming any records. Every returned reader checks the declared payload length before allocating a buffer. Both receive methods share the same counters, including a record charge for an empty message. A violation retires only that stream. The lower-level `Reader::accept` and `Reader::accept_until` bypass channel policy.
 
 Set read deadlines separately. Limits apply independently to each accepted stream. Cap stream creation rates and total work across the connection. Changing a policy affects future streams, so drop existing readers when withdrawing permissions. Check each command against application privileges before acting on it.
+
+## Shared media memory limits
+
+Create one `ReassemblyBudget` for a group of channels and pass a clone to each `Reassembler::with_budget`. The two-way video demo shares 64 KiB across both directions. Use separate groups for different tenants if one peer must never consume another peer's allowance.
+
+Before allocating fragment slots, the reassembler reserves the worst-case fragment payload, slot table and contiguous output buffer for the declared count. Use `ReassemblyBudget::cost` to size the allowance. It deliberately charges short fragments at full capacity. An over-budget frame supersedes older work and is dropped for the rest of that frame number. `try_push` reports the failed admission, while `push` treats it like a dropped frame.
+
+Credit returns on completion, replacement, expiry or drop. Call `expire` during silence. The limit covers reassembly buffers only. Budget separately for allocator overhead, QUIC buffers, retained completed samples and decoder memory. The original `Reassembler::new` retains the per-frame limits without a shared budget.
