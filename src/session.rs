@@ -142,13 +142,17 @@ impl Sender {
         let parts = crate::media::chunks(frame, timestamp, data, limit)
             .ok_or(quinn::SendDatagramError::TooLarge)?;
         for p in parts {
-            let payload = p.encode().ok_or(quinn::SendDatagramError::TooLarge)?;
-            if self
-                .send_until(channel, Mode::Unordered, &payload, deadline)
-                .await?
-                .is_none()
-            {
+            if deadline <= tokio::time::Instant::now() {
                 return Ok(false);
+            }
+            let h = self.seq.next(channel, Mode::Unordered);
+            let mut out = Vec::with_capacity(HEADER + crate::media::PREFIX + p.data.len());
+            out.extend(h.encode());
+            p.append_to(&mut out);
+            match tokio::time::timeout_at(deadline, self.conn.send_datagram_wait(out.into())).await
+            {
+                Ok(result) => result?,
+                Err(_) => return Ok(false),
             }
         }
         Ok(true)

@@ -18,12 +18,15 @@ impl Chunk<'_> {
             return None;
         }
         let mut out = Vec::with_capacity(PREFIX + self.data.len());
+        self.append_to(&mut out);
+        Some(out)
+    }
+    pub(crate) fn append_to(&self, out: &mut Vec<u8>) {
         out.extend(self.frame.to_be_bytes());
         out.extend(self.timestamp.to_be_bytes());
         out.extend(self.index.to_be_bytes());
         out.extend(self.count.to_be_bytes());
         out.extend_from_slice(self.data);
-        Some(out)
     }
 }
 impl<'a> Chunk<'a> {
