@@ -29,3 +29,30 @@ impl Client {
         Ok(tokio::time::timeout(HANDSHAKE, self.0.connect(addr, name)?).await??)
     }
 }
+pub struct Listener(Endpoint);
+impl Listener {
+    pub fn bind(
+        addr: SocketAddr,
+        id: Identity,
+        roots: Vec<CertificateDer<'static>>,
+    ) -> Result<Self, Error> {
+        Ok(Self(Endpoint::server(tls::server(id, roots)?, addr)?))
+    }
+    pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        self.0.local_addr()
+    }
+    pub async fn accept(&self) -> Result<quinn::Connection, Error> {
+        loop {
+            let incoming = self.0.accept().await.ok_or("listener closed")?;
+            if !incoming.remote_address_validated() {
+                if incoming.may_retry() {
+                    incoming.retry().map_err(|_| "retry failed")?;
+                } else {
+                    incoming.refuse();
+                }
+                continue;
+            }
+            return Ok(tokio::time::timeout(HANDSHAKE, incoming.accept()?).await??);
+        }
+    }
+}
