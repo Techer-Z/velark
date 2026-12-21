@@ -52,3 +52,10 @@ fn admission() {
     }));
     assert!(!c.admit(h));
 }
+#[test]
+fn counters() {
+    let mut s = Sequencer::default();
+    for (ch, n) in [(1, 0), (2, 0), (1, 1)] {
+        assert_eq!(s.next(ch, Mode::Latest).sequence, n);
+    }
+}
