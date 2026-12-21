@@ -126,3 +126,28 @@ impl Sender {
             .await
     }
 }
+impl Sender {
+    pub async fn send_media(
+        &mut self,
+        channel: u8,
+        frame: u32,
+        timestamp: u32,
+        data: &[u8],
+        deadline: tokio::time::Instant,
+    ) -> Result<bool, quinn::SendDatagramError> {
+        let limit = payload_limit(&self.conn).ok_or(quinn::SendDatagramError::UnsupportedByPeer)?;
+        let parts = crate::media::chunks(frame, timestamp, data, limit)
+            .ok_or(quinn::SendDatagramError::TooLarge)?;
+        for p in parts {
+            let payload = p.encode().ok_or(quinn::SendDatagramError::TooLarge)?;
+            if self
+                .send_until(channel, Mode::Unordered, &payload, deadline)
+                .await?
+                .is_none()
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}

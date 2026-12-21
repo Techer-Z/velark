@@ -207,3 +207,25 @@ async fn queued() {
         .unwrap();
     assert!(matches!(event,Event::Data(m) if m.payload==b"new"[..]));
 }
+#[tokio::test]
+async fn media() {
+    use velark::media::*;
+    let (_c, _s, a, b) = pair().await;
+    let (mut tx, _) = split(a);
+    let (_, mut rx) = split(b);
+    let ttl = std::time::Duration::from_secs(2);
+    assert!(
+        tx.send_media(5, 8, 120, &[7; 1600], tokio::time::Instant::now() + ttl)
+            .await
+            .unwrap()
+    );
+    let mut r = Reassembler::new(ttl);
+    let mut out = None;
+    for _ in 0..2 {
+        let Event::Data(m) = tokio::time::timeout(ttl, rx.recv()).await.unwrap().unwrap() else {
+            panic!()
+        };
+        out = r.push(Chunk::parse(&m.payload).unwrap(), std::time::Instant::now());
+    }
+    assert_eq!(out.unwrap().data, [7; 1600]);
+}
