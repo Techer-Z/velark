@@ -324,3 +324,21 @@ async fn stalled() {
     .await
     .unwrap();
 }
+#[tokio::test]
+async fn independent() {
+    let (_c, _s, a, b) = pair().await;
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        let low = Writer::open(&a, 1).await.unwrap();
+        low.set_priority(-2).unwrap();
+        let mut high = Writer::open(&a, 2).await.unwrap();
+        high.set_priority(3).unwrap();
+        high.send(b"go").await.unwrap();
+        let _slow = Reader::accept(&b).await.unwrap();
+        let mut fast = Reader::accept(&b).await.unwrap();
+        assert_eq!(fast.channel(), 2);
+        assert_eq!(fast.recv().await.unwrap().unwrap(), b"go");
+        drop(low);
+    })
+    .await
+    .unwrap();
+}

@@ -73,3 +73,13 @@ impl Reader {
         tokio::time::timeout_at(deadline, self.recv()).await?
     }
 }
+impl Writer {
+    /// Higher priorities are transmitted first among ready QUIC streams.
+    pub fn set_priority(&self, priority: i32) -> Result<(), Error> {
+        self.0
+            .as_ref()
+            .ok_or("writer closed")?
+            .set_priority(priority)?;
+        Ok(())
+    }
+}
