@@ -45,3 +45,19 @@ impl Header {
         })
     }
 }
+#[derive(Debug, PartialEq, Eq)]
+pub struct Frame<'a> {
+    pub header: Header,
+    pub payload: &'a [u8],
+}
+impl<'a> Frame<'a> {
+    pub fn parse(data: &'a [u8]) -> Result<Self, Invalid> {
+        if data.len() > MAX_PAYLOAD + HEADER {
+            return Err(Invalid::Oversize);
+        }
+        Ok(Self {
+            header: Header::decode(data)?,
+            payload: &data[HEADER..],
+        })
+    }
+}
