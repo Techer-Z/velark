@@ -60,3 +60,25 @@ async fn wrong_client() {
     );
     assert!(b.unwrap().is_err());
 }
+#[tokio::test]
+async fn leaf() {
+    let addr = "127.0.0.1:0".parse().unwrap();
+    let a = identity();
+    let b = identity();
+    let ac = a.chain.clone();
+    let bc = b.chain.clone();
+    let c = Client::bind(addr, a, bc.clone()).unwrap();
+    let s = Listener::bind(addr, b, ac.clone()).unwrap();
+    let (x, y) = tokio::join!(
+        c.connect(s.local_addr().unwrap(), "localhost"),
+        tokio::time::timeout(std::time::Duration::from_secs(8), s.accept())
+    );
+    assert_eq!(
+        velark::transport::peer_leaf(&x.unwrap()),
+        Some(bc[0].clone())
+    );
+    assert_eq!(
+        velark::transport::peer_leaf(&y.unwrap().unwrap()),
+        Some(ac[0].clone())
+    );
+}
