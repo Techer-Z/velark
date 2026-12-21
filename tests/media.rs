@@ -27,3 +27,11 @@ fn parse() {
         assert!(Chunk::parse(&v).is_none())
     }
 }
+#[test]
+fn split() {
+    assert!(chunks(0, 0, b"x", 12).is_none());
+    assert!(chunks(0, 0, &[1; 257], 13).is_none());
+    let v: Vec<_> = chunks(42, 80, b"ab", 13).unwrap().collect();
+    assert_eq!(v[0], first());
+    assert_eq!(v[1].data, b"b");
+}

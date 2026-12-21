@@ -41,3 +41,25 @@ impl<'a> Chunk<'a> {
         part.valid().then_some(part)
     }
 }
+pub fn chunks(
+    frame: u32,
+    timestamp: u32,
+    data: &[u8],
+    payload_limit: usize,
+) -> Option<impl ExactSizeIterator<Item = Chunk<'_>>> {
+    let size = payload_limit
+        .min(crate::wire::MAX_PAYLOAD)
+        .checked_sub(PREFIX + 1)?
+        + 1;
+    let count = data.len().div_ceil(size);
+    if !(1..=usize::from(MAX_PARTS)).contains(&count) {
+        return None;
+    }
+    Some(data.chunks(size).enumerate().map(move |(i, data)| Chunk {
+        frame,
+        timestamp,
+        index: i as u16,
+        count: count as u16,
+        data,
+    }))
+}
