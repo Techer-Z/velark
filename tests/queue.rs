@@ -117,3 +117,22 @@ fn retain() {
     assert!(q.take(n, Policy::Priority, Some(&mut p)).is_err());
     assert_eq!(q.bytes(), 2);
 }
+use velark::profile::Profile;
+#[test]
+fn custom() {
+    let p = Profile {
+        mode: Mode::Latest,
+        priority: Priority::Video,
+        lifetime: Duration::from_millis(20),
+    };
+    let n = Instant::now();
+    assert_eq!(p.packet(1, b"v", n).unwrap().deadline, n + p.lifetime);
+    assert!(
+        Profile {
+            lifetime: Duration::ZERO,
+            ..p
+        }
+        .packet(1, b"v", n)
+        .is_none()
+    );
+}
