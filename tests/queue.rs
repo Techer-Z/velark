@@ -45,3 +45,15 @@ fn release() {
     assert_eq!(q.expire(end), 0);
     assert_eq!(q.push(item(3, n), end), Admission::Expired);
 }
+#[test]
+fn replacement() {
+    let n = Instant::now();
+    let mut q = Queue::new(1, 2);
+    let mut p = item(1, n);
+    p.mode = Mode::Latest;
+    q.push(p.clone(), n);
+    assert_eq!(q.push(p.clone(), n), Admission::Replaced);
+    let large = Pending::new(1, p.mode, p.priority, p.deadline, b"big").unwrap();
+    assert_eq!(q.push(large, n), Admission::Full);
+    assert_eq!((q.depth(), q.bytes()), (1, 2));
+}
