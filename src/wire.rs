@@ -73,3 +73,8 @@ impl Header {
         Ok(())
     }
 }
+impl crate::Channels {
+    pub fn admit(&mut self, h: Header) -> bool {
+        h.mode == Mode::Unordered || self.accept(h.channel, h.sequence)
+    }
+}

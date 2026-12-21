@@ -41,3 +41,14 @@ fn reuse() {
     );
     assert_eq!(Frame::parse(&v).unwrap().payload, b"ok");
 }
+#[test]
+fn admission() {
+    let mut c = velark::Channels::default();
+    let h = sample();
+    assert!(c.admit(h));
+    assert!(c.admit(Header {
+        mode: Mode::Unordered,
+        ..h
+    }));
+    assert!(!c.admit(h));
+}
