@@ -104,3 +104,25 @@ fn private_payload() {
     assert!(!s.contains("private"));
     assert!(s.contains("bytes: 7"));
 }
+#[test]
+fn corpus() {
+    let mut state = 7u32;
+    for len in 0..=MAX_PAYLOAD + HEADER + 8 {
+        let mut data = vec![0; len];
+        for b in &mut data {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            *b = (state >> 24) as u8;
+        }
+        if len > 0 && len % 2 == 0 {
+            data[0] = 17;
+        }
+        if let Ok(f) = Frame::parse(&data) {
+            let mut out = Vec::new();
+            f.header.write(f.payload, &mut out).unwrap();
+            assert_eq!(data, out)
+        }
+        if let Some(c) = velark::media::Chunk::parse(&data) {
+            assert_eq!(c.encode().unwrap(), data)
+        }
+    }
+}
