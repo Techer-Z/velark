@@ -1,1 +1,9 @@
 /target/
+*.key
+*.pem
+*.p12
+*.pfx
+*.pk8
+.env
+.env.*
+/secrets/
