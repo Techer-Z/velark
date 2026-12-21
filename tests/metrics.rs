@@ -60,3 +60,17 @@ fn admission() {
     }
     assert_eq!((a.full, a.expired, a.queued, a.replaced), (2, 1, 1, 1));
 }
+#[test]
+fn misses() {
+    let mut d = Deadlines::default();
+    assert_eq!(d.miss_fraction(), None);
+    for delay in [
+        Some(Duration::ZERO),
+        None,
+        Some(Duration::from_secs(1)),
+        Some(Duration::ZERO),
+    ] {
+        d.record(delay, Duration::from_secs(1))
+    }
+    assert_eq!(d.miss_fraction(), Some(0.5));
+}
