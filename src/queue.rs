@@ -175,11 +175,7 @@ impl Queue {
         pacer: Option<&mut Pacer>,
     ) -> Result<Option<Pending>, Paced> {
         self.expire(now);
-        let it = self.items.iter().enumerate();
-        let Some((index, item)) = (match policy {
-            Policy::Priority => it.min_by_key(|(_, p)| (p.priority, p.deadline)),
-            Policy::Deadline => it.min_by_key(|(_, p)| (p.deadline, p.priority)),
-        }) else {
+        let Some((index, item)) = self.candidate(policy) else {
             return Ok(None);
         };
         if let Some(p) = pacer
@@ -210,5 +206,33 @@ impl Pacer {
         }
         let ns = cost.saturating_sub(self.credit).div_ceil(self.rate as u128);
         Some(std::time::Duration::from_nanos(ns as u64))
+    }
+}
+impl Queue {
+    fn candidate(&self, policy: Policy) -> Option<(usize, &Pending)> {
+        let it = self.items.iter().enumerate();
+        match policy {
+            Policy::Priority => it.min_by_key(|(_, p)| (p.priority, p.deadline)),
+            Policy::Deadline => it.min_by_key(|(_, p)| (p.deadline, p.priority)),
+        }
+    }
+    pub fn wake_after(
+        &mut self,
+        now: Instant,
+        policy: Policy,
+        pacer: &mut Pacer,
+    ) -> Option<std::time::Duration> {
+        self.expire(now);
+        let (_, p) = self.candidate(policy)?;
+        let expiry = self
+            .items
+            .iter()
+            .map(|p| p.deadline)
+            .min()?
+            .saturating_duration_since(now);
+        let wait = pacer
+            .wait_for((p.data.len() + crate::wire::HEADER) as u32, now)
+            .unwrap_or(expiry);
+        Some(wait.min(expiry))
     }
 }

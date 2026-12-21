@@ -191,3 +191,16 @@ fn wait() {
     assert_eq!(p.wait_for(200, n), Some(Duration::from_millis(200)));
     assert_eq!(p.wait_for(1201, n), None);
 }
+#[test]
+fn wake() {
+    let n = Instant::now();
+    let mut q = Queue::new(2, 20);
+    let mut p = Pacer::new(1, 10, n).unwrap();
+    p.allow(10, n);
+    assert!(q.wake_after(n, Policy::Deadline, &mut p).is_none());
+    q.push(item(1, n), n);
+    assert_eq!(
+        q.wake_after(n, Policy::Deadline, &mut p),
+        Some(Duration::from_secs(1))
+    );
+}
