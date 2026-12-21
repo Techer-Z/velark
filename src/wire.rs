@@ -61,3 +61,15 @@ impl<'a> Frame<'a> {
         })
     }
 }
+impl Header {
+    pub fn write(self, payload: &[u8], out: &mut Vec<u8>) -> Result<(), Invalid> {
+        if payload.len() > MAX_PAYLOAD {
+            return Err(Invalid::Oversize);
+        }
+        out.clear();
+        out.reserve(HEADER + payload.len());
+        out.extend(self.encode());
+        out.extend_from_slice(payload);
+        Ok(())
+    }
+}

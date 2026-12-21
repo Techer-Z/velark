@@ -31,3 +31,13 @@ fn sizes() {
     v.push(2);
     assert_eq!(Frame::parse(&v), Err(Invalid::Oversize));
 }
+#[test]
+fn reuse() {
+    let mut v = vec![0; 128];
+    sample().write(b"ok", &mut v).unwrap();
+    assert_eq!(
+        sample().write(&[0; MAX_PAYLOAD + 1], &mut v),
+        Err(Invalid::Oversize)
+    );
+    assert_eq!(Frame::parse(&v).unwrap().payload, b"ok");
+}
