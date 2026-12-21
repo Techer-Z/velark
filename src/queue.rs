@@ -104,3 +104,16 @@ impl Queue {
         before - self.depth()
     }
 }
+impl Queue {
+    pub fn pop(&mut self, now: Instant) -> Option<Pending> {
+        self.expire(now);
+        let (index, _) = self
+            .items
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, p)| (p.priority, p.deadline))?;
+        let item = self.items.remove(index)?;
+        self.bytes -= item.data.len();
+        Some(item)
+    }
+}
