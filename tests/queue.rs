@@ -204,3 +204,33 @@ fn wake() {
         Some(Duration::from_secs(1))
     );
 }
+#[test]
+fn churn() {
+    let mut q = Queue::new(32, 1024);
+    let start = Instant::now();
+    for i in 0..10000u64 {
+        let now = start + Duration::from_micros(i * 100);
+        let profile = if i % 3 == 0 {
+            Profile::VOICE
+        } else {
+            Profile::GAME_STATE
+        };
+        let data = [0; 100];
+        let ch = (i % 23) as u8;
+        q.push(
+            profile
+                .packet(ch, &data[..(i % 100) as usize], now)
+                .unwrap(),
+            now,
+        );
+        if i % 5 == 0 {
+            q.cancel(ch);
+        }
+        if i % 7 == 0 {
+            q.pop(now);
+        }
+        assert!(q.depth() <= 32 && q.bytes() <= 1024);
+    }
+    q.expire(start + Duration::from_secs(2));
+    assert_eq!((q.bytes(), q.depth()), (0, 0));
+}
