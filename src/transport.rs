@@ -9,3 +9,23 @@ pub fn config() -> Arc<TransportConfig> {
         .max_concurrent_uni_streams(0u32.into());
     Arc::new(c)
 }
+use crate::tls::{self, Error, Identity};
+use quinn::{Endpoint, rustls::pki_types::CertificateDer};
+use std::{net::SocketAddr, time::Duration};
+const HANDSHAKE: Duration = Duration::from_secs(5);
+pub struct Client(Endpoint);
+impl Client {
+    pub fn bind(
+        addr: SocketAddr,
+        id: Identity,
+        roots: Vec<CertificateDer<'static>>,
+    ) -> Result<Self, Error> {
+        let config = tls::client(id, roots)?;
+        let mut ep = Endpoint::client(addr)?;
+        ep.set_default_client_config(config);
+        Ok(Self(ep))
+    }
+    pub async fn connect(&self, addr: SocketAddr, name: &str) -> Result<quinn::Connection, Error> {
+        Ok(tokio::time::timeout(HANDSHAKE, self.0.connect(addr, name)?).await??)
+    }
+}
