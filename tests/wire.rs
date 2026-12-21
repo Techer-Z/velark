@@ -22,3 +22,12 @@ fn tags() {
         assert_eq!(Header::decode(&v).is_ok(), matches!(t, 16 | 17));
     }
 }
+#[test]
+fn sizes() {
+    let mut v = sample().encode().to_vec();
+    assert!(Frame::parse(&v).unwrap().payload.is_empty());
+    v.resize(MAX_PAYLOAD + HEADER, 1);
+    assert_eq!(Frame::parse(&v).unwrap().payload.len(), MAX_PAYLOAD);
+    v.push(2);
+    assert_eq!(Frame::parse(&v), Err(Invalid::Oversize));
+}
