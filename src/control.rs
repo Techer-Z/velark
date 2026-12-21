@@ -60,3 +60,16 @@ impl Reader {
         Ok(Some(data))
     }
 }
+impl Reader {
+    /// A timeout retires the stream because a prefix may already have been consumed.
+    pub async fn recv_until(
+        &mut self,
+        deadline: tokio::time::Instant,
+    ) -> Result<Option<Vec<u8>>, Error> {
+        if deadline <= tokio::time::Instant::now() {
+            self.stream.take();
+            return Err("record expired".into());
+        }
+        tokio::time::timeout_at(deadline, self.recv()).await?
+    }
+}
