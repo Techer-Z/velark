@@ -164,3 +164,21 @@ fn voice() {
     assert_eq!(q.depth(), 3);
     assert_eq!(q.pop(n).unwrap().channel, 3);
 }
+#[test]
+fn map() {
+    let mut map = velark::profile::Map::default();
+    let h = Header {
+        channel: 255,
+        mode: Mode::Latest,
+        sequence: 50,
+    };
+    assert!(!map.permits(h));
+    map.set(255, Some(Profile::GAME_STATE));
+    assert!(map.permits(h));
+    assert!(!map.permits(Header {
+        mode: Mode::Unordered,
+        ..h
+    }));
+    map.set(255, None);
+    assert!(!map.permits(h));
+}
