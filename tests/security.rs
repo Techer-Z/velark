@@ -155,3 +155,15 @@ async fn malformed_then_valid() {
         Event::Data(_)
     ));
 }
+#[tokio::test]
+async fn expiry() {
+    let (_c, _s, a, _b) = pair().await;
+    let mut tx = Sender::new(a);
+    assert!(
+        tx.send_until(3, Mode::Latest, b"late", tokio::time::Instant::now())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(tx.send(3, Mode::Latest, b"new").unwrap().sequence, 0);
+}

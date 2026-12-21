@@ -88,3 +88,32 @@ impl Receiver {
         )
     }
 }
+impl Sender {
+    /// The deadline covers local admission. It cannot retract a packet after admission.
+    pub async fn send_until(
+        &mut self,
+        channel: u8,
+        mode: Mode,
+        payload: &[u8],
+        deadline: tokio::time::Instant,
+    ) -> Result<Option<Header>, quinn::SendDatagramError> {
+        if deadline <= tokio::time::Instant::now() {
+            return Ok(None);
+        }
+        check_size(&self.conn, payload.len())?;
+        let h = self.seq.next(channel, mode);
+        let mut out = Vec::with_capacity(HEADER + payload.len());
+        h.write(payload, &mut out)
+            .map_err(|_| quinn::SendDatagramError::TooLarge)?;
+        if deadline <= tokio::time::Instant::now() {
+            return Ok(None);
+        }
+        match tokio::time::timeout_at(deadline, self.conn.send_datagram_wait(out.into())).await {
+            Ok(result) => {
+                result?;
+                Ok(Some(h))
+            }
+            Err(_) => Ok(None),
+        }
+    }
+}
