@@ -369,3 +369,9 @@ async fn mixed() {
     .await
     .unwrap();
 }
+#[tokio::test]
+async fn stats() {
+    let (_c, _s, a, _b) = pair().await;
+    let p = velark::metrics::Path::snapshot(&a);
+    assert!(p.mtu >= 1200 && p.udp_sent_bytes > 0 && p.udp_received_bytes > 0);
+}

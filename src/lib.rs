@@ -39,6 +39,7 @@ impl Channels {
 }
 pub mod control;
 pub mod media;
+pub mod metrics;
 pub mod queue;
 pub mod session;
 pub mod tls;
