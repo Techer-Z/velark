@@ -195,3 +195,39 @@ impl Receiver {
         Ok(event)
     }
 }
+#[derive(Debug, Default)]
+pub struct Tick {
+    pub sent: usize,
+    pub expired: usize,
+    pub blocked: bool,
+}
+impl Sender {
+    pub async fn flush(
+        &mut self,
+        queue: &mut crate::queue::Queue,
+        policy: crate::queue::Policy,
+        pacer: &mut crate::queue::Pacer,
+        limit: usize,
+    ) -> Result<Tick, quinn::SendDatagramError> {
+        let mut tick = Tick::default();
+        for _ in 0..limit {
+            let now = std::time::Instant::now();
+            tick.expired += queue.expire(now);
+            match queue.take(now, policy, Some(pacer)) {
+                Ok(Some(p)) => {
+                    if self.send_pending(p).await?.is_some() {
+                        tick.sent += 1
+                    } else {
+                        tick.expired += 1
+                    }
+                }
+                Ok(None) => break,
+                Err(_) => {
+                    tick.blocked = true;
+                    break;
+                }
+            }
+        }
+        Ok(tick)
+    }
+}

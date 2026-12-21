@@ -392,3 +392,27 @@ async fn restricted() {
     assert!(matches!(event, Event::Forbidden));
     assert_eq!(rx.delivery().forbidden, 1);
 }
+#[tokio::test]
+async fn tick() {
+    use velark::queue::*;
+    let (_c, _s, a, _b) = pair().await;
+    let mut tx = Sender::new(a);
+    let n = std::time::Instant::now();
+    let mut q = Queue::new(4, 40);
+    let mut p = Pacer::for_datagrams(4000, 2000, n).unwrap();
+    for ch in 1..=2 {
+        q.push(
+            Pending::new(
+                ch,
+                Mode::Latest,
+                Priority::Interactive,
+                n + std::time::Duration::from_secs(2),
+                b"x",
+            )
+            .unwrap(),
+            n,
+        );
+    }
+    let tick = tx.flush(&mut q, Policy::Priority, &mut p, 1).await.unwrap();
+    assert_eq!((tick.sent, q.depth()), (1, 1));
+}
