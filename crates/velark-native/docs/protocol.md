@@ -117,7 +117,8 @@ These follow RFC 9002: smoothed RTT, three-packet and 9/8-RTT loss thresholds,
 probe timeouts with backoff, and NewReno with a ten-packet initial window. Two
 differences aim at lower delay. The window stops growing while queueing delay
 exceeds 30 ms over the 10-second minimum RTT. Pacing lets bursts of ten packets
-or 2 ms of data through, so sparse interactive traffic never waits for it. All
+or 2 ms of data through and does not apply while fewer than ten packets are in
+flight, so request and response traffic never waits for it. All
 channels, reliable or not, obey the window. ACK-only and CLOSE packets do not.
 
 Receivers acknowledge every eighth packet, after 5 ms, or at once when a packet

@@ -145,11 +145,15 @@ impl Recovery {
     fn has_window(&self) -> bool {
         self.sent.len() < MAX_TRACKED && self.in_flight + MTU <= self.window
     }
-    /// Whether an ack-eliciting packet may leave now. A sparse interactive sender
-    /// always has pacing credit, so this costs it no delay.
+    /// Whether an ack-eliciting packet may leave now. Pacing applies only beyond an
+    /// initial window in flight, so request and response traffic never waits for it,
+    /// even after an RTT spike has lowered the pacing rate.
     pub fn can_send(&mut self, now: Instant) -> bool {
         if !self.has_window() {
             return false;
+        }
+        if self.in_flight + MTU <= INITIAL_WINDOW {
+            return true;
         }
         if self.tokens < MTU as f64 {
             let rate = self.rate();
@@ -178,7 +182,12 @@ impl Recovery {
             segments,
         });
         self.in_flight += bytes as u64;
-        self.tokens = (self.tokens - bytes as f64).max(0.0);
+        self.tokens -= bytes as f64;
+        if self.tokens < 0.0 {
+            // Sent under the initial-window allowance: forfeit credit not yet claimed.
+            self.tokens = 0.0;
+            self.refilled = now;
+        }
         self.last_sent = now;
         self.probes = self.probes.saturating_sub(1);
     }
@@ -354,6 +363,19 @@ const TICK: Duration = Duration::from_micros(1);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_rtt_spike_does_not_pace_request_response_traffic() {
+        let mut now = Instant::now();
+        let mut r = Recovery::new(now);
+        for pn in 0..200 {
+            assert!(r.can_send(now), "packet {pn}");
+            send(&mut r, now, pn);
+            now += Duration::from_micros(if pn == 0 { 200_000 } else { 40 });
+            r.on_ack(now, pn + 1, &ack(pn as u32, 1), |_, _| {})
+                .unwrap();
+        }
+    }
 
     fn ack(largest: u32, bits: u64) -> Ack {
         Ack {
