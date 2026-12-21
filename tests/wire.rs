@@ -69,3 +69,12 @@ fn decode() {
     assert_eq!(msg.payload.as_ptr(), raw[HEADER..].as_ptr());
     assert!(d.decode(raw).unwrap().is_none());
 }
+#[test]
+fn control_sizes() {
+    use velark::control::*;
+    for n in [0, 1, 255, MAX_RECORD] {
+        assert_eq!(length(prefix(n).unwrap()), Some(n))
+    }
+    assert!(prefix(MAX_RECORD + 1).is_none());
+    assert!(length([255, 255]).is_none());
+}
