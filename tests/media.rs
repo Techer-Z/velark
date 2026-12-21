@@ -35,3 +35,17 @@ fn split() {
     assert_eq!(v[0], first());
     assert_eq!(v[1].data, b"b");
 }
+#[test]
+fn reorder() {
+    let p = first();
+    let b = Chunk {
+        index: 1,
+        data: b"b",
+        ..p
+    };
+    let mut a = Assembly::start(b).unwrap();
+    assert_eq!(a.insert(Chunk { timestamp: 0, ..p }), Part::Invalid);
+    assert_eq!(a.insert(Chunk { data: b"x", ..b }), Part::Duplicate);
+    assert_eq!(a.insert(p), Part::Complete);
+    assert_eq!(a.finish().unwrap(), b"ab");
+}

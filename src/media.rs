@@ -63,3 +63,62 @@ pub fn chunks(
         data,
     }))
 }
+#[derive(Debug)]
+pub struct Assembly {
+    frame: u32,
+    timestamp: u32,
+    parts: Vec<Option<Box<[u8]>>>,
+    remaining: usize,
+}
+#[derive(Debug, PartialEq, Eq)]
+pub enum Part {
+    Invalid,
+    Duplicate,
+    Added,
+    Complete,
+}
+impl Assembly {
+    pub fn start(p: Chunk<'_>) -> Option<Self> {
+        if !p.valid() {
+            return None;
+        }
+        let mut a = Self {
+            frame: p.frame,
+            timestamp: p.timestamp,
+            parts: vec![None; p.count as usize],
+            remaining: p.count as usize,
+        };
+        a.insert(p);
+        Some(a)
+    }
+    pub fn insert(&mut self, p: Chunk<'_>) -> Part {
+        if !p.valid()
+            || p.frame != self.frame
+            || p.timestamp != self.timestamp
+            || p.count as usize != self.parts.len()
+        {
+            return Part::Invalid;
+        }
+        let slot = &mut self.parts[p.index as usize];
+        if slot.is_some() {
+            return Part::Duplicate;
+        }
+        *slot = Some(p.data.into());
+        self.remaining -= 1;
+        if self.remaining == 0 {
+            Part::Complete
+        } else {
+            Part::Added
+        }
+    }
+    pub fn finish(self) -> Option<Vec<u8>> {
+        if self.remaining != 0 {
+            return None;
+        }
+        let mut out = Vec::new();
+        for part in self.parts {
+            out.extend_from_slice(&part?);
+        }
+        Some(out)
+    }
+}
