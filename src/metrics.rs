@@ -51,3 +51,46 @@ impl Delivery {
         (!elapsed.is_zero()).then(|| delta as f64 / elapsed.as_secs_f64())
     }
 }
+pub struct Latencies {
+    values: std::collections::VecDeque<Duration>,
+    limit: usize,
+}
+#[derive(Debug, Clone, Copy)]
+pub struct Percentiles {
+    pub samples: usize,
+    pub p50: Duration,
+    pub p95: Duration,
+    pub p99: Duration,
+}
+impl Latencies {
+    pub fn new(limit: usize) -> Self {
+        Self {
+            values: Default::default(),
+            limit,
+        }
+    }
+    pub fn record(&mut self, d: Duration) {
+        if self.limit == 0 {
+            return;
+        }
+        if self.values.len() == self.limit {
+            self.values.pop_front();
+        }
+        self.values.push_back(d)
+    }
+    pub fn report(&self) -> Option<Percentiles> {
+        let mut v: Vec<_> = self.values.iter().copied().collect();
+        let samples = v.len();
+        if samples == 0 {
+            return None;
+        }
+        v.sort_unstable();
+        let rank = |p: u128| v[((samples as u128 * p).div_ceil(100) - 1) as usize];
+        Some(Percentiles {
+            samples,
+            p50: rank(50),
+            p95: rank(95),
+            p99: rank(99),
+        })
+    }
+}
