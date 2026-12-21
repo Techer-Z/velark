@@ -59,6 +59,7 @@ impl Decoder {
     }
 }
 pub struct Receiver {
+    delivery: crate::metrics::Delivery,
     conn: quinn::Connection,
     decoder: Decoder,
 }
@@ -68,6 +69,7 @@ pub fn split(conn: quinn::Connection) -> (Sender, Receiver) {
         Receiver {
             conn,
             decoder: Decoder::default(),
+            delivery: Default::default(),
         },
     )
 }
@@ -79,13 +81,13 @@ pub enum Event {
 }
 impl Receiver {
     pub async fn recv(&mut self) -> Result<Event, quinn::ConnectionError> {
-        Ok(
-            match self.decoder.decode(self.conn.read_datagram().await?) {
-                Ok(Some(m)) => Event::Data(m),
-                Ok(None) => Event::Stale,
-                Err(e) => Event::Malformed(e),
-            },
-        )
+        let event = match self.decoder.decode(self.conn.read_datagram().await?) {
+            Ok(Some(m)) => Event::Data(m),
+            Ok(None) => Event::Stale,
+            Err(e) => Event::Malformed(e),
+        };
+        self.delivery.observe(&event);
+        Ok(event)
     }
 }
 impl Sender {
@@ -149,5 +151,10 @@ impl Sender {
             }
         }
         Ok(true)
+    }
+}
+impl Receiver {
+    pub fn delivery(&self) -> crate::metrics::Delivery {
+        self.delivery
     }
 }

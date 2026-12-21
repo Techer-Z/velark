@@ -131,6 +131,7 @@ async fn transfer() {
         .unwrap()
         .unwrap();
     assert!(matches!(event,Event::Data(m) if m.payload==b"audio"[..]));
+    assert_eq!((rx.delivery().accepted, rx.delivery().bytes), (1, 5));
 }
 #[tokio::test]
 async fn malformed_then_valid() {
