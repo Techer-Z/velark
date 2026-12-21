@@ -7,7 +7,7 @@ pub enum Priority {
     Video,
     Background,
 }
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Pending {
     pub channel: u8,
     pub mode: Mode,
@@ -234,5 +234,13 @@ impl Queue {
             .wait_for((p.data.len() + crate::wire::HEADER) as u32, now)
             .unwrap_or(expiry);
         Some(wait.min(expiry))
+    }
+}
+impl std::fmt::Debug for Pending {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Pending")
+            .field("channel", &self.channel)
+            .field("bytes", &self.data.len())
+            .finish_non_exhaustive()
     }
 }

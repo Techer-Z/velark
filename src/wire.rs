@@ -45,7 +45,7 @@ impl Header {
         })
     }
 }
-#[derive(Debug, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub struct Frame<'a> {
     pub header: Header,
     pub payload: &'a [u8],
@@ -94,5 +94,13 @@ impl Sequencer {
             sequence,
             mode,
         }
+    }
+}
+impl std::fmt::Debug for Frame<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Frame")
+            .field("header", &self.header)
+            .field("bytes", &self.payload.len())
+            .finish_non_exhaustive()
     }
 }

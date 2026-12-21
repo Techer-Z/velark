@@ -42,7 +42,6 @@ impl Sender {
     }
 }
 use crate::wire::{Frame, Invalid};
-#[derive(Debug)]
 pub struct Message {
     pub header: Header,
     pub payload: bytes::Bytes,
@@ -233,5 +232,13 @@ impl Sender {
             }
         }
         Ok(tick)
+    }
+}
+impl std::fmt::Debug for Message {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Message")
+            .field("header", &self.header)
+            .field("bytes", &self.payload.len())
+            .finish_non_exhaustive()
     }
 }
