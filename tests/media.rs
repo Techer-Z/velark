@@ -93,3 +93,10 @@ fn newest() {
     assert!(r.push(new, n).is_none());
     assert!(r.push(old, n).is_none());
 }
+#[test]
+fn microphone() {
+    let mut c = SampleClock::new(48000, u32::MAX).unwrap();
+    assert_eq!(c.duration(480), Duration::from_millis(10));
+    c.advance(480);
+    assert_eq!(c.advance(480), 479);
+}
