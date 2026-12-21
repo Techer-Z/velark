@@ -78,6 +78,8 @@ pub struct Stats {
     pub smoothed_rtt: Option<Duration>,
     pub congestion_window: u64,
     pub bytes_in_flight: u64,
+    /// Times the peer proved a new address.
+    pub migrations: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -113,6 +115,10 @@ pub(crate) struct Connection {
     last_received: Instant,
     last_sent: Instant,
     ping: bool,
+    /// First ack-eliciting transmission since anything authentic arrived.
+    awaiting: Option<Instant>,
+    path_challenge: Option<PathToken>,
+    path_response: Option<PathToken>,
     closing: Option<u16>,
 
     skip_at: u64,
@@ -151,6 +157,9 @@ impl Connection {
             last_received: now,
             last_sent: now,
             ping: false,
+            awaiting: None,
+            path_challenge: None,
+            path_response: None,
             closing: None,
             skip_at: 0,
             rng: seed,
@@ -286,6 +295,7 @@ impl Connection {
         };
         if let Some(segments) = tracked {
             self.recovery.on_sent(now, pn, len, segments);
+            self.awaiting.get_or_insert(now);
         }
         self.last_sent = now;
         self.stats.packets_sent += 1;
@@ -296,7 +306,9 @@ impl Connection {
     pub fn poll_transmit(&mut self, now: Instant, out: &mut [u8; MAX_DATAGRAM]) -> Option<usize> {
         let ack_due = self.ack_by.is_some_and(|t| t <= now);
         let probe = self.recovery.can_probe();
-        if !(self.backlog || ack_due || probe || self.ping || self.closing()) {
+        if !(self.backlog || ack_due || probe || self.ping || self.closing())
+            && self.path_challenge.is_none()
+        {
             return None;
         }
         let mut w = Writer {
@@ -308,6 +320,9 @@ impl Connection {
             w.put(&code.to_be_bytes());
             let end = w.at;
             return self.finish(now, out, end, None);
+        }
+        if let Some(token) = self.path_challenge.take() {
+            return self.path_frame(now, F_PATH_RESPONSE, &token, out);
         }
         let mut segments = Segments::default();
         let mut eliciting = false;
@@ -361,6 +376,55 @@ impl Connection {
         self.finish(now, out, end, eliciting.then_some(segments))
     }
 
+    // ---- address changes ----
+
+    /// A packet with one path frame. It is neither tracked nor congestion
+    /// controlled: the peer keeps retrying until an acknowledgement arrives.
+    pub fn path_frame(
+        &mut self,
+        now: Instant,
+        kind: u8,
+        token: &PathToken,
+        out: &mut [u8; MAX_DATAGRAM],
+    ) -> Option<usize> {
+        let mut w = Writer {
+            buf: out,
+            at: HEADER,
+        };
+        w.put(&[kind]);
+        w.put(token);
+        let end = w.at;
+        self.finish(now, out, end, None)
+    }
+    /// The token of a path response in the packet processed last.
+    pub fn take_path_response(&mut self) -> Option<PathToken> {
+        self.path_response.take()
+    }
+    /// One past the highest packet number received.
+    pub fn received(&self) -> u64 {
+        self.window.next()
+    }
+    /// Since when the peer has owed a reply.
+    pub fn awaiting(&self) -> Option<Instant> {
+        self.awaiting
+    }
+    /// Continue on another path: resend what was in flight, and tell the peer at
+    /// once what arrived, since earlier acknowledgements may be lost too.
+    pub fn path_changed(&mut self, now: Instant, new_network: bool) {
+        let channels = &mut self.channels;
+        self.recovery.on_path_change(now, new_network, |(c, n)| {
+            channels[c as usize].mark_lost(n);
+        });
+        self.backlog |= self.channels.iter().any(|c| c.waiting_to_send());
+        if self.window.next() > 0 {
+            self.ack_by = Some(now);
+        }
+        self.ping = true;
+    }
+    pub fn count_migration(&mut self) {
+        self.stats.migrations += 1;
+    }
+
     // ---- receiving ----
 
     /// Authenticate a packet. No state changes unless this succeeds.
@@ -379,6 +443,7 @@ impl Connection {
         };
         self.window.commit(pn);
         self.last_received = now;
+        self.awaiting = None;
         self.stats.packets_received += 1;
         if pn >= next {
             self.newest_at = now;
@@ -401,6 +466,8 @@ impl Connection {
         while !r.0.is_empty() {
             match read_frame(&mut r).ok_or(BROKEN)? {
                 Frame::Ping => eliciting = true,
+                Frame::PathChallenge(token) => self.path_challenge = Some(token),
+                Frame::PathResponse(token) => self.path_response = Some(token),
                 Frame::Close(code) => return Err(Fatal(CloseReason::Peer(code))),
                 Frame::Ack(ack) => {
                     self.on_ack(now, &ack).map_err(|_| BROKEN)?;

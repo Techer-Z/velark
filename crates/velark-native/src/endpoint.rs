@@ -3,7 +3,9 @@ use crate::{
     channel::ChannelConfig,
     connection::{CloseReason, Connection, Fatal, MAX_CHANNELS, SendError, Sent, Stats, Tuning},
     handshake::{COOKIE_REPLY, CookieJar, Identity, Init, Initiator, PublicKey, RESPONSE},
-    wire::{MAX_DATAGRAM, PKT_COOKIE, PKT_DATA, PKT_INIT, PKT_RESPONSE},
+    wire::{
+        F_PATH_CHALLENGE, MAX_DATAGRAM, PKT_COOKIE, PKT_DATA, PKT_INIT, PKT_RESPONSE, PathToken,
+    },
 };
 use ring::rand::{SecureRandom, SystemRandom};
 use std::{
@@ -145,6 +147,15 @@ struct Session {
     opened: Instant,
     /// Present until the client's first authentic packet arrives.
     half_open: Option<HalfOpen>,
+    /// Accepted here rather than dialed. Only such a peer may change its address.
+    inbound: bool,
+    /// An address the peer appeared at but has not yet proved to receive at.
+    probe: Option<Probe>,
+}
+struct Probe {
+    addr: SocketAddr,
+    token: PathToken,
+    due: bool,
 }
 struct HalfOpen {
     attempt: Attempt,
@@ -394,10 +405,17 @@ impl Endpoint {
             return self.on_init(now, from, datagram, out);
         }
         let id = ConnId(u32::from_be_bytes(datagram.get(1..5)?.try_into().ok()?));
-        let e = self.entry_mut(id).filter(|e| e.addr == from)?;
+        let e = self.entry_mut(id)?;
+        // Only an established inbound session may turn up at another address.
+        if e.addr != from && !matches!(&e.kind, Kind::Open(s) if s.inbound && s.half_open.is_none())
+        {
+            return None;
+        }
         match (&mut e.kind, kind) {
             (Kind::Open(s), PKT_DATA) => {
+                let before = s.conn.received();
                 let plain = s.conn.open(now, datagram)?;
+                let newest = s.conn.received() > before;
                 if let Some(h) = s.half_open.take() {
                     s.opened = now;
                     let peer = s.peer;
@@ -418,6 +436,7 @@ impl Endpoint {
                 if let Err(Fatal(reason)) = result {
                     self.end(id, reason);
                 } else {
+                    self.track_path(now, id, from, newest);
                     self.touch(id);
                 }
                 self.report(&mut sink);
@@ -442,6 +461,76 @@ impl Endpoint {
             _ => {}
         }
         None
+    }
+
+    /// Follow a peer whose authentic packets come from a new address.
+    ///
+    /// Anyone who can copy a packet can resend it from a forged source, so the
+    /// address must first return a token sent only there. Until then traffic
+    /// stays on the old address and each packet earns one small challenge.
+    /// Reordered packets from an old address are not `newest` and change nothing.
+    fn track_path(&mut self, now: Instant, id: ConnId, from: SocketAddr, newest: bool) {
+        let rng = self.rng.clone();
+        let Some(Entry {
+            addr,
+            kind: Kind::Open(s),
+            ..
+        }) = self.entry_mut(id)
+        else {
+            return;
+        };
+        let answer = s.conn.take_path_response();
+        if *addr == from {
+            return;
+        }
+        match &mut s.probe {
+            Some(p) if p.addr == from => {
+                if answer != Some(p.token) {
+                    p.due = true;
+                    return;
+                }
+                let new_network = addr.ip() != from.ip();
+                *addr = from;
+                s.probe = None;
+                s.conn.path_changed(now, new_network);
+                s.conn.count_migration();
+            }
+            probe if newest => {
+                let mut token = PathToken::default();
+                if rng.fill(&mut token).is_ok() {
+                    *probe = Some(Probe {
+                        addr: from,
+                        token,
+                        due: true,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Tell a dialed session that this host now sends from another address.
+    /// The server follows after one round trip. Call `poll_transmit` next.
+    pub fn path_changed(&mut self, now: Instant, id: ConnId) {
+        if let Some(e) = self.entry_mut(id) {
+            match &mut e.kind {
+                Kind::Open(s) => s.conn.path_changed(now, true),
+                // The cookie names the old address. Start again without it.
+                Kind::Dialing(d) => {
+                    d.initiator.forget_cookie();
+                    d.due = true;
+                }
+            }
+            self.touch(id);
+        }
+    }
+    /// Since when `id` has been waiting for any sign of life after sending
+    /// something that calls for a reply.
+    pub fn unanswered_since(&self, id: ConnId) -> Option<Instant> {
+        match &self.entry(id)?.kind {
+            Kind::Open(s) => s.conn.awaiting(),
+            Kind::Dialing(_) => None,
+        }
     }
 
     fn tuning(&self) -> Tuning {
@@ -480,6 +569,8 @@ impl Endpoint {
                 peer,
                 opened: now,
                 half_open: None,
+                inbound: false,
+                probe: None,
             })),
             ..entry
         });
@@ -538,6 +629,8 @@ impl Endpoint {
                 peer,
                 opened: now,
                 half_open: Some(HalfOpen { attempt, response }),
+                inbound: true,
+                probe: None,
             })),
         });
         self.attempts.insert(attempt, id);
@@ -601,6 +694,16 @@ impl Endpoint {
                     Some(MAX_DATAGRAM)
                 }
                 Kind::Open(s) if s.half_open.is_none() => {
+                    if let Some(p) = s.probe.as_mut().filter(|p| p.due) {
+                        p.due = false;
+                        let (token, to) = (p.token, p.addr);
+                        let sent = s.conn.path_frame(now, F_PATH_CHALLENGE, &token, out);
+                        self.touch(id);
+                        if let Some(n) = sent {
+                            return Some((n, to));
+                        }
+                        continue;
+                    }
                     let closing = s.conn.closing();
                     let n = s.conn.poll_transmit(now, out);
                     if closing {

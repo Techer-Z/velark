@@ -363,8 +363,8 @@ fn authenticated_garbage_never_panics_or_grows_memory() {
             let mut plain: Vec<u8> = (0..rng.next() % 60).map(|_| rng.next() as u8).collect();
             if let Some(kind) = plain.first_mut() {
                 *kind = [
-                    1, 2, 3, 0x10, 0x11, 0x12, 0x13, 0x20, 0x22, 0x30, 0x31, 0x32, *kind,
-                ][rng.next() as usize % 13];
+                    1, 2, 3, 4, 5, 0x10, 0x11, 0x12, 0x13, 0x20, 0x22, 0x30, 0x31, 0x32, *kind,
+                ][rng.next() as usize % 15];
             }
             // Bias channel, sequence and counts towards values that get further.
             for (i, b) in plain.iter_mut().enumerate().skip(1) {

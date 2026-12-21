@@ -21,29 +21,97 @@ fn refused(reason: CloseReason) -> io::Error {
     )
 }
 
+/// Default silence before a client tries another socket.
+const REBIND_AFTER: Duration = Duration::from_secs(1);
+/// Below this, ordinary jitter would look like a lost network.
+const MIN_REBIND: Duration = Duration::from_millis(100);
+/// Longest wait between tries, as a multiple of the first.
+const REBIND_BACKOFF: u32 = 8;
+
+/// Decides when a client should abandon its socket, because a socket stays tied
+/// to the network that was active when it was connected.
+struct Rebind {
+    after: Option<Duration>,
+    last: Option<Instant>,
+    factor: u32,
+}
+impl Rebind {
+    fn new(local: SocketAddr) -> Self {
+        Self {
+            // A fixed port was chosen for a reason, so do not abandon it unasked.
+            after: (local.port() == 0).then_some(REBIND_AFTER),
+            last: None,
+            factor: 1,
+        }
+    }
+    /// When to rebind if silence lasts since `since`.
+    fn due(&mut self, since: Option<Instant>) -> Option<Instant> {
+        let (after, since) = (self.after?, since?);
+        if self.last.is_some_and(|t| t < since) {
+            // Something arrived after the last rebind, so that one worked.
+            self.last = None;
+            self.factor = 1;
+        }
+        let from = self.last.unwrap_or(since);
+        from.checked_add(after.checked_mul(self.factor)?)
+    }
+    fn done(&mut self, now: Instant) {
+        if self.last.replace(now).is_some() {
+            self.factor = (self.factor * 2).min(REBIND_BACKOFF);
+        }
+    }
+}
+
 /// Buffers and state shared by both drivers.
 struct Core {
     endpoint: Endpoint,
     /// Set when the UDP socket is connected, which saves a route lookup per send.
     remote: Option<SocketAddr>,
+    /// The dialed session.
+    session: Option<ConnId>,
+    local: SocketAddr,
+    rebind: Rebind,
     /// One byte larger than any valid datagram so oversize input is noticed.
     rx: Box<[u8; MAX_DATAGRAM + 1]>,
     tx: Box<[u8; MAX_DATAGRAM]>,
 }
 impl Core {
-    fn new(config: Config, remote: Option<SocketAddr>) -> io::Result<Self> {
+    fn new(config: Config, local: SocketAddr) -> io::Result<Self> {
         Ok(Self {
             endpoint: Endpoint::new(Instant::now(), config).map_err(invalid)?,
-            remote,
+            remote: None,
+            session: None,
+            local,
+            rebind: Rebind::new(local),
             rx: Box::new([0; MAX_DATAGRAM + 1]),
             tx: Box::new([0; MAX_DATAGRAM]),
         })
     }
     fn dial(&mut self, peer: PublicKey) -> io::Result<ConnId> {
         let addr = self.remote.ok_or(ErrorKind::NotConnected)?;
-        self.endpoint
+        let id = self
+            .endpoint
             .connect(Instant::now(), addr, peer)
-            .ok_or_else(|| io::Error::other("cannot start handshake"))
+            .ok_or_else(|| io::Error::other("cannot start handshake"))?;
+        self.session = Some(id);
+        Ok(id)
+    }
+    /// When silence will have lasted long enough to try another socket.
+    fn rebind_at(&mut self) -> Option<Instant> {
+        self.rebind
+            .due(self.endpoint.unanswered_since(self.session?))
+    }
+    fn rebound(&mut self) -> Instant {
+        let now = Instant::now();
+        if let Some(id) = self.session {
+            self.endpoint.path_changed(now, id);
+        }
+        now
+    }
+    /// The next time anything needs attention.
+    fn deadline(&mut self) -> Option<Instant> {
+        let (a, b) = (self.endpoint.next_timeout(), self.rebind_at());
+        a.into_iter().chain(b).min()
     }
     /// Run due timers. Flush afterwards, which also resumes a cancelled flush.
     fn timers(&mut self, sink: &mut impl FnMut(Event<'_>)) -> Instant {
@@ -66,7 +134,7 @@ impl Socket {
     /// Accept sessions on `local`.
     pub fn listen(local: SocketAddr, config: Config) -> io::Result<Self> {
         Ok(Self {
-            core: Core::new(config, None)?,
+            core: Core::new(config, local)?,
             socket: UdpSocket::bind(local)?,
             busy: false,
             timeout: None,
@@ -109,6 +177,36 @@ impl Socket {
         Ok(())
     }
 
+    /// Move a dialed session to a new socket bound to `local`, for example
+    /// after the device changed networks. The server follows after one round
+    /// trip and unacknowledged reliable data is sent again. Use
+    /// `0.0.0.0:0` or `[::]:0` to let the system choose. On error the old
+    /// socket stays in use.
+    pub fn rebind(&mut self, local: SocketAddr) -> io::Result<()> {
+        let remote = self.core.remote.ok_or(ErrorKind::NotConnected)?;
+        let socket = UdpSocket::bind(local)?;
+        socket.connect(remote)?;
+        socket.set_nonblocking(self.busy)?;
+        self.socket = socket;
+        self.timeout = None;
+        let now = self.core.rebound();
+        self.flush(now);
+        Ok(())
+    }
+    /// Rebind by itself once the server has been silent for this long while
+    /// owing a reply, then with backoff. `None` disables it. Clients that
+    /// bind port 0 start with one second, others with `None`.
+    pub fn set_auto_rebind(&mut self, after: Option<Duration>) {
+        self.core.rebind.after = after.map(|a| a.max(MIN_REBIND));
+    }
+    fn rebind_if_silent(&mut self, now: Instant) {
+        if self.core.rebind_at().is_some_and(|t| t <= now) {
+            self.core.rebind.done(now);
+            // Without any network this fails, and the next try comes later.
+            let _ = self.rebind(self.core.local);
+        }
+    }
+
     fn transmit(&self, n: usize, to: SocketAddr) {
         let data = &self.core.tx[..n];
         let result = match self.core.remote {
@@ -148,12 +246,12 @@ impl Socket {
     /// Wait up to `wait` for one datagram or timer and hand its events to `sink`.
     pub fn poll(&mut self, wait: Duration, mut sink: impl FnMut(Event<'_>)) -> io::Result<()> {
         let now = self.core.timers(&mut sink);
-        self.flush(now);
+        self.rebind_if_silent(now);
         if !self.busy {
+            self.flush(now);
             let until = self
                 .core
-                .endpoint
-                .next_timeout()
+                .deadline()
                 .map_or(wait, |t| wait.min(t.saturating_duration_since(now)));
             self.set_timeout(until)?;
         }
@@ -242,7 +340,7 @@ mod with_tokio {
         /// Accept sessions on `local`.
         pub async fn listen(local: SocketAddr, config: Config) -> io::Result<Self> {
             Ok(Self {
-                core: Core::new(config, None)?,
+                core: Core::new(config, local)?,
                 socket: tokio::net::UdpSocket::bind(local).await?,
                 sleep: Box::pin(tokio::time::sleep(Duration::ZERO)),
             })
@@ -276,6 +374,34 @@ mod with_tokio {
         }
         pub fn endpoint(&mut self) -> &mut Endpoint {
             &mut self.core.endpoint
+        }
+
+        /// Move a dialed session to a new socket bound to `local`, for example
+        /// after the device changed networks. The server follows after one round
+        /// trip and unacknowledged reliable data is sent again. Use
+        /// `0.0.0.0:0` or `[::]:0` to let the system choose. On error the old
+        /// socket stays in use.
+        pub async fn rebind(&mut self, local: SocketAddr) -> io::Result<()> {
+            let remote = self.core.remote.ok_or(ErrorKind::NotConnected)?;
+            let socket = tokio::net::UdpSocket::bind(local).await?;
+            socket.connect(remote).await?;
+            self.socket = socket;
+            let now = self.core.rebound();
+            self.flush(now).await;
+            Ok(())
+        }
+        /// Rebind by itself once the server has been silent for this long while
+        /// owing a reply, then with backoff. `None` disables it. Clients that
+        /// bind port 0 start with one second, others with `None`.
+        pub fn set_auto_rebind(&mut self, after: Option<Duration>) {
+            self.core.rebind.after = after.map(|a| a.max(MIN_REBIND));
+        }
+        async fn rebind_if_silent(&mut self, now: Instant) {
+            if self.core.rebind_at().is_some_and(|t| t <= now) {
+                self.core.rebind.done(now);
+                // Without any network this fails, and the next try comes later.
+                let _ = self.rebind(self.core.local).await;
+            }
         }
 
         async fn transmit(&self, n: usize, to: SocketAddr) {
@@ -320,13 +446,14 @@ mod with_tokio {
         /// the kernel. Use it in `tokio::select!` with application work.
         pub async fn recv(&mut self, mut sink: impl FnMut(Event<'_>)) -> io::Result<()> {
             let now = self.core.timers(&mut sink);
+            self.rebind_if_silent(now).await;
             self.flush(now).await;
             let Self {
                 core,
                 socket,
                 sleep,
             } = self;
-            let deadline = core.endpoint.next_timeout();
+            let deadline = core.deadline();
             let got = poll_fn(|cx| {
                 let mut buf = ReadBuf::new(&mut core.rx[..]);
                 let ready = match core.remote {

@@ -18,6 +18,10 @@ pub(crate) const PKT_DATA: u8 = 0x40;
 pub(crate) const F_PING: u8 = 1;
 pub(crate) const F_CLOSE: u8 = 2;
 pub(crate) const F_ACK: u8 = 3;
+/// Prove that the peer receives at a new address. Both carry the same token.
+pub(crate) const F_PATH_CHALLENGE: u8 = 4;
+pub(crate) const F_PATH_RESPONSE: u8 = 5;
+pub(crate) type PathToken = [u8; 8];
 /// Data frame types are `mode << 4 | flags`.
 pub(crate) const HAS_LEN: u8 = 1;
 /// Unreliable: a fragment header follows. Reliable: more segments of this message follow.
@@ -119,6 +123,8 @@ pub(crate) enum Frame<'a> {
     Ping,
     Close(u16),
     Ack(Ack),
+    PathChallenge(PathToken),
+    PathResponse(PathToken),
     Data(Data<'a>),
 }
 
@@ -127,6 +133,8 @@ pub(crate) fn read_frame<'a>(r: &mut Reader<'a>) -> Option<Frame<'a>> {
     Some(match kind {
         F_PING => Frame::Ping,
         F_CLOSE => Frame::Close(r.u16()?),
+        F_PATH_CHALLENGE => Frame::PathChallenge(r.array()?),
+        F_PATH_RESPONSE => Frame::PathResponse(r.array()?),
         F_ACK => {
             let (largest, delay_us, len) = (r.u32()?, r.u32()?, r.u8()? as usize);
             let mut words = [0; ACK_WORDS];
@@ -221,6 +229,8 @@ mod tests {
             &[][..],
             &[0],
             &[2, 0],
+            &[4, 0, 0, 0, 0, 0, 0, 0],
+            &[5],
             &[3, 0, 0, 0, 0, 0, 0, 0, 0, 0],
             &[3, 0, 0, 0, 0, 0, 0, 0, 0, 5],
             &[0x14, 0, 0, 0, 0, 0],
