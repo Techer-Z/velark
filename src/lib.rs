@@ -37,5 +37,6 @@ impl Channels {
         self.0[channel as usize].accept(sequence)
     }
 }
+pub mod tls;
 pub mod transport;
 pub mod wire;
