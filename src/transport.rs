@@ -7,7 +7,10 @@ pub fn config() -> Arc<TransportConfig> {
     c.datagram_receive_buffer_size(Some(128 * 1024))
         .datagram_send_buffer_size(32 * 1024)
         .max_concurrent_bidi_streams(0u32.into())
-        .max_concurrent_uni_streams(0u32.into());
+        .max_concurrent_uni_streams(8u32.into())
+        .stream_receive_window(65536u32.into())
+        .receive_window(262144u32.into())
+        .send_window(262144);
     Arc::new(c)
 }
 use crate::tls::{self, Error, Identity};
