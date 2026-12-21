@@ -24,3 +24,24 @@ impl Path {
         }
     }
 }
+#[derive(Debug, Default, Copy, Clone)]
+pub struct Delivery {
+    pub accepted: u64,
+    pub bytes: u64,
+    pub stale: u64,
+    pub malformed: u64,
+}
+impl Delivery {
+    pub fn observe(&mut self, event: &crate::session::Event) {
+        use crate::session::Event;
+        let count = match event {
+            Event::Data(m) => {
+                self.bytes = self.bytes.saturating_add(m.payload.len() as u64);
+                &mut self.accepted
+            }
+            Event::Malformed(_) => &mut self.malformed,
+            Event::Stale => &mut self.stale,
+        };
+        *count = count.saturating_add(1)
+    }
+}
