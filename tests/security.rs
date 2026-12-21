@@ -229,3 +229,16 @@ async fn media() {
     }
     assert_eq!(out.unwrap().data, [7; 1600]);
 }
+#[tokio::test]
+async fn uni() {
+    let (_c, _s, a, b) = pair().await;
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        let mut t = a.open_uni().await.unwrap();
+        t.write_all(b"control").await.unwrap();
+        t.finish().unwrap();
+        let mut r = b.accept_uni().await.unwrap();
+        assert_eq!(r.read_to_end(10).await.unwrap(), b"control");
+    })
+    .await
+    .unwrap();
+}
