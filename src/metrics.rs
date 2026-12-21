@@ -104,3 +104,21 @@ impl Jitter {
         Duration::try_from_secs_f64(self.0).unwrap_or(Duration::MAX)
     }
 }
+#[derive(Default)]
+pub struct Gaps {
+    last: Option<u32>,
+    skipped: u64,
+}
+impl Gaps {
+    pub fn observe(&mut self, n: u32) -> u64 {
+        if let Some(last) = self.last {
+            let d = n.wrapping_sub(last);
+            if d == 0 || d >= 1 << 31 {
+                return self.skipped;
+            }
+            self.skipped = self.skipped.saturating_add((d - 1) as u64);
+        }
+        self.last = Some(n);
+        self.skipped
+    }
+}
