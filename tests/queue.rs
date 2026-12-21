@@ -84,3 +84,14 @@ fn cancel() {
     assert_eq!(q.bytes(), 2);
     assert_eq!(q.pop(n).unwrap().channel, 4);
 }
+#[test]
+fn deadline() {
+    let n = Instant::now();
+    let mut q = Queue::new(3, 6);
+    let mut p = item(2, n);
+    p.priority = Priority::Interactive;
+    p.deadline += Duration::from_millis(1);
+    q.push(p, n);
+    q.push(item(1, n), n);
+    assert_eq!(q.select(n, Policy::Deadline).unwrap().channel, 1);
+}
