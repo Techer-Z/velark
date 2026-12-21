@@ -556,3 +556,90 @@ mod pins {
         );
     }
 }
+
+mod control_policy {
+    use super::*;
+    use tokio::time::{Duration, Instant};
+    use velark::control::{ControlPolicy, MAX_RECORD, StreamLimits};
+    fn end() -> Instant {
+        Instant::now() + Duration::from_secs(3)
+    }
+    fn policy() -> ControlPolicy {
+        let mut p = ControlPolicy::default();
+        p.allow(255, StreamLimits::new(4, 6, 3).unwrap());
+        p
+    }
+    #[test]
+    fn rejects_invalid_budgets() {
+        assert!(StreamLimits::new(MAX_RECORD + 1, 100, 1).is_none());
+        assert!(StreamLimits::new(1, 1, 0).is_none());
+        assert!(StreamLimits::new(0, 0, 1).is_some());
+    }
+    #[tokio::test]
+    async fn denial_is_scoped_to_one_stream() {
+        let (_c, _s, a, b) = pair().await;
+        let mut p = ControlPolicy::default();
+        for id in [0, 255] {
+            let _tx = Writer::open_until(&a, id, end()).await.unwrap();
+            let error = p.accept_until(&b, end()).await.err().unwrap();
+            assert_eq!(error.to_string(), "control channel denied");
+            p = policy();
+            p.deny(255);
+        }
+        let mut tx = Writer::open_until(&a, 255, end()).await.unwrap();
+        tx.send_until(b"ok", end()).await.unwrap();
+        let mut rx = policy().accept_until(&b, end()).await.unwrap();
+        assert_eq!(rx.recv_until(end()).await.unwrap().unwrap(), b"ok");
+    }
+    #[tokio::test]
+    async fn reject_over_limit_length_before_body() {
+        let (_c, _s, a, b) = pair().await;
+        let mut raw = a.open_uni().await.unwrap();
+        raw.write_all(&[255, 0, 5]).await.unwrap();
+        let mut reader = policy().accept_until(&b, end()).await.unwrap();
+        let error = reader.recv_until(end()).await.unwrap_err();
+        assert_eq!(error.to_string(), "control stream limit exceeded");
+        assert_eq!(
+            reader.recv().await.unwrap_err().to_string(),
+            "reader closed"
+        );
+    }
+    #[tokio::test]
+    async fn byte_budget_survives_mixed_receive_methods() {
+        let (_c, _s, a, b) = pair().await;
+        let mut tx = Writer::open_until(&a, 255, end()).await.unwrap();
+        for body in [b"1234".as_slice(), b"56", b"7"] {
+            tx.send_until(body, end()).await.unwrap();
+        }
+        let mut r = policy().accept_until(&b, end()).await.unwrap();
+        assert_eq!(
+            tokio::time::timeout_at(end(), r.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap(),
+            b"1234"
+        );
+        assert_eq!(r.recv_until(end()).await.unwrap().unwrap(), b"56");
+        assert_eq!(
+            r.recv_until(end()).await.unwrap_err().to_string(),
+            "control stream limit exceeded"
+        );
+    }
+    #[tokio::test]
+    async fn empty_records_consume_slots() {
+        let (_c, _s, a, b) = pair().await;
+        let mut tx = Writer::open_until(&a, 255, end()).await.unwrap();
+        for _ in 0..4 {
+            tx.send_until(b"", end()).await.unwrap();
+        }
+        let mut r = policy().accept_until(&b, end()).await.unwrap();
+        for _ in 0..3 {
+            assert!(r.recv_until(end()).await.unwrap().unwrap().is_empty())
+        }
+        assert_eq!(
+            r.recv_until(end()).await.unwrap_err().to_string(),
+            "control stream limit exceeded"
+        );
+    }
+}

@@ -119,7 +119,7 @@ async fn video(a: quinn::Connection, b: quinn::Connection, source: u8) -> Result
     }
 }
 async fn desktop(a: quinn::Connection, b: quinn::Connection) -> Result<(), Error> {
-    use velark::control::{Reader, Writer};
+    use velark::control::{ControlPolicy, StreamLimits, Writer};
     let mut writer = Writer::open(&a, 9).await?;
     writer.send(b"press").await?;
     writer.send(b"release").await?;
@@ -129,10 +129,16 @@ async fn desktop(a: quinn::Connection, b: quinn::Connection) -> Result<(), Error
     let mut map = Map::default();
     map.set(2, Some(Profile::CURSOR));
     tx.send(2, Profile::CURSOR.mode, &[0, 42, 0, 24])?;
-    let mut controls = Reader::accept(&b).await?;
+    let mut policy = ControlPolicy::default();
+    policy.allow(9, StreamLimits::new(7, 12, 2).ok_or("bad limits")?);
+    let end = tokio::time::Instant::now() + Duration::from_secs(2);
+    let mut controls = policy.accept_until(&b, end).await?;
     assert_eq!(controls.channel(), 9);
     for expected in [b"press".as_slice(), b"release"] {
-        assert_eq!(controls.recv().await?.ok_or("missing event")?, expected)
+        assert_eq!(
+            controls.recv_until(end).await?.ok_or("missing event")?,
+            expected
+        )
     }
     let Event::Data(m) = rx.recv_checked(&map).await? else {
         return Err("cursor rejected".into());

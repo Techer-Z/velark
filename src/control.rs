@@ -28,16 +28,19 @@ impl Writer {
     }
 }
 pub struct Reader {
+    limits: Option<StreamLimits>,
     stream: Option<quinn::RecvStream>,
     channel: u8,
 }
 impl Reader {
+    /// Accept any channel with the protocol record-size cap only. Use ControlPolicy for untrusted input.
     pub async fn accept(conn: &quinn::Connection) -> Result<Self, Error> {
         let mut stream = conn.accept_uni().await?;
         let mut id = [0];
         stream.read_exact(&mut id).await?;
         Ok(Self {
             stream: Some(stream),
+            limits: None,
             channel: id[0],
         })
     }
@@ -52,6 +55,9 @@ impl Reader {
         }
         stream.read_exact(&mut head[1..]).await?;
         let size = length(head).ok_or("oversized record")?;
+        if let Some(limits) = self.limits.as_mut() {
+            limits.reserve(size)?;
+        }
         let mut data = vec![0; size];
         if size > 0 {
             stream.read_exact(&mut data).await?;
@@ -115,5 +121,62 @@ impl Writer {
             return Err("record expired".into());
         }
         tokio::time::timeout_at(deadline, self.send(data)).await?
+    }
+}
+/// Independent ceilings for one reliable stream. Zero byte budgets allow
+/// empty records only, and each empty record still consumes one record slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StreamLimits {
+    max_record: usize,
+    bytes_left: usize,
+    records_left: usize,
+}
+impl StreamLimits {
+    /// Reject a record ceiling above the protocol limit or a zero record count.
+    pub fn new(max_record: usize, total_bytes: usize, records: usize) -> Option<Self> {
+        (max_record <= MAX_RECORD && records > 0).then_some(Self {
+            max_record,
+            bytes_left: total_bytes,
+            records_left: records,
+        })
+    }
+
+    fn reserve(&mut self, size: usize) -> Result<(), Error> {
+        if size > self.max_record || size > self.bytes_left || self.records_left == 0 {
+            return Err("control stream limit exceeded".into());
+        }
+        self.records_left -= 1;
+        self.bytes_left -= size;
+        Ok(())
+    }
+}
+
+/// Reliable stream permissions for a single authenticated peer.
+/// A new policy denies every channel. Changes apply to future streams.
+pub struct ControlPolicy([Option<StreamLimits>; 256]);
+impl Default for ControlPolicy {
+    fn default() -> Self {
+        Self([None; 256])
+    }
+}
+impl ControlPolicy {
+    pub fn allow(&mut self, channel: u8, limits: StreamLimits) {
+        self.0[usize::from(channel)] = Some(limits);
+    }
+    pub fn deny(&mut self, channel: u8) {
+        self.0[usize::from(channel)] = None;
+    }
+
+    /// Check the label under an absolute deadline before reading any record.
+    /// Denial drops the stream and leaves unrelated streams usable.
+    pub async fn accept_until(
+        &self,
+        conn: &quinn::Connection,
+        deadline: tokio::time::Instant,
+    ) -> Result<Reader, Error> {
+        let mut reader = Reader::accept_until(conn, deadline).await?;
+        let limits = self.0[usize::from(reader.channel)].ok_or("control channel denied")?;
+        reader.limits = Some(limits);
+        Ok(reader)
     }
 }

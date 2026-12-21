@@ -29,7 +29,7 @@ Each direction supports 256 datagram channels. The six-byte Velark header leaves
 ## Integrate
 
 1. Configure a client and listener with distinct identities and explicit trust roots. Check the peer certificate against application policy.
-2. Call `session::split` once per connection. Define a `profile::Map` and use `recv_checked` to restrict incoming datagram channels and modes. Validate payloads and reliable stream permissions separately.
+2. Call `session::split` once per connection. Define a `profile::Map` and use `recv_checked` to restrict incoming datagram channels and modes. Use `ControlPolicy::accept_until` to authorize reliable streams and limit message sizes and counts. Validate application payloads separately.
 3. Use `Sender::send` for immediate datagrams, `send_until` for bounded local admission, or a `Queue` and `Pacer` for mixed workloads. A successful send cannot guarantee remote delivery.
 4. Measure useful delivery with receiver counters and latency samples. Track missing and expired work alongside p95 and p99.
 
