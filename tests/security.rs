@@ -98,3 +98,24 @@ async fn capacity() {
     assert!(velark::session::check_size(&a, n).is_ok());
     assert!(velark::session::check_size(&a, n + 1).is_err());
 }
+use velark::{
+    session::Sender,
+    wire::{Frame, Mode},
+};
+#[tokio::test]
+async fn framed() {
+    let (_c, _s, a, b) = pair().await;
+    let mut tx = Sender::new(a);
+    let h = tx.send(4, Mode::Latest, b"pos").unwrap();
+    let raw = tokio::time::timeout(std::time::Duration::from_secs(2), b.read_datagram())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        Frame::parse(&raw).unwrap(),
+        Frame {
+            header: h,
+            payload: b"pos"
+        }
+    );
+}
