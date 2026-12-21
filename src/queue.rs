@@ -130,15 +130,7 @@ pub enum Policy {
 }
 impl Queue {
     pub fn select(&mut self, now: Instant, policy: Policy) -> Option<Pending> {
-        self.expire(now);
-        let it = self.items.iter().enumerate();
-        let (index, _) = match policy {
-            Policy::Priority => it.min_by_key(|(_, p)| (p.priority, p.deadline)),
-            Policy::Deadline => it.min_by_key(|(_, p)| (p.deadline, p.priority)),
-        }?;
-        let item = self.items.remove(index)?;
-        self.bytes -= item.data.len();
-        Some(item)
+        self.take(now, policy, None).ok().flatten()
     }
 }
 pub struct Pacer {
@@ -171,5 +163,34 @@ impl Pacer {
         }
         self.credit -= cost;
         true
+    }
+}
+#[derive(Debug)]
+pub struct Paced;
+impl Queue {
+    pub fn take(
+        &mut self,
+        now: Instant,
+        policy: Policy,
+        pacer: Option<&mut Pacer>,
+    ) -> Result<Option<Pending>, Paced> {
+        self.expire(now);
+        let it = self.items.iter().enumerate();
+        let Some((index, item)) = (match policy {
+            Policy::Priority => it.min_by_key(|(_, p)| (p.priority, p.deadline)),
+            Policy::Deadline => it.min_by_key(|(_, p)| (p.deadline, p.priority)),
+        }) else {
+            return Ok(None);
+        };
+        if let Some(p) = pacer
+            && !p.allow((item.data.len() + crate::wire::HEADER) as u32, now)
+        {
+            return Err(Paced);
+        }
+        let item = self.items.remove(index);
+        if let Some(p) = &item {
+            self.bytes -= p.data.len()
+        }
+        Ok(item)
     }
 }
