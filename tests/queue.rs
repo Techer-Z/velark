@@ -106,3 +106,14 @@ fn pacing() {
     assert!(!p.allow(1, n));
     assert!(!p.allow(1, t));
 }
+#[test]
+fn retain() {
+    let n = Instant::now();
+    let mut q = Queue::new(3, 6);
+    let mut p = Pacer::new(100, 8, n).unwrap();
+    q.push(item(0, n), n);
+    q.push(item(1, n), n);
+    assert!(q.take(n, Policy::Priority, Some(&mut p)).unwrap().is_some());
+    assert!(q.take(n, Policy::Priority, Some(&mut p)).is_err());
+    assert_eq!(q.bytes(), 2);
+}
