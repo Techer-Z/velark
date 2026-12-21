@@ -88,6 +88,32 @@ impl Reader {
         conn: &quinn::Connection,
         deadline: tokio::time::Instant,
     ) -> Result<Self, Error> {
+        if deadline <= tokio::time::Instant::now() {
+            return Err("stream expired".into());
+        }
         tokio::time::timeout_at(deadline, Self::accept(conn)).await?
+    }
+}
+impl Writer {
+    pub async fn open_until(
+        conn: &quinn::Connection,
+        channel: u8,
+        deadline: tokio::time::Instant,
+    ) -> Result<Self, Error> {
+        if deadline <= tokio::time::Instant::now() {
+            return Err("stream expired".into());
+        }
+        tokio::time::timeout_at(deadline, Self::open(conn, channel)).await?
+    }
+    /// A timeout during a partial write retires this stream. The peer may see a truncated record.
+    pub async fn send_until(
+        &mut self,
+        data: &[u8],
+        deadline: tokio::time::Instant,
+    ) -> Result<(), Error> {
+        if deadline <= tokio::time::Instant::now() {
+            return Err("record expired".into());
+        }
+        tokio::time::timeout_at(deadline, self.send(data)).await?
     }
 }

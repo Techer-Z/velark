@@ -458,3 +458,16 @@ async fn anonymous() {
     .unwrap();
     assert!(accepted.is_err());
 }
+#[tokio::test]
+async fn outbound_deadlines() {
+    let (_c, _s, a, b) = pair().await;
+    let now = tokio::time::Instant::now();
+    let end = now + std::time::Duration::from_secs(3);
+    assert!(Writer::open_until(&a, 1, now).await.is_err());
+    let mut writer = Writer::open_until(&a, 2, end).await.unwrap();
+    assert!(writer.send_until(b"late", now).await.is_err());
+    writer.send_until(b"ok", end).await.unwrap();
+    let mut r = Reader::accept_until(&b, end).await.unwrap();
+    assert_eq!(r.channel(), 2);
+    assert_eq!(r.recv_until(end).await.unwrap().unwrap(), b"ok");
+}
