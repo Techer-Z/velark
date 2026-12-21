@@ -44,3 +44,10 @@ fn variation() {
         Duration::from_millis(1)
     );
 }
+#[test]
+fn gaps() {
+    let mut g = Gaps::default();
+    for (n, count) in [(u32::MAX, 0), (1, 1), (0, 1), (1, 1), (4, 3)] {
+        assert_eq!(g.observe(n), count)
+    }
+}
