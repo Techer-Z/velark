@@ -203,3 +203,23 @@ impl Reassembler {
         })
     }
 }
+pub struct SampleClock {
+    rate: std::num::NonZeroU32,
+    ticks: u32,
+}
+impl SampleClock {
+    pub fn new(rate: u32, initial: u32) -> Option<Self> {
+        Some(Self {
+            rate: rate.try_into().ok()?,
+            ticks: initial,
+        })
+    }
+    pub fn advance(&mut self, frames: u32) -> u32 {
+        let start = self.ticks;
+        self.ticks = self.ticks.wrapping_add(frames);
+        start
+    }
+    pub fn duration(&self, frames: u32) -> Duration {
+        Duration::from_nanos(u64::from(frames) * 1_000_000_000 / u64::from(self.rate.get()))
+    }
+}
