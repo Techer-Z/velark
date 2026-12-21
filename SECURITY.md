@@ -36,3 +36,9 @@ The allowlist gates local access to a completed connection. TLS handshake traffi
 The reference listener now defaults to **256** concurrent QUIC connections per endpoint. This changes behavior for busy servers. Set `with_connection_limit` before sharing the listener. Choose a nonzero ceiling from the host memory and CPU budget. Validated arrivals at capacity receive a refusal. Handle the local `AtCapacity` error and continue serving existing peers.
 
 Concurrent accepts share a single admission check. Handshakes and draining connections count until Quinn removes them. The ceiling applies across all IPs on that listener. Use `accept_until` to include waiting and retries in a deadline. Pre-validation traffic, request rates and application task queues need separate limits.
+
+## Inbound datagram budgets
+
+Use `Receiver::guarded` with a per-peer channel map and `Ingress` limits to charge incoming traffic before parsing. Packet and byte bursts are independent. A byte burst smaller than a frame permanently excludes that frame size. Include the six-byte header in the allowance. Each rejected packet yields `None`, with a saturating count exposed by `rate_drops`. Bound how many events a task processes before yielding.
+
+This gate follows QUIC authentication. It limits application decoding work. It cannot prevent congestion on the access link or replace network-side admission controls. The ordinary receive APIs remain available without rate limits.

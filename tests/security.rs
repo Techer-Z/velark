@@ -718,3 +718,91 @@ mod capacity_guard {
         .unwrap();
     }
 }
+
+mod ingress {
+    use super::*;
+    use std::time::{Duration, Instant};
+    use velark::{
+        profile::{Map, Profile},
+        session::Ingress,
+        wire::Header,
+    };
+
+    #[test]
+    fn zero_and_malformed_traffic_cost_packets() {
+        let t = Instant::now();
+        assert!(Ingress::new(0, 2, 100, 8, t).is_none());
+        assert!(Ingress::new(10, 2, 100, 0, t).is_none());
+        let mut l = Ingress::new(10, 2, 1000, 8, t).unwrap();
+        assert!(l.admit(0, t));
+        assert!(!l.admit(9, t));
+        assert!(!l.admit(0, t + Duration::from_millis(99)));
+        assert!(l.admit(1, t + Duration::from_millis(100)));
+        assert_eq!(l.dropped(), 2);
+    }
+    #[test]
+    fn byte_budget_is_independent() {
+        let t = Instant::now();
+        let mut l = Ingress::new(100, 20, 100, 16, t).unwrap();
+        assert!(l.admit(16, t));
+        assert!(!l.admit(1, t));
+        assert!(!l.admit(1, t + Duration::from_millis(9)));
+        assert!(l.admit(1, t + Duration::from_millis(10)));
+        assert!(!l.admit(usize::MAX, t));
+    }
+    #[tokio::test]
+    async fn declined_packets_do_not_change_history() {
+        let (_c, _s, a, b) = pair().await;
+        let (_, rx) = split(b);
+        let mut map = Map::default();
+        map.set(1, Some(Profile::GAME_STATE));
+        let mut rx = rx.guarded(
+            map,
+            Ingress::new(100, 10, 1000, 12, Instant::now()).unwrap(),
+        );
+        tokio::time::timeout(Duration::from_secs(4), async {
+            let mut raw = Vec::new();
+            let mut h = Header {
+                mode: Mode::Latest,
+                channel: 1,
+                sequence: 900,
+            };
+            h.write(&[0; 7], &mut raw).unwrap();
+            a.send_datagram(raw.clone().into()).unwrap();
+            assert!(rx.recv().await.unwrap().is_none());
+            h.sequence = 1;
+            h.write(&[], &mut raw).unwrap();
+            a.send_datagram(raw.clone().into()).unwrap();
+            assert!(matches!(rx.recv().await.unwrap(), Some(Event::Data(_))));
+            rx.set_channel(1, None);
+            a.send_datagram(raw.into()).unwrap();
+            assert!(matches!(rx.recv().await.unwrap(), Some(Event::Forbidden)));
+            assert_eq!(rx.rate_drops(), 1);
+            let d = rx.delivery();
+            assert_eq!((d.accepted, d.forbidden, d.stale), (1, 1, 0));
+        })
+        .await
+        .unwrap()
+    }
+    #[tokio::test]
+    async fn malformed_packet_consumes_budget() {
+        let (_c, _s, a, b) = pair().await;
+        let (_, rx) = split(b);
+        let mut rx = rx.guarded(
+            Map::default(),
+            Ingress::new(1, 1, 1024, 128, Instant::now()).unwrap(),
+        );
+        tokio::time::timeout(Duration::from_millis(900), async {
+            a.send_datagram(vec![0].into()).unwrap();
+            assert!(matches!(
+                rx.recv().await.unwrap(),
+                Some(Event::Malformed(_))
+            ));
+            a.send_datagram(vec![1].into()).unwrap();
+            assert!(rx.recv().await.unwrap().is_none());
+            assert_eq!((rx.rate_drops(), rx.delivery().malformed), (1, 1));
+        })
+        .await
+        .unwrap();
+    }
+}

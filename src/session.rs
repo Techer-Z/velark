@@ -188,14 +188,18 @@ impl Receiver {
         &mut self,
         map: &crate::profile::Map,
     ) -> Result<Event, quinn::ConnectionError> {
-        let event = match self.decoder.checked(self.conn.read_datagram().await?, map) {
+        let raw = self.conn.read_datagram().await?;
+        Ok(self.decode_checked(raw, map))
+    }
+    fn decode_checked(&mut self, raw: bytes::Bytes, map: &crate::profile::Map) -> Event {
+        let event = match self.decoder.checked(raw, map) {
             Ok(Some(m)) => Event::Data(m),
             Ok(None) => Event::Stale,
             Err(Reject::Invalid(i)) => Event::Malformed(i),
             Err(Reject::Forbidden) => Event::Forbidden,
         };
         self.delivery.observe(&event);
-        Ok(event)
+        event
     }
 }
 #[derive(Debug, Default)]
@@ -240,5 +244,78 @@ impl std::fmt::Debug for Message {
             .field("header", &self.header)
             .field("bytes", &self.payload.len())
             .finish_non_exhaustive()
+    }
+}
+
+/// Local application admission limits for a single authenticated peer.
+/// Rates are per second. Bytes include the Velark header.
+pub struct Ingress {
+    packets: crate::queue::Pacer,
+    bytes: crate::queue::Pacer,
+    dropped: u64,
+}
+impl Ingress {
+    pub fn new(
+        packets_per_second: u64,
+        packet_burst: u32,
+        bytes_per_second: u64,
+        byte_burst: u32,
+        now: std::time::Instant,
+    ) -> Option<Self> {
+        Some(Self {
+            packets: crate::queue::Pacer::new(packets_per_second, packet_burst, now)?,
+            bytes: crate::queue::Pacer::new(bytes_per_second, byte_burst, now)?,
+            dropped: 0,
+        })
+    }
+
+    /// Every attempt costs one packet token when available, including invalid input.
+    pub fn admit(&mut self, len: usize, now: std::time::Instant) -> bool {
+        let ok = self.packets.allow(1, now)
+            && u32::try_from(len).is_ok_and(|bytes| self.bytes.allow(bytes, now));
+        if !ok {
+            self.dropped = self.dropped.saturating_add(1)
+        }
+        ok
+    }
+    pub fn dropped(&self) -> u64 {
+        self.dropped
+    }
+}
+
+/// Owns both the policy and the receiver so calls cannot skip admission.
+pub struct GuardedReceiver {
+    rx: Receiver,
+    policy: crate::profile::Map,
+    limits: Ingress,
+}
+impl Receiver {
+    pub fn guarded(self, policy: crate::profile::Map, limits: Ingress) -> GuardedReceiver {
+        GuardedReceiver {
+            rx: self,
+            policy,
+            limits,
+        }
+    }
+}
+impl GuardedReceiver {
+    /// Consume exactly one datagram. None means local rate rejection.
+    /// A rejected packet cannot advance the latest sequence.
+    pub async fn recv(&mut self) -> Result<Option<Event>, quinn::ConnectionError> {
+        let raw = self.rx.conn.read_datagram().await?;
+        if !self.limits.admit(raw.len(), std::time::Instant::now()) {
+            return Ok(None);
+        }
+        Ok(Some(self.rx.decode_checked(raw, &self.policy)))
+    }
+
+    pub fn delivery(&self) -> crate::metrics::Delivery {
+        self.rx.delivery()
+    }
+    pub fn rate_drops(&self) -> u64 {
+        self.limits.dropped()
+    }
+    pub fn set_channel(&mut self, channel: u8, profile: Option<crate::profile::Profile>) {
+        self.policy.set(channel, profile);
     }
 }
