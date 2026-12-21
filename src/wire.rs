@@ -78,3 +78,21 @@ impl crate::Channels {
         h.mode == Mode::Unordered || self.accept(h.channel, h.sequence)
     }
 }
+pub struct Sequencer([u32; 256]);
+impl Default for Sequencer {
+    fn default() -> Self {
+        Self([0; 256])
+    }
+}
+impl Sequencer {
+    pub fn next(&mut self, channel: u8, mode: Mode) -> Header {
+        let n = &mut self.0[channel as usize];
+        let sequence = *n;
+        *n = n.wrapping_add(1);
+        Header {
+            channel,
+            sequence,
+            mode,
+        }
+    }
+}
