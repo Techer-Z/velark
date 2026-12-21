@@ -376,3 +376,19 @@ async fn stats() {
     let p = velark::metrics::Path::snapshot(&a);
     assert!(p.mtu >= 1200 && p.udp_sent_bytes > 0 && p.udp_received_bytes > 0);
 }
+#[tokio::test]
+async fn restricted() {
+    let (_c, _s, a, b) = pair().await;
+    let mut tx = Sender::new(a);
+    let (_, mut rx) = split(b);
+    tx.send(4, Mode::Latest, b"ignored").unwrap();
+    let event = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        rx.recv_checked(&Default::default()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(matches!(event, Event::Forbidden));
+    assert_eq!(rx.delivery().forbidden, 1);
+}
