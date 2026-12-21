@@ -471,3 +471,88 @@ async fn outbound_deadlines() {
     assert_eq!(r.channel(), 2);
     assert_eq!(r.recv_until(end).await.unwrap().unwrap(), b"ok");
 }
+
+mod pins {
+    use super::*;
+    use tokio::time::{Duration, timeout};
+    use velark::transport::PeerAllowlist;
+
+    #[derive(Clone, Copy)]
+    enum Selection {
+        Empty,
+        Other,
+        Rotating,
+    }
+    fn pins(choice: Selection, peer: &Identity) -> PeerAllowlist {
+        match choice {
+            Selection::Empty => PeerAllowlist::default(),
+            Selection::Other => PeerAllowlist::new(identity().chain),
+            Selection::Rotating => {
+                PeerAllowlist::new(vec![identity().chain.remove(0), peer.chain[0].clone()])
+            }
+        }
+    }
+    async fn dial(
+        server: Selection,
+        client: Selection,
+        name: &str,
+        trust_server: bool,
+    ) -> (
+        Result<quinn::Connection, Error>,
+        Result<quinn::Connection, Error>,
+    ) {
+        let addr = "127.0.0.1:0".parse().unwrap();
+        let a = identity();
+        let b = identity();
+        let allowed_clients = pins(client, &a);
+        let allowed_servers = pins(server, &b);
+        let cr = a.chain.clone();
+        let sr = if trust_server {
+            b.chain.clone()
+        } else {
+            identity().chain
+        };
+        let c = Client::bind_pinned(addr, a, sr, allowed_servers).unwrap();
+        let s = Listener::bind_pinned(addr, b, cr, allowed_clients).unwrap();
+        timeout(Duration::from_secs(7), async {
+            tokio::join!(c.connect(s.local_addr().unwrap(), name), s.accept())
+        })
+        .await
+        .unwrap()
+    }
+    use Selection::*;
+    #[tokio::test]
+    async fn rotation_accepts_second_leaf() {
+        let (a, b) = dial(Rotating, Rotating, "localhost", true).await;
+        assert!(a.is_ok() && b.is_ok());
+    }
+    #[tokio::test]
+    async fn trusted_but_unlisted_server_is_rejected() {
+        for list in [Other, Empty] {
+            let (a, _) = dial(list, Rotating, "localhost", true).await;
+            assert_eq!(a.unwrap_err().to_string(), "session rejected");
+        }
+    }
+    #[tokio::test]
+    async fn trusted_but_unlisted_client_is_rejected() {
+        for list in [Other, Empty] {
+            let (_, b) = dial(Rotating, list, "localhost", true).await;
+            assert_eq!(b.unwrap_err().to_string(), "session rejected");
+        }
+    }
+    #[tokio::test]
+    async fn listed_leaf_cannot_bypass_tls() {
+        assert!(
+            dial(Rotating, Rotating, "wrong.invalid", true)
+                .await
+                .0
+                .is_err()
+        );
+        assert!(
+            dial(Rotating, Rotating, "localhost", false)
+                .await
+                .0
+                .is_err()
+        );
+    }
+}
