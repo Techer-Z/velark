@@ -73,3 +73,14 @@ fn order() {
     }
     assert_eq!(q.bytes(), 0);
 }
+#[test]
+fn cancel() {
+    let n = Instant::now();
+    let mut q = Queue::new(4, 10);
+    for ch in [3, 4, 3] {
+        q.push(item(ch, n), n);
+    }
+    assert_eq!(q.cancel(3), 2);
+    assert_eq!(q.bytes(), 2);
+    assert_eq!(q.pop(n).unwrap().channel, 4);
+}
