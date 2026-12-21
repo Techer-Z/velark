@@ -117,3 +117,17 @@ impl Queue {
         Some(item)
     }
 }
+impl Queue {
+    pub fn cancel(&mut self, channel: u8) -> usize {
+        let before = self.depth();
+        self.items.retain(|p| {
+            if p.channel == channel {
+                self.bytes -= p.data.len();
+                false
+            } else {
+                true
+            }
+        });
+        before - self.depth()
+    }
+}
