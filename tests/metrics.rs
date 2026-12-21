@@ -6,3 +6,18 @@ fn counters() {
     d.observe(&Event::Malformed(Invalid::Mode));
     assert_eq!((d.stale, d.malformed, d.bytes), (1, 1, 0));
 }
+use std::time::Duration;
+#[test]
+fn rate() {
+    let start = Delivery::default();
+    let end = Delivery { bytes: 20, ..start };
+    assert_eq!(
+        end.bytes_per_second_since(start, Duration::from_millis(100)),
+        Some(200.0)
+    );
+    assert_eq!(end.bytes_per_second_since(start, Duration::ZERO), None);
+    assert_eq!(
+        start.bytes_per_second_since(end, Duration::from_secs(1)),
+        None
+    );
+}

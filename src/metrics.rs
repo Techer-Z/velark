@@ -45,3 +45,9 @@ impl Delivery {
         *count = count.saturating_add(1)
     }
 }
+impl Delivery {
+    pub fn bytes_per_second_since(self, earlier: Self, elapsed: Duration) -> Option<f64> {
+        let delta = self.bytes.checked_sub(earlier.bytes)?;
+        (!elapsed.is_zero()).then(|| delta as f64 / elapsed.as_secs_f64())
+    }
+}
