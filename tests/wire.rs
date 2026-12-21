@@ -94,3 +94,13 @@ fn forbidden() {
     map.set(3, Some(Profile::GAME_STATE));
     assert!(d.checked(bytes, &map).unwrap().is_some());
 }
+#[test]
+fn private_payload() {
+    let m = velark::session::Message {
+        header: sample(),
+        payload: bytes::Bytes::from_static(b"private"),
+    };
+    let s = format!("{m:?}");
+    assert!(!s.contains("private"));
+    assert!(s.contains("bytes: 7"));
+}

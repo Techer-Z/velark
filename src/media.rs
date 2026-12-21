@@ -1,7 +1,7 @@
 pub const PREFIX: usize = 12;
 pub const BODY: usize = crate::wire::MAX_PAYLOAD - PREFIX;
 pub const MAX_PARTS: u16 = 256;
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Chunk<'a> {
     pub frame: u32,
     pub timestamp: u32,
@@ -66,7 +66,6 @@ pub fn chunks(
         data,
     }))
 }
-#[derive(Debug)]
 pub struct Assembly {
     bytes: usize,
     frame: u32,
@@ -74,7 +73,7 @@ pub struct Assembly {
     parts: Vec<Option<Box<[u8]>>>,
     remaining: usize,
 }
-#[derive(Debug, PartialEq, Eq)]
+#[derive(PartialEq, Eq, Debug)]
 pub enum Part {
     Invalid,
     Duplicate,
@@ -161,7 +160,7 @@ impl TimedFrame {
         self.inner.finish()
     }
 }
-#[derive(Debug, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub struct Sample {
     pub frame: u32,
     pub timestamp: u32,
@@ -224,5 +223,21 @@ impl SampleClock {
     }
     pub fn duration(&self, frames: u32) -> Duration {
         Duration::from_nanos(u64::from(frames) * 1_000_000_000 / u64::from(self.rate.get()))
+    }
+}
+impl std::fmt::Debug for Sample {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Sample")
+            .field("frame", &self.frame)
+            .field("bytes", &self.data.len())
+            .finish_non_exhaustive()
+    }
+}
+impl std::fmt::Debug for Chunk<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Chunk")
+            .field("frame", &self.frame)
+            .field("bytes", &self.data.len())
+            .finish_non_exhaustive()
     }
 }
