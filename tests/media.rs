@@ -56,3 +56,22 @@ fn accounting() {
     assert_eq!(a.buffered(), 1);
     assert!(a.finish().is_none());
 }
+use std::time::{Duration, Instant};
+#[test]
+fn loss() {
+    let n = Instant::now();
+    let ttl = Duration::from_millis(20);
+    let mut a = TimedFrame::start(first(), n, ttl).unwrap();
+    assert_eq!(a.insert(first(), n + ttl / 2), Some(Part::Duplicate));
+    assert_eq!(
+        a.insert(
+            Chunk {
+                index: 1,
+                ..first()
+            },
+            n + ttl
+        ),
+        None
+    );
+    assert!(a.finish(n + ttl).is_none());
+}

@@ -130,3 +130,31 @@ impl Assembly {
         self.bytes
     }
 }
+use std::time::{Duration, Instant};
+pub struct TimedFrame {
+    inner: Assembly,
+    deadline: Instant,
+}
+impl TimedFrame {
+    pub fn start(p: Chunk<'_>, now: Instant, ttl: Duration) -> Option<Self> {
+        if ttl.is_zero() {
+            return None;
+        }
+        Some(Self {
+            inner: Assembly::start(p)?,
+            deadline: now.checked_add(ttl)?,
+        })
+    }
+    pub fn expired(&self, now: Instant) -> bool {
+        now >= self.deadline
+    }
+    pub fn insert(&mut self, p: Chunk<'_>, now: Instant) -> Option<Part> {
+        (!self.expired(now)).then(|| self.inner.insert(p))
+    }
+    pub fn finish(self, now: Instant) -> Option<Vec<u8>> {
+        if self.expired(now) {
+            return None;
+        }
+        self.inner.finish()
+    }
+}
