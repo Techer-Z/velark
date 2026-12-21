@@ -24,3 +24,13 @@ fn size() {
         .is_none()
     );
 }
+#[test]
+fn budgets() {
+    let n = Instant::now();
+    for (slots, bytes) in [(1, 10), (10, 3)] {
+        let mut q = Queue::new(slots, bytes);
+        assert_eq!(q.push(item(1, n), n), Admission::Queued);
+        assert_eq!(q.push(item(2, n), n), Admission::Full);
+        assert_eq!(q.bytes(), 2);
+    }
+}
