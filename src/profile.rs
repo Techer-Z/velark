@@ -23,3 +23,15 @@ impl Profile {
         )
     }
 }
+impl Profile {
+    pub const GAME_STATE: Self = Self {
+        mode: Mode::Latest,
+        priority: Priority::Interactive,
+        lifetime: Duration::from_millis(50),
+    };
+    /// Use for absolute positions. Deliver button transitions reliably.
+    pub const CURSOR: Self = Self {
+        lifetime: Duration::from_millis(16),
+        ..Self::GAME_STATE
+    };
+}

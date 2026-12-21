@@ -136,3 +136,17 @@ fn custom() {
         .is_none()
     );
 }
+#[test]
+fn cursor() {
+    let mut q = Queue::new(3, 20);
+    let n = Instant::now();
+    for (ch, p) in [
+        (4, Profile::GAME_STATE),
+        (3, Profile::CURSOR),
+        (3, Profile::CURSOR),
+    ] {
+        q.push(p.packet(ch, b"xy", n).unwrap(), n);
+    }
+    assert_eq!(q.depth(), 2);
+    assert_eq!(q.pop(n).unwrap().channel, 3);
+}
