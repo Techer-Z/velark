@@ -27,3 +27,36 @@ impl Writer {
         Ok(())
     }
 }
+pub struct Reader {
+    stream: Option<quinn::RecvStream>,
+    channel: u8,
+}
+impl Reader {
+    pub async fn accept(conn: &quinn::Connection) -> Result<Self, Error> {
+        let mut stream = conn.accept_uni().await?;
+        let mut id = [0];
+        stream.read_exact(&mut id).await?;
+        Ok(Self {
+            stream: Some(stream),
+            channel: id[0],
+        })
+    }
+    pub fn channel(&self) -> u8 {
+        self.channel
+    }
+    pub async fn recv(&mut self) -> Result<Option<Vec<u8>>, Error> {
+        let mut stream = self.stream.take().ok_or("reader closed")?;
+        let mut head = [0; 2];
+        if stream.read(&mut head[..1]).await?.is_none() {
+            return Ok(None);
+        }
+        stream.read_exact(&mut head[1..]).await?;
+        let size = length(head).ok_or("oversized record")?;
+        let mut data = vec![0; size];
+        if size > 0 {
+            stream.read_exact(&mut data).await?;
+        }
+        self.stream = Some(stream);
+        Ok(Some(data))
+    }
+}

@@ -258,3 +258,23 @@ async fn send_record() {
     .await
     .unwrap();
 }
+use velark::control::Reader;
+#[tokio::test]
+async fn ordered() {
+    let (_c, _s, a, b) = pair().await;
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        let mut tx = Writer::open(&a, 7).await.unwrap();
+        for v in [b"A".as_slice(), b"", b"B"] {
+            tx.send(v).await.unwrap()
+        }
+        tx.finish().unwrap();
+        let mut r = Reader::accept(&b).await.unwrap();
+        assert_eq!(r.channel(), 7);
+        for v in [b"A".as_slice(), b"", b"B"] {
+            assert_eq!(r.recv().await.unwrap().unwrap(), v)
+        }
+        assert!(r.recv().await.unwrap().is_none());
+    })
+    .await
+    .unwrap();
+}
