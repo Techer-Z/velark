@@ -21,3 +21,16 @@ fn rate() {
         None
     );
 }
+#[test]
+fn percentiles() {
+    let mut l = Latencies::new(100);
+    assert!(l.report().is_none());
+    for n in 0..=100 {
+        l.record(Duration::from_millis(n))
+    }
+    let p = l.report().unwrap();
+    assert_eq!(
+        (p.p50.as_millis(), p.p95.as_millis(), p.p99.as_millis()),
+        (50, 95, 99)
+    );
+}
