@@ -194,3 +194,21 @@ impl Queue {
         Ok(item)
     }
 }
+impl Pacer {
+    pub fn for_datagrams(rate: u64, burst: u32, now: Instant) -> Option<Self> {
+        if (burst as usize) < MAX_PAYLOAD + crate::wire::HEADER {
+            return None;
+        }
+        Self::new(rate, burst, now)
+    }
+    /// None means the requested size can never fit.
+    pub fn wait_for(&mut self, bytes: u32, now: Instant) -> Option<std::time::Duration> {
+        self.allow(0, now);
+        let cost = u128::from(bytes) * UNIT;
+        if cost > self.capacity {
+            return None;
+        }
+        let ns = cost.saturating_sub(self.credit).div_ceil(self.rate as u128);
+        Some(std::time::Duration::from_nanos(ns as u64))
+    }
+}

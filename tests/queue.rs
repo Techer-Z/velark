@@ -182,3 +182,12 @@ fn map() {
     map.set(255, None);
     assert!(!map.permits(h));
 }
+#[test]
+fn wait() {
+    let n = Instant::now();
+    assert!(Pacer::for_datagrams(100, 100, n).is_none());
+    let mut p = Pacer::for_datagrams(1000, 1200, n).unwrap();
+    p.allow(1200, n);
+    assert_eq!(p.wait_for(200, n), Some(Duration::from_millis(200)));
+    assert_eq!(p.wait_for(1201, n), None);
+}
