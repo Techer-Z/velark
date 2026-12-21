@@ -1,184 +1,14 @@
-//! Deterministic simulations of two connections over an impaired link.
+//! Deterministic simulations of connections over an impaired network.
+mod net;
+mod report;
+
 use crate::{
     channel::{ChannelConfig, Mode},
-    connection::{CloseReason, Connection, Fatal, Sent, Tuning},
-    handshake::Keys,
+    connection::{CloseReason, Fatal},
     wire::*,
 };
-use std::{
-    collections::BTreeMap,
-    time::{Duration, Instant},
-};
-use zeroize::Zeroizing;
-
-const MS: Duration = Duration::from_millis(1);
-
-struct Rng(u64);
-impl Rng {
-    fn next(&mut self) -> u64 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        self.0
-    }
-    fn chance(&mut self, percent: u64) -> bool {
-        self.next() % 100 < percent
-    }
-}
-
-#[derive(Clone, Copy)]
-struct Link {
-    delay: Duration,
-    jitter: Duration,
-    loss: u64,
-    duplicate: u64,
-    /// Bytes per second, with a drop-tail queue.
-    rate: Option<f64>,
-    queue: Duration,
-}
-impl Link {
-    fn clean(delay: Duration) -> Self {
-        Self {
-            delay,
-            jitter: Duration::ZERO,
-            loss: 0,
-            duplicate: 0,
-            rate: None,
-            queue: Duration::ZERO,
-        }
-    }
-}
-
-struct Net {
-    now: Instant,
-    ends: [Connection; 2],
-    link: Link,
-    rng: Rng,
-    order: u64,
-    flying: BTreeMap<(Instant, u64), (usize, Vec<u8>)>,
-    busy: [Instant; 2],
-    worst_queue: Duration,
-    packets: [u64; 2],
-    /// Messages delivered to each end: channel, payload, time.
-    inbox: [Vec<(u8, Vec<u8>, Instant)>; 2],
-}
-impl Net {
-    fn new(channels: &[ChannelConfig], link: Link, seed: u64) -> Self {
-        let now = Instant::now();
-        let end = |send: u8, recv: u8| {
-            let keys = Keys {
-                send: Zeroizing::new([send; 32]),
-                recv: Zeroizing::new([recv; 32]),
-                transcript: vec![1],
-                remote_cid: 7,
-            };
-            let tuning = Tuning {
-                idle: Duration::from_secs(15),
-                keepalive: None,
-            };
-            Connection::new(now, &keys, channels, tuning, seed)
-        };
-        Self {
-            now,
-            ends: [end(1, 2), end(2, 1)],
-            link,
-            rng: Rng(seed | 1),
-            order: 0,
-            flying: BTreeMap::new(),
-            busy: [now; 2],
-            worst_queue: Duration::ZERO,
-            packets: [0; 2],
-            inbox: [vec![], vec![]],
-        }
-    }
-    fn launch(&mut self, from: usize, packet: &[u8]) {
-        self.packets[from] += 1;
-        if self.rng.chance(self.link.loss) {
-            return;
-        }
-        let mut leave = self.now;
-        if let Some(rate) = self.link.rate {
-            let wait = self.busy[from].saturating_duration_since(self.now);
-            if wait > self.link.queue {
-                return;
-            }
-            self.worst_queue = self.worst_queue.max(wait);
-            leave = self.now + wait + Duration::from_secs_f64(packet.len() as f64 / rate);
-            self.busy[from] = leave;
-        }
-        let copies = 1 + u64::from(self.rng.chance(self.link.duplicate));
-        for _ in 0..copies {
-            let jitter = match self.link.jitter.as_nanos() as u64 {
-                0 => 0,
-                j => self.rng.next() % j,
-            };
-            let at = leave + self.link.delay + Duration::from_nanos(jitter);
-            self.order += 1;
-            self.flying
-                .insert((at, self.order), (1 - from, packet.to_vec()));
-        }
-    }
-    fn flush(&mut self, end: usize) {
-        let mut out = [0; MAX_DATAGRAM];
-        while let Some(n) = self.ends[end].poll_transmit(self.now, &mut out) {
-            self.launch(end, &out[..n]);
-        }
-    }
-    fn send(&mut self, end: usize, channel: u8, payload: &[u8]) -> bool {
-        let mut out = [0; MAX_DATAGRAM];
-        match self.ends[end].send(self.now, channel, payload, &mut out) {
-            Ok(Sent::Datagram(n)) => self.launch(end, &out[..n]),
-            Ok(Sent::Queued) => self.flush(end),
-            Err(_) => return false,
-        }
-        true
-    }
-    /// Advance to `until`, processing packets and timers in order.
-    fn run(&mut self, until: Instant) -> Result<(), Fatal> {
-        loop {
-            let packet = self.flying.keys().next().map(|(t, _)| *t);
-            let timers = [0, 1].map(|i| self.ends[i].next_timeout().max(self.now));
-            let timer = timers[0].min(timers[1]);
-            let next = packet.map_or(timer, |p| p.min(timer));
-            if next > until {
-                self.now = until;
-                return Ok(());
-            }
-            self.now = next;
-            if packet == Some(next) {
-                let Some((_, (to, mut bytes))) = self.flying.pop_first() else {
-                    continue;
-                };
-                let inbox = &mut self.inbox[to];
-                if let Some(plain) = self.ends[to].open(next, &mut bytes) {
-                    self.ends[to].process(next, plain, |c, m| inbox.push((c, m.to_vec(), next)))?;
-                }
-                self.flush(to);
-            } else {
-                for i in [0, 1] {
-                    if timers[i] <= next {
-                        self.ends[i].on_timeout(next)?;
-                        self.flush(i);
-                    }
-                }
-            }
-        }
-    }
-    fn run_for(&mut self, d: Duration) {
-        self.run(self.now + d).expect("session stays healthy");
-    }
-}
-
-fn numbered(i: u32, len: usize) -> Vec<u8> {
-    let mut v = i.to_be_bytes().to_vec();
-    v.resize(len.max(4), i as u8);
-    v
-}
-fn number(m: &[u8]) -> u32 {
-    let n = u32::from_be_bytes(m[..4].try_into().unwrap());
-    assert!(m[4..].iter().all(|b| *b == n as u8), "payload intact");
-    n
-}
+use net::*;
+use std::time::Duration;
 
 #[test]
 fn every_mode_keeps_its_promise_on_a_terrible_link() {
@@ -192,8 +22,8 @@ fn every_mode_keeps_its_promise_on_a_terrible_link() {
         let link = Link {
             delay: 20 * MS,
             jitter: 30 * MS,
-            loss: 20,
-            duplicate: 10,
+            loss: Loss::Random(20.0),
+            duplicate: 10.0,
             rate: None,
             queue: Duration::ZERO,
         };
@@ -208,22 +38,22 @@ fn every_mode_keeps_its_promise_on_a_terrible_link() {
             net.run_for(10 * MS);
         }
         // Goodput is low at 20 % loss, so allow time but insist on completion.
-        let finished = |net: &Net| {
+        let finished = |net: &mut Net| {
             [0, 1].iter().all(|&e: &usize| {
-                net.inbox[e].iter().filter(|m| m.0 >= 3).count() == 600
-                    && net.ends[e].stats().bytes_in_flight == 0
+                net.inbox[e].iter().filter(|m| m.channel >= 3).count() == 600
+                    && net.conn(e).stats().bytes_in_flight == 0
             })
         };
         let limit = net.now + Duration::from_secs(120);
-        while !finished(&net) && net.now < limit {
+        while !finished(&mut net) && net.now < limit {
             net.run_for(100 * MS);
         }
         for end in [0, 1] {
             let got = |c: u8| -> Vec<u32> {
                 net.inbox[end]
                     .iter()
-                    .filter(|m| m.0 == c)
-                    .map(|m| number(&m.1))
+                    .filter(|m| m.channel == c)
+                    .map(|m| m.number)
                     .collect()
             };
             let mut unordered = got(1);
@@ -236,7 +66,7 @@ fn every_mode_keeps_its_promise_on_a_terrible_link() {
             assert!(latest.len() > 10, "seed {seed}: {}", latest.len());
             assert_eq!(got(3), Vec::from_iter(0..300), "seed {seed}");
             assert_eq!(got(4), Vec::from_iter(0..300), "seed {seed}");
-            let s = net.ends[end].stats();
+            let s = net.conn(end).stats();
             assert_eq!((s.forged, s.bytes_in_flight), (0, 0));
             assert!(s.replayed > 0 && s.packets_lost > 0);
         }
@@ -247,7 +77,7 @@ fn every_mode_keeps_its_promise_on_a_terrible_link() {
 fn simulations_are_reproducible() {
     let run = || {
         let link = Link {
-            loss: 15,
+            loss: Loss::Random(15.0),
             jitter: 9 * MS,
             ..Link::clean(10 * MS)
         };
@@ -256,7 +86,8 @@ fn simulations_are_reproducible() {
             net.send(0, 1, &numbered(i, 2000));
             net.run_for(3 * MS);
         }
-        (net.packets, net.inbox[1].len(), net.ends[0].stats())
+        let stats = net.conn(0).stats();
+        (net.packets, net.inbox[1].len(), stats)
     };
     assert_eq!(run(), run());
 }
@@ -266,15 +97,15 @@ fn a_gap_on_one_channel_does_not_delay_another() {
     let channels = [ChannelConfig::reliable(1), ChannelConfig::reliable(2)];
     let mut net = Net::new(&channels, Link::clean(10 * MS), 5);
     let start = net.now;
-    net.link.loss = 100;
+    net.link.loss = Loss::Random(100.0);
     net.send(0, 1, &numbered(0, 50));
-    net.link.loss = 0;
+    net.link.loss = Loss::Random(0.0);
     net.send(0, 1, &numbered(1, 50));
     net.send(0, 2, &numbered(2, 50));
     net.run_for(Duration::from_secs(1));
     let when = |n| {
-        let m = net.inbox[1].iter().find(|m| number(&m.1) == n).unwrap();
-        m.2 - start
+        let m = net.inbox[1].iter().find(|m| m.number == n).unwrap();
+        m.at - start
     };
     assert_eq!(when(2), 10 * MS);
     assert!(when(0) > 20 * MS);
@@ -287,13 +118,13 @@ fn echo_uses_one_packet_per_message_and_no_waiting() {
     for i in 0..200u32 {
         net.send(0, 1, &numbered(i, 100));
         net.run_for(MS);
-        assert_eq!(number(&net.inbox[1].last().unwrap().1), i);
+        assert_eq!(net.inbox[1].last().unwrap().number, i);
         net.send(1, 1, &numbered(i, 100));
         net.run_for(MS);
-        assert_eq!(number(&net.inbox[0].last().unwrap().1), i);
+        assert_eq!(net.inbox[0].last().unwrap().number, i);
     }
     assert_eq!(net.packets, [200, 200]);
-    assert_eq!(net.ends[0].stats().packets_lost, 0);
+    assert_eq!(net.conn(0).stats().packets_lost, 0);
 }
 
 #[test]
@@ -318,12 +149,12 @@ fn bulk_fills_the_link_without_filling_its_buffer() {
         let sent = net.now;
         net.send(0, 2, &numbered(i, 100));
         net.run_for(20 * MS);
-        let last = net.inbox[1].iter().rev().find(|m| m.0 == 2);
-        if let Some(m) = last.filter(|m| m.2 > sent) {
-            worst = worst.max(m.2 - sent);
+        let last = net.inbox[1].iter().rev().find(|m| m.channel == 2);
+        if let Some(m) = last.filter(|m| m.at > sent) {
+            worst = worst.max(m.at - sent);
         }
     }
-    let bytes: usize = net.inbox[1].iter().map(|m| m.1.len()).sum();
+    let bytes: usize = net.inbox[1].iter().map(|m| m.len).sum();
     let share = bytes as f64 / 10.0 / 2.5e6;
     eprintln!(
         "goodput share {share:.3}, worst queue {:?}, worst voice delay {worst:?}",
@@ -341,7 +172,7 @@ fn sessions_outlive_key_epochs_and_detect_silence() {
         net.run_for(Duration::from_secs(1));
     }
     assert_eq!((net.inbox[0].len(), net.inbox[1].len()), (350, 350));
-    net.link.loss = 100;
+    net.link.loss = Loss::Random(100.0);
     net.send(0, 1, b"lost");
     let end = net.run(net.now + Duration::from_secs(20));
     assert!(matches!(end, Err(Fatal(CloseReason::Idle))));
@@ -368,12 +199,15 @@ fn authenticated_garbage_never_panics_or_grows_memory() {
             }
             // Bias channel, sequence and counts towards values that get further.
             for (i, b) in plain.iter_mut().enumerate().skip(1) {
-                if !rng.chance(30) {
+                if !rng.chance(30.0) {
                     *b = if i == 1 || i == 5 { *b % 4 } else { 0 };
                 }
             }
             let now = net.now;
-            match net.ends[0].process(now, &plain, |_, m| assert!(m.len() <= 5000)) {
+            match net
+                .conn(0)
+                .process(now, &plain, |_, m| assert!(m.len() <= 5000))
+            {
                 Ok(()) => accepted += 1,
                 Err(Fatal(_)) => {
                     rejected += 1;
@@ -426,7 +260,10 @@ fn peers_that_break_channel_rules_are_cut_off() {
         };
         frame.write(&mut w, false);
         let n = w.at;
-        let result = net.ends[0].process(net.now, &buf[..n], |_, _| panic!("{name} delivered"));
+        let now = net.now;
+        let result = net
+            .conn(0)
+            .process(now, &buf[..n], |_, _| panic!("{name} delivered"));
         assert!(
             matches!(result, Err(Fatal(CloseReason::Protocol))),
             "{name}"
@@ -449,9 +286,9 @@ fn stale_unreliable_data_is_dropped_locally() {
         net.send(0, 2, &numbered(i, 100));
     }
     net.run_for(Duration::from_secs(2));
-    let got = |c| net.inbox[1].iter().filter(|m| m.0 == c).count();
+    let got = |c| net.inbox[1].iter().filter(|m| m.channel == c).count();
     assert_eq!((got(1), got(2), got(3)), (1, 0, 1));
-    let newest = net.inbox[1].iter().find(|m| m.0 == 1).unwrap();
-    assert_eq!(number(&newest.1), 5);
-    assert_eq!(net.ends[0].stats().messages_dropped, 9);
+    let newest = net.inbox[1].iter().find(|m| m.channel == 1).unwrap();
+    assert_eq!(newest.number, 5);
+    assert_eq!(net.conn(0).stats().messages_dropped, 9);
 }
