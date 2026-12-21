@@ -278,3 +278,31 @@ async fn ordered() {
     .await
     .unwrap();
 }
+#[tokio::test]
+async fn truncated() {
+    let (_c, _s, a, b) = pair().await;
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        for bad in [vec![1, 0], vec![1, 0, 10, 1], vec![1, 255, 255]] {
+            let mut s = a.open_uni().await.unwrap();
+            s.write_all(&bad).await.unwrap();
+            s.finish().unwrap();
+            let mut r = Reader::accept(&b).await.unwrap();
+            assert!(r.recv().await.is_err());
+            assert!(r.recv().await.is_err());
+        }
+        let mut t = Writer::open(&a, 2).await.unwrap();
+        t.send(b"live").await.unwrap();
+        assert_eq!(
+            Reader::accept(&b)
+                .await
+                .unwrap()
+                .recv()
+                .await
+                .unwrap()
+                .unwrap(),
+            b"live"
+        );
+    })
+    .await
+    .unwrap();
+}
