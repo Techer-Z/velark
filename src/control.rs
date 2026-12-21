@@ -83,3 +83,11 @@ impl Writer {
         Ok(())
     }
 }
+impl Reader {
+    pub async fn accept_until(
+        conn: &quinn::Connection,
+        deadline: tokio::time::Instant,
+    ) -> Result<Self, Error> {
+        tokio::time::timeout_at(deadline, Self::accept(conn)).await?
+    }
+}
