@@ -65,6 +65,7 @@ pub fn chunks(
 }
 #[derive(Debug)]
 pub struct Assembly {
+    bytes: usize,
     frame: u32,
     timestamp: u32,
     parts: Vec<Option<Box<[u8]>>>,
@@ -83,6 +84,7 @@ impl Assembly {
             return None;
         }
         let mut a = Self {
+            bytes: 0,
             frame: p.frame,
             timestamp: p.timestamp,
             parts: vec![None; p.count as usize],
@@ -105,6 +107,7 @@ impl Assembly {
         }
         *slot = Some(p.data.into());
         self.remaining -= 1;
+        self.bytes += p.data.len();
         if self.remaining == 0 {
             Part::Complete
         } else {
@@ -115,10 +118,15 @@ impl Assembly {
         if self.remaining != 0 {
             return None;
         }
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(self.bytes);
         for part in self.parts {
             out.extend_from_slice(&part?);
         }
         Some(out)
+    }
+}
+impl Assembly {
+    pub fn buffered(&self) -> usize {
+        self.bytes
     }
 }

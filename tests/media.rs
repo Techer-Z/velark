@@ -49,3 +49,10 @@ fn reorder() {
     assert_eq!(a.insert(p), Part::Complete);
     assert_eq!(a.finish().unwrap(), b"ab");
 }
+#[test]
+fn accounting() {
+    let mut a = Assembly::start(first()).unwrap();
+    a.insert(first());
+    assert_eq!(a.buffered(), 1);
+    assert!(a.finish().is_none());
+}
