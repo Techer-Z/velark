@@ -18,3 +18,30 @@ impl Header {
         [0x10 | self.mode as u8, self.channel, a, b, c, d]
     }
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Invalid {
+    Short,
+    Version,
+    Mode,
+    Oversize,
+}
+impl Header {
+    pub fn decode(data: &[u8]) -> Result<Self, Invalid> {
+        let &[tag, channel, a, b, c, d, ..] = data else {
+            return Err(Invalid::Short);
+        };
+        if tag >> 4 != 1 {
+            return Err(Invalid::Version);
+        }
+        let mode = match tag & 15 {
+            0 => Mode::Unordered,
+            1 => Mode::Latest,
+            _ => return Err(Invalid::Mode),
+        };
+        Ok(Self {
+            mode,
+            channel,
+            sequence: u32::from_be_bytes([a, b, c, d]),
+        })
+    }
+}
