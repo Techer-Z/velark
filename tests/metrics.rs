@@ -51,3 +51,12 @@ fn gaps() {
         assert_eq!(g.observe(n), count)
     }
 }
+#[test]
+fn admission() {
+    use velark::queue::Admission::*;
+    let mut a = Admissions::default();
+    for v in [Queued, Full, Full, Replaced, Expired] {
+        a.observe(v)
+    }
+    assert_eq!((a.full, a.expired, a.queued, a.replaced), (2, 1, 1, 1));
+}

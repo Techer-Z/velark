@@ -122,3 +122,22 @@ impl Gaps {
         self.skipped
     }
 }
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Admissions {
+    pub queued: u64,
+    pub full: u64,
+    pub replaced: u64,
+    pub expired: u64,
+}
+impl Admissions {
+    pub fn observe(&mut self, result: crate::queue::Admission) {
+        use crate::queue::Admission::*;
+        let n = match result {
+            Queued => &mut self.queued,
+            Full => &mut self.full,
+            Replaced => &mut self.replaced,
+            Expired => &mut self.expired,
+        };
+        *n = n.saturating_add(1)
+    }
+}
