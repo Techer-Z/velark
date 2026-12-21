@@ -57,3 +57,19 @@ fn replacement() {
     assert_eq!(q.push(large, n), Admission::Full);
     assert_eq!((q.depth(), q.bytes()), (1, 2));
 }
+#[test]
+fn order() {
+    let n = Instant::now();
+    let mut q = Queue::new(8, 16);
+    let mut a = item(1, n);
+    a.deadline += Duration::from_millis(1);
+    q.push(a, n);
+    q.push(item(2, n), n);
+    let mut b = item(3, n);
+    b.priority = Priority::Interactive;
+    q.push(b, n);
+    for ch in [3, 2, 1] {
+        assert_eq!(q.pop(n).unwrap().channel, ch)
+    }
+    assert_eq!(q.bytes(), 0);
+}
