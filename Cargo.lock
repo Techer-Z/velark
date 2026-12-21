@@ -1221,8 +1221,13 @@ dependencies = [
 name = "velark-native"
 version = "0.1.0"
 dependencies = [
+ "bytes",
+ "quinn",
+ "rcgen",
  "ring",
  "snow",
+ "tokio",
+ "velark",
  "zeroize",
 ]
 

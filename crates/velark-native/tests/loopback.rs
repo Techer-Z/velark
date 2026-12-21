@@ -1,0 +1,151 @@
+//! Authenticated sessions over real UDP sockets on loopback.
+use std::{net::SocketAddr, thread, time::Duration};
+use velark_native::{
+    ChannelConfig, CloseReason, Config, ConnId, Event, Identity,
+    net::{AsyncSocket, Socket},
+};
+
+const WAIT: Duration = Duration::from_millis(100);
+
+fn any() -> SocketAddr {
+    ([127, 0, 0, 1], 0).into()
+}
+fn channels() -> Vec<ChannelConfig> {
+    vec![
+        ChannelConfig::latest(1),
+        ChannelConfig::reliable(2).queue_bytes(1 << 20),
+        ChannelConfig::unordered(3),
+    ]
+}
+fn configs() -> (Config, Config) {
+    let (c, s) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+    let server = Config::new(s, channels()).allow(c.public());
+    (Config::new(c, channels()), server)
+}
+
+/// Echo every message until the peer closes.
+fn echo(mut server: Socket) {
+    let mut open = true;
+    while open {
+        let mut replies: Vec<(ConnId, u8, Vec<u8>)> = vec![];
+        server
+            .poll(WAIT, |e| match e {
+                Event::Message {
+                    conn,
+                    channel,
+                    payload,
+                } => replies.push((conn, channel, payload.to_vec())),
+                Event::Closed { reason, .. } => {
+                    assert_eq!(reason, CloseReason::Peer(3));
+                    open = false;
+                }
+                Event::Connected { .. } => {}
+            })
+            .unwrap();
+        for (conn, channel, data) in replies {
+            server.send(conn, channel, &data).unwrap();
+        }
+    }
+}
+
+#[test]
+fn blocking_sockets_echo_every_mode() {
+    let (c, s) = configs();
+    let key = s.identity.public();
+    let server = Socket::listen(any(), s).unwrap();
+    let to = server.local_addr().unwrap();
+    let thread = thread::spawn(|| echo(server));
+    let (mut client, id) = Socket::connect(any(), to, key, c).unwrap();
+    for (channel, len) in [(1, 0), (1, 256), (2, 60_000), (3, 5000), (1, 40_000)] {
+        let data: Vec<u8> = (0..len).map(|i| i as u8).collect();
+        client.send(id, channel, &data).unwrap();
+        let mut back = None;
+        while back.is_none() {
+            client
+                .poll(WAIT, |e| match e {
+                    Event::Message {
+                        channel, payload, ..
+                    } => back = Some((channel, payload.to_vec())),
+                    e => panic!("{e:?}"),
+                })
+                .unwrap();
+        }
+        assert_eq!(back, Some((channel, data)));
+    }
+    client.close(id, 3).unwrap();
+    thread.join().unwrap();
+}
+
+#[tokio::test]
+async fn tokio_sockets_move_bulk_and_interactive_data() {
+    let (c, s) = configs();
+    let key = s.identity.public();
+    let mut server = AsyncSocket::listen(any(), s).await.unwrap();
+    let to = server.local_addr().unwrap();
+    let total = 2_000_000;
+    let receiver = tokio::spawn(async move {
+        let (mut bulk, mut states, mut open) = (0, 0, true);
+        while open {
+            server
+                .recv(|e| match e {
+                    Event::Message {
+                        channel: 2,
+                        payload,
+                        ..
+                    } => {
+                        assert!(payload.iter().all(|b| *b == (bulk / payload.len()) as u8));
+                        bulk += payload.len();
+                    }
+                    Event::Message { .. } => states += 1,
+                    Event::Closed { .. } => open = false,
+                    Event::Connected { .. } => {}
+                })
+                .await
+                .unwrap();
+        }
+        (bulk, states)
+    });
+    let (mut client, id) = AsyncSocket::connect(any(), to, key, c).await.unwrap();
+    let mut sent = 0;
+    while sent < total {
+        let block = [(sent / 20_000) as u8; 20_000];
+        match client.send(id, 2, &block).await {
+            Ok(()) => sent += block.len(),
+            Err(e) => assert_eq!(e.kind(), std::io::ErrorKind::WouldBlock),
+        }
+        client.send(id, 1, b"state").await.unwrap();
+        // Work and polling share one task, as a real application would.
+        let _ = tokio::time::timeout(Duration::from_micros(50), client.recv(|_| {})).await;
+    }
+    while client.endpoint().stats(id).unwrap().bytes_in_flight > 0 {
+        client.recv(|_| {}).await.unwrap();
+    }
+    client.close(id, 0).await.unwrap();
+    let (bulk, states) = receiver.await.unwrap();
+    assert_eq!(bulk, total);
+    assert!(states > 0);
+}
+#[tokio::test]
+async fn an_unlisted_client_cannot_connect() {
+    let (_, s) = configs();
+    let key = s.identity.public();
+    let mut server = AsyncSocket::listen(any(), s).await.unwrap();
+    let to = server.local_addr().unwrap();
+    let stranger = Config::new(Identity::generate().unwrap(), channels());
+    let attempt = AsyncSocket::connect(any(), to, key, stranger);
+    let serve = async {
+        loop {
+            server
+                .recv(|e| panic!("unexpected {e:?}"))
+                .await
+                .expect("socket works");
+        }
+    };
+    tokio::select! {
+        r = attempt => {
+            let e = r.err().expect("refused");
+            assert_eq!(e.kind(), std::io::ErrorKind::ConnectionRefused);
+        }
+        () = serve => unreachable!(),
+    }
+}
