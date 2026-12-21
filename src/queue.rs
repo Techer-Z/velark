@@ -68,6 +68,20 @@ impl Queue {
         if item.deadline <= now {
             return Admission::Expired;
         }
+        if item.mode == Mode::Latest
+            && let Some(old) = self
+                .items
+                .iter_mut()
+                .find(|p| p.mode == Mode::Latest && p.channel == item.channel)
+        {
+            let rest = self.bytes - old.data.len();
+            if item.data.len() > self.budget - rest {
+                return Admission::Full;
+            }
+            self.bytes = rest + item.data.len();
+            *old = item;
+            return Admission::Replaced;
+        }
         if self.depth() >= self.slots || item.data.len() > self.budget - self.bytes {
             return Admission::Full;
         }
