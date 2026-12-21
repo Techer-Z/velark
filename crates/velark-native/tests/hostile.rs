@@ -131,7 +131,7 @@ fn spoofed_inits_cost_no_state_and_cannot_amplify() {
     client.end.connect(now, server.addr, sk).unwrap();
     let init = client.drain(now).remove(0);
     assert_eq!(init.len(), INIT);
-    for port in 0..5000 {
+    for port in 1..5000 {
         let replies = server.feed(now, addr(port), &init);
         assert_eq!(replies.len(), 1);
         assert!(replies[0].len() * 20 < init.len());

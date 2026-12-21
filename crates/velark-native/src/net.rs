@@ -83,7 +83,7 @@ impl Socket {
         this.socket.connect(remote)?;
         this.core.remote = Some(remote);
         let id = this.core.dial(peer)?;
-        this.flush(Instant::now())?;
+        this.flush(Instant::now());
         let mut outcome = None;
         while outcome.is_none() {
             this.poll(Duration::from_secs(1), |e| match e {
@@ -109,19 +109,18 @@ impl Socket {
         Ok(())
     }
 
-    fn transmit(&self, n: usize, to: SocketAddr) -> io::Result<()> {
+    fn transmit(&self, n: usize, to: SocketAddr) {
         let data = &self.core.tx[..n];
         let result = match self.core.remote {
             Some(_) => self.socket.send(data),
             None => self.socket.send_to(data, to),
         };
-        tolerate(result.map(|_| ()))
+        lossy(result);
     }
-    fn flush(&mut self, now: Instant) -> io::Result<()> {
+    fn flush(&mut self, now: Instant) {
         while let Some((n, to)) = self.core.endpoint.poll_transmit(now, &mut self.core.tx) {
-            self.transmit(n, to)?;
+            self.transmit(n, to);
         }
-        Ok(())
     }
 
     /// Send a message now if congestion control allows, else queue it.
@@ -136,18 +135,20 @@ impl Socket {
             (Sent::Datagram(n), to) => self.transmit(n, to),
             (Sent::Queued, _) => self.flush(now),
         }
+        Ok(())
     }
 
     /// End a session and tell the peer.
     pub fn close(&mut self, id: ConnId, code: u16) -> io::Result<()> {
         self.core.endpoint.close(id, code);
-        self.flush(Instant::now())
+        self.flush(Instant::now());
+        Ok(())
     }
 
     /// Wait up to `wait` for one datagram or timer and hand its events to `sink`.
     pub fn poll(&mut self, wait: Duration, mut sink: impl FnMut(Event<'_>)) -> io::Result<()> {
         let now = self.core.timers(&mut sink);
-        self.flush(now)?;
+        self.flush(now);
         if !self.busy {
             let until = self
                 .core
@@ -160,7 +161,7 @@ impl Socket {
             Ok(got) => got,
             Err(e) if is_quiet(e.kind()) => {
                 let now = self.core.timers(&mut sink);
-                self.flush(now)?;
+                self.flush(now);
                 return Ok(());
             }
             Err(e) => return Err(e),
@@ -171,9 +172,10 @@ impl Socket {
             .endpoint
             .receive(now, from, &mut c.rx[..n], &mut c.tx, sink)
         {
-            self.transmit(n, from)?;
+            self.transmit(n, from);
         }
-        self.flush(now)
+        self.flush(now);
+        Ok(())
     }
     fn receive(&mut self) -> io::Result<(usize, SocketAddr)> {
         let rx = &mut self.core.rx[..];
@@ -203,6 +205,9 @@ fn send_error(e: SendError) -> io::Error {
     };
     io::Error::new(kind, e)
 }
+/// A failed send counts as packet loss, whatever the error. Its destination may be
+/// a spoofed source address the kernel refuses, which must not stop a server.
+fn lossy(_: io::Result<usize>) {}
 /// ICMP errors are unauthenticated hints. They must not end a session.
 fn is_quiet(kind: ErrorKind) -> bool {
     matches!(
@@ -216,12 +221,6 @@ fn is_quiet(kind: ErrorKind) -> bool {
             | ErrorKind::NetworkUnreachable
             | ErrorKind::NetworkDown
     )
-}
-fn tolerate(result: io::Result<()>) -> io::Result<()> {
-    match result {
-        Err(e) if !is_quiet(e.kind()) => Err(e),
-        _ => Ok(()),
-    }
 }
 
 #[cfg(feature = "tokio")]
@@ -259,7 +258,7 @@ mod with_tokio {
             this.socket.connect(remote).await?;
             this.core.remote = Some(remote);
             let id = this.core.dial(peer)?;
-            this.flush(Instant::now()).await?;
+            this.flush(Instant::now()).await;
             let mut outcome = None;
             while outcome.is_none() {
                 this.recv(|e| match e {
@@ -279,18 +278,17 @@ mod with_tokio {
             &mut self.core.endpoint
         }
 
-        async fn transmit(&self, n: usize, to: SocketAddr) -> io::Result<()> {
+        async fn transmit(&self, n: usize, to: SocketAddr) {
             let data = &self.core.tx[..n];
-            tolerate(match self.core.remote {
-                Some(_) => self.socket.send(data).await.map(|_| ()),
-                None => self.socket.send_to(data, to).await.map(|_| ()),
+            lossy(match self.core.remote {
+                Some(_) => self.socket.send(data).await,
+                None => self.socket.send_to(data, to).await,
             })
         }
-        async fn flush(&mut self, now: Instant) -> io::Result<()> {
+        async fn flush(&mut self, now: Instant) {
             while let Some((n, to)) = self.core.endpoint.poll_transmit(now, &mut self.core.tx) {
-                self.transmit(n, to).await?;
+                self.transmit(n, to).await;
             }
-            Ok(())
         }
 
         /// Send a message now if congestion control allows, else queue it.
@@ -306,12 +304,14 @@ mod with_tokio {
                 (Sent::Datagram(n), to) => self.transmit(n, to).await,
                 (Sent::Queued, _) => self.flush(now).await,
             }
+            Ok(())
         }
 
         /// End a session and tell the peer.
         pub async fn close(&mut self, id: ConnId, code: u16) -> io::Result<()> {
             self.core.endpoint.close(id, code);
-            self.flush(Instant::now()).await
+            self.flush(Instant::now()).await;
+            Ok(())
         }
 
         /// Wait for one datagram or timer and hand its events to `sink`.
@@ -320,7 +320,7 @@ mod with_tokio {
         /// the kernel. Use it in `tokio::select!` with application work.
         pub async fn recv(&mut self, mut sink: impl FnMut(Event<'_>)) -> io::Result<()> {
             let now = self.core.timers(&mut sink);
-            self.flush(now).await?;
+            self.flush(now).await;
             let Self {
                 core,
                 socket,
@@ -350,7 +350,7 @@ mod with_tokio {
                 Ok(Some(got)) => got,
                 Ok(None) => {
                     let now = self.core.timers(&mut sink);
-                    self.flush(now).await?;
+                    self.flush(now).await;
                     return Ok(());
                 }
                 Err(e) if is_quiet(e.kind()) => return Ok(()),
@@ -362,9 +362,10 @@ mod with_tokio {
                 .endpoint
                 .receive(now, from, &mut c.rx[..n], &mut c.tx, sink);
             if let Some(n) = reply {
-                self.transmit(n, from).await?;
+                self.transmit(n, from).await;
             }
-            self.flush(now).await
+            self.flush(now).await;
+            Ok(())
         }
     }
 }

@@ -292,7 +292,7 @@ impl Channel {
             seq,
             next: 0,
             count: count as u16,
-            expires: self.cfg.max_age.map(|age| now + age),
+            expires: self.cfg.max_age.and_then(|age| now.checked_add(age)),
             data,
         });
         true

@@ -75,6 +75,19 @@ Differences between the contenders:
 * The native benchmark copies each message into an application buffer. Quinn
   hands over the received buffer without a copy.
 
+## Independent repeat
+
+A second session repeated the 256-byte test after review fixes to the socket
+drivers, with two runs instead of five. It was slower overall, and the ratio to
+Quinn was smaller. The load average was 22 to 27.
+
+| p50 / p99, 256 B | One task | Server on its own thread |
+| --- | ---: | ---: |
+| Raw UDP, Tokio | 22.46 / 56.08 | 223.69 / 893.23 |
+| **Native, Tokio** | 41.46 / 93.92 | 265.23 / 1050.15 |
+| Quinn | 122.15 / 253.46 | 481.92 / 1507.46 |
+| Velark over Quinn | 126.15 / 229.85 | 493.85 / 1411.92 |
+
 ## Where the remaining time goes
 
 `--example costs`, last run, nanoseconds:

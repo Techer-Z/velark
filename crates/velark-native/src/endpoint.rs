@@ -43,7 +43,7 @@ pub struct Config {
     pub handshakes_per_second: u32,
     /// Between 1 ms and 60 s.
     pub idle_timeout: Duration,
-    /// Send a probe after this much silence. Keeps NAT bindings alive.
+    /// Send a probe after this much silence, 1 ms to 60 s. Keeps NAT bindings alive.
     pub keepalive: Option<Duration>,
 }
 impl Config {
@@ -81,7 +81,9 @@ impl Config {
         if !(1..=0xffff).contains(&self.max_sessions)
             || self.idle_timeout < Duration::from_millis(1)
             || self.idle_timeout > MAX_IDLE
-            || self.keepalive.is_some_and(|k| k < Duration::from_millis(1))
+            || self
+                .keepalive
+                .is_some_and(|k| k < Duration::from_millis(1) || k > MAX_IDLE)
         {
             return Err(ConfigError::Limits);
         }
@@ -383,7 +385,8 @@ impl Endpoint {
         out: &mut [u8; MAX_DATAGRAM],
         mut sink: impl FnMut(Event<'_>),
     ) -> Option<usize> {
-        if datagram.len() > MAX_DATAGRAM {
+        // No reply can reach port 0.
+        if datagram.len() > MAX_DATAGRAM || from.port() == 0 {
             return None;
         }
         let kind = *datagram.first()?;

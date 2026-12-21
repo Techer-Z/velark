@@ -167,3 +167,5 @@ packet. Long-term private keys, the OS random source and both hosts are trusted.
 * Datagram size is fixed at 1200 bytes. There is no path MTU discovery or ECN.
 * Congestion control was tested in simulation only, not against competing
   traffic on real networks. The delay limit makes it yield to loss-based flows.
+* A failed socket send is treated as packet loss, because its destination may be
+  spoofed. A blocked or missing network therefore appears as a timeout.
