@@ -30,3 +30,9 @@ Git ignore rules only cover common filenames. They do not protect previously tra
 Use `Client::bind_pinned` and `Listener::bind_pinned` with a separate `PeerAllowlist` for each role. The list matches the exact DER encoding of the end certificate after TLS verification. An empty list denies all sessions. A certificate renewal changes those bytes even if the public key stays the same. Include both leaves during a planned rotation and retire the old endpoint afterwards.
 
 The allowlist gates local access to a completed connection. TLS handshake traffic, including a client certificate, may already have reached the remote endpoint. Use narrow trust roots and the expected server name. Never enroll a leaf learned from an unverified connection. An allowed identity still needs application permissions.
+
+## Listener capacity
+
+The reference listener now defaults to **256** concurrent QUIC connections per endpoint. This changes behavior for busy servers. Set `with_connection_limit` before sharing the listener. Choose a nonzero ceiling from the host memory and CPU budget. Validated arrivals at capacity receive a refusal. Handle the local `AtCapacity` error and continue serving existing peers.
+
+Concurrent accepts share a single admission check. Handshakes and draining connections count until Quinn removes them. The ceiling applies across all IPs on that listener. Use `accept_until` to include waiting and retries in a deadline. Pre-validation traffic, request rates and application task queues need separate limits.

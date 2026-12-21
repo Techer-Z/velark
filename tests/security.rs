@@ -643,3 +643,78 @@ mod control_policy {
         );
     }
 }
+
+mod capacity_guard {
+    use super::*;
+    use tokio::time::{Duration, Instant, timeout};
+    use velark::transport::AtCapacity;
+
+    #[tokio::test]
+    async fn concurrent_accepts_share_a_limit() {
+        let (c, s) = endpoints();
+        let s = s.with_connection_limit(1.try_into().unwrap());
+        let addr = s.local_addr().unwrap();
+        let (a, b, x, y) = timeout(Duration::from_secs(8), async {
+            tokio::join!(
+                c.connect(addr, "localhost"),
+                c.connect(addr, "localhost"),
+                s.accept(),
+                s.accept()
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(usize::from(a.is_ok()) + usize::from(b.is_ok()), 1);
+        let rejected = match (x.as_ref(), y.as_ref()) {
+            (Ok(_), Err(e)) | (Err(e), Ok(_)) => e,
+            _ => panic!("expected one accepted peer"),
+        };
+        assert!(rejected.is::<AtCapacity>());
+        assert_eq!(s.open_connections(), 1);
+    }
+
+    #[tokio::test]
+    async fn cloned_connection_holds_capacity_until_drain() {
+        let (c, s) = endpoints();
+        let s = s.with_connection_limit(1.try_into().unwrap());
+        let addr = s.local_addr().unwrap();
+        timeout(Duration::from_secs(10), async {
+            let (a, b) = tokio::try_join!(c.connect(addr, "localhost"), s.accept()).unwrap();
+            let held = b.clone();
+            drop(b);
+            let (rejected, err) = tokio::join!(c.connect(addr, "localhost"), s.accept());
+            assert!(rejected.is_err());
+            assert!(err.unwrap_err().is::<AtCapacity>());
+            let mut tx = Sender::new(a);
+            tx.send(2, Mode::Latest, b"still connected").unwrap();
+            assert!(held.read_datagram().await.is_ok());
+            held.close(0u32.into(), b"done");
+            drop(held);
+            drop(tx);
+            while s.open_connections() != 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await
+            }
+            tokio::try_join!(c.connect(addr, "localhost"), s.accept()).unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn idle_deadlines_preserve_listener() {
+        let (c, s) = endpoints();
+        assert!(s.accept_until(Instant::now()).await.is_err());
+        assert!(
+            s.accept_until(Instant::now() + Duration::from_millis(15))
+                .await
+                .is_err()
+        );
+        assert_eq!(s.open_connections(), 0);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        tokio::try_join!(
+            c.connect(s.local_addr().unwrap(), "localhost"),
+            s.accept_until(deadline)
+        )
+        .unwrap();
+    }
+}
