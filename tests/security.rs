@@ -167,3 +167,15 @@ async fn expiry() {
     );
     assert_eq!(tx.send(3, Mode::Latest, b"new").unwrap().sequence, 0);
 }
+#[tokio::test]
+async fn shutdown() {
+    let (_c, _s, a, b) = pair().await;
+    let (_, mut rx) = split(b);
+    a.close(0u32.into(), b"done");
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(3), rx.recv())
+            .await
+            .unwrap()
+            .is_err()
+    );
+}
