@@ -141,3 +141,35 @@ impl Queue {
         Some(item)
     }
 }
+pub struct Pacer {
+    rate: u64,
+    capacity: u128,
+    credit: u128,
+    last: Instant,
+}
+const UNIT: u128 = 1_000_000_000;
+impl Pacer {
+    pub fn new(bytes_per_second: u64, burst: u32, now: Instant) -> Option<Self> {
+        let capacity = u128::from(burst) * UNIT;
+        (bytes_per_second > 0 && burst > 0).then_some(Self {
+            rate: bytes_per_second,
+            capacity,
+            credit: capacity,
+            last: now,
+        })
+    }
+    pub fn allow(&mut self, bytes: u32, now: Instant) -> bool {
+        let refill = now
+            .saturating_duration_since(self.last)
+            .as_nanos()
+            .saturating_mul(self.rate as u128);
+        self.last = self.last.max(now);
+        self.credit = self.credit.saturating_add(refill).min(self.capacity);
+        let cost = u128::from(bytes) * UNIT;
+        if cost > self.credit {
+            return false;
+        }
+        self.credit -= cost;
+        true
+    }
+}

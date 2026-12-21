@@ -95,3 +95,14 @@ fn deadline() {
     q.push(item(1, n), n);
     assert_eq!(q.select(n, Policy::Deadline).unwrap().channel, 1);
 }
+#[test]
+fn pacing() {
+    let n = Instant::now();
+    let mut p = Pacer::new(100, 10, n).unwrap();
+    assert!(p.allow(10, n));
+    assert!(!p.allow(1, n));
+    let t = n + Duration::from_millis(10);
+    assert!(p.allow(1, t));
+    assert!(!p.allow(1, n));
+    assert!(!p.allow(1, t));
+}
