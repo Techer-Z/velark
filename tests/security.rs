@@ -16,3 +16,26 @@ fn bad_key() {
     id.key = identity().key;
     assert!(server(id, roots).is_err());
 }
+use velark::transport::{Client, Listener};
+fn endpoints() -> (Client, Listener) {
+    let c = identity();
+    let s = identity();
+    let cr = c.chain.clone();
+    let sr = s.chain.clone();
+    let addr = "127.0.0.1:0".parse().unwrap();
+    (
+        Client::bind(addr, c, sr).unwrap(),
+        Listener::bind(addr, s, cr).unwrap(),
+    )
+}
+#[tokio::test]
+async fn loopback() {
+    let (c, s) = endpoints();
+    let (a, b) = tokio::join!(
+        c.connect(s.local_addr().unwrap(), "localhost"),
+        tokio::time::timeout(std::time::Duration::from_secs(8), s.accept())
+    );
+    let a = a.unwrap();
+    let b = b.unwrap().unwrap();
+    assert!(a.max_datagram_size().is_some() && b.peer_identity().is_some());
+}
