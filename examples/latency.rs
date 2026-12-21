@@ -9,12 +9,17 @@ fn payload(i: usize) -> [u8; SIZE] {
     p
 }
 fn report(name: &str, samples: &[Duration]) {
+    if csv() {
+        for (i, d) in samples.iter().enumerate() {
+            println!("{name},{i},{}", d.as_nanos());
+        }
+    }
     let mut l = Latencies::new(N);
     for d in samples {
         l.record(*d)
     }
     let p = l.report().expect("nonempty run");
-    println!(
+    eprintln!(
         "{name} n={} p50={:?} p95={:?} p99={:?}",
         p.samples, p.p50, p.p95, p.p99
     );
@@ -24,6 +29,9 @@ async fn main() -> Result<(), Error> {
     tokio::time::timeout(Duration::from_secs(60), run()).await?
 }
 async fn run() -> Result<(), Error> {
+    if csv() {
+        println!("transport,sample,rtt_ns");
+    }
     use tokio::net::UdpSocket;
     let a = UdpSocket::bind("127.0.0.1:0").await?;
     let b = UdpSocket::bind("127.0.0.1:0").await?;
@@ -96,4 +104,7 @@ async fn framed() -> Result<(), Error> {
     }
     report("velark", &samples);
     Ok(())
+}
+fn csv() -> bool {
+    std::env::args().any(|arg| arg == "--csv")
 }
