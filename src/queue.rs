@@ -106,15 +106,7 @@ impl Queue {
 }
 impl Queue {
     pub fn pop(&mut self, now: Instant) -> Option<Pending> {
-        self.expire(now);
-        let (index, _) = self
-            .items
-            .iter()
-            .enumerate()
-            .min_by_key(|(_, p)| (p.priority, p.deadline))?;
-        let item = self.items.remove(index)?;
-        self.bytes -= item.data.len();
-        Some(item)
+        self.select(now, Policy::Priority)
     }
 }
 impl Queue {
@@ -129,5 +121,23 @@ impl Queue {
             }
         });
         before - self.depth()
+    }
+}
+#[derive(Clone, Copy, Debug)]
+pub enum Policy {
+    Priority,
+    Deadline,
+}
+impl Queue {
+    pub fn select(&mut self, now: Instant, policy: Policy) -> Option<Pending> {
+        self.expire(now);
+        let it = self.items.iter().enumerate();
+        let (index, _) = match policy {
+            Policy::Priority => it.min_by_key(|(_, p)| (p.priority, p.deadline)),
+            Policy::Deadline => it.min_by_key(|(_, p)| (p.deadline, p.priority)),
+        }?;
+        let item = self.items.remove(index)?;
+        self.bytes -= item.data.len();
+        Some(item)
     }
 }
