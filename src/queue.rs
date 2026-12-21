@@ -43,6 +43,7 @@ pub enum Admission {
     Replaced,
 }
 pub struct Queue {
+    reserve: Option<(usize, usize)>,
     slots: usize,
     budget: usize,
     bytes: usize,
@@ -51,6 +52,7 @@ pub struct Queue {
 impl Queue {
     pub fn new(slots: usize, budget: usize) -> Self {
         Self {
+            reserve: None,
             slots,
             budget,
             bytes: 0,
@@ -63,31 +65,64 @@ impl Queue {
     pub fn depth(&self) -> usize {
         self.items.len()
     }
+    /// Reserve packet slots and payload bytes for locally classified interactive work.
+    /// Configure an empty queue. A zero reserve preserves the default policy.
+    pub fn reserve_interactive(&mut self, slots: usize, bytes: usize) -> bool {
+        if !self.items.is_empty() || slots > self.slots || bytes > self.budget {
+            return false;
+        }
+        self.reserve = if slots == 0 && bytes == 0 {
+            None
+        } else {
+            Some((slots, bytes))
+        };
+        true
+    }
+    fn fits_reserve(&self, item: &Pending, replaced: Option<usize>) -> bool {
+        let Some((slots, bytes)) = self.reserve else {
+            return true;
+        };
+        if item.priority == Priority::Interactive {
+            return true;
+        }
+        // Exclude the old value only for a genuine latest-mode replacement.
+        let (mut used_slots, mut used_bytes) = (0, 0);
+        for (i, p) in self.items.iter().enumerate() {
+            if Some(i) != replaced && p.priority != Priority::Interactive {
+                used_slots += 1;
+                used_bytes += p.data.len();
+            }
+        }
+        used_slots < self.slots - slots && item.data.len() <= self.budget - bytes - used_bytes
+    }
     pub fn push(&mut self, item: Pending, now: Instant) -> Admission {
         self.expire(now);
         if item.deadline <= now {
             return Admission::Expired;
         }
-        if item.mode == Mode::Latest
-            && let Some(old) = self
-                .items
-                .iter_mut()
-                .find(|p| p.mode == Mode::Latest && p.channel == item.channel)
+        let replaced = if item.mode == Mode::Latest {
+            self.items
+                .iter()
+                .position(|p| p.mode == Mode::Latest && p.channel == item.channel)
+        } else {
+            None
+        };
+        let old_bytes = replaced.map_or(0, |i| self.items[i].data.len());
+        let rest = self.bytes - old_bytes;
+        if (replaced.is_none() && self.depth() >= self.slots)
+            || item.data.len() > self.budget - rest
+            || !self.fits_reserve(&item, replaced)
         {
-            let rest = self.bytes - old.data.len();
-            if item.data.len() > self.budget - rest {
-                return Admission::Full;
-            }
-            self.bytes = rest + item.data.len();
-            *old = item;
-            return Admission::Replaced;
-        }
-        if self.depth() >= self.slots || item.data.len() > self.budget - self.bytes {
             return Admission::Full;
         }
-        self.bytes += item.data.len();
-        self.items.push_back(item);
-        Admission::Queued
+        self.bytes = rest + item.data.len();
+        if let Some(index) = replaced {
+            self.items[index] = item;
+            Admission::Replaced
+        } else {
+            self.items.push_back(item);
+            Admission::Queued
+        }
     }
 }
 impl Queue {

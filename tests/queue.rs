@@ -234,3 +234,93 @@ fn churn() {
     q.expire(start + Duration::from_secs(2));
     assert_eq!((q.bytes(), q.depth()), (0, 0));
 }
+
+mod headroom {
+    use super::*;
+    fn work(ch: u8, priority: Priority, size: usize, n: Instant) -> Pending {
+        Pending::new(
+            ch,
+            Mode::Latest,
+            priority,
+            n + Duration::from_secs(1),
+            &[1; 64][..size],
+        )
+        .unwrap()
+    }
+    #[test]
+    fn both_ceilings_apply() {
+        let n = Instant::now();
+        for (slots, bytes) in [(2, 100), (10, 12)] {
+            let mut q = Queue::new(slots, bytes);
+            assert!(q.reserve_interactive(1, 4));
+            assert_eq!(q.push(work(1, Priority::Video, 8, n), n), Admission::Queued);
+            assert_eq!(q.push(work(2, Priority::Audio, 1, n), n), Admission::Full);
+            assert_eq!(
+                q.push(work(3, Priority::Interactive, 4, n), n),
+                Admission::Queued
+            );
+            assert_eq!(q.pop(n).unwrap().channel, 3);
+            assert_eq!(q.bytes(), 8);
+        }
+    }
+    #[test]
+    fn empty_datagrams_still_cost_slots() {
+        let n = Instant::now();
+        let mut q = Queue::new(2, 0);
+        assert!(q.reserve_interactive(1, 0));
+        assert_eq!(q.push(work(1, Priority::Video, 0, n), n), Admission::Queued);
+        assert_eq!(q.push(work(2, Priority::Video, 0, n), n), Admission::Full);
+        assert_eq!(
+            q.push(work(3, Priority::Interactive, 0, n), n),
+            Admission::Queued
+        );
+    }
+    #[test]
+    fn rejected_replacement_keeps_snapshot() {
+        let n = Instant::now();
+        let mut q = Queue::new(4, 12);
+        assert!(q.reserve_interactive(1, 4));
+        q.push(work(1, Priority::Video, 8, n), n);
+        assert_eq!(q.push(work(1, Priority::Audio, 9, n), n), Admission::Full);
+        assert_eq!(q.bytes(), 8);
+        assert_eq!(
+            q.push(work(1, Priority::Interactive, 8, n), n),
+            Admission::Replaced
+        );
+        assert_eq!(q.push(work(2, Priority::Audio, 4, n), n), Admission::Queued);
+        assert_eq!(q.push(work(1, Priority::Video, 8, n), n), Admission::Full);
+        assert_eq!(q.pop(n).unwrap().priority, Priority::Interactive);
+    }
+    #[test]
+    fn reserve_updates_only_on_empty_queue() {
+        let n = Instant::now();
+        let mut q = Queue::new(2, 8);
+        assert!(!q.reserve_interactive(3, 0));
+        assert!(!q.reserve_interactive(0, 9));
+        assert!(q.reserve_interactive(1, 4));
+        q.push(item(4, n), n);
+        assert!(!q.reserve_interactive(0, 0));
+        assert_eq!(q.cancel(4), 1);
+        assert_eq!(q.push(item(5, n), n), Admission::Queued);
+        assert_eq!(q.expire(n + Duration::from_secs(1)), 1);
+        assert!(q.reserve_interactive(0, 0));
+    }
+    #[test]
+    fn media_bursts_leave_space_for_input() {
+        let n = Instant::now();
+        let mut q = Queue::new(5, 16);
+        assert!(q.reserve_interactive(1, 8));
+        for _ in 0..1000 {
+            for _ in 0..8 {
+                q.push(item(4, n), n);
+            }
+            assert_eq!((q.depth(), q.bytes()), (4, 8));
+            assert_eq!(
+                q.push(work(2, Priority::Interactive, 8, n), n),
+                Admission::Queued
+            );
+            assert_eq!(q.pop(n).unwrap().channel, 2);
+            q.pop(n);
+        }
+    }
+}
