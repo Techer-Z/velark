@@ -58,3 +58,33 @@ impl Decoder {
         }))
     }
 }
+pub struct Receiver {
+    conn: quinn::Connection,
+    decoder: Decoder,
+}
+pub fn split(conn: quinn::Connection) -> (Sender, Receiver) {
+    (
+        Sender::new(conn.clone()),
+        Receiver {
+            conn,
+            decoder: Decoder::default(),
+        },
+    )
+}
+#[derive(Debug)]
+pub enum Event {
+    Data(Message),
+    Stale,
+    Malformed(Invalid),
+}
+impl Receiver {
+    pub async fn recv(&mut self) -> Result<Event, quinn::ConnectionError> {
+        Ok(
+            match self.decoder.decode(self.conn.read_datagram().await?) {
+                Ok(Some(m)) => Event::Data(m),
+                Ok(None) => Event::Stale,
+                Err(e) => Event::Malformed(e),
+            },
+        )
+    }
+}
