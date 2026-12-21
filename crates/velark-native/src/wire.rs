@@ -22,11 +22,13 @@ pub(crate) const F_ACK: u8 = 3;
 pub(crate) const HAS_LEN: u8 = 1;
 /// Unreliable: a fragment header follows. Reliable: more segments of this message follow.
 pub(crate) const FRAG: u8 = 2;
+/// Unreliable: a parity header follows and the payload is redundancy.
+pub(crate) const PARITY: u8 = 4;
 
 pub(crate) const ACK_WORDS: usize = 4;
 pub(crate) const MAX_ACK: usize = 10 + 8 * ACK_WORDS;
-/// Largest data frame header: type, channel, sequence, index, count, length.
-pub(crate) const MAX_DATA_HEADER: usize = 12;
+/// Largest data frame header: type, channel, sequence, row, count, last length, length.
+pub(crate) const MAX_DATA_HEADER: usize = 13;
 
 const _: () = assert!(HEADER + MAX_ACK + MAX_DATA_HEADER + MAX_FRAGMENT <= PLAIN_END);
 
@@ -75,29 +77,66 @@ impl Writer<'_> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Shard {
+    /// Fragment `index` of `count`.
+    Data { index: u16, count: u16 },
+    /// Parity over all `count` fragments, the last of which has `last_len` bytes.
+    Parity { row: u8, count: u16, last_len: u16 },
+}
+impl Shard {
+    pub fn count(self) -> u16 {
+        match self {
+            Self::Data { count, .. } | Self::Parity { count, .. } => count,
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Data<'a> {
     pub mode: u8,
     pub channel: u8,
     pub seq: u32,
-    /// `(index, count)` of an unreliable fragment.
-    pub fragment: Option<(u16, u16)>,
+    /// Which part of a fragmented unreliable message this is.
+    pub shard: Option<Shard>,
     /// Reliable message continues in the next segment.
     pub more: bool,
     pub payload: &'a [u8],
 }
 impl Data<'_> {
     pub fn header_len(&self, with_len: bool) -> usize {
-        6 + if self.fragment.is_some() { 4 } else { 0 } + if with_len { 2 } else { 0 }
+        let shard = match self.shard {
+            None => 0,
+            Some(Shard::Data { .. }) => 4,
+            Some(Shard::Parity { .. }) => 5,
+        };
+        6 + shard + if with_len { 2 } else { 0 }
     }
     pub fn write(&self, w: &mut Writer<'_>, with_len: bool) {
-        let flag = self.more || self.fragment.is_some();
+        let flag = match self.shard {
+            Some(Shard::Data { .. }) => FRAG,
+            Some(Shard::Parity { .. }) => PARITY,
+            None if self.more => FRAG,
+            None => 0,
+        };
         let s = self.seq.to_be_bytes();
-        let kind = self.mode << 4 | if flag { FRAG } else { 0 } | u8::from(with_len);
+        let kind = self.mode << 4 | flag | u8::from(with_len);
         w.put(&[kind, self.channel, s[0], s[1], s[2], s[3]]);
-        if let Some((index, count)) = self.fragment {
-            w.put(&index.to_be_bytes());
-            w.put(&count.to_be_bytes());
+        match self.shard {
+            None => {}
+            Some(Shard::Data { index, count }) => {
+                w.put(&index.to_be_bytes());
+                w.put(&count.to_be_bytes());
+            }
+            Some(Shard::Parity {
+                row,
+                count,
+                last_len,
+            }) => {
+                w.put(&[row]);
+                w.put(&count.to_be_bytes());
+                w.put(&last_len.to_be_bytes());
+            }
         }
         if with_len {
             w.put(&(self.payload.len() as u16).to_be_bytes());
@@ -140,14 +179,21 @@ pub(crate) fn read_frame<'a>(r: &mut Reader<'a>) -> Option<Frame<'a>> {
                 len,
             })
         }
-        0x10..=0x3f if kind & 0x0c == 0 => {
+        0x10..=0x3f if kind & 0x08 == 0 => {
             let mode = kind >> 4;
-            let flag = kind & FRAG != 0;
             let (channel, seq) = (r.u8()?, r.u32()?);
-            let fragment = if flag && mode != 3 {
-                Some((r.u16()?, r.u16()?))
-            } else {
-                None
+            let shard = match kind & (FRAG | PARITY) {
+                FRAG if mode != 3 => Some(Shard::Data {
+                    index: r.u16()?,
+                    count: r.u16()?,
+                }),
+                PARITY if mode != 3 => Some(Shard::Parity {
+                    row: r.u8()?,
+                    count: r.u16()?,
+                    last_len: r.u16()?,
+                }),
+                0 | FRAG => None,
+                _ => return None,
             };
             let n = if kind & HAS_LEN != 0 {
                 r.u16()? as usize
@@ -161,8 +207,8 @@ pub(crate) fn read_frame<'a>(r: &mut Reader<'a>) -> Option<Frame<'a>> {
                 mode,
                 channel,
                 seq,
-                fragment,
-                more: flag && mode == 3,
+                shard,
+                more: kind & FRAG != 0 && mode == 3,
                 payload: r.bytes(n)?,
             })
         }
@@ -185,9 +231,18 @@ mod tests {
 
     #[test]
     fn data_round_trips_in_every_shape() {
-        for (mode, fragment, more) in [
+        for (mode, shard, more) in [
             (1, None, false),
-            (2, Some((1, 3)), false),
+            (2, Some(Shard::Data { index: 1, count: 3 }), false),
+            (
+                1,
+                Some(Shard::Parity {
+                    row: 1,
+                    count: 3,
+                    last_len: 5,
+                }),
+                false,
+            ),
             (3, None, true),
             (3, None, false),
         ] {
@@ -196,7 +251,7 @@ mod tests {
                     mode,
                     channel: 9,
                     seq: 0x0102_0304,
-                    fragment,
+                    shard,
                     more,
                     payload: b"hello",
                 };
@@ -223,7 +278,10 @@ mod tests {
             &[2, 0],
             &[3, 0, 0, 0, 0, 0, 0, 0, 0, 0],
             &[3, 0, 0, 0, 0, 0, 0, 0, 0, 5],
-            &[0x14, 0, 0, 0, 0, 0],
+            &[0x18, 0, 0, 0, 0, 0],
+            &[0x16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            &[0x14, 0, 0, 0, 0, 0, 0, 0, 2, 0],
+            &[0x34, 0, 0, 0, 0, 0, 0, 0, 2, 0, 1],
             &[0x11, 0, 0, 0, 0, 0, 0, 9, 1],
             &[0x12, 0, 0, 0, 0, 0, 0],
             &[0x40, 0, 0, 0, 0, 0],

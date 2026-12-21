@@ -3,7 +3,7 @@ use crate::{
     channel::{Channel, ChannelConfig, Mode},
     crypto::{Opener, Sealer},
     handshake::Keys,
-    recovery::{Fate, MAX_ACK_DELAY, Recovery, Segments},
+    recovery::{Fate, MAX_ACK_DELAY, Recovery, Segment, Segments},
     replay::Window,
     wire::*,
 };
@@ -11,6 +11,11 @@ use std::time::{Duration, Instant};
 
 /// Acknowledge at least once per this many ack-eliciting packets.
 const ACK_EVERY: u32 = 8;
+/// Redundancy allowed per data packet on top of its own size, so that small messages
+/// can ride along more than once.
+const PACKET_CREDIT: usize = 256;
+/// Redundant bytes that can be saved up, about one large video frame.
+const MAX_CREDIT: usize = 64 * 1024;
 const NO_CHANNEL: u8 = u8::MAX;
 /// Reserved so a slot index always differs from `NO_CHANNEL`.
 pub(crate) const MAX_CHANNELS: usize = 255;
@@ -73,6 +78,11 @@ pub struct Stats {
     /// Duplicates and packets older than the replay window.
     pub replayed: u64,
     pub packets_lost: u64,
+    /// Bytes of parity and extra copies sent to survive loss. Never more than the
+    /// other bytes sent.
+    pub redundant_bytes: u64,
+    /// Fragmented messages completed from parity.
+    pub messages_rebuilt: u64,
     /// Unreliable messages dropped locally by replacement, age or queue limits.
     pub messages_dropped: u64,
     pub smoothed_rtt: Option<Duration>,
@@ -115,6 +125,8 @@ pub(crate) struct Connection {
     ping: bool,
     closing: Option<u16>,
 
+    /// Redundant bytes that may still be sent.
+    credit: usize,
     skip_at: u64,
     rng: u64,
     stats: Stats,
@@ -152,6 +164,7 @@ impl Connection {
             last_sent: now,
             ping: false,
             closing: None,
+            credit: 0,
             skip_at: 0,
             rng: seed,
             stats: Stats::default(),
@@ -163,7 +176,8 @@ impl Connection {
     pub fn stats(&self) -> Stats {
         Stats {
             packets_lost: self.recovery.lost,
-            messages_dropped: self.channels.iter().map(|c| c.dropped).sum(),
+            messages_dropped: self.channels.iter().map(|c| c.outbox.dropped).sum(),
+            messages_rebuilt: self.channels.iter().map(|c| c.inbox.rebuilt).sum(),
             smoothed_rtt: self.recovery.rtt(),
             congestion_window: self.recovery.window(),
             bytes_in_flight: self.recovery.in_flight(),
@@ -223,19 +237,12 @@ impl Connection {
             self.backlog = true;
             return Ok(Sent::Queued);
         }
-        let mut segments = Segments::default();
-        let seq = if c.cfg.mode == Mode::Reliable {
-            let number = c.direct_reliable(payload).ok_or(SendError::Full)?;
-            segments.push((i, number));
-            number
-        } else {
-            c.direct()
-        };
+        let number = c.direct(now, payload).ok_or(SendError::Full)?;
         let frame = Data {
             mode: c.cfg.mode as u8,
             channel,
-            seq,
-            fragment: None,
+            seq: number,
+            shard: None,
             more: false,
             payload,
         };
@@ -243,12 +250,62 @@ impl Connection {
             buf: out,
             at: HEADER,
         };
+        let mut segments = Segments::default();
+        if c.cfg.repair || c.cfg.mode == Mode::Reliable {
+            segments.push(Segment {
+                channel: i,
+                unit: 0,
+                number,
+            });
+        }
         self.write_ack(now, &mut w);
+        let reserved = frame.header_len(false) + payload.len();
+        let extra = self.write_copies(now, &mut w, &mut segments, reserved);
         frame.write(&mut w, false);
         let end = w.at;
+        self.credit(end - extra);
         self.finish(now, out, end, Some(segments))
             .map(Sent::Datagram)
             .ok_or(SendError::NotConnected)
+    }
+
+    /// Primary traffic earns the right to send as many redundant bytes.
+    fn credit(&mut self, primary: usize) {
+        self.credit = (self.credit + primary + PACKET_CREDIT).min(MAX_CREDIT);
+    }
+
+    /// Fill room that would go unused with copies of small recent messages.
+    /// Returns the bytes written.
+    fn write_copies(
+        &mut self,
+        now: Instant,
+        w: &mut Writer<'_>,
+        segments: &mut Segments,
+        reserved: usize,
+    ) -> usize {
+        let from = w.at;
+        for (i, c) in self.channels.iter_mut().enumerate() {
+            while c.wants_copies() && !segments.full() {
+                let before = w.at;
+                let room = w.room().saturating_sub(reserved).min(self.credit);
+                let copy = c.next_copy(now, |d| {
+                    let fits = d.header_len(true) + d.payload.len() <= room;
+                    if fits {
+                        d.write(w, true);
+                    }
+                    fits
+                });
+                let Some(copy) = copy else { break };
+                self.credit -= self.credit.min(w.at - before);
+                segments.push(Segment {
+                    channel: i as u8,
+                    unit: copy.unit,
+                    number: copy.number,
+                });
+            }
+        }
+        self.stats.redundant_bytes += (w.at - from) as u64;
+        w.at - from
     }
 
     fn write_ack(&mut self, now: Instant, w: &mut Writer<'_>) {
@@ -314,13 +371,17 @@ impl Connection {
         if self.backlog && (probe || self.recovery.can_send(now)) {
             self.write_ack(now, &mut w);
             let mut left = false;
+            let mut redundant = 0;
+            let capacity = self.recovery.capacity();
             'fill: for (i, c) in self.channels.iter_mut().enumerate() {
                 loop {
                     if segments.full() {
                         left = true;
                         break 'fill;
                     }
-                    let result = c.next_frame(now, |d| {
+                    let before = w.at;
+                    let allow_parity = self.credit >= redundant + MAX_FRAGMENT;
+                    let result = c.next_frame(now, &capacity, allow_parity, |d| {
                         let fits = d.header_len(true) + d.payload.len() <= w.room();
                         if fits {
                             d.write(&mut w, true);
@@ -329,20 +390,31 @@ impl Connection {
                     });
                     match result {
                         None => break,
-                        Some((false, _)) => {
+                        Some(None) => {
                             left = true;
                             break;
                         }
-                        Some((true, number)) => {
+                        Some(Some(frame)) => {
                             eliciting = true;
-                            if let Some(n) = number {
-                                segments.push((i as u8, n));
+                            if frame.redundant {
+                                redundant += w.at - before;
                             }
+                            segments.push(Segment {
+                                channel: i as u8,
+                                unit: frame.unit,
+                                number: frame.number,
+                            });
                         }
                     }
                 }
             }
             self.backlog = left;
+            if eliciting {
+                self.credit -= self.credit.min(redundant);
+                self.stats.redundant_bytes += redundant as u64;
+                redundant += self.write_copies(now, &mut w, &mut segments, 0);
+                self.credit(w.at - redundant);
+            }
         } else if ack_due {
             self.write_ack(now, &mut w);
         }
@@ -429,11 +501,18 @@ impl Connection {
     fn on_ack(&mut self, now: Instant, ack: &Ack) -> Result<(), crate::recovery::BogusAck> {
         let next = self.sealer.next_pn();
         let channels = &mut self.channels;
-        self.recovery
-            .on_ack(now, next, ack, |(c, n), fate| match fate {
-                Fate::Acked => channels[c as usize].acked(n),
-                Fate::Lost => channels[c as usize].mark_lost(n),
-            })?;
+        self.recovery.on_ack(now, next, ack, |s, fate| {
+            let c = &mut channels[s.channel as usize];
+            match fate {
+                Fate::Acked => c.acked(s.number, s.unit),
+                Fate::Lost => {
+                    c.lost(s.number, s.unit);
+                }
+            }
+        })?;
+        if let Some(path) = self.recovery.changed_path(now) {
+            self.channels.iter_mut().for_each(|c| c.adapt(&path));
+        }
         // Either may have unblocked a reliable channel.
         self.backlog |= self.channels.iter().any(|c| c.waiting_to_send());
         Ok(())
@@ -465,9 +544,8 @@ impl Connection {
         self.opener.expire(now);
         let channels = &mut self.channels;
         let mut any = false;
-        self.recovery.on_timeout(now, |(c, n)| {
-            channels[c as usize].mark_lost(n);
-            any = true;
+        self.recovery.on_timeout(now, |s| {
+            any |= channels[s.channel as usize].lost(s.number, s.unit);
         });
         self.backlog |= any;
         if self

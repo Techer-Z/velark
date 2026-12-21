@@ -21,10 +21,13 @@ mod channel;
 mod connection;
 mod crypto;
 mod endpoint;
+mod fec;
 mod handshake;
 pub mod net;
 mod recovery;
+mod repair;
 mod replay;
+mod unreliable;
 mod wire;
 
 pub use channel::{ChannelConfig, Mode};

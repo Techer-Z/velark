@@ -75,6 +75,19 @@ struct Score {
 /// A remote session: end 0 streams 30 fps video of 3 Mbit/s, end 1 sends input
 /// at 60 Hz, both talk at 50 packets/s and exchange 10 reliable events/s.
 fn session(link: Link, seed: u64, length: Duration) -> Score {
+    session_with(link, seed, length, true, false, &mut 0.0)
+}
+
+/// The same with a Reno flow alongside, whose rate in Mbit/s goes to `rival`.
+/// Without `media` nothing else is sent.
+fn session_with(
+    link: Link,
+    seed: u64,
+    length: Duration,
+    media: bool,
+    with_rival: bool,
+    rival: &mut f64,
+) -> Score {
     let mut net = Net::new(&channels(), link, seed);
     let mut sent: HashMap<(usize, u8, u32), Instant> = HashMap::new();
     let mut count: HashMap<(usize, u8), u32> = HashMap::new();
@@ -84,6 +97,8 @@ fn session(link: Link, seed: u64, length: Duration) -> Score {
     let begin = net.now + WARMUP;
     let end = begin + length;
     let mut wire = 0;
+    let sink = with_rival.then(|| net.add_reno());
+    let mut sunk = 0;
     for tick in 0u32.. {
         let now = net.start + tick * MS;
         if now >= end {
@@ -96,6 +111,7 @@ fn session(link: Link, seed: u64, length: Duration) -> Score {
         }
         if now == begin {
             wire = net.bytes[0] + net.bytes[1];
+            sunk = sink.map_or(0, |s| net.sunk(s));
         }
         let mut say = |net: &mut Net, from: usize, channel, len| {
             let n = count.entry((from, channel)).or_insert(0);
@@ -104,6 +120,13 @@ fn session(link: Link, seed: u64, length: Duration) -> Score {
             sent.insert((from, channel, *n), now);
             *n += 1;
         };
+        if !media && tick % 1000 == 1 {
+            // Only keep the session alive.
+            say(&mut net, 0, EVENT, 4);
+        }
+        if !media {
+            continue;
+        }
         if tick % 17 == 3 {
             say(&mut net, 1, INPUT, 60);
         }
@@ -136,6 +159,9 @@ fn session(link: Link, seed: u64, length: Duration) -> Score {
         }
     }
     score.wire = net.bytes[0] + net.bytes[1] - wire;
+    if let Some(sink) = sink {
+        *rival = (net.sunk(sink) - sunk) as f64 * 8e-6 / length.as_secs_f64();
+    }
     // Let the tail arrive without counting its traffic.
     let _ = net.run(net.now + 14_000 * MS);
     let mut arrived: HashMap<(usize, u8, u32), Instant> = HashMap::new();
@@ -340,6 +366,97 @@ fn report_sharing() {
                     100.0 * net.overflowed[0] as f64 / net.packets[0] as f64,
                 );
             }
+        }
+    }
+}
+
+#[test]
+fn moderate_loss_is_repaired_before_the_deadline() {
+    for (delay, loss) in [
+        (10, Loss::Random(5.0)),
+        (100, Loss::Random(5.0)),
+        (40, Loss::Random(20.0)),
+        (40, Loss::Burst(5.0, 3.0)),
+    ] {
+        let link = Link {
+            loss,
+            duplicate: 2.0,
+            ..Link::clean(delay * MS)
+        };
+        let s = session(link, 5, Duration::from_secs(20));
+        let (voice, video) = (s.voice.missed(), s.video.missed());
+        let wire = s.wire as f64 / s.useful as f64;
+        eprintln!("{delay} ms, {loss:?}: voice {voice:.2} video {video:.2} wire {wire:.2}");
+        assert!(voice < 0.5 && video < 0.5, "{voice} {video}");
+        assert!(wire < 2.6 && s.died == 0 && s.event.lost == 0);
+    }
+}
+
+/// Media with redundancy against a bulk Reno flow behind one bottleneck.
+fn media_and_rival(link: Link, media: bool) -> (Score, f64) {
+    // `session` owns its network, so run the rival inside it.
+    let mut rate = 0.0;
+    let s = session_with(link, 7, Duration::from_secs(25), media, true, &mut rate);
+    (s, rate)
+}
+
+#[test]
+fn redundancy_yields_to_a_competing_flow() {
+    for queue in [10, 50] {
+        for loss in [0.0, 3.0] {
+            let link = Link {
+                rate: Some(1.25e6),
+                queue: queue * MS,
+                loss: Loss::Random(loss),
+                ..Link::clean(20 * MS)
+            };
+            let (_, alone) = media_and_rival(link, false);
+            let (s, shared) = media_and_rival(link, true);
+            let sent = s.wire as f64 * 8e-6 / s.seconds;
+            eprintln!(
+                "queue {queue} ms, loss {loss} %: rival {alone:.2} -> {shared:.2} Mbit/s, media {sent:.2} Mbit/s, voice {:.2} video {:.2}",
+                s.voice.missed(),
+                s.video.missed()
+            );
+            // The media needs about 3.7 of 10 Mbit/s and must not inflate much.
+            assert!(shared > alone * 0.25, "{shared} of {alone}");
+            assert!(sent < 5.0, "{sent}");
+        }
+    }
+}
+
+#[test]
+fn a_shrinking_link_is_not_flooded() {
+    for queue in [20, 100] {
+        for loss in [0.0, 5.0] {
+            let link = Link {
+                rate: Some(1.25e6),
+                queue: queue * MS,
+                loss: Loss::Random(loss),
+                ..Link::clean(30 * MS)
+            };
+            let mut net = Net::new(&channels(), link, 3);
+            let mut i = 0;
+            let mut run = |net: &mut Net, seconds: u32| {
+                let before = (net.packets[0], net.overflowed[0], net.bytes[0]);
+                for _ in 0..seconds * 30 {
+                    net.send(0, VIDEO, &numbered(i, 12_000));
+                    i += 1;
+                    net.run_for(33 * MS);
+                }
+                let packets = (net.packets[0] - before.0) as f64;
+                (
+                    (net.overflowed[0] - before.1) as f64 / packets,
+                    (net.bytes[0] - before.2) as f64 * 8e-6 / f64::from(seconds),
+                )
+            };
+            run(&mut net, 20);
+            // From 10 to 1 Mbit/s, a third of what the video wants.
+            net.link.rate = Some(0.125e6);
+            run(&mut net, 5);
+            let (dropped, rate) = run(&mut net, 30);
+            eprintln!("queue {queue} loss {loss}: overflow {dropped:.3} rate {rate:.2} Mbit/s");
+            assert!(dropped < 0.2, "{dropped}");
         }
     }
 }

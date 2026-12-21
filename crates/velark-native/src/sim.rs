@@ -1,5 +1,5 @@
 //! Deterministic simulations of connections over an impaired network.
-mod net;
+pub(crate) mod net;
 mod report;
 
 use crate::{
@@ -194,8 +194,9 @@ fn authenticated_garbage_never_panics_or_grows_memory() {
             let mut plain: Vec<u8> = (0..rng.next() % 60).map(|_| rng.next() as u8).collect();
             if let Some(kind) = plain.first_mut() {
                 *kind = [
-                    1, 2, 3, 0x10, 0x11, 0x12, 0x13, 0x20, 0x22, 0x30, 0x31, 0x32, *kind,
-                ][rng.next() as usize % 13];
+                    1, 2, 3, 0x10, 0x11, 0x12, 0x13, 0x14, 0x20, 0x22, 0x24, 0x30, 0x31, 0x32,
+                    *kind,
+                ][rng.next() as usize % 15];
             }
             // Bias channel, sequence and counts towards values that get further.
             for (i, b) in plain.iter_mut().enumerate().skip(1) {
@@ -226,13 +227,21 @@ fn peers_that_break_channel_rules_are_cut_off() {
         ChannelConfig::reliable(2).window(4),
     ];
     let full = [0; MAX_FRAGMENT];
-    let data = |mode: Mode, channel, seq, fragment, more, payload| Data {
+    let data = |mode: Mode, channel, seq, shard: Option<(u16, u16)>, more, payload| Data {
         mode: mode as u8,
         channel,
         seq,
-        fragment,
+        shard: shard.map(|(index, count)| Shard::Data { index, count }),
         more,
         payload,
+    };
+    let parity = |row, count, last_len, payload| Data {
+        shard: Some(Shard::Parity {
+            row,
+            count,
+            last_len,
+        }),
+        ..data(Mode::Latest, 1, 0, None, false, payload)
     };
     let bad = [
         ("mode", data(Mode::Unordered, 1, 0, None, false, b"x")),
@@ -250,6 +259,13 @@ fn peers_that_break_channel_rules_are_cut_off() {
         ),
         ("short", data(Mode::Latest, 1, 0, Some((0, 2)), false, b"x")),
         ("empty", data(Mode::Latest, 1, 0, Some((1, 2)), false, b"")),
+        ("parity row", parity(64, 2, 5, &full)),
+        ("parity count", parity(0, 4, 5, &full)),
+        ("parity of one", parity(0, 1, 5, &full)),
+        ("parity of nothing", parity(0, 0, 5, &full)),
+        ("parity tail", parity(0, 2, 0, &full)),
+        ("parity long tail", parity(0, 2, 1121, &full)),
+        ("parity size", parity(0, 2, 5, b"x")),
     ];
     for (name, frame) in bad {
         let mut net = Net::new(&channels, Link::clean(MS), 1);
@@ -291,4 +307,47 @@ fn stale_unreliable_data_is_dropped_locally() {
     let newest = net.inbox[1].iter().find(|m| m.channel == 1).unwrap();
     assert_eq!(newest.number, 5);
     assert_eq!(net.conn(0).stats().messages_dropped, 9);
+}
+
+#[test]
+fn bulk_leaves_room_for_a_reno_flow() {
+    let link = Link {
+        rate: Some(2.5e6),
+        queue: 30 * MS,
+        ..Link::clean(20 * MS)
+    };
+    let mut net = Net::new(&[ChannelConfig::reliable(1).window(512)], link, 4);
+    let sink = net.add_reno();
+    let mut i = 0;
+    let mut from = (0, 0);
+    for step in 0..3000 {
+        while net.send(0, 1, &numbered(i, 1100)) {
+            i += 1;
+        }
+        net.run_for(10 * MS);
+        if step == 1000 {
+            from = (net.inbox[1].len(), net.sunk(sink));
+        }
+    }
+    let ours: usize = net.inbox[1][from.0..].iter().map(|m| m.len).sum();
+    let theirs = net.sunk(sink) - from.1;
+    let ratio = ours as f64 / theirs as f64;
+    assert!((0.33..3.0).contains(&ratio), "{ratio}");
+}
+
+#[test]
+fn a_blackout_ends_quickly_once_the_link_is_back() {
+    let mut net = Net::new(&[ChannelConfig::reliable(1)], Link::clean(20 * MS), 3);
+    net.send(0, 1, &numbered(0, 100));
+    net.run_for(500 * MS);
+    net.link.loss = Loss::Random(100.0);
+    net.send(0, 1, &numbered(1, 100));
+    net.run_for(10_000 * MS);
+    net.link.loss = Loss::Random(0.0);
+    let back = net.now;
+    net.run_for(1000 * MS);
+    assert_eq!(net.inbox[1].len(), 2);
+    assert!(net.inbox[1][1].at - back < 250 * MS);
+    // Probing is rare enough not to hurt anyone.
+    assert!(net.packets[0] < 130, "{}", net.packets[0]);
 }
