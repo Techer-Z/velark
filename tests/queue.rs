@@ -150,3 +150,17 @@ fn cursor() {
     assert_eq!(q.depth(), 2);
     assert_eq!(q.pop(n).unwrap().channel, 3);
 }
+#[test]
+fn voice() {
+    let mut q = Queue::new(4, 20);
+    let n = Instant::now();
+    for (ch, p) in [
+        (4, Profile::VIDEO),
+        (4, Profile::VIDEO),
+        (3, Profile::VOICE),
+    ] {
+        q.push(p.packet(ch, b"v", n).unwrap(), n);
+    }
+    assert_eq!(q.depth(), 3);
+    assert_eq!(q.pop(n).unwrap().channel, 3);
+}
