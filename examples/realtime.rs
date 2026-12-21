@@ -161,7 +161,8 @@ async fn mixed() -> Result<(), Error> {
     let (a, b) = support::pair().await?;
     let (mut tx, _) = split(a);
     let (_, mut rx) = split(b);
-    let mut q = Queue::new(6, 2000);
+    let mut q = Queue::new(3, 2000);
+    assert!(q.reserve_interactive(1, 128));
     let now = std::time::Instant::now();
     let mut map = Map::default();
     for (ch, p) in [

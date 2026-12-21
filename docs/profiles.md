@@ -14,3 +14,9 @@ Use a separate reliable stream for start, stop, button transitions and codec cha
 Build a Pending with the capture instant. Push it into a Queue with explicit slot and payload limits. Send a bounded batch with Sender::flush. Sleep until wake_after or earlier incoming work. Use Pacer::for_datagrams to allow full frames. Rates count Velark bytes before QUIC overhead. QUIC congestion control is still active.
 
 Queue selection and expiration scan the queue. Use small queues. Strict priority can starve video, so use deadline ordering or separate quotas under sustained interactive load. Local acceptance cannot guarantee delivery. Keep one sender and one receiver per connection to preserve sequence state.
+
+## Protect input while the media queue fills
+
+Configure an empty queue with `reserve_interactive(slots, bytes)`. The method returns false for a nonempty queue or a reservation larger than either limit. Check that result. A 64-slot queue with 8 slots reserved will hold at most 56 non-interactive packets. The byte reserve works independently. Interactive packets can use all free capacity. A rejected replacement leaves the queued value intact.
+
+The application assigns priority locally. Never trust peer-supplied priority labels. Reserving queue space cannot guarantee network delivery. The optional policy scans queued items on non-interactive admissions. Keep queues small and pick a send policy appropriate for the workload.
