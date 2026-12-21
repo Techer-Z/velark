@@ -119,3 +119,16 @@ async fn framed() {
         }
     );
 }
+use velark::session::{Event, split};
+#[tokio::test]
+async fn transfer() {
+    let (_c, _s, a, b) = pair().await;
+    let (mut tx, _) = split(a);
+    let (_, mut rx) = split(b);
+    tx.send(1, Mode::Unordered, b"audio").unwrap();
+    let event = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(event,Event::Data(m) if m.payload==b"audio"[..]));
+}
