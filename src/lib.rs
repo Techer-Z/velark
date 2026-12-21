@@ -1,4 +1,5 @@
 //! Delivery primitives for Velark.
+#![forbid(unsafe_code)]
 
 /// Tracks the newest update for one sequenced stream.
 ///
