@@ -14,6 +14,10 @@ async fn demo() -> Result<(), Error> {
     );
     game(a.clone(), b.clone()).await?;
     voice(a.clone(), b.clone()).await?;
+    tokio::try_join!(
+        video(a.clone(), b.clone(), 1),
+        video(b.clone(), a.clone(), 2)
+    )?;
     Ok(())
 }
 use velark::{
@@ -85,4 +89,30 @@ async fn voice(a: quinn::Connection, b: quinn::Connection) -> Result<(), Error> 
     }
     println!("Audio delivered 2400 synthetic samples");
     Ok(())
+}
+async fn video(a: quinn::Connection, b: quinn::Connection, source: u8) -> Result<(), Error> {
+    let (mut tx, _) = split(a);
+    let (_, mut rx) = split(b);
+    let mut map = Map::default();
+    map.set(4, Some(Profile::VIDEO));
+    let data = vec![source; 3000];
+    let ttl = Profile::VIDEO.lifetime;
+    let mut r = velark::media::Reassembler::new(ttl);
+    if !tx
+        .send_media(4, 0, 0, &data, tokio::time::Instant::now() + ttl)
+        .await?
+    {
+        return Err("frame expired".into());
+    }
+    loop {
+        let Event::Data(m) = rx.recv_checked(&map).await? else {
+            return Err("video rejected".into());
+        };
+        let p = Chunk::parse(&m.payload).ok_or("invalid video")?;
+        if let Some(sample) = r.push(p, std::time::Instant::now()) {
+            assert_eq!(sample.data, data);
+            println!("Video source {source} delivered {} bytes", data.len());
+            return Ok(());
+        }
+    }
 }
