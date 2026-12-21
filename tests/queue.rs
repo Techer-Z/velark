@@ -34,3 +34,14 @@ fn budgets() {
         assert_eq!(q.bytes(), 2);
     }
 }
+#[test]
+fn release() {
+    let n = Instant::now();
+    let mut q = Queue::new(1, 2);
+    let p = item(1, n);
+    let end = p.deadline;
+    q.push(p, n);
+    assert_eq!(q.push(item(2, end), end), Admission::Queued);
+    assert_eq!(q.expire(end), 0);
+    assert_eq!(q.push(item(3, n), end), Admission::Expired);
+}

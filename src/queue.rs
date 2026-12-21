@@ -64,6 +64,7 @@ impl Queue {
         self.items.len()
     }
     pub fn push(&mut self, item: Pending, now: Instant) -> Admission {
+        self.expire(now);
         if item.deadline <= now {
             return Admission::Expired;
         }
@@ -73,5 +74,19 @@ impl Queue {
         self.bytes += item.data.len();
         self.items.push_back(item);
         Admission::Queued
+    }
+}
+impl Queue {
+    pub fn expire(&mut self, now: Instant) -> usize {
+        let before = self.depth();
+        self.items.retain(|p| {
+            if p.deadline <= now {
+                self.bytes -= p.data.len();
+                false
+            } else {
+                true
+            }
+        });
+        before - self.depth()
     }
 }
