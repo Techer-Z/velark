@@ -15,3 +15,11 @@ Keep private keys outside the repository, restrict file permissions and rotate i
 Address validation, pre-accept limits and bounded datagrams reduce some exposure. They do not prevent flooding. Bound concurrent connections, handshake tasks, application work and total memory across peers. Rate limit authenticated peers too. Treat payloads as hostile, especially at codec and input boundaries.
 
 Report suspected vulnerabilities privately to the maintainer. Avoid public issues containing credentials, personal data or exploitable details.
+## Provisioning peers
+
+1. Provision separate server and client trust roots through an authenticated deployment channel. Use narrow application-specific roots. A generic system root bundle is too broad for a client allowlist.
+2. Load the leaf certificate first, followed by any intermediate certificates. Supply the matching private key as a rustls PrivateKeyDer. Match the server DNS name against its certificate even when connecting by IP.
+3. Start a connection, verify its peer leaf against your policy, then grant specific channel and control permissions. The test identities in the examples are generated in memory for localhost only.
+4. To rotate trust, distribute replacement anchors before the switch, deploy fresh identities, retire old endpoints and close old sessions. Test that removed identities are rejected.
+
+Git ignore rules only cover common filenames. They do not protect previously tracked files, terminal output, crash dumps, or files added forcibly. Keep secrets outside the working tree.
