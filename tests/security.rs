@@ -427,3 +427,34 @@ async fn expired_media() {
     );
     assert_eq!(tx.send(6, Mode::Unordered, b"a").unwrap().sequence, 0);
 }
+#[tokio::test]
+async fn anonymous() {
+    use quinn::{crypto::rustls::QuicClientConfig, rustls};
+    use std::sync::Arc;
+    let addr = "127.0.0.1:0".parse().unwrap();
+    let id = identity();
+    let roots = trust(id.chain.clone()).unwrap();
+    let listener = Listener::bind(addr, id, identity().chain).unwrap();
+    #[allow(
+        deprecated,
+        reason = "Match the Termux ring provider used by the library"
+    )]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut tls = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    tls.alpn_protocols = vec![b"velark/1".to_vec()];
+    let config = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls).unwrap()));
+    let client = quinn::Endpoint::client(addr).unwrap();
+    let connect = client
+        .connect_with(config, listener.local_addr().unwrap(), "localhost")
+        .unwrap();
+    let (_, accepted) = tokio::time::timeout(std::time::Duration::from_secs(7), async {
+        tokio::join!(connect, listener.accept())
+    })
+    .await
+    .unwrap();
+    assert!(accepted.is_err());
+}
