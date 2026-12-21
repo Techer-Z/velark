@@ -46,6 +46,7 @@ async fn run() -> Result<(), Error> {
     }
     report("udp", &samples);
     direct().await?;
+    framed().await?;
     Ok(())
 }
 mod support;
@@ -65,5 +66,34 @@ async fn direct() -> Result<(), Error> {
         }
     }
     report("quinn", &samples);
+    Ok(())
+}
+async fn framed() -> Result<(), Error> {
+    use velark::{
+        session::{Event, split},
+        wire::Mode,
+    };
+    let (a, b) = support::pair().await?;
+    let (mut at, mut ar) = split(a);
+    let (mut bt, mut br) = split(b);
+    let mut samples = Vec::with_capacity(N);
+    for i in 0..N + WARMUP {
+        let data = payload(i);
+        let start = Instant::now();
+        at.send(1, Mode::Latest, &data)?;
+        let Event::Data(m) = br.recv().await? else {
+            return Err("bad request".into());
+        };
+        bt.send(1, Mode::Latest, &m.payload)?;
+        let Event::Data(reply) = ar.recv().await? else {
+            return Err("bad reply".into());
+        };
+        let elapsed = start.elapsed();
+        assert_eq!(reply.payload.as_ref(), data);
+        if i >= WARMUP {
+            samples.push(elapsed)
+        }
+    }
+    report("velark", &samples);
     Ok(())
 }
