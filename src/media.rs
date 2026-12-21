@@ -26,3 +26,18 @@ impl Chunk<'_> {
         Some(out)
     }
 }
+impl<'a> Chunk<'a> {
+    pub fn parse(input: &'a [u8]) -> Option<Self> {
+        let (head, data) = input.split_at_checked(PREFIX)?;
+        let mut b = head;
+        use bytes::Buf;
+        let part = Self {
+            frame: b.get_u32(),
+            timestamp: b.get_u32(),
+            index: b.get_u16(),
+            count: b.get_u16(),
+            data,
+        };
+        part.valid().then_some(part)
+    }
+}
