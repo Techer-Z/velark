@@ -354,3 +354,18 @@ async fn absent_stream() {
         .is_err()
     );
 }
+#[tokio::test]
+async fn mixed() {
+    let (_c, _s, a, b) = pair().await;
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        let mut s = a.open_uni().await.unwrap();
+        s.write_all(&[1, 0, 10]).await.unwrap();
+        let _pending = Reader::accept(&b).await.unwrap();
+        let mut tx = Sender::new(a);
+        let (_, mut rx) = split(b);
+        tx.send(1, Mode::Latest, b"input").unwrap();
+        assert!(matches!(rx.recv().await.unwrap(),Event::Data(m) if m.payload==b"input"[..]));
+    })
+    .await
+    .unwrap();
+}
