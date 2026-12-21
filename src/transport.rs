@@ -56,3 +56,11 @@ impl Listener {
         }
     }
 }
+/// Obtain the peer leaf from a completed rustls handshake for application authorization.
+pub fn peer_leaf(conn: &quinn::Connection) -> Option<CertificateDer<'static>> {
+    let chain = conn
+        .peer_identity()?
+        .downcast::<Vec<CertificateDer<'static>>>()
+        .ok()?;
+    chain.first().cloned()
+}
