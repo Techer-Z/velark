@@ -306,3 +306,21 @@ async fn truncated() {
     .await
     .unwrap();
 }
+#[tokio::test]
+async fn stalled() {
+    let (_c, _s, a, b) = pair().await;
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        let mut s = a.open_uni().await.unwrap();
+        s.write_all(&[9, 0, 10]).await.unwrap();
+        let mut r = Reader::accept(&b).await.unwrap();
+        assert!(
+            r.recv_until(tokio::time::Instant::now() + std::time::Duration::from_millis(20))
+                .await
+                .is_err()
+        );
+        assert!(r.recv().await.is_err());
+        drop(s);
+    })
+    .await
+    .unwrap();
+}
