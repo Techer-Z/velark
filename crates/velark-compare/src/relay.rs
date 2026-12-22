@@ -168,9 +168,15 @@ mod tests {
         let client = UdpSocket::bind("127.0.0.1:0").unwrap();
         let (start, to) = (Instant::now(), relay.addr);
         // Read meanwhile, or the server's socket buffer overflows.
+        let control = relay.control.clone();
         let sender = thread::spawn(move || {
             for i in 0..count {
                 thread::sleep((start + every * i).saturating_duration_since(Instant::now()));
+                // On a busy machine the relay may fall behind. Wait for it, or its socket
+                // buffer overflows as well.
+                while u64::from(i) * 32 > control.bytes.load(Relaxed) + 100 * 32 {
+                    thread::sleep(Duration::from_micros(100));
+                }
                 client.send_to(&i.to_be_bytes(), to).unwrap();
             }
         });
