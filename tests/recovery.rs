@@ -82,6 +82,20 @@ async fn join(sup: &mut Supervisor, l: &Listener, h: &Host) -> (Session, Session
     (a, b)
 }
 
+/// Serves the next session that completes, as a real host would. An attempt that the
+/// client gave up on is no reason to stop.
+async fn serve(l: &Listener, h: &Host, state: &[u8]) -> Session {
+    loop {
+        let Ok(conn) = l.accept().await else { continue };
+        let Ok(back) = h.accept(conn, soon()).await else {
+            continue;
+        };
+        if let Ok(session) = back.resume(state).await {
+            return session;
+        }
+    }
+}
+
 #[tokio::test]
 async fn replacement_has_fresh_state_and_drops_queued_input() {
     let (mut sup, l, h) = world(quick(4));
@@ -220,7 +234,9 @@ async fn recovers_when_a_lost_path_returns() {
     };
     let mut sup = supervisor(client(&c, &s), addr, backoff);
     let h = host(4);
-    let (_a1, b1) = join(&mut sup, &l, &h).await;
+    // On a busy machine even the first attempts can take longer than allowed.
+    let (a1, b1) = tokio::join!(sup.establish(Vec::new), serve(&l, &h, b"state"));
+    let (a1, _) = a1.unwrap();
 
     up.store(false, SeqCst);
     let restore = async {
@@ -229,29 +245,19 @@ async fn recovers_when_a_lost_path_returns() {
         assert!(b1.fence().is_live());
         up.store(true, SeqCst);
     };
-    let serve = async {
-        loop {
-            let Ok(conn) = l.accept().await else { continue };
-            let Ok(back) = h.accept(conn, soon()).await else {
-                continue;
-            };
-            if let Ok(session) = back.resume(b"state").await {
-                return session;
-            }
-        }
-    };
     let mut snapshots = 0;
     let (client, session, ()) = tokio::join!(
         sup.establish(|| {
             snapshots += 1;
             vec![]
         }),
-        serve,
+        serve(&l, &h, b"state"),
         restore
     );
     let (a2, state) = client.unwrap();
     assert_eq!(state, b"state");
-    assert!(a2.generation() > 2, "at least one attempt must have failed");
+    let attempts = a2.generation() - a1.generation();
+    assert!(attempts > 1, "at least one attempt must have failed");
     assert!(snapshots >= 1);
     assert!(!b1.fence().is_live() && session.fence().is_live());
 }
