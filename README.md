@@ -44,3 +44,7 @@ The [Termux loopback experiment](docs/loopback.md) interleaves transports in ran
 The [transport comparison](crates/velark-compare/README.md) runs the experimental `velark-native` engine against Quinn, ENet and plain UDP on lossy paths.
 
 Before a release, follow [security validation](https://github.com/YVL113/velark/issues/9) and [realistic network comparisons](https://github.com/YVL113/velark/issues/10). Applications still need their own codecs, audio loss concealment, authorization, connection discovery and network traversal. RakNet compatibility is deferred.
+
+## License
+
+[MIT](LICENSE)
