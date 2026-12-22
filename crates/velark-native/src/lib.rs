@@ -6,7 +6,8 @@
 //! without background tasks.
 //!
 //! * Handshake: `Noise_IK_25519_ChaChaPoly_BLAKE2s` through `snow`, with pinned
-//!   X25519 peer keys on both sides and a stateless cookie round trip first.
+//!   X25519 peer keys on both sides and a stateless cookie round trip when many
+//!   clients arrive.
 //! * Transport: AES-256-GCM through `ring`, HKDF-SHA256 epoch keys.
 //! * Delivery: unordered, latest-wins and reliable-ordered channels sharing one
 //!   congestion controller, none of which blocks another.

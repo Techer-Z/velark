@@ -6,6 +6,9 @@ use std::{
 use velark_native::*;
 
 const INIT: usize = 1200;
+/// First bytes of the replies to it.
+const COOKIE: u8 = 2;
+const RESPONSE: u8 = 3;
 
 fn addr(port: u16) -> SocketAddr {
     ([192, 0, 2, 1], port).into()
@@ -122,7 +125,7 @@ fn pair() -> Pair {
 }
 
 #[test]
-fn spoofed_inits_cost_no_state_and_cannot_amplify() {
+fn spoofed_inits_cost_little_state_and_cannot_amplify() {
     let now = Instant::now();
     let (c, s) = (identity(), identity());
     let (ck, sk) = (c.public(), s.public());
@@ -131,12 +134,14 @@ fn spoofed_inits_cost_no_state_and_cannot_amplify() {
     client.end.connect(now, server.addr, sk).unwrap();
     let init = client.drain(now).remove(0);
     assert_eq!(init.len(), INIT);
-    for port in 1..5000 {
+    // A recorded request replayed from many addresses opens one session at most.
+    for port in 10..5000 {
         let replies = server.feed(now, addr(port), &init);
         assert_eq!(replies.len(), 1);
         assert!(replies[0].len() * 20 < init.len());
+        assert_eq!(replies[0][0], if port == 10 { RESPONSE } else { COOKIE });
     }
-    assert_eq!(server.end.sessions(), 0);
+    assert_eq!(server.end.sessions(), 1);
     // A truncated request gets nothing at all.
     assert!(server.feed(now, addr(1), &init[..INIT - 1]).is_empty());
     // A cookie issued to one address is useless from another.
@@ -144,18 +149,111 @@ fn spoofed_inits_cost_no_state_and_cannot_amplify() {
     let init = client.feed(now, server.addr, &cookie).remove(0);
     let elsewhere = server.feed(now, addr(77), &init);
     assert_eq!(elsewhere[0].len(), cookie.len());
-    assert_eq!(server.end.sessions(), 0);
+    assert_eq!(server.end.sessions(), 1);
     // Repeats from the right address share one half-open session.
     let first = server.feed(now, client.addr, &init);
     let again = server.feed(now, client.addr, &init);
     assert_eq!((first.len(), &first), (1, &again));
-    assert_eq!(server.end.sessions(), 1);
+    assert_eq!(server.end.sessions(), 2);
     assert!(
         server.got.is_empty(),
         "not reported before key confirmation"
     );
     server.tick(now + Duration::from_secs(5));
     assert_eq!((server.end.sessions(), server.got.len()), (0, 0));
+}
+
+/// The worst case: an attacker holds many recorded requests of allowed clients and sends
+/// each from a forged address.
+#[test]
+fn a_flood_of_forged_requests_leaves_room_for_real_clients() {
+    let now = Instant::now();
+    let (c, s) = (identity(), identity());
+    let sk = s.public();
+    let config = Config::new(s, channels()).allow(c.public());
+    let (half_open, quick) = (config.max_half_open, config.quick_handshakes_per_second);
+    let mut server = Peer::new(now, 2, config);
+    let recorded: Vec<_> = (0..300)
+        .map(|_| {
+            let mut client = Peer::new(now, 1, Config::new(c.clone(), channels()));
+            client.end.connect(now, server.addr, sk).unwrap();
+            client.drain(now).remove(0)
+        })
+        .collect();
+    let mut answered = 0;
+    for second in 0..4 {
+        let at = now + Duration::from_secs(second);
+        let mut quickly = 0;
+        for (i, init) in recorded.iter().enumerate() {
+            let reply = server.feed(at, addr(1000 + i as u16), init).remove(0);
+            assert!(reply.len() * 20 < init.len());
+            quickly += u32::from(reply[0] == RESPONSE && server.end.sessions() > answered);
+            answered = server.end.sessions();
+        }
+        assert!(quickly <= quick);
+        assert!(server.end.sessions() * 4 <= half_open);
+        // A real client is asked for a cookie and gets in at once.
+        let mut client = Peer::new(at, 1, Config::new(c.clone(), channels()));
+        client.end.connect(at, server.addr, sk).unwrap();
+        let first = client.drain(at);
+        settle(at, &mut client, &mut server, first);
+        assert!(matches!(server.got.remove(0), Got::Connected(..)));
+        let Got::Connected(id, _) = client.got[0] else {
+            panic!("{:?}", client.got)
+        };
+        client.end.close(id, 0);
+        for bye in client.drain(at) {
+            server.feed(at, client.addr, &bye);
+        }
+        server.got.clear();
+        answered = server.end.sessions();
+    }
+}
+
+/// Requests that fail to decrypt cost the same public-key work, so they are limited too.
+#[test]
+fn garbage_requests_use_up_only_the_quick_allowance() {
+    let now = Instant::now();
+    let (c, s) = (identity(), identity());
+    let sk = s.public();
+    let mut server = Peer::new(now, 2, Config::new(s, channels()).allow(c.public()));
+    let mut client = Peer::new(now, 1, Config::new(c, channels()));
+    client.end.connect(now, server.addr, sk).unwrap();
+    let init = client.drain(now).remove(0);
+    let (mut silent, mut asked) = (0, 0);
+    for i in 0..2000u32 {
+        let mut bad = init.clone();
+        bad[4..8].copy_from_slice(&i.to_be_bytes());
+        match server.feed(now, addr(9), &bad).first() {
+            None => silent += 1,
+            Some(reply) => asked += u32::from(reply[0] == COOKIE),
+        }
+    }
+    // Only public-key work can tell that a request is bad.
+    assert_eq!((silent, asked), (50, 1950));
+    assert_eq!(server.end.sessions(), 0);
+    settle(now, &mut client, &mut server, vec![init]);
+    assert!(matches!(client.got[..], [Got::Connected(..)]));
+}
+
+#[test]
+fn a_quiet_server_answers_at_once_unless_told_to_ask() {
+    let now = Instant::now();
+    let (c, s) = (identity(), identity());
+    for (quick, sessions, first) in [(50, 1024, RESPONSE), (0, 1024, COOKIE), (50, 3, COOKIE)] {
+        let mut config = Config::new(s.clone(), channels()).allow(c.public());
+        config.quick_handshakes_per_second = quick;
+        // With so few sessions, forged requests could take a large part of them.
+        config.max_sessions = sessions;
+        let mut server = Peer::new(now, 2, config);
+        let mut client = Peer::new(now, 1, Config::new(c.clone(), channels()));
+        client.end.connect(now, server.addr, s.public()).unwrap();
+        let init = client.drain(now).remove(0);
+        let reply = server.feed(now, client.addr, &init).remove(0);
+        assert_eq!(reply[0], first);
+        settle(now, &mut client, &mut server, vec![init]);
+        assert!(matches!(server.got[..], [Got::Connected(..)]));
+    }
 }
 
 #[test]
