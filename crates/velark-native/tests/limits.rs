@@ -44,8 +44,9 @@ fn a_destination_the_kernel_refuses_does_not_stop_the_driver() {
     let refused = "127.0.0.1:0".parse().unwrap();
     let any = "127.0.0.1:0".parse().unwrap();
     let raw = std::net::UdpSocket::bind(any).unwrap();
-    // Windows takes it and drops it silently.
-    assert!(cfg!(windows) || raw.send_to(b"x", refused).is_err());
+    // Others take it and drop it silently.
+    let refuses = cfg!(any(target_os = "linux", target_os = "android"));
+    assert!(!refuses || raw.send_to(b"x", refused).is_err());
 
     let config = || {
         Config::new(
