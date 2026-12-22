@@ -10,6 +10,7 @@
 //!   so does loss that strikes harder the more is in flight. Loss that ignores how
 //!   much is in flight is the path's own.
 use crate::{
+    mtu::Doubt,
     repair::{Capacity, Path},
     time::{Duration, Instant},
     wire::{ACK_WORDS, Ack, BASE_DATAGRAM},
@@ -288,6 +289,8 @@ pub(crate) struct Recovery {
     sent: VecDeque<Packet>,
     in_flight: u64,
     largest_acked: Option<u64>,
+    /// Whether the path still carries larger datagrams.
+    pub larger: Doubt,
     /// Deliberately skipped number. Acknowledging it proves the peer is guessing.
     pub skipped: Option<u64>,
 
@@ -360,6 +363,7 @@ impl Recovery {
             sent: VecDeque::new(),
             in_flight: 0,
             largest_acked: None,
+            larger: Doubt::default(),
             skipped: None,
             srtt: None,
             rttvar: INITIAL_RTT / 2,
@@ -591,6 +595,9 @@ impl Recovery {
                 self.reordered_at = now;
             }
             p.status = Status::Acked;
+            if usize::from(p.bytes) > BASE_DATAGRAM {
+                self.larger.arrived(p.pn);
+            }
             newest = Some((p.pn, p.at));
             p.segments.iter().for_each(|s| fate(s, Fate::Acked));
         }
@@ -628,6 +635,16 @@ impl Recovery {
             self.fast *= 31.0 / 32.0;
         } else {
             self.detect(now, |s| fate(s, Fate::Lost));
+        }
+        if self.larger.any() {
+            let settled = self.sent.iter().filter(|p| p.status != Status::Flying);
+            self.larger.examine(
+                next_pn,
+                settled.map(|p| {
+                    let large = usize::from(p.bytes) > BASE_DATAGRAM;
+                    (p.pn, large, p.status == Status::Lost)
+                }),
+            );
         }
         let reduced = self.recovering_since == Some(now);
         if limited && !reduced {
@@ -879,6 +896,9 @@ impl Recovery {
                 p.status = Status::Lost;
                 self.in_flight -= u64::from(p.bytes);
                 self.lost += 1;
+                if usize::from(p.bytes) > BASE_DATAGRAM {
+                    self.larger.lost(p.pn);
+                }
                 newest = Some(p.at);
                 self.fast = self.fast * (31.0 / 32.0) + 1.0 / 32.0;
                 self.path_moved = true;
@@ -972,6 +992,9 @@ impl Recovery {
             p.status = Status::Lost;
             self.in_flight -= u64::from(p.bytes);
             self.lost += 1;
+            if usize::from(p.bytes) > BASE_DATAGRAM {
+                self.larger.lost(p.pn);
+            }
             any = true;
             p.segments.iter().for_each(&mut lost);
         }

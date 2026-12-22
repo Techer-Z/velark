@@ -15,8 +15,6 @@ const COPY_SCAN: usize = 24;
 /// Target for getting a reliable message through, beyond the one-way delay.
 const PROMPT: Duration = Duration::from_millis(50);
 const SPARE_BUFFERS: usize = 32;
-/// Random loss of one datagram in five does this once in 400,000 datagrams.
-const STRIKES: u8 = 8;
 
 /// How a channel delivers messages.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -234,8 +232,6 @@ pub(crate) struct Channel {
     copies: u8,
     /// Most bytes to put into a segment.
     segment: usize,
-    /// Losses in a row of whole segments longer than `MAX_FRAGMENT`.
-    strikes: u8,
     spacing: Duration,
 
     // Reliable, receiving.
@@ -258,7 +254,6 @@ impl Channel {
             lost: 0,
             copies: 0,
             segment: MAX_FRAGMENT,
-            strikes: 0,
             spacing: Duration::ZERO,
             expected: 0,
             held: Vec::new(),
@@ -372,11 +367,6 @@ impl Channel {
             _ if room >= MAX_SEGMENT + 8 => MAX_SEGMENT,
             _ => MAX_FRAGMENT,
         };
-        self.strikes = 0;
-    }
-    /// Many segments in a row got lost that only a larger datagram could hold.
-    pub fn too_large(&self) -> bool {
-        self.strikes >= STRIKES
     }
 
     /// Offer the next frame to `write`, which returns false if it does not fit.
@@ -493,8 +483,6 @@ impl Channel {
             if seg.arrived != 3 {
                 return false;
             }
-        } else if seg.data.len() > MAX_FRAGMENT {
-            self.strikes = 0;
         }
         if seg.state == State::Lost {
             self.lost -= 1;
@@ -524,9 +512,6 @@ impl Channel {
             return false;
         };
         let seg = &mut self.out[i];
-        if unit == 0 && seg.data.len() > MAX_FRAGMENT {
-            self.strikes = self.strikes.saturating_add(1);
-        }
         if unit == 1 {
             // Even if the second half has yet to be written.
             seg.begun = false;

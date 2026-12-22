@@ -190,7 +190,7 @@ pub(crate) struct Connection {
     reported: Reported,
     mtu: Search,
     /// Datagram size the channels were told.
-    fitted: usize,
+    pub fitted: usize,
     /// Some channel adds copies of small messages to later packets.
     copying: bool,
 
@@ -523,9 +523,17 @@ impl Connection {
         let mut segments = Segments::default();
         let mut eliciting = false;
         if self.backlog && (probe || self.recovery.can_send(now)) {
+            // After silence, use the size that always works. It gets through if the size is
+            // the reason, and what arrives tells the reason.
+            let cautious = probe && self.fitted > BASE_DATAGRAM;
+            if cautious {
+                self.channels.iter_mut().for_each(|c| c.fit(BASE_DATAGRAM));
+            }
             let mut large = PLAIN_END;
             let size = self.mtu.size();
-            if size > BASE_DATAGRAM || self.recovery.window() >= LARGE_AFTER * ORDINARY as u64 {
+            if !cautious
+                && (size > BASE_DATAGRAM || self.recovery.window() >= LARGE_AFTER * ORDINARY as u64)
+            {
                 let share = (self.recovery.window() / LARGE_AFTER) as usize;
                 large = size.min(share.max(ORDINARY)) - TAG;
                 if !probe && let Some(size) = self.probe_size(now) {
@@ -577,6 +585,9 @@ impl Connection {
                 }
             }
             w.end = PLAIN_END;
+            if cautious {
+                self.fit();
+            }
             self.backlog = left;
             if eliciting {
                 self.credit -= self.credit.min(redundant);
@@ -653,6 +664,7 @@ impl Connection {
     /// Return to the size that always works and look again, later if there was `trouble`.
     fn shrink(&mut self, now: Instant, trouble: bool) {
         self.mtu.restart(now, trouble);
+        self.recovery.larger = Default::default();
         self.fit();
     }
     /// Only bulk data gains from larger datagrams.
@@ -679,7 +691,10 @@ impl Connection {
     /// Continue on another path: resend what was in flight, and tell the peer at
     /// once what arrived, since earlier acknowledgements may be lost too.
     pub fn path_changed(&mut self, now: Instant, new_network: bool) {
-        self.shrink(now, false);
+        self.start_over(now, new_network, false);
+    }
+    fn start_over(&mut self, now: Instant, new_network: bool, trouble: bool) {
+        self.shrink(now, trouble);
         let channels = &mut self.channels;
         self.recovery.on_path_change(now, new_network, |s| {
             channels[s.channel as usize].lost(s.number, s.unit);
@@ -790,8 +805,10 @@ impl Connection {
         let size = self.mtu.size();
         if size != self.fitted {
             self.fit();
-        } else if size > BASE_DATAGRAM && self.channels.iter().any(|c| c.too_large()) {
-            self.shrink(now, true);
+        } else if size > BASE_DATAGRAM && self.recovery.larger.certain() {
+            // Its losses were not congestion, and what was learned from them is wrong. It is
+            // most likely another path anyway.
+            self.start_over(now, true, true);
         }
         // Either may have unblocked a reliable channel.
         self.backlog |= ready;
@@ -831,7 +848,8 @@ impl Connection {
         self.opener.expire(now);
         let silent = |t: Instant| now.saturating_duration_since(t) >= SILENCE;
         if self.mtu.size() > BASE_DATAGRAM && self.awaiting.is_some_and(silent) {
-            self.shrink(now, true);
+            // Not a verdict on size, so look again as soon as anything is heard.
+            self.shrink(now, false);
         }
         let channels = &mut self.channels;
         let mut any = false;

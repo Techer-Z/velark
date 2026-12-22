@@ -204,14 +204,18 @@ channel with a backlog looks for a larger size, up to `max_datagram`, which is 1
 default and at most 8952. The search follows RFC 8899:
 
 * A probe is a packet of PING frames only, one at a time. The largest allowed size is
-  tried first, then the middle of what remains, twice each, down to 32 bytes.
+  tried first, then the middle of what remains, three times each, down to 32 bytes.
 * A lost probe says nothing about congestion, so probes stay outside congestion
   control. Silence of the whole path says nothing about size.
 * Larger packets are used once the congestion window holds eight of them.
-* After eight losses in a row of segments that need a larger packet, after one second
-  without any reply, and after a change of address, the sender returns to 1200 bytes.
-  It searches again after a minute, or at once after a change of address. A finished
-  search is repeated after ten minutes.
+* A path may stop carrying larger packets. After a timeout the sender uses 1200 bytes
+  first, so that something gets through. If larger packets are lost and only smaller
+  ones sent later arrive, three rounds in a row, then the size is the reason. A burst of
+  loss does not look like that, because the next larger packet arrives.
+* The sender then returns to 1200 bytes, starts congestion control afresh, and searches
+  again after a minute. After one second without any reply, and after a change of
+  address, it also returns to 1200 bytes but searches again at once. A finished search
+  is repeated after ten minutes.
 * A segment that was cut for a larger packet then travels in two halves.
 
 This needs a socket that forbids IP fragmentation. The Tokio driver sets that up with
