@@ -2,6 +2,7 @@
 name = "velark-compare"
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
 publish = false
 description = "Runs one workload over several transports behind a lossy local relay"
 
