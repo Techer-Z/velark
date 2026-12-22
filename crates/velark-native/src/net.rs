@@ -296,7 +296,10 @@ mod with_tokio {
                 batch,
                 ..
             } = self;
-            batch.flush(now, &mut core.endpoint, socket).await;
+            let connected = core.remote.is_some();
+            batch
+                .flush(now, &mut core.endpoint, socket, connected)
+                .await;
         }
 
         /// Send a message now if congestion control allows, else queue it.

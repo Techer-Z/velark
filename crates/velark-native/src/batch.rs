@@ -38,7 +38,13 @@ impl Batch {
     }
 
     /// Send everything `endpoint` has ready.
-    pub async fn flush(&mut self, now: Instant, endpoint: &mut Endpoint, socket: &UdpSocket) {
+    pub async fn flush(
+        &mut self,
+        now: Instant,
+        endpoint: &mut Endpoint,
+        socket: &UdpSocket,
+        connected: bool,
+    ) {
         loop {
             let limit = SEGMENTS.min(self.state.max_gso_segments());
             let (mut len, mut count) = (0, 0);
@@ -68,14 +74,22 @@ impl Batch {
             let Some((size, destination)) = first else {
                 return;
             };
+            // Whatever goes wrong counts as packet loss.
+            if count == 1 {
+                // Some systems refuse an address on a connected socket.
+                let _ = match connected {
+                    true => socket.send(&self.tx[..len]).await,
+                    false => socket.send_to(&self.tx[..len], destination).await,
+                };
+                continue;
+            }
             let batch = Transmit {
                 destination,
                 ecn: None,
                 contents: &self.tx[..len],
-                segment_size: (count > 1).then_some(size),
+                segment_size: Some(size),
                 src_ip: None,
             };
-            // Whatever goes wrong counts as packet loss.
             let _ = socket
                 .async_io(Interest::WRITABLE, || {
                     self.state.send(socket.into(), &batch)

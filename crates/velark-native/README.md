@@ -9,6 +9,9 @@ its list of known gaps, before relying on it for anything.
 * Mutual authentication with pinned X25519 keys (Noise IK through `snow`),
   AES-256-GCM through `ring`, automatic rekeying and replay protection.
 * Unordered, latest-wins and reliable-ordered channels that do not block each other.
+* Repair of lost messages while they are still useful: retransmission, Reed-Solomon
+  parity and copies, chosen from measured loss and paid for from the congestion window.
+  `ChannelConfig::repair(false)` turns it off per channel, `max_age` sets the deadline.
 * A sans-I/O `Endpoint`, with thin blocking and Tokio drivers that add no
   background tasks. An uncongested message is encrypted and sent before `send`
   returns.
@@ -44,5 +47,6 @@ A server uses `Socket::listen` with `Config::allow` for each client key. Do no
 slow work in the event callback: hand payloads off instead.
 
 `cargo run --release -p velark-native --example echo` compares latency with raw
-UDP, Quinn and Velark. `--example costs` breaks the overhead down. Results and
+UDP, Quinn and Velark. `--example load` measures throughput and many sessions, and
+`--example costs` breaks the overhead down. Results, loss simulations and
 their conditions are in [docs/benchmark.md](docs/benchmark.md).
