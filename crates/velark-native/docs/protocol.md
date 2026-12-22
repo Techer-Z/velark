@@ -193,7 +193,7 @@ initial window. It departs from it for interactive traffic on lossy links.
   filling it, and the sender stops yielding for ten seconds.
 * **Pacing** lets bursts of ten packets or 2 ms of data through. It does not apply
   while fewer than ten packets are in flight, so request and response traffic never
-  waits for it. If bursts themselves cause loss, it tightens to two packets.
+  waits for it. If bursts themselves cause loss, it tightens to two packets or 2 ms of data.
 
 All channels, reliable or not, obey the window. ACK-only and CLOSE packets do not.
 Receivers acknowledge every eighth packet, after 5 ms, or at once when a packet

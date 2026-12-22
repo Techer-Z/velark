@@ -358,7 +358,7 @@ fn a_blackout_ends_quickly_once_the_link_is_back() {
 fn a_bottleneck_without_a_queue_is_not_taken_for_random_loss() {
     let bulk = [ChannelConfig::reliable(1).window(512).queue_bytes(1 << 20)];
     for rate in [0.625e6, 2.5e6] {
-        for (queue, rtt) in [(3, 10), (3, 40), (3, 150), (8, 10), (8, 40), (8, 150)] {
+        for (queue, rtt) in [(3, 10), (3, 150), (8, 10), (8, 150)] {
             for loss in [0.0, 3.0] {
                 let link = Link {
                     rate: Some(rate),

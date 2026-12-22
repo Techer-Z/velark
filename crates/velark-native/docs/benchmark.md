@@ -11,8 +11,8 @@ In short:
   Before it was 5 to 59 %. No session died and no reliable event was lost.
 * That costs bandwidth: up to 1.7 times the payload at 5 % random loss and up to 2.3
   times in the worst cases, against 1.07 without loss.
-* Bulk throughput doubled to 147–151 MB/s, next to 123–163 for Quinn.
-* A single encrypted echo got about 6 µs **slower**. At 256 bytes it adds 16 to 24 µs to
+* Bulk throughput roughly doubled to 89–131 MB/s, next to 106–129 for Quinn.
+* A single encrypted echo got about 6 to 9 µs **slower**. At 256 bytes it adds 16 to 24 µs to
   raw UDP, where Quinn adds 76 to 96 µs.
 
 ## Loss
@@ -78,24 +78,24 @@ Mbit/s. Overflow is the share of this sender's packets dropped by the full queue
 
 | RTT ms | Queue ms | Random loss | Reno flows | Ours before | Ours after | Each rival before | Each rival after | Overflow after |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 20 | 5 | 0 % | 0 | 15.49 | 18.37 | – | – | 0.22 % |
-| 20 | 5 | 5 % | 0 | 1.75 | 15.33 | – | – | 0.77 % |
-| 20 | 5 | 0 % | 1 | 7.50 | 15.65 | 9.41 | 3.45 | 1.34 % |
-| 20 | 5 | 0 % | 3 | 3.88 | 10.64 | 4.92 | 2.96 | 4.74 % |
+| 20 | 5 | 0 % | 0 | 15.49 | 18.08 | – | – | 0.28 % |
+| 20 | 5 | 5 % | 0 | 1.75 | 13.55 | – | – | 0.97 % |
+| 20 | 5 | 0 % | 1 | 7.50 | 15.62 | 9.41 | 3.43 | 1.74 % |
+| 20 | 5 | 0 % | 3 | 3.88 | 9.07 | 4.92 | 3.49 | 5.43 % |
 | 20 | 30 | 0 % | 0 | 19.38 | 19.38 | – | – | 0.12 % |
-| 20 | 30 | 5 % | 0 | 1.75 | 16.73 | – | – | 0.14 % |
+| 20 | 30 | 5 % | 0 | 1.75 | 16.93 | – | – | 0.14 % |
 | 20 | 30 | 0 % | 1 | 8.32 | 10.59 | 11.43 | 9.08 | 0.18 % |
 | 20 | 30 | 0 % | 3 | 3.64 | 5.93 | 5.41 | 4.63 | 0.39 % |
 | 20 | 200 | 0 % | 0 | 19.41 | 19.38 | – | – | 0.00 % |
 | 20 | 200 | 5 % | 0 | 1.75 | 16.96 | – | – | 0.00 % |
 | 20 | 200 | 0 % | 1 | 3.74 | 3.35 | 16.14 | 16.54 | 0.09 % |
 | 20 | 200 | 0 % | 3 | 2.21 | 1.95 | 5.91 | 5.99 | 0.34 % |
-| 80 | 5 | 0 % | 0 | 14.94 | 17.90 | – | – | 0.88 % |
-| 80 | 5 | 5 % | 0 | 0.56 | 11.21 | – | – | 1.20 % |
-| 80 | 5 | 0 % | 1 | 8.73 | 13.22 | 7.61 | 4.66 | 1.04 % |
-| 80 | 5 | 0 % | 3 | 4.92 | 11.42 | 4.09 | 2.33 | 1.54 % |
+| 80 | 5 | 0 % | 0 | 14.94 | 17.58 | – | – | 0.65 % |
+| 80 | 5 | 5 % | 0 | 0.56 | 10.24 | – | – | 1.33 % |
+| 80 | 5 | 0 % | 1 | 8.73 | 12.89 | 7.61 | 4.73 | 1.14 % |
+| 80 | 5 | 0 % | 3 | 4.92 | 11.52 | 4.09 | 2.38 | 1.51 % |
 | 80 | 30 | 0 % | 0 | 17.65 | 19.31 | – | – | 0.17 % |
-| 80 | 30 | 5 % | 0 | 0.56 | 14.88 | – | – | 0.18 % |
+| 80 | 30 | 5 % | 0 | 0.56 | 15.00 | – | – | 0.18 % |
 | 80 | 30 | 0 % | 1 | 9.08 | 10.45 | 9.24 | 8.84 | 0.14 % |
 | 80 | 30 | 0 % | 3 | 7.18 | 3.72 | 4.05 | 5.17 | 0.36 % |
 | 80 | 200 | 0 % | 0 | 19.41 | 19.32 | – | – | 0.00 % |
@@ -149,6 +149,9 @@ builds took turns.
 | 1100 B, blocking | 32.9–34.4 | 37.0–40.0 |
 | 1100 B, Tokio | 35.0–36.3 | 41.5–43.4 |
 
+Three later runs of the final code gave 37.0–39.4 µs blocking and 36.5–49.2 µs with Tokio
+at 256 B, against 29.5–30.5 and 31.7–32.3 before.
+
 An echo without sockets went from 2.06 to 2.38 µs at 256 B. The rest of the increase
 appears only when system calls run in between. Evicting data barely mattered in
 experiments and the cost followed the amount of code executed, which points at the
@@ -161,13 +164,16 @@ confirmed. `repair(false)` recovers one to two microseconds.
 kernel. Quinn uses its default transport settings and larger packets where the path
 allows, while this crate always sends 1200 bytes. Old and new builds took turns.
 
-One reliable stream, four runs of 2 s:
+One reliable stream, eight runs of 2 s of the final code:
 
 | | MB/s | CPU µs per MB |
 | --- | ---: | ---: |
-| Native before | 67–68 | 19900–20500 |
-| **Native after** | 147–151 | 9200–9700 |
-| Quinn | 123–163 | 9900–11200 |
+| Native before | 62–67 | 20500–22000 |
+| **Native after** | 89–131 | 10600–13900 |
+| Quinn | 106–129 | 11900–13700 |
+
+Loopback speed varies with what else the phone does. Runs of the same code reached 145 MB/s
+at a quieter time.
 
 Echoes of 100 bytes, 50 sessions in flight at a time, three runs. Raw UDP has no sessions
 and shows the floor.

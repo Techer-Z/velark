@@ -401,12 +401,16 @@ impl Recovery {
         let srtt = self.srtt.unwrap_or(INITIAL_RTT).as_secs_f64().max(1e-6);
         gain * self.window as f64 / srtt
     }
-    /// At least the initial window, or two timer ticks' worth on fast paths.
+    /// Two timer ticks' worth, since timers rarely fire more than once per
+    /// millisecond. On slower paths at least the initial window, or two packets
+    /// where bursts are known to be dropped.
     fn burst(&self, rate: f64) -> f64 {
-        if self.tight.is_some() {
-            return 2.0 * MTU as f64;
-        }
-        (INITIAL_WINDOW as f64).max((rate * 0.002).min(64.0 * MTU as f64))
+        let least = if self.tight.is_some() {
+            2 * MTU
+        } else {
+            INITIAL_WINDOW
+        };
+        (least as f64).max((rate * TICKS).min(64.0 * MTU as f64))
     }
     fn has_window(&self) -> bool {
         self.sent.len() < MAX_TRACKED && self.in_flight + MTU <= self.window
@@ -940,12 +944,40 @@ impl Recovery {
     }
 }
 
+/// Seconds of traffic that pacing releases at once.
+const TICKS: f64 = 0.002;
 /// Avoids a zero-length wait when rounding pacing deadlines.
 const TICK: Duration = Duration::from_micros(1);
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pacing_keeps_its_rate_with_millisecond_timers() {
+        for tight in [false, true] {
+            let mut now = Instant::now();
+            let mut r = Recovery::new(now);
+            r.srtt = Some(Duration::from_millis(4));
+            r.window = 160 * MTU;
+            r.threshold = r.window;
+            r.tight = tight.then_some(now);
+            let expected = r.rate() * 0.2;
+            let mut sent = 0;
+            for _ in 0..200 {
+                now += Duration::from_millis(1);
+                // Everything arrived meanwhile, so only pacing holds data back.
+                r.in_flight = INITIAL_WINDOW;
+                r.sent.clear();
+                while r.can_send(now) {
+                    send(&mut r, now, sent);
+                    sent += 1;
+                }
+            }
+            let share = (sent * MTU) as f64 / expected;
+            assert!((0.7..1.1).contains(&share), "{share}, tight: {tight}");
+        }
+    }
 
     #[test]
     fn an_rtt_spike_does_not_pace_request_response_traffic() {
