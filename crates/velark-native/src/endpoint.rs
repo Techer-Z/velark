@@ -8,8 +8,8 @@ use crate::{
     },
     time::{Clock, Duration, Instant},
     wire::{
-        BASE_DATAGRAM, F_PATH_CHALLENGE, MAX_DATAGRAM, PKT_COOKIE, PKT_DATA, PKT_INIT,
-        PKT_RESPONSE, PathToken,
+        BASE_DATAGRAM, F_PATH_CHALLENGE, MAX_DATAGRAM, PKT_COOKIE, PKT_DATA, PKT_DATA_SHORT,
+        PKT_INIT, PKT_RESPONSE, PathToken,
     },
 };
 use ring::rand::{SecureRandom, SystemRandom};
@@ -52,6 +52,11 @@ pub struct Config {
     pub max_sessions_per_peer: usize,
     /// Inbound handshakes that may reach public-key cryptography each second.
     pub handshakes_per_second: u32,
+    /// How many of these may skip the proof that the client receives at its address, which
+    /// saves it a round trip. Further ones first have to return a cookie, and so do all
+    /// while a quarter of `max_half_open` or `max_sessions` waits for such clients, or the
+    /// server is nearly full. Forged addresses can cost no more than that. 0 always asks.
+    pub quick_handshakes_per_second: u32,
     /// Between 1 ms and 60 s.
     pub idle_timeout: time::Duration,
     /// Send a probe after this much silence, 1 ms to 60 s. Keeps NAT bindings alive.
@@ -72,6 +77,7 @@ impl Config {
             max_half_open: 64,
             max_sessions_per_peer: 4,
             handshakes_per_second: 200,
+            quick_handshakes_per_second: 50,
             idle_timeout: time::Duration::from_secs(15),
             keepalive: Some(time::Duration::from_secs(5)),
             max_datagram: 1452,
@@ -177,6 +183,8 @@ struct Probe {
 struct HalfOpen {
     attempt: Attempt,
     response: Response,
+    /// The client has not shown that it receives at its address.
+    quick: bool,
     /// The application knows of the session because an early message came with it.
     announced: bool,
 }
@@ -225,6 +233,7 @@ pub struct Endpoint {
     /// cheaper than visiting every session.
     due: Vec<Instant>,
     handshake_credit: u32,
+    quick_credit: u32,
     credit_at: Instant,
 }
 
@@ -257,6 +266,7 @@ impl Endpoint {
             wake: Instant::FAR,
             due: Vec::new(),
             handshake_credit: config.handshakes_per_second,
+            quick_credit: config.quick_handshakes_per_second,
             credit_at: now,
             config,
         })
@@ -553,7 +563,7 @@ impl Endpoint {
         if datagram.len() > MAX_DATAGRAM || from.port() == 0 {
             return None;
         }
-        if *datagram.first()? != PKT_DATA {
+        if !matches!(*datagram.first()?, PKT_DATA | PKT_DATA_SHORT) {
             return self.receive_handshake(now, from, datagram, out, &mut sink);
         }
         let id = ConnId(u32::from_be_bytes(datagram.get(1..5)?.try_into().ok()?));
@@ -807,16 +817,21 @@ impl Endpoint {
                 Some(_) => self.tokens.opens(ip, init.cookie, secs),
                 None => self.tokens.valid(ip, init.cookie, secs),
             };
-        if !by_cookie && !by_token {
+        let proven = by_cookie || by_token;
+        // An early message always needs the proof, since a recorded one must not be delivered.
+        let quick = !proven && !init.extended && (known.is_some() || self.quick(now, &init));
+        if !proven && !quick {
             let reply = self.cookies.issue(from, &init, secs);
             out[..COOKIE_REPLY].copy_from_slice(&reply);
             return Some(COOKIE_REPLY);
         }
-        // From here on the source address is known to receive our replies.
+        // From here on the source address is known to receive our replies, or may get one
+        // short reply to each large request.
         if let Some(id) = known {
-            if let Kind::Open(s) = &self.entry(id)?.kind
-                && let Some(h) = &s.half_open
+            if let Kind::Open(s) = &mut self.entry_mut(id)?.kind
+                && let Some(h) = &mut s.half_open
             {
+                h.quick &= !proven;
                 return Some(h.response.copy_to(out));
             }
             return None;
@@ -888,6 +903,7 @@ impl Endpoint {
                 half_open: Some(HalfOpen {
                     attempt,
                     response,
+                    quick,
                     announced: taken.is_some(),
                 }),
                 inbound: true,
@@ -910,11 +926,37 @@ impl Endpoint {
         Some(reply)
     }
 
-    fn handshake_allowed(&mut self, now: Instant) -> bool {
+    /// Whether to answer a client that has not proved its address. Such requests may be
+    /// forged, so they get only a part of everything they use up.
+    fn quick(&mut self, now: Instant, init: &Init<'_>) -> bool {
+        self.refill(now);
+        let (sessions, half_open) = (self.config.max_sessions, self.config.max_half_open);
+        if self.quick_credit == 0
+            || self.handshake_credit == 0
+            || self.attempts.len() >= half_open
+            || self.sessions() >= sessions - sessions / 4
+        {
+            return false;
+        }
+        // Looking has a price, so it is limited as well.
+        self.quick_credit -= 1;
+        let waiting = self.attempts.values().filter(|id| {
+            matches!(self.entry(**id).map(|e| &e.kind), Some(Kind::Open(s))
+                if s.half_open.as_ref().is_some_and(|h| h.quick))
+        });
+        // One recorded request must not open several sessions.
+        let repeated = (self.attempts.keys()).any(|a| (a.1, a.2) == (init.cid, init.nonce));
+        !repeated && waiting.count() < half_open.min(sessions) / 4
+    }
+    fn refill(&mut self, now: Instant) {
         if now.saturating_duration_since(self.credit_at) >= Duration::from_secs(1) {
             self.credit_at = now;
             self.handshake_credit = self.config.handshakes_per_second;
+            self.quick_credit = self.config.quick_handshakes_per_second;
         }
+    }
+    fn handshake_allowed(&mut self, now: Instant) -> bool {
+        self.refill(now);
         let allowed = self.handshake_credit > 0;
         self.handshake_credit = self.handshake_credit.saturating_sub(1);
         allowed

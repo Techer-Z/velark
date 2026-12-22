@@ -179,6 +179,7 @@ mod tests {
                 if size <= limit {
                     s.on_ack(&Ack {
                         largest: pn as u32,
+                        short: false,
                         delay_us: 0,
                         words: [1; ACK_WORDS],
                         len: 1,

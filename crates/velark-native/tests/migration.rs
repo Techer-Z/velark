@@ -268,44 +268,58 @@ fn servers_and_unfinished_sessions_cannot_move() {
     let sent = w.client.feed(w.now, addr(66, 6666), &down);
     assert!(sent.is_empty() && w.client.got.is_empty());
 
-    // The first authentic packet must come from the address that was validated.
+    // The first authentic packet must come from the address that got the response. That
+    // is what proves an address to a server which did not ask for a cookie.
     let now = w.now;
-    let (c, s) = (Identity::generate().unwrap(), Identity::generate().unwrap());
-    let key = s.public();
-    let mut client = Peer::new(now, Config::new(c.clone(), channels()));
-    let mut server = Peer::new(now, Config::new(s, channels()).allow(c.public()));
-    client.end.connect(now, w.server_addr, key).unwrap();
-    let mut packets = client.drain(now);
-    for _ in 0..2 {
-        let reply = server.feed(now, w.home, &packets[0].1);
-        packets = client.feed(now, w.server_addr, &reply[0].1);
+    for quick in [0, 50] {
+        let (c, s) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+        let key = s.public();
+        let mut client = Peer::new(now, Config::new(c.clone(), channels()));
+        let mut config = Config::new(s, channels()).allow(c.public());
+        config.quick_handshakes_per_second = quick;
+        let mut server = Peer::new(now, config);
+        client.end.connect(now, w.server_addr, key).unwrap();
+        let mut packets = client.drain(now);
+        let mut rounds = 0;
+        while client.conn.is_none() {
+            let reply = server.feed(now, w.home, &packets[0].1);
+            packets = client.feed(now, w.server_addr, &reply[0].1);
+            rounds += 1;
+        }
+        assert_eq!(rounds, if quick == 0 { 2 } else { 1 });
+        assert!(server.feed(now, addr(66, 6666), &packets[0].1).is_empty());
+        assert!(server.conn.is_none());
+        server.feed(now, w.home, &packets[0].1);
+        assert!(server.conn.is_some());
     }
-    assert!(client.conn.is_some());
-    assert!(server.feed(now, addr(66, 6666), &packets[0].1).is_empty());
-    assert!(server.conn.is_none());
-    server.feed(now, w.home, &packets[0].1);
-    assert!(server.conn.is_some());
 }
 
 #[test]
 fn a_client_can_move_during_the_handshake() {
     let now = Instant::now();
-    let (c, s) = (Identity::generate().unwrap(), Identity::generate().unwrap());
-    let mut client = Peer::new(now, Config::new(c.clone(), channels()));
-    let mut server = Peer::new(now, Config::new(s.clone(), channels()).allow(c.public()));
-    let to = addr(9, 7000);
-    let id = client.end.connect(now, to, s.public()).unwrap();
-    let init = client.drain(now).remove(0).1;
-    let cookie = server.feed(now, addr(1, 1), &init).remove(0).1;
-    client.feed(now, to, &cookie);
-    client.end.path_changed(now, id);
-    let mut packets = client.drain(now);
-    for _ in 0..2 {
-        let reply = server.feed(now, addr(2, 2), &packets[0].1);
-        packets = client.feed(now, to, &reply[0].1);
+    for quick in [0, 50] {
+        let (c, s) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+        let mut client = Peer::new(now, Config::new(c.clone(), channels()));
+        let mut config = Config::new(s.clone(), channels()).allow(c.public());
+        config.quick_handshakes_per_second = quick;
+        let mut server = Peer::new(now, config);
+        let to = addr(9, 7000);
+        let id = client.end.connect(now, to, s.public()).unwrap();
+        let init = client.drain(now).remove(0).1;
+        let reply = server.feed(now, addr(1, 1), &init).remove(0).1;
+        if quick == 0 {
+            client.feed(now, to, &reply);
+        }
+        // Otherwise the response went to the old address and got lost.
+        client.end.path_changed(now, id);
+        let mut packets = client.drain(now);
+        while client.conn.is_none() {
+            let reply = server.feed(now, addr(2, 2), &packets[0].1);
+            packets = client.feed(now, to, &reply[0].1);
+        }
+        server.feed(now, addr(2, 2), &packets[0].1);
+        assert!(server.conn.is_some());
     }
-    server.feed(now, addr(2, 2), &packets[0].1);
-    assert!(client.conn.is_some() && server.conn.is_some());
 }
 
 #[test]

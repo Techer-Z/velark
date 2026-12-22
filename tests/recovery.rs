@@ -229,18 +229,19 @@ async fn recovers_when_a_lost_path_returns() {
     let up = Arc::new(AtomicBool::new(true));
     let addr = relay(l.local_addr().unwrap(), up.clone()).await;
     let backoff = Backoff {
-        attempt_timeout: Duration::from_millis(400),
+        // Plenty for a busy machine, yet one attempt has to fail while the path is down.
+        attempt_timeout: Duration::from_secs(2),
+        total_timeout: Duration::from_secs(60),
         ..quick(20)
     };
     let mut sup = supervisor(client(&c, &s), addr, backoff);
     let h = host(4);
-    // On a busy machine even the first attempts can take longer than allowed.
     let (a1, b1) = tokio::join!(sup.establish(Vec::new), serve(&l, &h, b"state"));
     let (a1, _) = a1.unwrap();
 
     up.store(false, SeqCst);
     let restore = async {
-        sleep(Duration::from_millis(900)).await;
+        sleep(Duration::from_millis(2500)).await;
         // The host still believes in the old session because no close arrived.
         assert!(b1.fence().is_live());
         up.store(true, SeqCst);

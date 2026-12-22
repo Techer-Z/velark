@@ -12,7 +12,8 @@ its list of known gaps, before relying on it for anything.
 * Sessions survive a change of client address, such as Wi-Fi to mobile data. The
   new address is validated first.
 * Repair of lost messages while they are still useful: retransmission, Reed-Solomon
-  parity and copies, chosen from measured loss and paid for from the congestion window.
+  parity and sums over small messages, chosen from measured loss and paid for from the
+  congestion window.
   `ChannelConfig::repair(false)` turns it off per channel, `max_age` sets the deadline.
 * Bulk data fills the datagrams that the path carries, found by padded probes.
 * Optionally the first message travels with the handshake, with weaker protection. See

@@ -10,7 +10,7 @@ pub(crate) const MAX_DATA: usize = 128;
 pub(crate) const MAX_PARITY: usize = 64;
 
 /// Multiplicative inverses modulo x^8 + x^4 + x^3 + x^2 + 1.
-const INVERSE: [u8; 256] = {
+pub(crate) const INVERSE: [u8; 256] = {
     let mut table = [0; 256];
     let mut a = 1;
     while a < 256 {
@@ -28,7 +28,7 @@ const INVERSE: [u8; 256] = {
     }
     table
 };
-const fn mul(mut a: u8, mut b: u8) -> u8 {
+pub(crate) const fn mul(mut a: u8, mut b: u8) -> u8 {
     let mut r = 0;
     while b != 0 {
         if b & 1 == 1 {

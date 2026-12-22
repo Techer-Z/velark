@@ -1,7 +1,8 @@
 //! Sends the same game traffic over several transports at once, each behind its own
 //! relay with the same delay and the same sequence of losses.
 //!
-//! `velark-compare [seconds] [runs]`, defaults `30 5`. Runs differ in their losses.
+//! `velark-compare [seconds] [runs] [paths]`, defaults `30 5` and all paths, or those whose
+//! name contains the third argument. Runs differ in their losses.
 mod load;
 mod relay;
 mod transport;
@@ -60,7 +61,7 @@ fn ms(d: Duration) -> String {
     if d == Duration::MAX {
         "lost".into()
     } else {
-        format!("{:.0}", d.as_secs_f64() * 1e3)
+        format!("{:.1}", d.as_secs_f64() * 1e3)
     }
 }
 
@@ -76,6 +77,7 @@ fn main() -> Result<(), Error> {
     let mut args = std::env::args().skip(1);
     let seconds = args.next().map_or(Ok(30), |a| a.parse())?;
     let seeds: u64 = args.next().map_or(Ok(5), |a| a.parse())?;
+    let wanted = args.next().unwrap_or_default();
     if seconds == 0 || seeds == 0 {
         return Err("seconds and runs must be positive".into());
     }
@@ -98,17 +100,23 @@ fn main() -> Result<(), Error> {
         Kind::Event.every().as_millis(),
     );
     println!(
-        "| Transport | Voice missed % | Voice p99 ms | Event p50 ms | Event p99 ms | Events lost | Wire / payload |"
+        "| Transport | Voice missed % | Voice p99 ms | Event p50 ms | Event p99 ms | Event p99.5 ms | Events lost | Wire / payload |"
     );
-    println!("|---|--:|--:|--:|--:|--:|--:|");
+    println!("|---|--:|--:|--:|--:|--:|--:|--:|");
     for (name, path) in [
+        ("no loss, 10 ms RTT", path(10, 0.0)),
+        ("1 % loss, 10 ms RTT", path(10, 1.0)),
+        ("5 % loss, 10 ms RTT", path(10, 5.0)),
         ("no loss, 40 ms RTT", path(40, 0.0)),
         ("5 % loss, 40 ms RTT", path(40, 5.0)),
         ("5 % loss, 100 ms RTT", path(100, 5.0)),
         ("20 % loss, 100 ms RTT", path(100, 20.0)),
         ("10 % loss in outages of 80 ms, 100 ms RTT", outages),
     ] {
-        println!("| **{name}** | | | | | | |");
+        if !name.contains(&wanted) {
+            continue;
+        }
+        println!("| **{name}** | | | | | | | |");
         // All at once, so that background load falls on every transport alike.
         let runs = ALL.map(|kind| {
             let run = |seed| std::thread::spawn(move || measure(kind, path, length, seed * 1000));
@@ -124,8 +132,9 @@ fn main() -> Result<(), Error> {
             let voice = spread(&runs, |o| o.voice.percentile(0.99));
             let usual = spread(&runs, |o| o.event.percentile(0.5));
             let event = spread(&runs, |o| o.event.percentile(0.99));
+            let slowest = spread(&runs, |o| o.event.percentile(0.995));
             println!(
-                "| {} | {:.2} ({:.2}) | {} ({}) | {} ({}) | {} ({}) | {} | {:.2} |",
+                "| {} | {:.2} ({:.2}) | {} ({}) | {} ({}) | {} ({}) | {} ({}) | {} | {:.2} |",
                 kind.name(),
                 missed.0,
                 missed.1,
@@ -135,6 +144,8 @@ fn main() -> Result<(), Error> {
                 ms(usual.1),
                 ms(event.0),
                 ms(event.1),
+                ms(slowest.0),
+                ms(slowest.1),
                 runs.iter().map(|o| o.event.lost()).sum::<usize>(),
                 spread(&runs, |o| o.bytes as f64 / o.payload).0,
             );

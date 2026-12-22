@@ -1,20 +1,19 @@
 //! Per-channel settings, reliable ordering, and dispatch by delivery mode.
 use crate::{
     repair::{Capacity, Path},
+    shield::Cover,
     time::{Duration, Instant},
-    unreliable::{Inbox, MAX_COPIED, Outbox},
-    wire::{BASE_DATAGRAM, Data, HEADER, MAX_FRAGMENT, MAX_SEGMENT, MIN_ACK, Shard, TAG, expand},
+    unreliable::{Inbox, Outbox},
+    wire::{BASE_DATAGRAM, Data, HEADER, MAX_FRAGMENT, MAX_SEGMENT, MIN_ACK, Shard, TAG},
 };
 use std::collections::VecDeque;
 
 /// Largest accepted `max_message`.
 pub(crate) const MAX_MESSAGE: usize = 1024 * MAX_FRAGMENT;
 pub(crate) const MAX_RELIABLE_WINDOW: usize = 512;
-/// Recent segments considered when filling spare room with copies.
-const COPY_SCAN: usize = 24;
-/// Target for getting a reliable message through, beyond the one-way delay.
-const PROMPT: Duration = Duration::from_millis(50);
 const SPARE_BUFFERS: usize = 32;
+/// Time to notice a loss and send again, beyond the round trip.
+const RETRY: Duration = Duration::from_millis(20);
 
 /// How a channel delivers messages.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,7 +48,7 @@ pub struct ChannelConfig {
     /// [`crate::Endpoint::connect_early`]. Off by default.
     pub early: bool,
     /// Protect messages against loss: retransmit unreliable ones while they are
-    /// useful and add parity or copies when the path needs it.
+    /// useful and add parity or sums when the path needs it.
     pub repair: bool,
 }
 impl ChannelConfig {
@@ -133,23 +132,19 @@ enum State {
 struct Outgoing {
     state: State,
     more: bool,
-    sends: u8,
     /// For a segment that is too long for the path: the first half was just written,
     /// and which halves have arrived, one bit each.
     begun: bool,
     arrived: u8,
-    last_sent: Instant,
     data: Vec<u8>,
 }
 impl Outgoing {
-    fn new(state: State, now: Instant, data: Vec<u8>, more: bool) -> Self {
+    fn new(state: State, data: Vec<u8>, more: bool) -> Self {
         Self {
             state,
             more,
-            sends: u8::from(state == State::Sent),
             begun: false,
             arrived: 0,
-            last_sent: now,
             data,
         }
     }
@@ -203,6 +198,12 @@ impl Incoming {
     }
 }
 
+/// Whether a small message lost now may be noticed by a late acknowledgement.
+fn patient(cfg: &ChannelConfig, path: &Path) -> bool {
+    let lifetime = Path::lifetime(cfg.max_age.map(Into::into));
+    cfg.mode != Mode::Reliable && (!cfg.repair || !path.hurries(lifetime))
+}
+
 /// The peer broke a rule that a correct implementation cannot break.
 #[derive(Debug)]
 pub(crate) struct Violation;
@@ -212,7 +213,7 @@ pub(crate) struct Violation;
 pub(crate) struct Written {
     pub number: u32,
     pub unit: u16,
-    /// Parity or an extra copy, which the redundancy budget pays for.
+    /// Parity, which the redundancy budget pays for.
     pub redundant: bool,
 }
 
@@ -229,10 +230,12 @@ pub(crate) struct Channel {
     /// Index into `out` of the first segment never sent.
     fresh: usize,
     lost: usize,
-    copies: u8,
+    /// What small messages want from sums over several packets.
+    pub cover: Cover,
+    /// Losing a small message is no hurry: a later repair is still in time.
+    pub patient: bool,
     /// Most bytes to put into a segment.
     segment: usize,
-    spacing: Duration,
 
     // Reliable, receiving.
     expected: u64,
@@ -252,9 +255,9 @@ impl Channel {
             out: VecDeque::new(),
             fresh: 0,
             lost: 0,
-            copies: 0,
+            cover: Cover::default(),
+            patient: patient(&cfg, &Path::default()),
             segment: MAX_FRAGMENT,
-            spacing: Duration::ZERO,
             expected: 0,
             held: Vec::new(),
             waiting: 0,
@@ -280,16 +283,44 @@ impl Channel {
 
     // ---- sending ----
 
-    /// Plan repairs for changed path conditions.
-    pub fn adapt(&mut self, path: &Path) {
-        if !self.reliable() {
-            self.outbox.adapt(path);
-        } else if self.cfg.repair {
-            // Retransmission always succeeds in the end. Copies only save time.
-            let soon = path.one_way() + PROMPT;
-            self.copies = path.copies(soon);
-            self.spacing = path.spacing(soon, self.copies);
+    /// Plan repairs for changed path conditions. A packet with small messages leaves about
+    /// every `interval`, and those alone would see the path as `thinned`. If they are `few`
+    /// among larger ones, sums cost next to nothing.
+    pub fn adapt(&mut self, path: &Path, thinned: &Path, interval: Duration, few: bool) {
+        self.patient = patient(&self.cfg, path);
+        if !self.cfg.repair {
+            return;
         }
+        if self.reliable() {
+            // Retransmission always succeeds in the end. Sums only save time.
+            self.cover = Cover {
+                prompts: path.prompts(),
+                useful: path.rtt * 3 / 2 + path.reorder + RETRY,
+                ..Cover::default()
+            };
+            return;
+        }
+        self.outbox.adapt(path);
+        let lifetime = Path::lifetime(self.cfg.max_age.map(Into::into));
+        let (useful, mut rate) = (path.horizon(lifetime), thinned.rate(lifetime, interval));
+        let latest = (self.cfg.mode == Mode::Latest).then_some(self.cfg.id);
+        if latest.is_some() && rate > 0.0 {
+            // Only the packets until the next message can help.
+            rate = 1.0;
+        }
+        if few && rate > 0.0 {
+            rate = rate.max(1.0);
+        }
+        self.cover = Cover {
+            // Too few packets leave in time to carry a sum.
+            prompts: match rate > 0.0 && useful < interval * 2 {
+                true => path.prompts(),
+                false => 0,
+            },
+            rate,
+            useful,
+            latest,
+        };
     }
 
     /// Nothing is waiting, so a new message may go straight into a packet.
@@ -318,9 +349,13 @@ impl Channel {
         }
         let data = self.store(payload);
         self.queued += payload.len();
-        self.out
-            .push_back(Outgoing::new(State::Sent, now, data, false));
+        self.out.push_back(Outgoing::new(State::Sent, data, false));
         self.fresh = self.out.len();
+    }
+    /// Whether the peer can tell that number from its low 16 bits.
+    #[inline(always)]
+    pub fn short(&self) -> bool {
+        self.reliable() || self.outbox.short()
     }
     /// The number `direct` will give to a message, unless there is no room for it.
     #[inline(always)]
@@ -350,8 +385,7 @@ impl Channel {
             let end = payload.len().min((i + 1) * self.segment);
             let data = self.store(&payload[i * self.segment..end]);
             let more = i + 1 < count;
-            self.out
-                .push_back(Outgoing::new(State::Unsent, now, data, more));
+            self.out.push_back(Outgoing::new(State::Unsent, data, more));
         }
         true
     }
@@ -388,13 +422,11 @@ impl Channel {
         } else {
             return None;
         };
-        Some(self.write_segment(now, i, false, write))
+        Some(self.write_segment(i, write))
     }
     fn write_segment(
         &mut self,
-        now: Instant,
         i: usize,
-        redundant: bool,
         write: impl FnOnce(&Data<'_>) -> bool,
     ) -> Option<Written> {
         let seg = &mut self.out[i];
@@ -407,6 +439,8 @@ impl Channel {
             mode: Mode::Reliable as u8,
             channel: self.cfg.id,
             seq: number,
+            // The peer expects one of the segments that `window` allows.
+            short: true,
             shard: half.map(|second| Shard::Half {
                 second,
                 total: seg.data.len() as u16,
@@ -429,37 +463,12 @@ impl Channel {
                 _ => {}
             }
             seg.state = State::Sent;
-            seg.sends = seg.sends.saturating_add(1);
-            seg.last_sent = now;
         }
         Some(Written {
             number,
             unit: half.map_or(0, |second| 1 + u16::from(second)),
-            redundant,
+            redundant: false,
         })
-    }
-
-    pub fn wants_copies(&self) -> bool {
-        self.outbox.wants_copies() || (self.copies > 0 && !self.out.is_empty())
-    }
-    /// Offer one more copy of a small message that is not acknowledged yet.
-    pub fn next_copy(
-        &mut self,
-        now: Instant,
-        write: impl FnOnce(&Data<'_>) -> bool,
-    ) -> Option<Written> {
-        if !self.reliable() {
-            return self.outbox.next_copy(now, write);
-        }
-        let i = (0..self.fresh).rev().take(COPY_SCAN).find(|&i| {
-            let s = &self.out[i];
-            s.state == State::Sent
-                && s.data.len() <= MAX_COPIED
-                && s.sends <= self.copies
-                && s.last_sent < now
-                && now.saturating_duration_since(s.last_sent) >= self.spacing
-        })?;
-        self.write_segment(now, i, true, write)
     }
 
     /// Where a segment sits in `out`, unless it was acknowledged already.
@@ -497,10 +506,6 @@ impl Channel {
             }
         }
         self.waiting_to_send()
-    }
-    /// Copies of small messages are wanted once there is something to copy.
-    pub fn copying(&self) -> bool {
-        self.copies > 0 || self.outbox.copying()
     }
     /// A packet with this frame is gone, or is suspected to be. Returns true if the
     /// frame will be sent again.
@@ -544,7 +549,7 @@ impl Channel {
         d: &Data<'_>,
         mut deliver: impl FnMut(&[u8]),
     ) -> Result<(), Violation> {
-        let Some(seq) = expand(d.seq, self.expected) else {
+        let Some(seq) = d.number(self.expected) else {
             return Ok(());
         };
         let Some(ahead) = seq.checked_sub(self.expected) else {
