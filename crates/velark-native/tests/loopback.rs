@@ -213,3 +213,50 @@ async fn a_server_dialed_by_wildcard_address_is_recognized() {
         () = serve => panic!("server stopped"),
     }
 }
+
+/// Both drivers dial with a message, and again with the token from the first session.
+#[tokio::test]
+async fn drivers_send_with_the_handshake() {
+    let (c, s) = configs();
+    let early = |mut config: Config| {
+        config.channels = vec![ChannelConfig::reliable(2).early(true)];
+        config
+    };
+    let (c, s) = (early(c), early(s));
+    let key = s.identity.public();
+    let server = Socket::listen(any(), s).unwrap();
+    let to = server.local_addr().unwrap();
+    let thread = thread::spawn(|| echo(server));
+    let hello = Some((2, &b"hello"[..]));
+
+    let (mut client, id) = Socket::connect_early(any(), to, key, c.clone(), None, hello).unwrap();
+    let mut back = vec![];
+    while back.is_empty() {
+        client
+            .poll(WAIT, |e| {
+                if let Event::Message { payload, .. } = e {
+                    back = payload.to_vec();
+                }
+            })
+            .unwrap();
+    }
+    assert_eq!(back, b"hello");
+    let token = client.endpoint().resume_token(id);
+    assert!(token.is_some());
+
+    let (mut client, id) = AsyncSocket::connect_early(any(), to, key, c, token, hello)
+        .await
+        .unwrap();
+    back.clear();
+    while back.is_empty() {
+        let copy = |e: Event<'_>| {
+            if let Event::Message { payload, .. } = e {
+                back = payload.to_vec();
+            }
+        };
+        client.recv(copy).await.unwrap();
+    }
+    assert_eq!(back, b"hello");
+    client.close(id, 3).await.unwrap();
+    thread.join().unwrap();
+}

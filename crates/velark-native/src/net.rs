@@ -3,7 +3,8 @@
 //!
 //! A datagram the kernel refuses to take is treated like one lost in transit.
 use crate::{
-    CloseReason, Config, ConnId, Endpoint, Event, MAX_DATAGRAM, PublicKey, SendError, Sent,
+    CloseReason, Config, ConnId, Endpoint, Event, MAX_DATAGRAM, PublicKey, ResumeToken, SendError,
+    Sent,
     time::{Clock, Duration, Instant},
 };
 use std::{
@@ -20,6 +21,19 @@ fn refused(reason: CloseReason) -> io::Error {
         ErrorKind::ConnectionRefused,
         format!("handshake failed: {reason:?}"),
     )
+}
+
+/// Bytes to ask for as the kernel's receive buffer, which may grant less. It covers
+/// a full congestion window while this thread is busy or not scheduled. The usual
+/// default holds about a hundred datagrams, and the rest of a burst would be lost.
+/// The kernel only takes the memory while datagrams wait.
+const RECEIVE_BUFFER: usize = 1 << 21;
+
+fn bind(local: SocketAddr) -> io::Result<UdpSocket> {
+    let socket = UdpSocket::bind(local)?;
+    // Only throughput depends on it.
+    let _ = socket2::SockRef::from(&socket).set_recv_buffer_size(RECEIVE_BUFFER);
+    Ok(socket)
 }
 
 /// Default silence before a client tries another socket.
@@ -64,6 +78,9 @@ impl Rebind {
     }
 }
 
+/// A token from an earlier session, and a channel and message to send at once.
+type First<'a> = (Option<ResumeToken>, Option<(u8, &'a [u8])>);
+
 /// Buffers and state shared by both drivers.
 struct Core {
     endpoint: Endpoint,
@@ -99,12 +116,19 @@ impl Core {
             tx: Box::new([0; MAX_DATAGRAM]),
         })
     }
-    fn dial(&mut self, peer: PublicKey) -> io::Result<ConnId> {
+    fn dial(&mut self, peer: PublicKey, first: Option<First<'_>>) -> io::Result<ConnId> {
         let addr = self.remote.ok_or(ErrorKind::NotConnected)?;
-        let id = self
-            .endpoint
-            .connect(time::Instant::now(), addr, peer)
-            .ok_or_else(|| io::Error::other("cannot start handshake"))?;
+        let now = time::Instant::now();
+        let id = match first {
+            None => self
+                .endpoint
+                .connect(now, addr, peer)
+                .ok_or_else(|| io::Error::other("cannot start handshake"))?,
+            Some((token, early)) => self
+                .endpoint
+                .connect_early(now, addr, peer, token, early)
+                .map_err(send_error)?,
+        };
         self.session = Some(id);
         Ok(id)
     }
@@ -172,7 +196,7 @@ impl Socket {
     pub fn listen(local: SocketAddr, config: Config) -> io::Result<Self> {
         Ok(Self {
             core: Core::new(config, local)?,
-            socket: UdpSocket::bind(local)?,
+            socket: bind(local)?,
             busy: false,
             timeout: 0,
         })
@@ -184,10 +208,30 @@ impl Socket {
         peer: PublicKey,
         config: Config,
     ) -> io::Result<(Self, ConnId)> {
+        Self::open(local, remote, peer, config, None)
+    }
+    /// The same with fewer round trips, see [`Endpoint::connect_early`].
+    pub fn connect_early(
+        local: SocketAddr,
+        remote: SocketAddr,
+        peer: PublicKey,
+        config: Config,
+        token: Option<ResumeToken>,
+        early: Option<(u8, &[u8])>,
+    ) -> io::Result<(Self, ConnId)> {
+        Self::open(local, remote, peer, config, Some((token, early)))
+    }
+    fn open(
+        local: SocketAddr,
+        remote: SocketAddr,
+        peer: PublicKey,
+        config: Config,
+        first: Option<First<'_>>,
+    ) -> io::Result<(Self, ConnId)> {
         let mut this = Self::listen(local, config)?;
         this.socket.connect(remote)?;
         this.core.remote = Some(remote);
-        let id = this.core.dial(peer)?;
+        let id = this.core.dial(peer, first)?;
         this.flush(this.core.clock.now());
         let mut outcome = None;
         while outcome.is_none() {
@@ -221,7 +265,7 @@ impl Socket {
     /// socket stays in use.
     pub fn rebind(&mut self, local: SocketAddr) -> io::Result<()> {
         let remote = self.core.remote.ok_or(ErrorKind::NotConnected)?;
-        let socket = UdpSocket::bind(local)?;
+        let socket = bind(local)?;
         socket.connect(remote)?;
         socket.set_nonblocking(self.busy)?;
         self.socket = socket;
@@ -372,6 +416,12 @@ mod with_tokio {
     use std::{future::Future, future::poll_fn, pin::Pin, task::Poll};
     use tokio::time::Sleep;
 
+    fn async_bind(local: SocketAddr) -> io::Result<tokio::net::UdpSocket> {
+        let socket = bind(local)?;
+        socket.set_nonblocking(true)?;
+        tokio::net::UdpSocket::from_std(socket)
+    }
+
     /// Tokio driver. One task owns it; there is no hand-off between tasks to wait for.
     pub struct AsyncSocket {
         core: Core,
@@ -384,7 +434,7 @@ mod with_tokio {
     impl AsyncSocket {
         /// Accept sessions on `local`.
         pub async fn listen(local: SocketAddr, config: Config) -> io::Result<Self> {
-            let socket = tokio::net::UdpSocket::bind(local).await?;
+            let socket = async_bind(local)?;
             Ok(Self {
                 core: Core::new(config, local)?,
                 batch: Batch::new(),
@@ -400,10 +450,30 @@ mod with_tokio {
             peer: PublicKey,
             config: Config,
         ) -> io::Result<(Self, ConnId)> {
+            Self::open(local, remote, peer, config, None).await
+        }
+        /// The same with fewer round trips, see [`Endpoint::connect_early`].
+        pub async fn connect_early(
+            local: SocketAddr,
+            remote: SocketAddr,
+            peer: PublicKey,
+            config: Config,
+            token: Option<ResumeToken>,
+            early: Option<(u8, &[u8])>,
+        ) -> io::Result<(Self, ConnId)> {
+            Self::open(local, remote, peer, config, Some((token, early))).await
+        }
+        async fn open(
+            local: SocketAddr,
+            remote: SocketAddr,
+            peer: PublicKey,
+            config: Config,
+            first: Option<First<'_>>,
+        ) -> io::Result<(Self, ConnId)> {
             let mut this = Self::listen(local, config).await?;
             this.socket.connect(remote).await?;
             this.core.remote = Some(remote);
-            let id = this.core.dial(peer)?;
+            let id = this.core.dial(peer, first)?;
             this.flush(this.core.clock.now()).await;
             let mut outcome = None;
             while outcome.is_none() {
@@ -431,7 +501,7 @@ mod with_tokio {
         /// socket stays in use.
         pub async fn rebind(&mut self, local: SocketAddr) -> io::Result<()> {
             let remote = self.core.remote.ok_or(ErrorKind::NotConnected)?;
-            let socket = tokio::net::UdpSocket::bind(local).await?;
+            let socket = async_bind(local)?;
             socket.connect(remote).await?;
             // Its options belong to one socket. A datagram it still held counts as lost.
             self.batch.restart();

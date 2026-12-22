@@ -45,6 +45,9 @@ pub struct ChannelConfig {
     pub max_age: Option<std::time::Duration>,
     /// Reliable segments that may be unacknowledged, at most 512.
     pub window: usize,
+    /// Take a message that arrives with the handshake, and send one that way. See
+    /// [`crate::Endpoint::connect_early`]. Off by default.
+    pub early: bool,
     /// Protect messages against loss: retransmit unreliable ones while they are
     /// useful and add parity or copies when the path needs it.
     pub repair: bool,
@@ -59,6 +62,7 @@ impl ChannelConfig {
             queue_bytes: 256 * 1024,
             max_age: None,
             window: 128,
+            early: false,
             repair: true,
         }
     }
@@ -95,6 +99,12 @@ impl ChannelConfig {
     /// Turn protection against loss off or on. It is on by default.
     pub fn repair(mut self, on: bool) -> Self {
         self.repair = on;
+        self
+    }
+
+    /// Allow messages that travel with the handshake. They are not forward secret.
+    pub fn early(mut self, on: bool) -> Self {
+        self.early = on;
         self
     }
 

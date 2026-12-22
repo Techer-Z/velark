@@ -36,7 +36,7 @@ mod wire;
 pub use channel::{ChannelConfig, Mode};
 pub use connection::{CloseReason, SendError, Sent, Stats};
 pub use endpoint::{Config, ConfigError, ConnId, Endpoint, Event};
-pub use handshake::{Identity, PublicKey};
+pub use handshake::{Identity, MAX_EARLY, PublicKey, ResumeToken};
 pub use wire::{MAX_DATAGRAM, MAX_FRAGMENT};
 
 #[cfg(test)]

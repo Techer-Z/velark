@@ -4,6 +4,8 @@
 //! runtime. CPU time covers the whole process: both sides, user and kernel.
 //!
 //! `load bulk [seconds] [repeats]` sends one reliable stream in one direction.
+//! `load first [one-way delay in ms] [repeats]` dials through a relay that delays every
+//! datagram and measures the time until the first message is answered.
 //! `load echo [sessions] [rounds] [repeats]` echoes a 100-byte datagram on every
 //! session, 50 sessions at a time, from one client socket to one server socket. Raw
 //! UDP does the same on one unconnected socket pair, as the floor.
@@ -371,9 +373,158 @@ fn echo_quinn(sessions: usize, rounds: usize) -> Result<Outcome, Error> {
     })
 }
 
+/// Forwards datagrams between one client and `server`, each `delay` later.
+fn slow_path(server: SocketAddr, delay: Duration) -> Result<SocketAddr, Error> {
+    use std::net::UdpSocket;
+    let (near, far) = (UdpSocket::bind(any())?, UdpSocket::bind(any())?);
+    far.connect(server)?;
+    let front = near.local_addr()?;
+    let client = Arc::new(std::sync::OnceLock::new());
+    let known = client.clone();
+    let carry = move |from: UdpSocket, to: UdpSocket, up: bool| -> Result<(), Error> {
+        from.set_read_timeout(Some(Duration::from_secs(2)))?;
+        let (tx, rx) = mpsc::channel::<(Instant, Vec<u8>)>();
+        let (learned, known) = (client.clone(), known.clone());
+        thread::spawn(move || {
+            for (at, data) in rx {
+                thread::sleep(at.saturating_duration_since(Instant::now()));
+                let _ = match known.get() {
+                    Some(client) if !up => to.send_to(&data, client),
+                    _ => to.send(&data),
+                };
+            }
+        });
+        thread::spawn(move || {
+            let mut buf = [0; 2048];
+            while let Ok((n, source)) = from.recv_from(&mut buf) {
+                if up {
+                    learned.get_or_init(|| source);
+                }
+                let _ = tx.send((Instant::now() + delay, buf[..n].to_vec()));
+            }
+        });
+        Ok(())
+    };
+    carry(near.try_clone()?, far.try_clone()?, true)?;
+    carry(far, near, false)?;
+    Ok(front)
+}
+
+/// Time from dialing until the answer to the first message is back.
+fn first_native(delay: Duration, repeats: usize) -> Result<[Vec<Duration>; 3], Error> {
+    let (client, server) = native(ChannelConfig::reliable(1).early(true), 1 << 12)?;
+    let key = server.identity.public();
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        run::<()>(async move {
+            let mut s = AsyncSocket::listen(any(), server).await?;
+            tx.send(s.local_addr()?)?;
+            loop {
+                let mut asked = None;
+                s.recv(|e| {
+                    if let Event::Message { conn, .. } = e {
+                        asked = Some(conn);
+                    }
+                })
+                .await?;
+                if let Some(id) = asked {
+                    s.send(id, 1, &[2; SMALL]).await?;
+                }
+            }
+        })
+    });
+    let to = rx.recv()?;
+    run(async move {
+        let mut times = [vec![], vec![], vec![]];
+        let mut token = None;
+        for _ in 0..repeats {
+            for (kind, times) in times.iter_mut().enumerate() {
+                let path = slow_path(to, delay)?;
+                let config = client.clone();
+                let begin = Instant::now();
+                let ask = [1; SMALL];
+                let (mut c, id) = match kind {
+                    0 => AsyncSocket::connect(any(), path, key, config).await?,
+                    _ => {
+                        let token = token.take().filter(|_| kind == 2);
+                        let early = Some((1, &ask[..]));
+                        AsyncSocket::connect_early(any(), path, key, config, token, early).await?
+                    }
+                };
+                if kind == 0 {
+                    c.send(id, 1, &ask).await?;
+                }
+                let mut answered = false;
+                while !answered {
+                    c.recv(|e| answered |= matches!(e, Event::Message { .. }))
+                        .await?;
+                }
+                times.push(begin.elapsed());
+                token = c.endpoint().resume_token(id);
+                c.close(id, 0).await?;
+            }
+        }
+        Ok(times)
+    })
+}
+fn first_quinn(delay: Duration, repeats: usize) -> Result<Vec<Duration>, Error> {
+    let (client, server) = quic()?;
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        run::<()>(async move {
+            let s = quinn::Endpoint::server(server, any())?;
+            tx.send(s.local_addr()?)?;
+            loop {
+                let conn = s.accept().await.ok_or("closed")?.await?;
+                tokio::spawn(async move {
+                    while let Ok(m) = conn.read_datagram().await {
+                        let _ = conn.send_datagram(m);
+                    }
+                });
+            }
+        })
+    });
+    let to = rx.recv()?;
+    run(async move {
+        let mut times = vec![];
+        for _ in 0..repeats {
+            let path = slow_path(to, delay)?;
+            let mut c = quinn::Endpoint::client(any())?;
+            c.set_default_client_config(client.clone());
+            let begin = Instant::now();
+            let conn = c.connect(path, "localhost")?.await?;
+            conn.send_datagram(bytes::Bytes::from_static(&[1; SMALL]))?;
+            conn.read_datagram().await?;
+            times.push(begin.elapsed());
+            conn.close(0u32.into(), b"");
+        }
+        Ok(times)
+    })
+}
+fn first(delay: Duration, repeats: usize) -> Result<(), Error> {
+    let [plain, early, token] = first_native(delay, repeats)?;
+    let rtt = 2 * delay;
+    println!("| first answer, {rtt:?} RTT | median ms | worst ms |\n|---|--:|--:|");
+    for (name, mut times) in [
+        ("native", plain),
+        ("native, early message", early),
+        ("native, early message and token", token),
+        ("quinn", first_quinn(delay, repeats)?),
+    ] {
+        times.sort();
+        let ms = |t: Duration| t.as_secs_f64() * 1e3;
+        let (median, worst) = (times[times.len() / 2], times[times.len() - 1]);
+        println!("| {name} | {:.2} | {:.2} |", ms(median), ms(worst));
+    }
+    Ok(())
+}
+
 fn main() -> Result<(), Error> {
     let args: Vec<String> = std::env::args().collect();
     let number = |i: usize, default| args.get(i).map_or(Ok(default), |s| s.parse::<usize>());
+    if args.get(1).is_some_and(|s| s == "first") {
+        return first(Duration::from_millis(number(2, 25)? as u64), number(3, 20)?);
+    }
     let bulk = args.get(1).is_none_or(|s| s == "bulk");
     if bulk {
         let length = Duration::from_secs(number(2, 3)? as u64);

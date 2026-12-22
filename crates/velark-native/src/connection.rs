@@ -246,6 +246,13 @@ impl Connection {
             ..self.stats
         }
     }
+    /// Queue a message that has not been sent yet. Its channel must exist.
+    pub fn queue(&mut self, now: Instant, channel: u8, payload: &[u8]) {
+        let i = self.lookup[channel as usize] as usize;
+        if let Some(c) = self.channels.get_mut(i) {
+            self.backlog |= c.enqueue(now, payload);
+        }
+    }
     /// Solicit an acknowledgement with the next transmission.
     pub fn ping(&mut self) {
         self.ping = true;
