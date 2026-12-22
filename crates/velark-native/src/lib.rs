@@ -17,6 +17,8 @@
 #![doc = include_str!("../README.md")]
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "tokio")]
+mod batch;
 mod channel;
 mod connection;
 mod crypto;

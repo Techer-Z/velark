@@ -35,6 +35,8 @@ pub(crate) const MAX_ACK_DELAY: Duration = Duration::from_millis(5);
 const MAX_PROBE_WAIT: Duration = Duration::from_millis(200);
 /// Stop growing the window once this much queueing delay has built up.
 const DELAY_TARGET: Duration = Duration::from_millis(25);
+/// On faster paths, look at the bigger picture only this often.
+const MIN_ROUND: Duration = Duration::from_millis(5);
 const MIN_RTT_WINDOW: Duration = Duration::from_secs(10);
 /// Queueing delay that marks a loss as an overflow.
 const QUEUE_EVIDENCE: Duration = Duration::from_millis(4);
@@ -228,6 +230,7 @@ pub(crate) struct Recovery {
     /// Smallest RTT in this round trip and in the one before.
     round_rtt: [Duration; 2],
     round_end: u64,
+    round_due: Instant,
     /// The last few RTT samples. Their minimum ignores jitter but follows a queue.
     recent: [Duration; 8],
     samples: usize,
@@ -271,6 +274,8 @@ pub(crate) struct Recovery {
     last_lost: bool,
     /// Path conditions last handed out by `changed_path`.
     reported: Path,
+    /// A round trip ended or a packet was lost since then.
+    path_moved: bool,
 
     probed_at: Option<Instant>,
     loss_time: Option<Instant>,
@@ -293,6 +298,7 @@ impl Recovery {
             min_rtt: (Duration::MAX, now),
             round_rtt: [Duration::MAX; 2],
             round_end: 0,
+            round_due: now,
             recent: [Duration::ZERO; 8],
             samples: 0,
             delivered: INITIAL_RTT,
@@ -323,6 +329,7 @@ impl Recovery {
             burst_from: None,
             last_lost: false,
             reported: Path::default(),
+            path_moved: false,
             probed_at: None,
             loss_time: None,
             timeouts: 0,
@@ -350,6 +357,9 @@ impl Recovery {
     }
     /// Path conditions, if they moved enough to plan repairs anew.
     pub fn changed_path(&mut self, now: Instant) -> Option<Path> {
+        if !std::mem::take(&mut self.path_moved) {
+            return None;
+        }
         let srtt = self.srtt?;
         // React to a rise at once and forget it slowly.
         let loss = self.slow.rate().max(self.fast * 0.75).min(0.5);
@@ -511,20 +521,29 @@ impl Recovery {
             self.window = self.window.max(window);
             self.threshold = self.threshold.max(threshold);
         }
+        let took = now.saturating_duration_since(at);
         if pn == largest {
             let delay = Duration::from_micros(ack.delay_us.into()).min(MAX_ACK_DELAY);
-            self.sample(now, now.saturating_duration_since(at), delay);
+            self.sample(now, took, delay);
         }
         if already.is_none_or(|a| pn > a) {
             self.largest_acked = Some(pn);
-            self.delivered = now.saturating_duration_since(at);
+            self.delivered = took;
         }
         self.timeouts = 0;
         self.probes = 0;
-        if pn >= self.round_end {
+        if pn >= self.round_end && now >= self.round_due {
             self.end_round(now, next_pn);
         }
-        self.detect(now, |s| fate(s, Fate::Lost));
+        if self.sent.len() == 1 && self.in_flight == 0 && !self.last_lost && self.trend.y <= 0.01 {
+            // Request and response traffic: nothing left that could be lost.
+            self.loss_time = None;
+            self.sent.clear();
+            self.slow.add(false);
+            self.fast *= 31.0 / 32.0;
+        } else {
+            self.detect(now, |s| fate(s, Fate::Lost));
+        }
         let reduced = self.recovering_since == Some(now);
         if limited && !reduced {
             self.grow(bytes);
@@ -534,6 +553,8 @@ impl Recovery {
 
     fn end_round(&mut self, now: Instant, next_pn: u64) {
         self.round_end = next_pn;
+        self.round_due = now + MIN_ROUND;
+        self.path_moved = true;
         if self
             .tight
             .is_some_and(|t| now.saturating_duration_since(t) >= CONTENDED)
@@ -774,6 +795,7 @@ impl Recovery {
                 self.lost += 1;
                 newest = Some(p.at);
                 self.fast = self.fast * (31.0 / 32.0) + 1.0 / 32.0;
+                self.path_moved = true;
                 p.segments.iter().for_each(&mut lost);
             } else if self.loss_time.is_none() {
                 self.loss_time = Some(p.at + wait);
@@ -810,8 +832,11 @@ impl Recovery {
             if self.last_lost {
                 self.again.add(lost);
             }
-            self.trend.add(f64::from(p.load), lost);
-            self.bursts.add(f64::from(p.burst), lost);
+            // Without any loss there is nothing to explain.
+            if lost || self.trend.y > 0.01 {
+                self.trend.add(f64::from(p.load), lost);
+                self.bursts.add(f64::from(p.burst), lost);
+            }
             if lost {
                 let from = *self.burst_from.get_or_insert(p.at);
                 self.burst = self.burst.max(p.at.saturating_duration_since(from));

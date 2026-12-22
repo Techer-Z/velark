@@ -229,21 +229,25 @@ pub use self::with_tokio::AsyncSocket;
 #[cfg(feature = "tokio")]
 mod with_tokio {
     use super::*;
+    use crate::batch::Batch;
     use std::{future::Future, future::poll_fn, pin::Pin, task::Poll};
-    use tokio::{io::ReadBuf, time::Sleep};
+    use tokio::time::Sleep;
 
     /// Tokio driver. One task owns it; there is no hand-off between tasks to wait for.
     pub struct AsyncSocket {
         core: Core,
         socket: tokio::net::UdpSocket,
+        batch: Batch,
         sleep: Pin<Box<Sleep>>,
     }
     impl AsyncSocket {
         /// Accept sessions on `local`.
         pub async fn listen(local: SocketAddr, config: Config) -> io::Result<Self> {
+            let socket = tokio::net::UdpSocket::bind(local).await?;
             Ok(Self {
                 core: Core::new(config, None)?,
-                socket: tokio::net::UdpSocket::bind(local).await?,
+                batch: Batch::new(&socket)?,
+                socket,
                 sleep: Box::pin(tokio::time::sleep(Duration::ZERO)),
             })
         }
@@ -286,9 +290,13 @@ mod with_tokio {
             })
         }
         async fn flush(&mut self, now: Instant) {
-            while let Some((n, to)) = self.core.endpoint.poll_transmit(now, &mut self.core.tx) {
-                self.transmit(n, to).await;
-            }
+            let Self {
+                core,
+                socket,
+                batch,
+                ..
+            } = self;
+            batch.flush(now, &mut core.endpoint, socket).await;
         }
 
         /// Send a message now if congestion control allows, else queue it.
@@ -314,9 +322,10 @@ mod with_tokio {
             Ok(())
         }
 
-        /// Wait for one datagram or timer and hand its events to `sink`.
+        /// Wait for datagrams or a timer and hand their events to `sink`. One call takes
+        /// everything that has arrived, up to a limit, so expect several events.
         ///
-        /// Cancel safe: events are delivered as soon as a datagram is taken from
+        /// Cancel safe: events are delivered as soon as datagrams are taken from
         /// the kernel. Use it in `tokio::select!` with application work.
         pub async fn recv(&mut self, mut sink: impl FnMut(Event<'_>)) -> io::Result<()> {
             let now = self.core.timers(&mut sink);
@@ -324,17 +333,13 @@ mod with_tokio {
             let Self {
                 core,
                 socket,
+                batch,
                 sleep,
             } = self;
             let deadline = core.endpoint.next_timeout();
-            let got = poll_fn(|cx| {
-                let mut buf = ReadBuf::new(&mut core.rx[..]);
-                let ready = match core.remote {
-                    Some(from) => socket.poll_recv(cx, &mut buf).map_ok(|()| from),
-                    None => socket.poll_recv_from(cx, &mut buf),
-                };
-                if let Poll::Ready(result) = ready {
-                    return Poll::Ready(result.map(|from| Some((buf.filled().len(), from))));
+            let ready = poll_fn(|cx| {
+                if let Poll::Ready(result) = socket.poll_recv_ready(cx) {
+                    return Poll::Ready(result.map(|()| true));
                 }
                 let Some(at) = deadline.map(tokio::time::Instant::from_std) else {
                     return Poll::Pending;
@@ -343,28 +348,32 @@ mod with_tokio {
                 if sleep.is_elapsed() || sleep.deadline() > at {
                     sleep.as_mut().reset(at);
                 }
-                sleep.as_mut().poll(cx).map(|()| Ok(None))
+                sleep.as_mut().poll(cx).map(|()| Ok(false))
             })
-            .await;
-            let (n, from) = match got {
-                Ok(Some(got)) => got,
-                Ok(None) => {
-                    let now = self.core.timers(&mut sink);
-                    self.flush(now).await;
-                    return Ok(());
-                }
-                Err(e) if is_quiet(e.kind()) => return Ok(()),
-                Err(e) => return Err(e),
-            };
-            let now = Instant::now();
-            let c = &mut self.core;
-            let reply = c
-                .endpoint
-                .receive(now, from, &mut c.rx[..n], &mut c.tx, sink);
-            if let Some(n) = reply {
-                self.transmit(n, from).await;
+            .await?;
+            if !ready {
+                let now = self.core.timers(&mut sink);
+                self.flush(now).await;
+                return Ok(());
             }
-            self.flush(now).await;
+            let mut now = None;
+            let result = batch.receive(socket, |from, datagram| {
+                let now = *now.get_or_insert_with(Instant::now);
+                let reply = core
+                    .endpoint
+                    .receive(now, from, datagram, &mut core.tx, &mut sink);
+                if let Some(n) = reply {
+                    // Only handshakes are answered here. A full buffer loses one.
+                    lossy(socket.try_send_to(&core.tx[..n], from));
+                }
+            });
+            match result {
+                Err(e) if !is_quiet(e.kind()) => return Err(e),
+                _ => {}
+            }
+            if let Some(now) = now {
+                self.flush(now).await;
+            }
             Ok(())
         }
     }
