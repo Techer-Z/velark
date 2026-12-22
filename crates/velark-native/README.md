@@ -9,6 +9,8 @@ its list of known gaps, before relying on it for anything.
 * Mutual authentication with pinned X25519 keys (Noise IK through `snow`),
   AES-256-GCM through `ring`, automatic rekeying and replay protection.
 * Unordered, latest-wins and reliable-ordered channels that do not block each other.
+* Sessions survive a change of client address, such as Wi-Fi to mobile data. The
+  new address is validated first.
 * A sans-I/O `Endpoint`, with thin blocking and Tokio drivers that add no
   background tasks. An uncongested message is encrypted and sent before `send`
   returns.

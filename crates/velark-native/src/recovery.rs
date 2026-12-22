@@ -357,6 +357,35 @@ impl Recovery {
     }
 }
 
+impl Recovery {
+    /// The path to the peer changed. Whatever was in flight cannot be counted on,
+    /// which says nothing about congestion. `lost` receives segments to send again.
+    /// A different network also needs fresh RTT and window estimates.
+    pub fn on_path_change(
+        &mut self,
+        now: Instant,
+        new_network: bool,
+        mut lost: impl FnMut(Segment),
+    ) {
+        for p in self.sent.drain(..).filter(|p| p.in_flight) {
+            p.segments.iter().for_each(&mut lost);
+        }
+        self.in_flight = 0;
+        self.loss_time = None;
+        self.timeouts = 0;
+        self.probes = 0;
+        if new_network {
+            *self = Self {
+                sent: std::mem::take(&mut self.sent),
+                largest_acked: self.largest_acked,
+                skipped: self.skipped,
+                lost: self.lost,
+                ..Self::new(now)
+            };
+        }
+    }
+}
+
 /// Avoids a zero-length wait when rounding pacing deadlines.
 const TICK: Duration = Duration::from_micros(1);
 

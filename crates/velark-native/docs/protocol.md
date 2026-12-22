@@ -82,6 +82,7 @@ that acknowledges a skipped number is guessing, and the session ends.
 | `01` PING | none |
 | `02` CLOSE | application code (2) |
 | `03` ACK | low 32 bits of highest packet (4), delay in µs (4), word count 1 to 4 (1), 64-bit words. Bit `i` of the concatenated bitmap, least significant first, acknowledges `highest - i` |
+| `04` PATH_CHALLENGE, `05` PATH_RESPONSE | token (8) |
 | `1x` unordered | channel (1), sequence (4), optional fragment index (2) and count (2), optional length (2), bytes |
 | `2x` latest | same as unordered |
 | `3x` reliable | channel (1), segment number (4), optional length (2), bytes |
@@ -110,6 +111,33 @@ Both peers need identical channel settings, agreed out of band.
 
 Channels share one congestion controller and are served in strict priority
 order. A busy high-priority channel can therefore starve the rest.
+
+## Address changes
+
+A client may move to another address, by choice or because a NAT forgot it. The
+session, its keys and its reliable data survive.
+
+1. The client sends from the new address. After a deliberate move it sends at once.
+2. The server sees an authentic packet, newer than all before, from an unknown
+   address. It processes the packet, keeps sending to the old address, and sends
+   PATH_CHALLENGE with a random token to the new one.
+3. The client answers with PATH_RESPONSE carrying the same token.
+4. If the answer arrives from the challenged address, the server switches. It
+   resends unacknowledged reliable segments at once, without treating them as
+   congestion. A new IP address also resets the RTT and congestion estimates.
+
+Path frames are not acknowledged. Each further packet from the unproved address
+earns another challenge with the same token. The server remembers one unproved
+address per session. A challenge is 34 bytes and the smallest packet that can
+cause one is 26 bytes.
+
+Only the accepting side follows an address change. A client accepts packets only
+from the server address it dialed, and a half-open session cannot move. During
+the handshake a moved client starts again without its cookie.
+
+The socket drivers offer `rebind`. A client bound to port 0 also rebinds by
+itself after one second without any reply it was owed, with backoff up to eight
+seconds. An idle client notices only when its next keepalive goes unanswered.
 
 ## Loss, congestion and pacing
 
@@ -140,6 +168,7 @@ packet. Long-term private keys, the OS random source and both hosts are trusted.
 | Memory exhaustion | Caps on sessions, half-open sessions, channels, windows, queues and reassembly. `Config::receive_memory_per_session` gives the payload bound |
 | CPU exhaustion by handshake | Cookie first, then a global rate limit |
 | Optimistic ACKs | Random skipped packet numbers |
+| Redirecting a session with copied packets | A new address must return a token before it receives anything else |
 | ICMP forgeries | Ignored; only the idle timeout ends a silent session |
 
 ### Known gaps
@@ -158,8 +187,14 @@ packet. Long-term private keys, the OS random source and both hosts are trusted.
 * Reordering by three or more packets counts as loss, as in RFC 9002. Links with
   heavy jitter or random loss therefore see a small congestion window, and
   low-priority channels suffer first.
-* No connection migration. An address change (mobile hand-over, NAT rebinding)
-  ends the session by timeout and the client must reconnect.
+* An attacker on the path can still redirect encrypted traffic by rewriting
+  addresses in both directions, as with any router. Racing copies of a client's
+  packets from a forged address can delay a genuine move.
+* Session ids do not change when a client moves, so an observer of both networks
+  can link them.
+* A server cannot move, and an outage longer than the idle timeout ends the session.
+* Moves were tested on loopback and through a simulated NAT, not on a phone
+  switching between Wi-Fi and mobile data.
 * The handshake rate limit is global, so an attacker with many real addresses can
   delay new sessions. An accepted handshake also runs on the thread that serves
   existing sessions and delays them by its public-key work.

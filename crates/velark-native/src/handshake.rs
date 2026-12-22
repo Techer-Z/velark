@@ -127,6 +127,10 @@ impl Initiator {
         self.packet[PREFIX..PREFIX + COOKIE].copy_from_slice(&datagram[13..]);
         true
     }
+    /// The next attempt comes from another address, which needs its own cookie.
+    pub fn forget_cookie(&mut self) {
+        self.packet[PREFIX..PREFIX + COOKIE].fill(0);
+    }
     /// A forged response leaves the handshake able to accept the real one.
     pub fn response(&mut self, datagram: &[u8]) -> bool {
         self.response_cid(datagram).is_some()

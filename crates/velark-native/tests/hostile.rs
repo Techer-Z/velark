@@ -187,15 +187,19 @@ fn replayed_tampered_and_misdirected_packets_change_nothing() {
         assert!(p.server.feed(p.now, p.client.addr, &bad).is_empty());
         p.server.feed(p.now, p.client.addr, &good[..i]);
     }
+    // Authentic data counts wherever it comes from, but the session stays put.
     p.server.feed(p.now, addr(9), &good);
+    let delivered = [Got::Message(1, b"hello".to_vec())];
+    assert_eq!(p.server.got, delivered);
+    assert_eq!(p.server.end.address(p.at_server), Some(p.client.addr));
     p.client.feed(p.now, p.server.addr, &good);
-    assert!(p.server.got.is_empty() && p.client.got.is_empty());
+    assert!(p.client.got.is_empty());
     for _ in 0..3 {
         p.server.feed(p.now, p.client.addr, &good);
     }
-    assert_eq!(p.server.got, [Got::Message(1, b"hello".to_vec())]);
+    assert_eq!(p.server.got, delivered);
     let stats = p.server.end.stats(p.at_server).unwrap();
-    assert_eq!(stats.replayed, 2);
+    assert_eq!(stats.replayed, 3);
     assert!(stats.forged > 0);
 }
 
