@@ -28,3 +28,7 @@ required-features = ["tokio"]
 [[test]]
 name = "loopback"
 required-features = ["tokio"]
+
+[[test]]
+name = "rebind"
+required-features = ["tokio"]
