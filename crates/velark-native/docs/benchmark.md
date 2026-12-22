@@ -2,8 +2,7 @@
 
 Two kinds of measurement: a deterministic simulation of lossy networks, and
 latency, throughput and scale on a phone's loopback. **Nothing here was measured on
-a real network.** "Before" is the first version of this crate, "after" the version
-with loss repair and batched system calls.
+a real network.**
 
 In short:
 
@@ -11,11 +10,21 @@ In short:
   Before it was 5 to 59 %. No session died and no reliable event was lost.
 * That costs bandwidth: up to 1.7 times the payload at 5 % random loss and up to 2.3
   times in the worst cases, against 1.07 without loss.
-* Bulk throughput roughly doubled to 89–131 MB/s, next to 106–129 for Quinn.
-* A single encrypted echo got about 6 to 9 µs **slower**. At 256 bytes it adds 16 to 24 µs to
-  raw UDP, where Quinn adds 76 to 96 µs.
+* An encrypted 256-byte echo takes a median of 31 µs on one thread, 15 µs more than raw
+  UDP. Quinn adds 85 µs. Encryption alone adds 3.
+* An early message with a token is answered after one round trip, Quinn needs more than
+  two.
+* Bulk throughput is 185 MB/s, 12 % more than Quinn. Many sessions are not faster than
+  before, at more than twice the rate of Quinn.
 
 ## Loss
+
+"Before" is the first version of this crate, "after" the version with loss repair.
+
+The speed work that followed was checked against these tables. With the same three seeds
+missed voice rose slightly in 15 of the 36 rows and fell in 9, so 16 other seeds of 18
+rows were run with both builds. It changed by −0.008 ± 0.038 points summed over the rows,
+and in no row by more than 1.4 standard errors.
 
 A simulated remote session: 3 Mbit/s video at 30 frames per second and 60 Hz input as
 latest-wins state in opposite directions, voice at 50 messages per second and 10
@@ -127,93 +136,129 @@ keeps its share, a shrinking link and recovery after a blackout.
 
 ## Latency of one message
 
-Client and server take turns with one 256-byte or 1100-byte echo. "One task" runs both on one
-thread and isolates protocol and system calls. "Two threads" adds waking a thread,
-which dominates on a busy phone. Round-trip microseconds, the range over three runs of
-2400 samples. Transports were interleaved in shuffled order, and the old and new
-builds took turns.
+Client and server take turns with one echo. "One task" runs both on one thread and
+isolates protocol and system calls. "Two threads" adds waking a thread, which dominates
+on a busy phone. Round-trip microseconds: the median of the runs and their range. Each run
+has 10,000 samples, on the two fast cores. Transports were interleaved in shuffled order
+and so were the builds. "Before" has loss repair but not the speed work.
 
-| 256 B | One task p50 | One task p99 | Two threads p50 | Two threads p99 |
-| --- | ---: | ---: | ---: | ---: |
-| Raw UDP, blocking | 16.3–16.7 | 21–62 | 45–71 | 227–823 |
-| **Native, blocking** | 32.3–37.9 | 49–91 | 57–73 | 259–1840 |
-| Raw UDP, Tokio | 18.8–19.3 | 37–155 | 82–146 | 541–1891 |
-| **Native, Tokio** | 35.4–43.0 | 77–133 | 86–141 | 618–1467 |
-| Quinn, Tokio | 94.5–115.1 | 146–661 | 210–298 | 1011–2889 |
+| 256 B, one task, 6 runs | p50 | p99 | p99.9 |
+| --- | ---: | ---: | ---: |
+| Raw UDP, blocking | 16.6 (16.2–16.9) | 23 (20–29) | 60 (55–78) |
+| Native before, blocking | 37.2 (35.1–39.4) | 57 (53–66) | 85 (80–110) |
+| **Native, blocking** | 31.4 (31.3–36.3) | 46 (46–64) | 77 (76–144) |
+| Raw UDP, Tokio | 19.1 (18.7–19.8) | 36 (34–42) | 123 (79–141) |
+| Native before, Tokio | 42.5 (37.6–44.1) | 76 (71–77) | 156 (149–194) |
+| **Native, Tokio** | 32.3 (29.9–40.6) | 61 (53–76) | 154 (118–196) |
+| Quinn, Tokio | 101.2 (92.0–119.4) | 143 (132–226) | 167 (148–839) |
 
-| 1100 B | One task p50 | One task p99 | Two threads p50 | Two threads p99 |
-| --- | ---: | ---: | ---: | ---: |
-| Raw UDP, blocking | 16.4–17.0 | 22–24 | 43–81 | 190–295 |
-| **Native, blocking** | 37.0–40.0 | 54–70 | 62–74 | 347–378 |
-| Raw UDP, Tokio | 19.3–19.5 | 32–55 | 146–207 | 638–786 |
-| **Native, Tokio** | 41.5–43.4 | 76–81 | 143–278 | 708–952 |
-| Quinn, Tokio | 94.8–101.0 | 141–147 | 271–425 | 1005–1683 |
+| 256 B, two threads, 6 runs | p50 | p99 | p99.9 |
+| --- | ---: | ---: | ---: |
+| Raw UDP, blocking | 47 (36–52) | 121 (105–189) | 806 (173–1596) |
+| Native before, blocking | 62 (53–70) | 169 (155–244) | 925 (315–3968) |
+| **Native, blocking** | 56 (49–63) | 162 (149–218) | 622 (535–2313) |
+| Raw UDP, Tokio | 79 (69–155) | 362 (220–751) | 2074 (1332–4037) |
+| Native before, Tokio | 107 (101–201) | 563 (431–884) | 2628 (2397–4549) |
+| **Native, Tokio** | 95 (80–150) | 459 (266–751) | 2307 (1233–4620) |
+| Quinn, Tokio | 169 (138–335) | 935 (607–1324) | 3669 (2587–5177) |
 
-**Loss repair made a single echo about 6 µs slower.** One-task p50, before and after:
-
-| | Before | After |
+| 1100 B, one task, 3 runs | p50 | p99 |
 | --- | ---: | ---: |
-| 256 B, blocking | 30.2–30.9 | 32.3–37.9 |
-| 256 B, Tokio | 29.9–33.0 | 35.4–43.0 |
-| 1100 B, blocking | 32.9–34.4 | 37.0–40.0 |
-| 1100 B, Tokio | 35.0–36.3 | 41.5–43.4 |
+| Raw UDP, blocking | 16.9 (16.6–17.2) | 24 (23–37) |
+| Native before, blocking | 41.5 (41.3–42.5) | 67 (62–71) |
+| **Native, blocking** | 36.3 (34.4–36.6) | 60 (56–62) |
+| Native before, Tokio | 40.6 (39.4–43.4) | 78 (71–79) |
+| **Native, Tokio** | 34.1 (33.2–36.3) | 63 (63–72) |
+| Quinn, Tokio | 97.5 (94.2–120.6) | 153 (142–208) |
 
-Three later runs of the final code gave 37.0–39.4 µs blocking and 36.5–49.2 µs with Tokio
-at 256 B, against 29.5–30.5 and 31.7–32.3 before.
+The raw and Quinn rows pool the runs made next to both builds, twice as many. This wins
+back what loss repair had cost. It is **not** clearly faster than the version before loss
+repair, and the change of p99.9 is within the noise.
 
-An echo without sockets went from 2.06 to 2.38 µs at 256 B. The rest of the increase
-appears only when system calls run in between. Evicting data barely mattered in
-experiments and the cost followed the amount of code executed, which points at the
-instruction cache. Hardware profiling is blocked on this phone, so that is not
-confirmed. `repair(false)` recovers one to two microseconds.
+### Where the time goes
+
+Pinned to one fast core, ten runs, a 256-byte echo takes 17.4 µs over raw UDP. The same
+echo with nothing but AES-256-GCM added takes 20.6 µs, which is a floor for any protocol with
+this cipher on this phone. This crate takes 30.5 µs (before: 33.6). Of the 10 µs in between,
+only about 2 are protocol work with warm caches: an echo without sockets takes 2.1 µs with its
+encryption. The rest appears only when system calls run in between. Counting instructions
+one by one showed no hot spot, but a cost that follows the number of taken branches, at
+about 13 ns each. That fits a branch predictor that is cold after each system call, but
+hardware counters are blocked on this phone, so it is not confirmed.
+
+## Time to the first answer
+
+`load first`: dial through a relay with 25 ms of delay each way, send one message, wait for the
+answer. Two runs of 11 dials, medians of each:
+
+| | ms |
+| --- | ---: |
+| Native | 157, 157 |
+| Quinn | 126, 128 |
+| **Native, early message** | 107, 108 |
+| **Native, early message and token** | 55, 56 |
+
+Without the early message the handshake takes one round trip more than Quinn's, because the
+server first sends a cookie. What an early message gives up is in
+[protocol.md](protocol.md).
 
 ## Throughput and scale
 
-`--example load`, client and server on a thread each. CPU covers both sides, user and
-kernel. Quinn uses its default transport settings and larger packets where the path
-allows, while this crate always sends 1200 bytes. Old and new builds took turns.
+`--example load`, client and server on a thread each, on the two fast cores. CPU covers both
+sides, user and kernel. Quinn uses its default transport settings. Builds took turns in
+random order.
 
-One reliable stream, eight runs of 2 s of the final code:
+One reliable stream, 12 runs of 1 s, 24 for Quinn:
 
-| | MB/s | CPU µs per MB |
+| | MB/s, median (range) | CPU µs per MB |
 | --- | ---: | ---: |
-| Native before | 62–67 | 20500–22000 |
-| **Native after** | 89–131 | 10600–13900 |
-| Quinn | 106–129 | 11900–13700 |
+| Native before, 1200-byte datagrams | 155 (84–163) | 8640 |
+| **Native, up to 1452 bytes** | 185 (103–191) | 7250 |
+| Quinn, up to 1452 bytes | 165 (78–175) | 9360 |
 
-Loopback speed varies with what else the phone does. Runs of the same code reached 145 MB/s
-at a quieter time.
+That is only 12 % more than Quinn. The kernel is the limit: of 7.5 µs per datagram on the
+sending thread it takes 4.1, encryption takes 1.0. Sending the same datagrams without
+any protocol costs at least 2.8 to 3.0 µs each on this phone.
 
-Echoes of 100 bytes, 50 sessions in flight at a time, three runs. Raw UDP has no sessions
-and shows the floor.
+Where every link has jumbo frames, `max_datagram` can be raised. With 8952 bytes, three
+runs gave 303 to 306 MB/s. Quinn varied widely with that setting, from 4 to 106 MB/s, while with
+4000 bytes it was **faster**: 255 to 320 MB/s against 255 to 261.
 
-| Sessions | | Echoes/s | CPU µs per echo |
+Echoes of 100 bytes, 50 sessions in flight at a time, ten runs, five and two for Quinn:
+
+| Sessions | | Echoes/s, median (range) | CPU µs per echo |
 | ---: | --- | ---: | ---: |
-| 100 | Native before | 35000–46100 | 31–38 |
-| 100 | **Native after** | 33600–46800 | 34–41 |
-| 100 | Quinn | 17500–21400 | 79–93 |
-| 100 | Raw UDP | 41800–56600 | 23–29 |
-| 1000 | Native before | 21700–23500 | 61–65 |
-| 1000 | **Native after** | 31000–38400 | 39–46 |
-| 1000 | Quinn | 12700–14300 | 115–130 |
-| 1000 | Raw UDP | 41700–60400 | 26–34 |
+| 100 | Native before | 48000 (27200–52500) | 32 |
+| 100 | **Native** | 45500 (32400–54600) | 30 |
+| 100 | Quinn, all cores | 18100 (9400–18300) | 88 |
+| 100 | Raw UDP | 69000 (33100–75700) | 18 |
+| 1000 | Native before | 39100 (24100–46000) | 37 |
+| 1000 | **Native** | 34200 (25800–46700) | 37 |
+| 1000 | Quinn | 5300–15300 | 108–157 |
+| 1000 | Raw UDP | 62000 (30700–71300) | 19 |
 
-With a single session the wake-up of the other thread dominates. In six interleaved
-pairs the new version was about 9 % slower, with a median of 4220 echoes per second
-instead of 4630.
+**The speed work did not help here.** Two sends take 22 of about 31 µs per echo at 100
+sessions, and at 1000 sessions each echo also costs an acknowledgement of its own. One pair of
+threads on all cores reached 38800 to 52200 echoes per second, four independent pairs 48100
+to 64800, since six of the eight cores are slow ones.
 
-The gains come from GSO, `recvmmsg` and a compact list of session timers. The blocking
-driver does not use batched system calls. Where the system lacks them, the Tokio
-driver sends datagrams one by one. Only Linux on Android was tested.
+The blocking driver does not use batched system calls or larger datagrams. Where the
+system lacks them, the Tokio driver sends datagrams one by one. Only Linux on Android was
+tested.
+
+### Tried and dropped
+
+* Batches of 44 datagrams instead of 16: 161 against 164 MB/s.
+* A thread of its own for sending: 87 to 155 MB/s against 123 to 189, for more CPU time.
+* Profile-guided optimization: the instrumented build crashed on this phone.
 
 ## Conditions
 
 * Eight-core ARM64 phone, Android, Linux 5.10, Termux, Rust 1.100.1, release profile
   without LTO, IPv4 loopback.
 * **The phone was not idle.** The one-minute load average was 17 to 28 on eight cores
-  throughout. Clock speed, temperature and core placement were not
-  controlled. An independent repeat of the earlier version was slower overall: 41.5 µs
-  native, 22.5 raw UDP and 122.2 Quinn at 256 B on one task.
+  throughout. Clock speed and temperature were not controlled. Runs were restricted to the
+  two fast cores where a table does not say otherwise.
 * Raw UDP has no security, reliability or congestion control, and its latency sockets are
   connected. The native server uses an unconnected socket, as a server must.
 * In the latency test Quinn runs with Velark's endpoint settings and mutual TLS. It uses
@@ -222,17 +267,20 @@ driver sends datagrams one by one. Only Linux on Android was tested.
 
 ## Not measured
 
-Real networks, power use, packets larger than 1200 bytes, and Quinn under the simulated
-loss above.
+Real networks, a real path that carries less than 1452 bytes, power use, and Quinn under
+the simulated loss above. A comparison under loss is in
+[velark-compare](../../velark-compare/README.md).
 
 ## Reproduce
 
 ```sh
 cargo test --release -p velark-native --lib report -- --ignored --nocapture
 cargo build --release --locked -p velark-native --examples
-target/release/examples/echo 1 12 256
-target/release/examples/echo 1 12 1100
+target/release/examples/echo 1 50 256
+target/release/examples/echo 1 50 1100
 target/release/examples/costs
-target/release/examples/load bulk 2 4
-target/release/examples/load echo 1000 8 3
+target/release/examples/load bulk 1 12
+target/release/examples/load echo 1000 30 3
+target/release/examples/load echo 100 200 1 4
+target/release/examples/load first 25 11
 ```

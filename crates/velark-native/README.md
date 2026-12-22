@@ -14,6 +14,9 @@ its list of known gaps, before relying on it for anything.
 * Repair of lost messages while they are still useful: retransmission, Reed-Solomon
   parity and copies, chosen from measured loss and paid for from the congestion window.
   `ChannelConfig::repair(false)` turns it off per channel, `max_age` sets the deadline.
+* Bulk data fills the datagrams that the path carries, found by padded probes.
+* Optionally the first message travels with the handshake, with weaker protection. See
+  `Endpoint::connect_early` before using it.
 * A sans-I/O `Endpoint`, with thin blocking and Tokio drivers that add no
   background tasks. An uncongested message is encrypted and sent before `send`
   returns.
