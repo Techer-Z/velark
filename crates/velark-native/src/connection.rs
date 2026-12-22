@@ -1058,13 +1058,14 @@ impl Connection {
         let (interval, between) = (self.pulse.small.interval, self.pulse.all.interval);
         let stride = interval.as_secs_f64() / between.as_secs_f64().max(1e-6);
         let (path, thinned) = (&self.path, self.path.thinned(stride));
+        // With other packets in between there is a choice of when to send a sum.
+        let few = between * 3 < interval * 2;
         let mut rate = 1.0f32;
         for c in &mut self.channels {
-            c.adapt(path, &thinned, interval);
+            c.adapt(path, &thinned, interval, few);
             rate = rate.max(c.cover.rate);
         }
-        // With other packets in between there is a choice of when to send a sum.
-        let apart = (between * 3 < interval * 2).then(|| {
+        let apart = few.then(|| {
             let share = interval / (2.0 * rate).ceil() as u32;
             share.min(path.burst).max(Duration::from_millis(1))
         });

@@ -284,8 +284,9 @@ impl Channel {
     // ---- sending ----
 
     /// Plan repairs for changed path conditions. A packet with small messages leaves about
-    /// every `interval`, and those alone would see the path as `thinned`.
-    pub fn adapt(&mut self, path: &Path, thinned: &Path, interval: Duration) {
+    /// every `interval`, and those alone would see the path as `thinned`. If they are `few`
+    /// among larger ones, sums cost next to nothing.
+    pub fn adapt(&mut self, path: &Path, thinned: &Path, interval: Duration, few: bool) {
         self.patient = patient(&self.cfg, path);
         if !self.cfg.repair {
             return;
@@ -306,6 +307,9 @@ impl Channel {
         if latest.is_some() && rate > 0.0 {
             // Only the packets until the next message can help.
             rate = 1.0;
+        }
+        if few && rate > 0.0 {
+            rate = rate.max(1.0);
         }
         self.cover = Cover {
             // Too few packets leave in time to carry a sum.

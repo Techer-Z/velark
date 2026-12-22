@@ -83,9 +83,10 @@ impl Path {
             0 => 0.0,
             _ => (-self.horizon(lifetime).as_secs_f64() / mean.max(1e-6)).exp(),
         };
+        // One percent of the losses may remain, since heavy loss would cost too much otherwise.
         // What sums cannot repair has to survive the remaining retries, each of which
         // comes a round trip later, when a typical burst is over.
-        let target = TARGET.max(self.loss * lasting);
+        let target = TARGET.max(self.loss * lasting.max(0.01));
         let tolerated = target / self.retry_fails().powi(retries);
         (self.loss > tolerated).then_some(tolerated)
     }

@@ -314,8 +314,10 @@ packets was lost, and it is no longer than the small frames of the largest of th
 Sums ride in packets that leave anyway if there is room. The sender chooses their number:
 
 * **For unreliable messages** from loss, burst length and round-trip time: the fewest
-  that miss 0.02 % of messages, between one sum in five packets and three per packet. If
-  retransmission alone gets there in time, there are none.
+  after which 0.02 % of all messages or 1 % of the lost ones are still missed, whichever is
+  more. That is between one sum in five packets and three per packet, and at least one per
+  packet if larger traffic flows as well. If retransmission alone gets there in time,
+  there are none.
 * **For small reliable messages** a retransmission always succeeds in the end, but a lone
   one has no later packet that reveals its loss. It would wait for a probe timeout, about
   the round trip plus 11 ms. So once the path loses 0.1 % of packets, one to three sums
