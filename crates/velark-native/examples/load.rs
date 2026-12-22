@@ -7,9 +7,10 @@
 //! direction. Both sides look for the largest datagram up to 1452 bytes, or the given size.
 //! `load first [one-way delay in ms] [repeats]` dials through a relay that delays every
 //! datagram and measures the time until the first message is answered.
-//! `load echo [sessions] [rounds] [repeats]` echoes a 100-byte datagram on every
+//! `load echo [sessions] [rounds] [repeats] [pairs]` echoes a 100-byte datagram on every
 //! session, 50 sessions at a time, from one client socket to one server socket. Raw
-//! UDP does the same on one unconnected socket pair, as the floor.
+//! UDP does the same on one unconnected socket pair, as the floor. More than one pair of
+//! client and server shows how independent endpoints share the cores.
 use quinn::rustls::pki_types::PrivatePkcs8KeyDer;
 use std::{
     future::Future,
@@ -536,6 +537,26 @@ fn first(delay: Duration, repeats: usize) -> Result<(), Error> {
     Ok(())
 }
 
+/// Independent pairs of client and server, each on its own port and two threads. Their
+/// rates add up. The CPU time of the process is averaged over their measurements.
+fn side_by_side(
+    pairs: usize,
+    echo: fn(usize, usize) -> Result<Outcome, Error>,
+    sessions: usize,
+    rounds: usize,
+) -> Result<(f64, f64), Error> {
+    let all: Vec<_> = (0..pairs)
+        .map(|_| thread::spawn(move || echo(sessions, rounds)))
+        .collect();
+    let (mut rate, mut cpu, mut echoes) = (0.0, 0.0, 0.0);
+    for one in all {
+        let o = one.join().map_err(|_| "a pair panicked")??;
+        rate += o.amount as f64 / o.time.as_secs_f64();
+        cpu += o.cpu.as_nanos() as f64 / 1e3 / pairs as f64;
+        echoes += o.amount as f64;
+    }
+    Ok((rate, cpu / echoes))
+}
 fn main() -> Result<(), Error> {
     let args: Vec<String> = std::env::args().collect();
     let number = |i: usize, default| args.get(i).map_or(Ok(default), |s| s.parse::<usize>());
@@ -557,16 +578,17 @@ fn main() -> Result<(), Error> {
         }
     } else {
         let (sessions, rounds) = (number(2, 100)?, number(3, 200)?);
-        println!("| {sessions} sessions, echo | echoes/s | CPU us per echo |\n|---|--:|--:|");
+        let pairs = number(5, 1)?.max(1);
+        println!(
+            "| {pairs} x {sessions} sessions, echo | echoes/s | CPU us per echo |\n|---|--:|--:|"
+        );
         for _ in 0..number(4, 3)? {
             for (name, f) in [
                 ("native", echo_native as fn(_, _) -> _),
                 ("quinn", echo_quinn),
                 ("raw UDP", echo_raw),
             ] {
-                let o = f(sessions, rounds)?;
-                let rate = o.amount as f64 / o.time.as_secs_f64();
-                let cost = o.cpu.as_nanos() as f64 / 1e3 / o.amount as f64;
+                let (rate, cost) = side_by_side(pairs, f, sessions, rounds)?;
                 println!("| {name} | {rate:.0} | {cost:.1} |");
             }
         }
