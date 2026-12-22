@@ -114,36 +114,33 @@ fn run(seed: u64) -> (u64, u64) {
     while now < end {
         // A dial gives up after a few seconds, so the trouble starts later.
         let ready = sides.iter().all(|s| s.id.is_some());
-        for i in 0..2 {
+        for (i, side) in sides.iter_mut().enumerate() {
             let mut leaving = vec![];
             let mut got = Taken::default();
-            sides[i].end.on_timeout(now, |e| take(e, &mut got));
+            side.end.on_timeout(now, |e| take(e, &mut got));
             if now >= next_app
                 && now < stop
-                && let Some(id) = sides[i].id
+                && let Some(id) = side.id
             {
                 let ch = 1 + rng.below(CHANNELS.into()) as u8;
-                let n = sides[i].sent[ch as usize];
+                let n = side.sent[ch as usize];
                 let size = rng.below(len) as usize;
-                match sides[i]
-                    .end
-                    .send(now, id, ch, &message(n, ch, size), &mut out)
-                {
+                match side.end.send(now, id, ch, &message(n, ch, size), &mut out) {
                     Ok((Sent::Datagram(k), _)) => leaving.push(out[..k].to_vec()),
                     Ok(_) => {}
-                    Err(SendError::Full) => sides[i].sent[ch as usize] -= 1,
+                    Err(SendError::Full) => side.sent[ch as usize] -= 1,
                     Err(e) => panic!("seed {seed}: {e:?}"),
                 }
-                sides[i].sent[ch as usize] += 1;
+                side.sent[ch as usize] += 1;
             }
-            while let Some((k, _)) = sides[i].end.poll_transmit(now, &mut out) {
+            while let Some((k, _)) = side.end.poll_transmit(now, &mut out) {
                 leaving.push(out[..k].to_vec());
             }
-            sides[i].accept(got, seed);
+            side.accept(got, seed);
             for d in leaving {
-                let bad = if sides[i].burst { stay } else { loss };
-                sides[i].burst = ready && now < stop && rng.chance(bad);
-                if sides[i].burst {
+                let bad = if side.burst { stay } else { loss };
+                side.burst = ready && now < stop && rng.chance(bad);
+                if side.burst {
                     continue;
                 }
                 for _ in 0..1 + u64::from(rng.chance(dup)) {
