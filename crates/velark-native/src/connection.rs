@@ -462,7 +462,6 @@ impl Connection {
         };
         let (cover, patient) = (c.cover, c.patient && frame.small());
         let covered = frame.small() && cover.wanted();
-        self.pulse.beat(now, frame.small());
         let lazy = patient && self.pulse.reveals_loss(self.lossy);
         let mut w = self.begin(now, out);
         self.write_ack(now, &mut w);
@@ -484,6 +483,7 @@ impl Connection {
         let (pn, len) = self.seal(now, out, end).ok_or(SendError::NotConnected)?;
         // The rest is bookkeeping, which the datagram need not wait for.
         emit(&out[..len]);
+        self.pulse.beat(now, frame.small());
         self.channels[i as usize].direct(now, payload);
         self.credit(end - extra);
         let mut segments = Segments::default();
@@ -910,6 +910,7 @@ impl Connection {
         const BROKEN: Fatal = Fatal(CloseReason::Protocol);
         let mut r = Reader(plain);
         let (mut eliciting, mut lazy, mut data) = (false, false, false);
+        let mut sums = 0;
         while !r.0.is_empty() {
             let rest = r.0;
             match read_frame(&mut r).ok_or(BROKEN)? {
@@ -925,6 +926,11 @@ impl Connection {
                     self.on_rebuilt(newest, mask).ok_or(BROKEN)?;
                 }
                 Frame::Repair(sum) => {
+                    // Solving them takes time, so a packet may not hold many.
+                    sums += 1;
+                    if sums > crate::shield::MOST {
+                        return Err(BROKEN);
+                    }
                     eliciting = true;
                     self.on_sum(&sum, &mut deliver)?;
                 }

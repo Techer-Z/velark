@@ -52,29 +52,36 @@ fn main() -> Result<(), Error> {
         b.recv(&mut buf).expect("receive");
     });
 
-    for size in [0, 64, 256, 1100] {
+    let sizes = [0, 64, 256, 1100].map(|size| (size, 1));
+    for (size, sessions) in sizes.into_iter().chain([(100, 100), (100, 1000)]) {
         let (c, s) = (Identity::generate()?, Identity::generate()?);
         let channels = vec![ChannelConfig::latest(1)];
         let now = Instant::now();
         let allow = c.public();
         let key = s.public();
         let mut client = Endpoint::new(now, Config::new(c, channels.clone()))?;
-        let mut server = Endpoint::new(now, Config::new(s, channels).allow(allow))?;
-        let id = client.connect(now, to_b, key).ok_or("connect")?;
+        let mut config = Config::new(s, channels).allow(allow);
+        config.max_sessions_per_peer = sessions;
+        config.handshakes_per_second = u32::MAX;
+        let mut server = Endpoint::new(now, config)?;
         let (mut out, mut reply) = ([0; MAX_DATAGRAM], [0; MAX_DATAGRAM]);
-        let mut peer = None;
-        while peer.is_none() {
-            while let Some((n, _)) = client.poll_transmit(now, &mut out) {
-                if let Some(n) = server.receive(now, to_a, &mut out[..n], &mut reply, |e| {
-                    if let Event::Connected { conn, .. } = e {
-                        peer = Some(conn);
+        let mut pairs = vec![];
+        while pairs.len() < sessions {
+            let id = client.connect(now, to_b, key).ok_or("connect")?;
+            let mut peer = None;
+            while peer.is_none() {
+                while let Some((n, _)) = client.poll_transmit(now, &mut out) {
+                    if let Some(n) = server.receive(now, to_a, &mut out[..n], &mut reply, |e| {
+                        if let Event::Connected { conn, .. } = e {
+                            peer = Some(conn);
+                        }
+                    }) {
+                        client.receive(now, to_b, &mut reply[..n], &mut out, |_| {});
                     }
-                }) {
-                    client.receive(now, to_b, &mut reply[..n], &mut out, |_| {});
                 }
             }
+            pairs.push((id, peer.ok_or("connected")?));
         }
-        let peer = peer.ok_or("connected")?;
         let data = [7; MAX_DATAGRAM];
         let mut trip = |from: &mut Endpoint, id, to: &mut Endpoint, addr, back| {
             let now = Instant::now();
@@ -104,10 +111,15 @@ fn main() -> Result<(), Error> {
                 from.receive(now, back, &mut out[..n], &mut reply, |_| {});
             }
         };
-        time(&format!("protocol echo, no sockets, {size} B"), || {
-            trip(&mut client, id, &mut server, to_a, to_b);
-            trip(&mut server, peer, &mut client, to_b, to_a);
-        });
+        let mut turns = (0..sessions).cycle();
+        time(
+            &format!("protocol echo, {sessions} sessions, {size} B"),
+            || {
+                let (id, peer) = pairs[turns.next().unwrap_or(0)];
+                trip(&mut client, id, &mut server, to_a, to_b);
+                trip(&mut server, peer, &mut client, to_b, to_a);
+            },
+        );
     }
 
     for busy in [false, true] {

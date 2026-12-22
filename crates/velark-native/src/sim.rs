@@ -604,6 +604,7 @@ fn broken_repairs_are_cut_off() {
             vec![F_REBUILT, 0, 0, 0xff, 0xff],
         ),
         ("cut off", vec![F_REPAIR, 0, 1]),
+        ("more than a packet may hold", sum(1, 1, &[0; 9]).repeat(4)),
     ];
     for (name, frame) in bad {
         let mut net = Net::new(&channels, Link::clean(MS), 1);

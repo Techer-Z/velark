@@ -20,12 +20,14 @@ pub(crate) const COVERED: usize = 16;
 /// Sums owed at most, so that a pause of sending does not lead to a burst of them.
 const MAX_DEBT: f32 = 4.0;
 /// Sums in one packet at most.
-const MOST: usize = 3;
+pub(crate) const MOST: usize = 3;
 /// Packets with small frames a receiver keeps, and how many numbers it looks back.
 const KEPT: usize = 64;
 const REACH: u64 = 320;
 /// Sums with several unknowns a receiver keeps.
 const MAX_ROWS: usize = 16;
+/// Unknown packets per sum. An honest sender rarely gets near this.
+const MAX_TERMS: usize = 32;
 const SPARE: usize = 16;
 
 /// Factor of packet `pn` in the sum `row`, an entry of a Cauchy matrix. Any 128 rows and
@@ -497,6 +499,9 @@ impl Rebuild {
         let Some(&(pivot, first)) = row.terms.first() else {
             return;
         };
+        if row.terms.len() > MAX_TERMS {
+            return;
+        }
         let inverse = INVERSE[usize::from(first)];
         scale(&mut row.data, inverse);
         for t in &mut row.terms {
@@ -505,6 +510,7 @@ impl Rebuild {
         for other in &mut self.rows {
             other.eliminate(pivot, &row);
         }
+        self.rows.retain(|r| r.terms.len() <= MAX_TERMS);
         if self.rows.len() == MAX_ROWS {
             // The oldest has waited longest in vain.
             let oldest = (0..MAX_ROWS).min_by_key(|&i| self.rows[i].terms[0].0);
@@ -761,6 +767,7 @@ pub(crate) mod tests {
         let mut rebuild = Rebuild::default();
         let mut buf = [0u8; MAX_SUM];
         let (mut most, mut made_up) = (0, 0);
+        let mut slowest = std::time::Duration::ZERO;
         for pn in 0..50_000u64 {
             buf.iter_mut().for_each(|b| *b = dice.next() as u8);
             let mut mask = dice.next() & dice.next() & dice.next() | 1;
@@ -773,6 +780,7 @@ pub(crate) mod tests {
                 mask,
                 sum: &buf[..3 + dice.next() as usize % (MAX_SUM - 3)],
             };
+            let begin = std::time::Instant::now();
             rebuild.sum(
                 pn,
                 &sum,
@@ -785,11 +793,15 @@ pub(crate) mod tests {
             if pn % 5 == 0 {
                 rebuild.arrived(pn, &buf[..100], |_| {});
             }
+            slowest = slowest.max(begin.elapsed());
+            let terms = rebuild.rows.iter().all(|r| r.terms.len() <= MAX_TERMS);
+            assert!(terms);
             most = most.max(rebuild.held());
             assert!(rebuild.rows.len() <= MAX_ROWS && rebuild.known.len() <= KEPT);
         }
         assert!(most <= (KEPT + MAX_ROWS) * MAX_SUM, "{most}");
         assert!(made_up > 0);
+        eprintln!("slowest: {slowest:?}");
     }
 
     /// Write a sum in packet 1 over packet 0 alone, whose small frames would be `frames`.
