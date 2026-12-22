@@ -213,3 +213,100 @@ async fn a_server_dialed_by_wildcard_address_is_recognized() {
         () = serve => panic!("server stopped"),
     }
 }
+
+/// Both drivers dial with a message, and again with the token from the first session.
+#[tokio::test]
+async fn drivers_send_with_the_handshake() {
+    let (c, s) = configs();
+    let early = |mut config: Config| {
+        config.channels = vec![ChannelConfig::reliable(2).early(true)];
+        config
+    };
+    let (c, s) = (early(c), early(s));
+    let key = s.identity.public();
+    let server = Socket::listen(any(), s).unwrap();
+    let to = server.local_addr().unwrap();
+    let thread = thread::spawn(|| echo(server));
+    let hello = Some((2, &b"hello"[..]));
+
+    let (mut client, id) = Socket::connect_early(any(), to, key, c.clone(), None, hello).unwrap();
+    let mut back = vec![];
+    while back.is_empty() {
+        client
+            .poll(WAIT, |e| {
+                if let Event::Message { payload, .. } = e {
+                    back = payload.to_vec();
+                }
+            })
+            .unwrap();
+    }
+    assert_eq!(back, b"hello");
+    let token = client.endpoint().resume_token(id);
+    assert!(token.is_some());
+
+    let (mut client, id) = AsyncSocket::connect_early(any(), to, key, c, token, hello)
+        .await
+        .unwrap();
+    back.clear();
+    while back.is_empty() {
+        let copy = |e: Event<'_>| {
+            if let Event::Message { payload, .. } = e {
+                back = payload.to_vec();
+            }
+        };
+        client.recv(copy).await.unwrap();
+    }
+    assert_eq!(back, b"hello");
+    client.close(id, 3).await.unwrap();
+    thread.join().unwrap();
+}
+
+/// Bulk data finds the largest datagram, also again on a new socket.
+#[tokio::test]
+async fn bulk_grows_its_datagrams() {
+    for (largest, average) in [(1200, 1000), (1452, 1300), (8952, 4000)] {
+        let (mut c, s) = configs();
+        c.max_datagram = largest;
+        let key = s.identity.public();
+        let mut server = AsyncSocket::listen(any(), s).await.unwrap();
+        let to = server.local_addr().unwrap();
+        let receiver = tokio::spawn(async move {
+            let (mut got, mut open) = (0, true);
+            while open {
+                let count = |e: Event<'_>| match e {
+                    Event::Message { payload, .. } => {
+                        assert_eq!(payload[0], got as u8);
+                        got += 1;
+                    }
+                    Event::Closed { .. } => open = false,
+                    Event::Connected { .. } => {}
+                };
+                server.recv(count).await.unwrap();
+            }
+            got
+        });
+        let (mut client, id) = AsyncSocket::connect(any(), to, key, c).await.unwrap();
+        let mut sent = 0;
+        for round in 1..=2 {
+            let before = client.endpoint().stats(id).unwrap().packets_sent;
+            while sent < round * 200 {
+                if client.send(id, 2, &[sent as u8; 20_000]).await.is_ok() {
+                    sent += 1;
+                }
+                let _ = tokio::time::timeout(Duration::from_micros(50), client.recv(|_| {})).await;
+            }
+            while client.endpoint().stats(id).unwrap().bytes_in_flight > 0 {
+                client.recv(|_| {}).await.unwrap();
+            }
+            let packets = client.endpoint().stats(id).unwrap().packets_sent - before;
+            let each = 200 * 20_000 / packets;
+            assert!(
+                each > average && each <= largest as u64,
+                "{each} of {largest}"
+            );
+            client.rebind(any()).await.unwrap();
+        }
+        client.close(id, 0).await.unwrap();
+        assert_eq!(receiver.await.unwrap(), sent);
+    }
+}

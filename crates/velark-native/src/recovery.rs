@@ -11,15 +11,12 @@
 //!   much is in flight is the path's own.
 use crate::{
     repair::{Capacity, Path},
-    wire::{ACK_WORDS, Ack, MAX_DATAGRAM},
-};
-use std::{
-    cmp::Ordering,
-    collections::VecDeque,
     time::{Duration, Instant},
+    wire::{ACK_WORDS, Ack, BASE_DATAGRAM},
 };
+use std::{cmp::Ordering, collections::VecDeque};
 
-const MTU: u64 = MAX_DATAGRAM as u64;
+const MTU: u64 = BASE_DATAGRAM as u64;
 const INITIAL_WINDOW: u64 = 10 * MTU;
 const MIN_WINDOW: u64 = 4 * MTU;
 /// Bounds sender bookkeeping for one connection.
@@ -413,6 +410,10 @@ impl Recovery {
     pub fn rtt(&self) -> Option<Duration> {
         self.srtt
     }
+    #[cfg(test)]
+    pub fn squeeze(&mut self) {
+        self.window = MIN_WINDOW;
+    }
     pub fn window(&self) -> u64 {
         self.window
     }
@@ -516,6 +517,7 @@ impl Recovery {
             .then(|| self.refilled + Duration::from_secs_f64(short / self.rate()) + TICK)
     }
 
+    #[inline(always)]
     pub fn on_sent(&mut self, now: Instant, pn: u64, bytes: usize, segments: Segments) {
         self.in_flight += bytes as u64;
         let idle = now.saturating_duration_since(self.recent_at).as_secs_f64();
@@ -540,6 +542,7 @@ impl Recovery {
         self.probes = self.probes.saturating_sub(1);
     }
 
+    #[inline(always)]
     pub fn on_ack(
         &mut self,
         now: Instant,
@@ -1116,7 +1119,7 @@ mod tests {
             unit: 0,
             number: pn as u32,
         });
-        r.on_sent(now, pn, MAX_DATAGRAM, s);
+        r.on_sent(now, pn, BASE_DATAGRAM, s);
     }
 
     /// Feed a trend with loads around 50 and the given chance of loss for each.

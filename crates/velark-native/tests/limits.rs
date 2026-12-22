@@ -68,9 +68,9 @@ fn packets_from_port_zero_get_no_reply() {
     a.connect(now, "192.0.2.2:2".parse().unwrap(), s.public())
         .unwrap();
     let (mut init, mut out) = ([0; MAX_DATAGRAM], [0; MAX_DATAGRAM]);
-    a.poll_transmit(now, &mut init).unwrap();
+    let (n, _) = a.poll_transmit(now, &mut init).unwrap();
     for (from, replies) in [("192.0.2.1:0", false), ("192.0.2.1:1", true)] {
-        let reply = b.receive(now, from.parse().unwrap(), &mut init, &mut out, |_| {});
+        let reply = b.receive(now, from.parse().unwrap(), &mut init[..n], &mut out, |_| {});
         assert_eq!(reply.is_some(), replies);
     }
 }

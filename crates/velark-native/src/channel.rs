@@ -1,13 +1,11 @@
 //! Per-channel settings, reliable ordering, and dispatch by delivery mode.
 use crate::{
     repair::{Capacity, Path},
-    unreliable::{Inbox, MAX_COPIED, Outbox},
-    wire::{Data, MAX_FRAGMENT, expand},
-};
-use std::{
-    collections::VecDeque,
     time::{Duration, Instant},
+    unreliable::{Inbox, MAX_COPIED, Outbox},
+    wire::{BASE_DATAGRAM, Data, HEADER, MAX_FRAGMENT, MAX_SEGMENT, MIN_ACK, Shard, TAG, expand},
 };
+use std::collections::VecDeque;
 
 /// Largest accepted `max_message`.
 pub(crate) const MAX_MESSAGE: usize = 1024 * MAX_FRAGMENT;
@@ -17,6 +15,8 @@ const COPY_SCAN: usize = 24;
 /// Target for getting a reliable message through, beyond the one-way delay.
 const PROMPT: Duration = Duration::from_millis(50);
 const SPARE_BUFFERS: usize = 32;
+/// Random loss of one datagram in five does this once in 400,000 datagrams.
+const STRIKES: u8 = 8;
 
 /// How a channel delivers messages.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,9 +44,12 @@ pub struct ChannelConfig {
     pub queue_bytes: usize,
     /// Useful lifetime of an unreliable message. It is dropped after waiting this
     /// long locally, and not repaired if the repair would arrive later than this.
-    pub max_age: Option<Duration>,
+    pub max_age: Option<std::time::Duration>,
     /// Reliable segments that may be unacknowledged, at most 512.
     pub window: usize,
+    /// Take a message that arrives with the handshake, and send one that way. See
+    /// [`crate::Endpoint::connect_early`]. Off by default.
+    pub early: bool,
     /// Protect messages against loss: retransmit unreliable ones while they are
     /// useful and add parity or copies when the path needs it.
     pub repair: bool,
@@ -61,6 +64,7 @@ impl ChannelConfig {
             queue_bytes: 256 * 1024,
             max_age: None,
             window: 128,
+            early: false,
             repair: true,
         }
     }
@@ -85,7 +89,7 @@ impl ChannelConfig {
         self.queue_bytes = bytes;
         self
     }
-    pub fn max_age(mut self, age: Duration) -> Self {
+    pub fn max_age(mut self, age: std::time::Duration) -> Self {
         self.max_age = Some(age);
         self
     }
@@ -100,6 +104,12 @@ impl ChannelConfig {
         self
     }
 
+    /// Allow messages that travel with the handshake. They are not forward secret.
+    pub fn early(mut self, on: bool) -> Self {
+        self.early = on;
+        self
+    }
+
     pub(crate) fn valid(&self) -> bool {
         (1..=MAX_MESSAGE).contains(&self.max_message)
             && self.queue_bytes >= self.max_message
@@ -110,7 +120,7 @@ impl ChannelConfig {
         let whole = self.max_message.div_ceil(MAX_FRAGMENT) * MAX_FRAGMENT;
         match self.mode {
             Mode::Unordered | Mode::Latest => Inbox::budget(self),
-            Mode::Reliable => self.window * MAX_FRAGMENT + whole,
+            Mode::Reliable => self.window * MAX_SEGMENT + whole,
         }
     }
 }
@@ -126,15 +136,73 @@ struct Outgoing {
     state: State,
     more: bool,
     sends: u8,
+    /// For a segment that is too long for the path: the first half was just written,
+    /// and which halves have arrived, one bit each.
+    begun: bool,
+    arrived: u8,
     last_sent: Instant,
     data: Vec<u8>,
+}
+impl Outgoing {
+    fn new(state: State, now: Instant, data: Vec<u8>, more: bool) -> Self {
+        Self {
+            state,
+            more,
+            sends: u8::from(state == State::Sent),
+            begun: false,
+            arrived: 0,
+            last_sent: now,
+            data,
+        }
+    }
 }
 
 #[derive(Default)]
 struct Incoming {
     present: bool,
     more: bool,
+    /// Halves received while the segment is not complete, one bit each.
+    halves: u8,
     data: Vec<u8>,
+}
+impl Incoming {
+    /// Take a whole segment or one half. Returns whether the segment is complete.
+    fn add(&mut self, d: &Data<'_>) -> Result<bool, Violation> {
+        let Some(shard) = d.shard else {
+            self.halves = 0;
+            self.more = d.more;
+            self.data.clear();
+            self.data.extend_from_slice(d.payload);
+            return Ok(true);
+        };
+        let Shard::Half { second, total } = shard else {
+            return Err(Violation);
+        };
+        let total = total as usize;
+        if !(MAX_FRAGMENT + 1..=MAX_SEGMENT).contains(&total) {
+            return Err(Violation);
+        }
+        if self.halves == 0 {
+            self.more = d.more;
+            self.data.clear();
+            self.data.resize(total, 0);
+        }
+        let middle = total.div_ceil(2);
+        let place = match second {
+            false => 0..middle,
+            true => middle..total,
+        };
+        if self.data.len() != total || self.more != d.more || place.len() != d.payload.len() {
+            return Err(Violation);
+        }
+        self.data[place].copy_from_slice(d.payload);
+        self.halves |= 1 << u8::from(second);
+        let complete = self.halves == 3;
+        if complete {
+            self.halves = 0;
+        }
+        Ok(complete)
+    }
 }
 
 /// The peer broke a rule that a correct implementation cannot break.
@@ -164,6 +232,10 @@ pub(crate) struct Channel {
     fresh: usize,
     lost: usize,
     copies: u8,
+    /// Most bytes to put into a segment.
+    segment: usize,
+    /// Losses in a row of whole segments longer than `MAX_FRAGMENT`.
+    strikes: u8,
     spacing: Duration,
 
     // Reliable, receiving.
@@ -185,6 +257,8 @@ impl Channel {
             fresh: 0,
             lost: 0,
             copies: 0,
+            segment: MAX_FRAGMENT,
+            strikes: 0,
             spacing: Duration::ZERO,
             expected: 0,
             held: Vec::new(),
@@ -224,6 +298,7 @@ impl Channel {
     }
 
     /// Nothing is waiting, so a new message may go straight into a packet.
+    #[inline(always)]
     pub fn idle(&self) -> bool {
         if self.reliable() {
             self.lost == 0 && self.fresh == self.out.len() && self.out.len() < self.cfg.window
@@ -241,24 +316,25 @@ impl Channel {
 
     /// Record an unfragmented message that is being sent right now and return its
     /// number. `None` means a reliable channel reached its byte limit.
-    pub fn direct(&mut self, now: Instant, payload: &[u8]) -> Option<u32> {
+    #[inline(always)]
+    pub fn direct(&mut self, now: Instant, payload: &[u8]) {
         if !self.reliable() {
-            return Some(self.outbox.direct(now, payload));
-        }
-        if self.queued + payload.len() > self.cfg.queue_bytes {
-            return None;
+            return self.outbox.direct(now, payload);
         }
         let data = self.store(payload);
         self.queued += payload.len();
-        self.out.push_back(Outgoing {
-            state: State::Sent,
-            more: false,
-            sends: 1,
-            last_sent: now,
-            data,
-        });
+        self.out
+            .push_back(Outgoing::new(State::Sent, now, data, false));
         self.fresh = self.out.len();
-        Some((self.base + self.out.len() as u64 - 1) as u32)
+    }
+    /// The number `direct` will give to a message, unless there is no room for it.
+    #[inline(always)]
+    pub fn next_number(&self, len: usize) -> Option<u32> {
+        if !self.reliable() {
+            return Some(self.outbox.next_number());
+        }
+        let fits = self.queued + len <= self.cfg.queue_bytes;
+        fits.then_some((self.base + self.out.len() as u64) as u32)
     }
 
     /// Returns false if a reliable queue has no room.
@@ -267,7 +343,7 @@ impl Channel {
             self.outbox.enqueue(now, payload);
             return true;
         }
-        let count = payload.len().div_ceil(MAX_FRAGMENT).max(1);
+        let count = payload.len().div_ceil(self.segment).max(1);
         // Empty and tiny messages still cost a segment, so bound the count too.
         if self.queued + payload.len() > self.cfg.queue_bytes
             || self.out.len() + count > self.cfg.window.max(count) + MAX_RELIABLE_WINDOW * 8
@@ -276,17 +352,31 @@ impl Channel {
         }
         self.queued += payload.len();
         for i in 0..count {
-            let end = payload.len().min((i + 1) * MAX_FRAGMENT);
-            let data = self.store(&payload[i * MAX_FRAGMENT..end]);
-            self.out.push_back(Outgoing {
-                state: State::Unsent,
-                more: i + 1 < count,
-                sends: 0,
-                last_sent: now,
-                data,
-            });
+            let end = payload.len().min((i + 1) * self.segment);
+            let data = self.store(&payload[i * self.segment..end]);
+            let more = i + 1 < count;
+            self.out
+                .push_back(Outgoing::new(State::Unsent, now, data, more));
         }
         true
+    }
+    /// Datagrams of this size get through now.
+    pub fn fit(&mut self, datagram: usize) {
+        // Leaves room for a short acknowledgement next to full segments.
+        let room = datagram - HEADER - TAG - MIN_ACK;
+        let each = room / room.div_ceil(MAX_SEGMENT + 8) - 8;
+        self.segment = match each {
+            _ if datagram <= BASE_DATAGRAM => MAX_FRAGMENT,
+            MAX_FRAGMENT.. => each,
+            // One more than fit would leave them too short.
+            _ if room >= MAX_SEGMENT + 8 => MAX_SEGMENT,
+            _ => MAX_FRAGMENT,
+        };
+        self.strikes = 0;
+    }
+    /// Many segments in a row got lost that only a larger datagram could hold.
+    pub fn too_large(&self) -> bool {
+        self.strikes >= STRIKES
     }
 
     /// Offer the next frame to `write`, which returns false if it does not fit.
@@ -319,28 +409,42 @@ impl Channel {
     ) -> Option<Written> {
         let seg = &mut self.out[i];
         let number = (self.base + i as u64) as u32;
+        // It was cut for a path that carried more. Write one half per call, and stay
+        // in the same state until all that is missing has been written.
+        let half = (seg.data.len() > self.segment).then_some(seg.begun || seg.arrived & 1 != 0);
+        let middle = seg.data.len().div_ceil(2);
         let wrote = write(&Data {
             mode: Mode::Reliable as u8,
             channel: self.cfg.id,
             seq: number,
-            shard: None,
+            shard: half.map(|second| Shard::Half {
+                second,
+                total: seg.data.len() as u16,
+            }),
             more: seg.more,
-            payload: &seg.data,
+            payload: match half {
+                None => &seg.data,
+                Some(false) => &seg.data[..middle],
+                Some(true) => &seg.data[middle..],
+            },
         });
         if !wrote {
             return None;
         }
-        match seg.state {
-            State::Lost => self.lost -= 1,
-            State::Unsent => self.fresh += 1,
-            _ => {}
+        seg.begun = half == Some(false) && seg.arrived & 2 == 0;
+        if !seg.begun {
+            match seg.state {
+                State::Lost => self.lost -= 1,
+                State::Unsent => self.fresh += 1,
+                _ => {}
+            }
+            seg.state = State::Sent;
+            seg.sends = seg.sends.saturating_add(1);
+            seg.last_sent = now;
         }
-        seg.state = State::Sent;
-        seg.sends = seg.sends.saturating_add(1);
-        seg.last_sent = now;
         Some(Written {
             number,
-            unit: 0,
+            unit: half.map_or(0, |second| 1 + u16::from(second)),
             redundant,
         })
     }
@@ -373,14 +477,25 @@ impl Channel {
         let i = number.wrapping_sub(self.base as u32) as usize;
         (i < self.out.len()).then_some(i)
     }
-    pub fn acked(&mut self, number: u32, unit: u16) {
+    /// The peer has this frame. Returns true if that made room to send more.
+    #[inline(always)]
+    pub fn acked(&mut self, number: u32, unit: u16) -> bool {
         if !self.reliable() {
-            return self.outbox.acked(number, unit);
+            self.outbox.acked(number, unit);
+            return false;
         }
         let Some(i) = self.position(number) else {
-            return;
+            return false;
         };
         let seg = &mut self.out[i];
+        if unit > 0 {
+            seg.arrived |= unit as u8;
+            if seg.arrived != 3 {
+                return false;
+            }
+        } else if seg.data.len() > MAX_FRAGMENT {
+            self.strikes = 0;
+        }
         if seg.state == State::Lost {
             self.lost -= 1;
         }
@@ -393,6 +508,11 @@ impl Channel {
                 self.fresh -= 1;
             }
         }
+        self.waiting_to_send()
+    }
+    /// Copies of small messages are wanted once there is something to copy.
+    pub fn copying(&self) -> bool {
+        self.copies > 0 || self.outbox.copying()
     }
     /// A packet with this frame is gone, or is suspected to be. Returns true if the
     /// frame will be sent again.
@@ -404,6 +524,13 @@ impl Channel {
             return false;
         };
         let seg = &mut self.out[i];
+        if unit == 0 && seg.data.len() > MAX_FRAGMENT {
+            self.strikes = self.strikes.saturating_add(1);
+        }
+        if unit == 1 {
+            // Even if the second half has yet to be written.
+            seg.begun = false;
+        }
         if seg.state != State::Sent {
             return false;
         }
@@ -415,6 +542,7 @@ impl Channel {
     // ---- receiving ----
 
     /// Accept an authenticated frame and hand complete messages to `deliver`.
+    #[inline(always)]
     pub fn receive(&mut self, d: &Data<'_>, deliver: impl FnMut(&[u8])) -> Result<(), Violation> {
         if d.mode != self.cfg.mode as u8 {
             return Err(Violation);
@@ -441,23 +569,25 @@ impl Channel {
         if ahead >= window as u64 {
             return Err(Violation);
         }
-        if ahead > 0 {
+        let max = self.cfg.max_message;
+        let at = (seq % window as u64) as usize;
+        if ahead > 0 || d.shard.is_some() {
             if self.held.is_empty() {
                 self.held.resize_with(window, Incoming::default);
             }
-            let slot = &mut self.held[(seq % window as u64) as usize];
-            if !slot.present {
-                slot.present = true;
-                slot.more = d.more;
-                slot.data.clear();
-                slot.data.extend_from_slice(d.payload);
-                self.waiting += 1;
+            let slot = &mut self.held[at];
+            if slot.present || !slot.add(d)? {
+                return Ok(());
             }
-            return Ok(());
+            slot.present = true;
+            self.waiting += 1;
+        } else {
+            join(&mut self.whole, max, d.payload, d.more, &mut deliver)?;
+            self.expected += 1;
+            if let Some(slot) = self.held.get_mut(at) {
+                slot.halves = 0;
+            }
         }
-        let max = self.cfg.max_message;
-        join(&mut self.whole, max, d.payload, d.more, &mut deliver)?;
-        self.expected += 1;
         while self.waiting > 0 {
             let slot = &mut self.held[(self.expected % window as u64) as usize];
             if !slot.present {
@@ -493,4 +623,86 @@ fn join(
         whole.clear();
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sim::net::Rng;
+
+    /// Frames of a segment that was cut for a larger datagram, lost and acknowledged in
+    /// every order, also while only its first half has been written.
+    #[test]
+    fn halves_of_long_segments_all_arrive() {
+        let mut rng = Rng(11);
+        let now = Instant::now();
+        let capacity = crate::recovery::Recovery::new(now).capacity();
+        let cfg = ChannelConfig::reliable(1).window(16);
+        let (mut from, mut to) = (Channel::new(cfg.clone()), Channel::new(cfg));
+        let (mut sent, mut got, mut halves) = (0, 0, 0);
+        let mut flying: Vec<(u32, u16)> = vec![];
+        let message = |i: usize| vec![i as u8; 900 + i * 37 % 4000];
+        let mut rounds = 0;
+        while got < 3000 {
+            rounds += 1;
+            assert!(rounds < 1_000_000, "stuck");
+            if sent < 3000 && from.enqueue(now, &message(sent)) {
+                sent += 1;
+            }
+            if rng.chance(5.0) {
+                from.fit([1200, 1300, 1452][rng.next() as usize % 3]);
+            }
+            let before = flying.len();
+            for _ in 0..rng.next() % 4 {
+                let mut arrives = rng.chance(70.0);
+                let frame = from.next_frame(now, &capacity, false, |d| {
+                    halves += u32::from(d.shard.is_some());
+                    if arrives {
+                        to.receive(d, |m| {
+                            assert_eq!(m, message(got));
+                            got += 1;
+                        })
+                        .unwrap();
+                    }
+                    true
+                });
+                let Some(Some(frame)) = frame else { break };
+                // Now and then a loss is suspected although the frame arrived.
+                arrives &= rng.chance(95.0);
+                if arrives {
+                    flying.push((frame.number, frame.unit));
+                } else if rng.chance(50.0) {
+                    from.lost(frame.number, frame.unit);
+                } else {
+                    flying.push((frame.number, frame.unit | 0x100));
+                }
+            }
+            let idle = flying.len() == before;
+            while flying.len() > 6 || (idle && !flying.is_empty()) {
+                let i = rng.next() as usize % flying.len();
+                match flying.swap_remove(i) {
+                    (number, unit) if unit < 0x100 => from.acked(number, unit),
+                    (number, unit) => from.lost(number, unit & 0xff),
+                };
+            }
+        }
+        assert!(halves > 500, "{halves}");
+        assert!(from.out.iter().all(|s| s.state != State::Unsent));
+    }
+
+    #[test]
+    fn segments_fill_datagrams() {
+        let mut c = Channel::new(ChannelConfig::reliable(1));
+        for (datagram, segment) in [
+            (1200, 1120),
+            (1300, 1249),
+            (1452, 1400),
+            (1700, 1400),
+            (4000, 1311),
+            (8952, 1264),
+        ] {
+            c.fit(datagram);
+            assert_eq!(c.segment, segment, "{datagram}");
+        }
+    }
 }

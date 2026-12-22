@@ -1,14 +1,12 @@
 //! A discrete-event network: impaired links, a shared bottleneck, competing flows.
+use crate::time::{Duration, Instant};
 use crate::{
     channel::ChannelConfig,
     connection::{Connection, Fatal, Sent, Tuning},
     handshake::Keys,
-    wire::MAX_DATAGRAM,
+    wire::{BASE_DATAGRAM, MAX_DATAGRAM},
 };
-use std::{
-    collections::BTreeMap,
-    time::{Duration, Instant},
-};
+use std::collections::BTreeMap;
 use zeroize::Zeroizing;
 
 pub const MS: Duration = Duration::from_millis(1);
@@ -48,6 +46,8 @@ pub struct Link {
     /// Bytes per second in each direction, with a drop-tail queue.
     pub rate: Option<f64>,
     pub queue: Duration,
+    /// Larger datagrams vanish.
+    pub mtu: usize,
 }
 impl Link {
     pub fn clean(delay: Duration) -> Self {
@@ -58,6 +58,7 @@ impl Link {
             duplicate: 0.0,
             rate: None,
             queue: Duration::ZERO,
+            mtu: MAX_DATAGRAM,
         }
     }
 }
@@ -133,6 +134,7 @@ impl Net {
             let tuning = Tuning {
                 idle: Duration::from_secs(15),
                 keepalive: None,
+                max_datagram: 1452,
             };
             End::Conn(Box::new(Connection::new(
                 now, &keys, channels, tuning, seed,
@@ -195,13 +197,16 @@ impl Net {
             leave = self.now + wait + Duration::from_secs_f64(packet.len() as f64 / rate);
             self.busy[way] = leave;
         }
+        if packet.len() > self.link.mtu {
+            return;
+        }
         // Random loss strikes after the queue, as on a radio hop.
         if self.unlucky(way) {
             return;
         }
         let copies = 1 + u64::from(self.rng.chance(self.link.duplicate));
         for _ in 0..copies {
-            let jitter = match self.link.jitter.as_nanos() as u64 {
+            let jitter = match self.link.jitter.as_nanos() {
                 0 => 0,
                 j => self.rng.next() % j,
             };
@@ -228,7 +233,7 @@ impl Net {
     pub fn send(&mut self, end: usize, channel: u8, payload: &[u8]) -> bool {
         let mut out = [0; MAX_DATAGRAM];
         let now = self.now;
-        match self.conn(end).send(now, channel, payload, &mut out) {
+        match self.conn(end).send(now, channel, payload, &mut out, |_| {}) {
             Ok(Sent::Datagram(n)) => self.launch(end, out[..n].to_vec()),
             Ok(Sent::Queued) => self.flush(end),
             Err(_) => return false,
@@ -237,18 +242,24 @@ impl Net {
     }
     /// Advance to `until`, processing packets and timers in order.
     pub fn run(&mut self, until: Instant) -> Result<(), Fatal> {
+        let mut still = 0;
         loop {
             let packet = self.flying.keys().next().map(|(t, _)| *t);
             let mut timer = until + MS;
             for e in &self.ends {
                 let at = match e {
-                    End::Conn(c) => c.next_timeout(),
+                    End::Conn(c) => {
+                        assert!(c.due() <= c.next_timeout(), "woken too late");
+                        c.next_timeout()
+                    }
                     End::Reno(r) => r.timeout(),
                     End::RenoSink { .. } => continue,
                 };
                 timer = timer.min(at.max(self.now));
             }
             let next = packet.map_or(timer, |p| p.min(timer));
+            still = if next == self.now { still + 1 } else { 0 };
+            assert!(still < 100_000, "busy without progress");
             if next > until {
                 self.now = until;
                 return Ok(());
@@ -341,7 +352,7 @@ impl Reno {
         }
         self.flight.insert(self.next, now);
         let mut packet = self.next.to_be_bytes().to_vec();
-        packet.resize(MAX_DATAGRAM, 0);
+        packet.resize(BASE_DATAGRAM, 0);
         self.next += 1;
         Some(packet)
     }

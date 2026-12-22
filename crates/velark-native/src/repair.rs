@@ -1,5 +1,5 @@
 //! How much protection a message needs, from the loss seen on the path.
-use std::time::Duration;
+use crate::time::Duration;
 
 /// Tolerated chance of losing a message for good.
 const TARGET: f64 = 2e-4;
@@ -22,7 +22,7 @@ impl Capacity {
     /// Time until the last of `bytes` leaves.
     pub fn time_for(&self, bytes: usize) -> Duration {
         let rest = bytes.saturating_sub(self.now) as f64;
-        Duration::try_from_secs_f64(rest / self.per_second).unwrap_or(Duration::MAX)
+        Duration::from_secs_f64(rest / self.per_second)
     }
 }
 

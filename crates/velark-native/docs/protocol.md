@@ -2,9 +2,10 @@
 
 **Experimental and unaudited.** Nobody outside this repository has reviewed the
 protocol or the code. Do not protect anything valuable with it. The wire format
-is version 1 and may change without notice.
+may change without notice.
 
-All integers are big endian. Every datagram is at most 1200 bytes.
+All integers are big endian. Datagrams are at most 1200 bytes until a path proves to
+carry more, see [Datagram size](#datagram-size).
 
 ## Handshake
 
@@ -25,6 +26,55 @@ DATA  (PING)                  ------------------>  key confirmation: Connected
 Setup therefore takes two round trips before the client may send, and the
 server reports a session only after the first authentic DATA packet.
 
+### Fewer round trips
+
+`Endpoint::connect_early` sends an extended INIT. Its Noise payload fills the
+datagram, so its size does not reveal whether a message is inside.
+
+| Packet | Layout | Bytes |
+| --- | --- | ---: |
+| Extended INIT | `01 56 4e 02`, client id (4), random nonce (8), cookie or token (36), Noise message 1 with 1052 bytes of payload | 1200 |
+| its payload | copy of the cookie or token (36), `01` if a message follows (1), channel (1), length (2), nonce of the token the client started with or zeros (12), message, zero padding | 1052 |
+| Extended RESPONSE | `03`, client id (4), Noise message 2 carrying the server id (4), `01` if the message was taken (1), a resume token (36) | 94 |
+
+**Resume tokens.** The server gives every such session a token. It is a random nonce
+and the issue time, sealed with AES-256-GCM under a key that is random per process,
+with the client's IP address as associated data. In place of a cookie it shows that
+an authenticated session recently reached that address. A token lasts for an hour and
+works once. A used, expired or foreign token is treated like a missing cookie.
+
+**Early messages.** One message of up to 1000 bytes can travel with the handshake.
+It is off by default, and both sides must turn it on per channel. The server
+delivers it together with `Connected`, before the client has confirmed the keys, and
+may answer at once. If the client never confirms, the session ends after 5 seconds.
+
+| First message of the client | arrives after | an answer returns after |
+| --- | ---: | ---: |
+| Plain handshake | 2.5 RTT | 3 RTT |
+| Early message | 1.5 RTT | 2 RTT |
+| Early message and token | 0.5 RTT | 1 RTT |
+
+A recorded INIT must not be delivered again. So the encrypted payload repeats the
+cookie or token in front of it, and a mismatch ends the handshake. That ties the
+message to a value which this server process issued to this address within the last
+10 seconds, or hour for a token.
+
+One dial can still produce several valid INITs, because the client answers every
+cookie it gets and starts again after a move. So the server remembers each dial, by
+client key, client id and nonce, for 20 seconds after it delivered the message. The
+client stops after 5 seconds and a cookie lasts 10, so no INIT outlives that. A later
+INIT of the same dial opens a session but its message is only confirmed, not
+delivered. A token lasts longer, so the server marks it as used even if the message
+came with a cookie instead. If it runs out of room for used tokens, it changes the
+key, which voids them all. If it cannot remember a dial, it does not answer. A server
+that takes no message says so in RESPONSE, and the client sends an ordinary one
+instead.
+
+An early message is weaker in two ways, as with any Noise IK first message. It is not
+forward secret: later theft of the server's static key exposes it. And a thief of
+that key can forge early messages from any client. Use it for requests where that is
+acceptable.
+
 | Packet | Layout | Bytes |
 | --- | --- | ---: |
 | INIT | `01 56 4e 01`, client id (4), random nonce (8), cookie (36), Noise message 1 (96), zero padding | 1200 |
@@ -34,6 +84,7 @@ server reports a session only after the first authentic DATA packet.
 * The Noise prologue is `velark-native/1` followed by the first 16 bytes of INIT.
 * The cookie MAC covers source IP, port, client id, nonce and issue time. Its key
   is random per process. Cookies live 10 seconds.
+* An unknown INIT version is ignored.
 * The client retries INIT after 250 ms, doubling, and gives up after 5 seconds.
   A repeated INIT receives the stored response of the same half-open session.
 
@@ -93,11 +144,13 @@ The low four bits of a data frame are flags. Undefined bits must be zero.
 | --- | --- |
 | 0 | The length field is present. Without it the frame runs to the end of the packet |
 | 1 | Unordered and latest: a fragment header follows, index (2) and count (2). Reliable: the message continues in the next segment |
-| 2 | Unordered and latest only: a parity header follows, row (1), fragment count (2) and length of the last fragment (2). Excludes bit 1 |
+| 2 | Unordered and latest: a parity header follows, row (1), fragment count (2) and length of the last fragment (2). Excludes bit 1. Reliable: the frame is one half of a segment, `00` for the first or `01` for the second (1) and the segment's length (2) |
 
-Each frame carries at most 1120 bytes. Parity and every fragment but the last
-carry exactly that. A malformed frame, an undeclared channel, a mode mismatch or a
-window violation ends the session.
+Unordered and latest frames carry at most 1120 bytes. Parity and every fragment but the
+last carry exactly that. A reliable segment has up to 1400 bytes. Halves only occur for
+segments longer than 1120, and the first one is the longer if the length is odd. A
+malformed frame, an undeclared channel, a mode mismatch or a window violation ends the
+session.
 
 A lone message costs 31 bytes on top of UDP: 9 header, 6 frame, 16 tag. An
 acknowledgement adds 18 to 42 bytes and usually shares a packet with data.
@@ -143,6 +196,26 @@ the handshake a moved client starts again without its cookie.
 The socket drivers offer `rebind`. A client bound to port 0 also rebinds by
 itself after one second without any reply it was owed, with backoff up to eight
 seconds. An idle client notices only when its next keepalive goes unanswered.
+
+## Datagram size
+
+Handshakes, interactive traffic and unreliable fragments keep to 1200 bytes. A reliable
+channel with a backlog looks for a larger size, up to `max_datagram`, which is 1452 by
+default and at most 8952. The search follows RFC 8899:
+
+* A probe is a packet of PING frames only, one at a time. The largest allowed size is
+  tried first, then the middle of what remains, twice each, down to 32 bytes.
+* A lost probe says nothing about congestion, so probes stay outside congestion
+  control. Silence of the whole path says nothing about size.
+* Larger packets are used once the congestion window holds eight of them.
+* After eight losses in a row of segments that need a larger packet, after one second
+  without any reply, and after a change of address, the sender returns to 1200 bytes.
+  It searches again after a minute, or at once after a change of address. A finished
+  search is repeated after ten minutes.
+* A segment that was cut for a larger packet then travels in two halves.
+
+This needs a socket that forbids IP fragmentation. The Tokio driver sets that up with
+the first burst. The blocking driver stays at 1200 bytes.
 
 ## Repairing loss
 
@@ -209,7 +282,7 @@ An authenticated peer can make the other side hold state. It is bounded per sess
 | --- | --- |
 | Reassembly, per unreliable channel | Four times the largest message, rounded up to whole fragments, and 64 messages. The oldest is evicted |
 | Duplicate detection, per channel | One fixed window |
-| Reliable receive, per channel | `window` segments and one message |
+| Reliable receive, per channel | `window` segments of up to 1400 bytes and one message |
 | Sent messages awaiting acknowledgement, per unreliable channel | `queue_bytes` and 4096 messages |
 | Sent packets | 1024 and 16 probes |
 | Parity plans, per channel | 32 |
@@ -229,7 +302,7 @@ packet. Long-term private keys, the OS random source and both hosts are trusted.
 | Reading or changing traffic | AEAD over payload and header |
 | Impersonation | Noise IK mutual authentication with pinned keys |
 | Later theft of static keys | Ephemeral Diffie-Hellman protects past sessions once both ephemerals are erased |
-| Replay | Monotonic packet numbers and a sliding window; INIT cannot carry data |
+| Replay | Monotonic packet numbers and a sliding window. A message inside INIT is tied to a recent cookie or token and delivered once per dial |
 | Nonce reuse | Counter owned by the sealer, consumed before use, never reset |
 | Spoofed-source floods | Stateless cookie first; replies at most 5 % of the request |
 | Memory exhaustion | Caps on sessions, half-open sessions, channels, windows, queues and reassembly, listed above |
@@ -276,7 +349,13 @@ packet. Long-term private keys, the OS random source and both hosts are trusted.
   delay new sessions. An accepted handshake also runs on the thread that serves
   existing sessions and delays them by its public-key work.
 * CLOSE is sent once. If it is lost the peer waits for its idle timeout.
-* Datagram size is fixed at 1200 bytes. There is no path MTU discovery or ECN.
+* An early message has weaker protection than the rest of a session. Whoever steals the
+  server's static key can read recorded ones and forge new ones from any client.
+* A server remembers 4096 used resume tokens. When that is full, all tokens it issued
+  become void and clients fall back to the full exchange. Resume
+  tokens do not survive a server restart and are not shared between servers.
+* There is no ECN. Larger datagrams are only tried by the Tokio driver, and the search for
+  them was tested in simulation and on loopback, not on a real path with a smaller MTU.
 * Congestion control and repair were tested in simulation only, never on real
   networks.
 * A failed socket send is treated as packet loss, because its destination may be

@@ -1,10 +1,10 @@
 //! Packet protection. This module owns the send counter, so a nonce cannot repeat.
+use crate::time::{Duration, Instant};
 use crate::wire::{HEADER, PKT_DATA, TAG};
 use ring::{
     aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey},
     hkdf,
 };
-use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
 /// Each key protects at most 2^20 packets, far below the AES-GCM usage limit.
@@ -88,6 +88,7 @@ impl Sealer {
         self.next_pn - 1
     }
     /// Protect `buf[HEADER..end]` in place. Returns the packet number and total length.
+    #[inline(always)]
     pub fn seal(
         &mut self,
         now: Instant,
@@ -140,6 +141,7 @@ impl Opener {
         }
     }
     /// Authenticate and decrypt a data packet in place.
+    #[inline(always)]
     pub fn open<'a>(&mut self, now: Instant, pn: u64, packet: &'a mut [u8]) -> Option<&'a [u8]> {
         let (head, body) = packet.split_at_mut_checked(HEADER)?;
         let number = pn >> EPOCH_BITS;

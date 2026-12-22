@@ -25,17 +25,19 @@ mod crypto;
 mod endpoint;
 mod fec;
 mod handshake;
+mod mtu;
 pub mod net;
 mod recovery;
 mod repair;
 mod replay;
+mod time;
 mod unreliable;
 mod wire;
 
 pub use channel::{ChannelConfig, Mode};
 pub use connection::{CloseReason, SendError, Sent, Stats};
 pub use endpoint::{Config, ConfigError, ConnId, Endpoint, Event};
-pub use handshake::{Identity, PublicKey};
+pub use handshake::{Identity, MAX_EARLY, PublicKey, ResumeToken};
 pub use wire::{MAX_DATAGRAM, MAX_FRAGMENT};
 
 #[cfg(test)]
