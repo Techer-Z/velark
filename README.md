@@ -1,12 +1,26 @@
 # Velark
 
-Velark is an experimental Rust library for games, voice, interactive video and remote desktop traffic. It runs a custom application protocol over QUIC on UDP. A single connection carries time-sensitive datagrams alongside reliable control streams.
+Velark is a real-time networking library for Rust, growing into a universal framework: one encrypted connection for games, voice, video, remote desktop and anything else live.
 
-**Prototype status.** The client and reference listener run over real UDP. The included demos use synthetic data on loopback. Velark has no independent security audit or established performance advantage over other transports.
+Each kind of data gets the delivery it needs. A player position only matters while it is the newest. Voice is useful in time or not at all. A button press must arrive, in order. None of them waits for another.
 
-## Run it locally
+**Experimental.** It has had no independent security audit and no test on a real network. The API and both protocols can still change. Do not use it for anything sensitive yet.
 
-Use a current stable Rust toolchain with Cargo. The examples generate temporary localhost identities in memory and require no external server.
+## What is here
+
+| | Built on | What it does |
+| --- | --- | --- |
+| `velark` | QUIC, through Quinn, with mutual TLS | The original library: channels, control streams, media, reconnecting |
+| [`velark-native`](crates/velark-native/README.md) | Its own protocol directly on UDP | The newer engine: lower latency, repair of lost data, moving between networks |
+| [`velark-compare`](crates/velark-compare/README.md) | – | Sends the same traffic over `velark-native`, Quinn, ENet and plain UDP |
+
+The two libraries have separate APIs and cannot talk to each other. The plan is a framework on top with **rooms, shared state, remote calls, and direct connections through home routers**. None of these exist yet.
+
+Browsers are out of reach, because they do not offer raw UDP.
+
+## Try `velark`
+
+Use a current stable Rust toolchain. The examples generate temporary localhost identities in memory and need no external server. For the native engine, see [its own README](crates/velark-native/README.md).
 
 ```sh
 cargo test --locked
@@ -39,11 +53,11 @@ Read the [channel guide](docs/profiles.md), [wire specification](docs/wire.md), 
 
 ## Performance and remaining work
 
-The [Termux loopback experiment](docs/loopback.md) interleaves transports in random order. Velark added a few microseconds to the median of direct Quinn, about 110 µs, with no consistent p99 difference. Raw UDP took about 19 µs. These numbers cover small sequential echoes on one busy device. They replace an earlier result whose p99 gap came from the measurement order.
+On one Android phone over loopback, a small echo takes about 0.03 ms with `velark-native`, 0.10 ms with Quinn and 0.02 ms with raw UDP. `velark` adds a few microseconds to Quinn. See the [native benchmarks](crates/velark-native/docs/benchmark.md) and the [loopback experiment](docs/loopback.md).
 
-The [transport comparison](crates/velark-compare/README.md) runs the experimental `velark-native` engine against Quinn, ENet and plain UDP on lossy paths.
+The [transport comparison](crates/velark-compare/README.md) sends game traffic over simulated bad connections. `velark-native` delivers more voice in time than Quinn and ENet there, and uses 1.3 to 3.5 times their bandwidth.
 
-Before a release, follow [security validation](https://github.com/YVL113/velark/issues/9) and [realistic network comparisons](https://github.com/YVL113/velark/issues/10). Applications still need their own codecs, audio loss concealment, authorization, connection discovery and network traversal. RakNet compatibility is deferred.
+Before a release, follow [security validation](https://github.com/YVL113/velark/issues/9) and [realistic network comparisons](https://github.com/YVL113/velark/issues/10). Applications still need their own codecs, audio loss concealment, authorization, connection discovery and network traversal.
 
 ## License
 

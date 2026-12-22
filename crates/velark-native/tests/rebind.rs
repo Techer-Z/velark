@@ -20,6 +20,16 @@ const LIMIT: Duration = Duration::from_secs(10);
 fn any() -> SocketAddr {
     ([127, 0, 0, 1], 0).into()
 }
+/// Another loopback address where the system has one. Linux and Windows own all of
+/// 127.0.0.0/8, and Apple systems only 127.0.0.1, where a move just changes the port.
+fn elsewhere(host: u8) -> SocketAddr {
+    let host = if cfg!(target_vendor = "apple") {
+        1
+    } else {
+        host
+    };
+    ([127, 0, 0, host], 0).into()
+}
 fn channels() -> Vec<ChannelConfig> {
     vec![ChannelConfig::reliable(1)]
 }
@@ -143,9 +153,8 @@ fn a_blocking_client_moves_on_request() {
     let (mut client, id) = Socket::connect(any(), server.addr, server.key, config).unwrap();
     echo(&mut client, id, b"before");
     let old = client.local_addr().unwrap();
-    // Loopback owns all of 127/8 on Linux, so this is a new address too.
-    client.rebind(([127, 0, 0, 2], 0).into()).unwrap();
-    assert_ne!(client.local_addr().unwrap().ip(), old.ip());
+    client.rebind(elsewhere(2)).unwrap();
+    assert_ne!(client.local_addr().unwrap(), old);
     echo(&mut client, id, b"after");
     assert!(client.rebind(([192, 0, 2, 1], 0).into()).is_err());
     echo(&mut client, id, b"still here");
@@ -159,7 +168,7 @@ async fn a_tokio_client_moves_on_request() {
         .await
         .unwrap();
     for (i, host) in [2, 3].into_iter().enumerate() {
-        client.rebind(([127, 0, 0, host], 0).into()).await.unwrap();
+        client.rebind(elsewhere(host)).await.unwrap();
         client.send(id, 1, &[i as u8]).await.unwrap();
         let mut done = false;
         let wait = async {

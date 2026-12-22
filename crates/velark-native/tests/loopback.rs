@@ -196,7 +196,9 @@ async fn garbage_between_batched_datagrams_is_ignored() {
     assert_eq!(receiver.await.unwrap(), 500_000);
 }
 
-/// The system answers from a specific address where the wildcard was dialed.
+/// The system answers from a specific address where the wildcard was dialed. Windows
+/// refuses to dial it.
+#[cfg(not(windows))]
 #[tokio::test]
 async fn a_server_dialed_by_wildcard_address_is_recognized() {
     let (c, s) = configs();
