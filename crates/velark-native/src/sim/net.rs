@@ -4,7 +4,7 @@ use crate::{
     channel::ChannelConfig,
     connection::{Connection, Fatal, Sent, Tuning},
     handshake::Keys,
-    wire::MAX_DATAGRAM,
+    wire::{BASE_DATAGRAM, MAX_DATAGRAM},
 };
 use std::collections::BTreeMap;
 use zeroize::Zeroizing;
@@ -46,6 +46,8 @@ pub struct Link {
     /// Bytes per second in each direction, with a drop-tail queue.
     pub rate: Option<f64>,
     pub queue: Duration,
+    /// Larger datagrams vanish.
+    pub mtu: usize,
 }
 impl Link {
     pub fn clean(delay: Duration) -> Self {
@@ -56,6 +58,7 @@ impl Link {
             duplicate: 0.0,
             rate: None,
             queue: Duration::ZERO,
+            mtu: MAX_DATAGRAM,
         }
     }
 }
@@ -131,6 +134,7 @@ impl Net {
             let tuning = Tuning {
                 idle: Duration::from_secs(15),
                 keepalive: None,
+                max_datagram: 1452,
             };
             End::Conn(Box::new(Connection::new(
                 now, &keys, channels, tuning, seed,
@@ -193,6 +197,9 @@ impl Net {
             leave = self.now + wait + Duration::from_secs_f64(packet.len() as f64 / rate);
             self.busy[way] = leave;
         }
+        if packet.len() > self.link.mtu {
+            return;
+        }
         // Random loss strikes after the queue, as on a radio hop.
         if self.unlucky(way) {
             return;
@@ -235,6 +242,7 @@ impl Net {
     }
     /// Advance to `until`, processing packets and timers in order.
     pub fn run(&mut self, until: Instant) -> Result<(), Fatal> {
+        let mut still = 0;
         loop {
             let packet = self.flying.keys().next().map(|(t, _)| *t);
             let mut timer = until + MS;
@@ -250,6 +258,8 @@ impl Net {
                 timer = timer.min(at.max(self.now));
             }
             let next = packet.map_or(timer, |p| p.min(timer));
+            still = if next == self.now { still + 1 } else { 0 };
+            assert!(still < 100_000, "busy without progress");
             if next > until {
                 self.now = until;
                 return Ok(());
@@ -342,7 +352,7 @@ impl Reno {
         }
         self.flight.insert(self.next, now);
         let mut packet = self.next.to_be_bytes().to_vec();
-        packet.resize(MAX_DATAGRAM, 0);
+        packet.resize(BASE_DATAGRAM, 0);
         self.next += 1;
         Some(packet)
     }

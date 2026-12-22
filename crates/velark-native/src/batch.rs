@@ -13,6 +13,8 @@ use tokio::{io::Interest, net::UdpSocket};
 
 /// Datagrams handed to the kernel at once. More would delay the first of them.
 const SEGMENTS: usize = 16;
+/// The most bytes the kernel takes at once.
+const SEND: usize = 65_000;
 /// The most a single message holds after the kernel joined datagrams.
 const RECEIVE: usize = 1 << 16;
 /// Messages per receive call. Their memory is not touched until traffic needs it.
@@ -35,6 +37,8 @@ pub(crate) struct Batch {
     mode: Mode,
     /// Plain receive calls that did not have to wait, since the last look.
     single: u8,
+    /// The endpoint has yet to hear that datagrams are not fragmented.
+    whole: bool,
     rx: Box<[u8]>,
     /// Messages to ask for next. Asking for one is quickest when only one comes.
     expected: usize,
@@ -49,22 +53,32 @@ impl Batch {
         Self {
             mode: Mode::Plain,
             single: 0,
+            whole: false,
             rx: vec![0; MESSAGES * RECEIVE].into(),
             expected: 1,
-            tx: vec![0; (SEGMENTS + 1) * MAX_DATAGRAM].into(),
+            tx: vec![0; SEND + MAX_DATAGRAM].into(),
             carried: None,
         }
     }
     /// The socket was replaced.
-    pub fn restart(&mut self) {
+    pub fn restart(&mut self, socket: &UdpSocket) {
+        let batched = matches!(self.mode, Mode::Batched(_));
         self.mode = Mode::Plain;
         self.single = 0;
+        if batched {
+            // The endpoint may still use large datagrams.
+            self.enable(socket);
+        }
     }
     #[cold]
     fn enable(&mut self, socket: &UdpSocket) {
         if let Mode::Plain = self.mode {
             self.mode = match UdpSocketState::new(socket.into()) {
-                Ok(state) => Mode::Batched(state),
+                Ok(state) => {
+                    // The socket was also told not to fragment.
+                    self.whole = !state.may_fragment();
+                    Mode::Batched(state)
+                }
                 Err(_) => Mode::Unsupported,
             };
         }
@@ -82,6 +96,9 @@ impl Batch {
         loop {
             if row == BURST {
                 self.enable(socket);
+            }
+            if std::mem::take(&mut self.whole) {
+                endpoint.allow_large_datagrams();
             }
             let limit = match &self.mode {
                 Mode::Batched(state) => SEGMENTS.min(state.max_gso_segments()),
@@ -107,7 +124,7 @@ impl Batch {
                     break;
                 }
                 (len, count) = (len + n, count + 1);
-                if n < size {
+                if n < size || len + size > SEND {
                     break;
                 }
             }
@@ -261,6 +278,8 @@ mod tests {
                 }
             }
         }
+        // Loopback reorders when the thread moves to another core.
+        got.sort_by_key(|d| d[0]);
         assert_eq!(got, sent);
         assert!(!matches!(batch.mode, Mode::Plain));
     }

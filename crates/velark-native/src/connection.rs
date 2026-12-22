@@ -4,6 +4,7 @@ use crate::{
     channel::{Channel, ChannelConfig, Mode},
     crypto::{Opener, Sealer},
     handshake::Keys,
+    mtu::Search,
     recovery::{Fate, MAX_ACK_DELAY, Recovery, Segment, Segments},
     repair::Path,
     replay::Window,
@@ -12,6 +13,13 @@ use crate::{
 
 /// Acknowledge at least once per this many ack-eliciting packets.
 const ACK_EVERY: u32 = 8;
+/// Fill datagrams beyond the ordinary size only while the window holds this many, so that
+/// a small window is not spent on one or two.
+const LARGE_AFTER: u64 = 8;
+/// What fits an Ethernet path. Every reliable segment fits a datagram of this size.
+const ORDINARY: usize = 1452;
+/// Without a sign of life for this long, larger datagrams are suspected.
+const SILENCE: Duration = Duration::from_secs(1);
 /// Redundancy allowed per data packet on top of its own size, so that small messages
 /// can ride along more than once.
 const PACKET_CREDIT: usize = 256;
@@ -97,6 +105,8 @@ pub struct Stats {
 pub(crate) struct Tuning {
     pub idle: Duration,
     pub keepalive: Option<Duration>,
+    /// Largest datagram to try, once `Connection::allow_large` says so.
+    pub max_datagram: usize,
 }
 
 /// The session must end with this reason.
@@ -152,8 +162,8 @@ pub(crate) struct Connection {
     sealer: Sealer,
     opener: Opener,
     window: Window,
-    recovery: Recovery,
-    tuning: Tuning,
+    pub recovery: Recovery,
+    pub tuning: Tuning,
 
     /// Sorted by priority. `lookup` maps channel ids to indices.
     channels: Vec<Channel>,
@@ -178,6 +188,9 @@ pub(crate) struct Connection {
     /// See [`Self::due`].
     due: Instant,
     reported: Reported,
+    mtu: Search,
+    /// Datagram size the channels were told.
+    fitted: usize,
     /// Some channel adds copies of small messages to later packets.
     copying: bool,
 
@@ -225,6 +238,8 @@ impl Connection {
             closing: None,
             due: now,
             reported: Reported::default(),
+            mtu: Search::new(BASE_DATAGRAM, now),
+            fitted: BASE_DATAGRAM,
             copying: false,
             credit: 0,
             skip_at: 0,
@@ -328,6 +343,7 @@ impl Connection {
         let mut w = Writer {
             buf: out,
             at: HEADER,
+            end: PLAIN_END,
         };
         self.write_ack(now, &mut w);
         let mut extra = 0;
@@ -493,6 +509,7 @@ impl Connection {
         let mut w = Writer {
             buf: out,
             at: HEADER,
+            end: PLAIN_END,
         };
         if let Some(code) = self.closing {
             w.put(&[F_CLOSE]);
@@ -506,11 +523,25 @@ impl Connection {
         let mut segments = Segments::default();
         let mut eliciting = false;
         if self.backlog && (probe || self.recovery.can_send(now)) {
+            let mut large = PLAIN_END;
+            let size = self.mtu.size();
+            if size > BASE_DATAGRAM || self.recovery.window() >= LARGE_AFTER * ORDINARY as u64 {
+                let share = (self.recovery.window() / LARGE_AFTER) as usize;
+                large = size.min(share.max(ORDINARY)) - TAG;
+                if !probe && let Some(size) = self.probe_size(now) {
+                    return self.probe_path(now, size, out);
+                }
+            }
             self.write_ack(now, &mut w);
             let mut left = false;
             let mut redundant = 0;
             let capacity = self.recovery.capacity();
             'fill: for (i, c) in self.channels.iter_mut().enumerate() {
+                // A reliable segment loses nothing by sharing its fate with others.
+                w.end = match c.cfg.mode {
+                    Mode::Reliable => large,
+                    _ => PLAIN_END,
+                };
                 loop {
                     if segments.full() {
                         left = true;
@@ -545,6 +576,7 @@ impl Connection {
                     }
                 }
             }
+            w.end = PLAIN_END;
             self.backlog = left;
             if eliciting {
                 self.credit -= self.credit.min(redundant);
@@ -586,6 +618,7 @@ impl Connection {
         let mut w = Writer {
             buf: out,
             at: HEADER,
+            end: PLAIN_END,
         };
         w.put(&[kind]);
         w.put(token);
@@ -610,7 +643,43 @@ impl Connection {
     }
     /// Continue on another path: resend what was in flight, and tell the peer at
     /// once what arrived, since earlier acknowledgements may be lost too.
+    /// The socket never fragments, so larger datagrams may be tried.
+    pub fn allow_large(&mut self) {
+        self.mtu.allow(self.tuning.max_datagram);
+    }
+    fn fit(&mut self) {
+        self.fitted = self.mtu.size();
+        let size = self.fitted;
+        self.channels.iter_mut().for_each(|c| c.fit(size));
+    }
+    /// Return to the size that always works and look again, later if there was `trouble`.
+    fn shrink(&mut self, now: Instant, trouble: bool) {
+        self.mtu.restart(now, trouble);
+        self.fit();
+    }
+    /// Only bulk data gains from larger datagrams.
+    fn probe_size(&mut self, now: Instant) -> Option<usize> {
+        let rtt = self.recovery.rtt()?;
+        let size = self.mtu.next(now, rtt, self.last_received)?;
+        let bulk = |c: &Channel| c.cfg.mode == Mode::Reliable && c.waiting_to_send();
+        self.channels.iter().any(bulk).then_some(size)
+    }
+    /// Send a packet of `size` bytes, padded with PING frames. Its loss is expected and
+    /// must not look like congestion, so it is not tracked.
+    fn probe_path(
+        &mut self,
+        now: Instant,
+        size: usize,
+        out: &mut [u8; MAX_DATAGRAM],
+    ) -> Option<usize> {
+        let end = size - TAG;
+        out[HEADER..end].fill(F_PING);
+        let (pn, len) = self.seal(now, out, end)?;
+        self.mtu.sent(now, pn, size);
+        Some(len)
+    }
     pub fn path_changed(&mut self, now: Instant, new_network: bool) {
+        self.shrink(now, false);
         let channels = &mut self.channels;
         self.recovery.on_path_change(now, new_network, |s| {
             channels[s.channel as usize].lost(s.number, s.unit);
@@ -717,6 +786,13 @@ impl Connection {
             };
         })?;
         self.reported.confirmed(ack);
+        self.mtu.on_ack(ack);
+        let size = self.mtu.size();
+        if size != self.fitted {
+            self.fit();
+        } else if size > BASE_DATAGRAM && self.channels.iter().any(|c| c.too_large()) {
+            self.shrink(now, true);
+        }
         // Either may have unblocked a reliable channel.
         self.backlog |= ready;
         if let Some(path) = self.recovery.changed_path(now) {
@@ -753,6 +829,10 @@ impl Connection {
             return Err(Fatal(CloseReason::Idle));
         }
         self.opener.expire(now);
+        let silent = |t: Instant| now.saturating_duration_since(t) >= SILENCE;
+        if self.mtu.size() > BASE_DATAGRAM && self.awaiting.is_some_and(silent) {
+            self.shrink(now, true);
+        }
         let channels = &mut self.channels;
         let mut any = false;
         self.recovery.on_timeout(now, |s| {

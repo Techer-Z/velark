@@ -20,6 +20,7 @@ fn every_mode_keeps_its_promise_on_a_terrible_link() {
     ];
     for seed in 1..=12 {
         let link = Link {
+            mtu: MAX_DATAGRAM,
             delay: 20 * MS,
             jitter: 30 * MS,
             loss: Loss::Random(20.0),
@@ -250,7 +251,23 @@ fn peers_that_break_channel_rules_are_cut_off() {
         }),
         ..data(Mode::Latest, 1, 0, None, false, payload)
     };
+    let half = |second, total, payload| Data {
+        shard: Some(Shard::Half { second, total }),
+        ..data(Mode::Reliable, 2, 0, None, false, payload)
+    };
     let bad = [
+        ("half of a short one", half(false, 1120, &full[..560])),
+        ("half of a long one", half(false, 1401, &full[..701])),
+        ("short half", half(true, 1301, &full[..651])),
+        ("long half", half(false, 1300, &full[..651])),
+        (
+            "half of another kind",
+            Data {
+                mode: Mode::Latest as u8,
+                channel: 1,
+                ..half(false, 1300, &full[..650])
+            },
+        ),
         ("mode", data(Mode::Unordered, 1, 0, None, false, b"x")),
         ("channel", data(Mode::Latest, 9, 0, None, false, b"x")),
         ("window", data(Mode::Reliable, 2, 4, None, false, b"x")),
@@ -280,6 +297,7 @@ fn peers_that_break_channel_rules_are_cut_off() {
         let mut w = Writer {
             buf: &mut buf,
             at: 0,
+            end: MAX_DATAGRAM,
         };
         frame.write(&mut w, false);
         let n = w.at;
@@ -418,4 +436,72 @@ fn a_new_network_does_not_inherit_the_redundancy_of_the_old_one() {
     net.conn(0).path_changed(now, true);
     net.flush(0);
     assert_eq!(talk(&mut net, 200), 0);
+}
+
+/// Bulk data in order, while the path first carries 1452 bytes and then less.
+#[test]
+fn bulk_uses_what_the_path_carries_and_survives_when_that_shrinks() {
+    let channels = [ChannelConfig::reliable(1).window(256).queue_bytes(1 << 20)];
+    for (loss, after) in [(0.0, 1452), (0.0, 1200), (3.0, 1300), (10.0, 1200)] {
+        let mut link = Link::clean(10 * MS);
+        (link.rate, link.queue, link.mtu) = (Some(4e6), 100 * MS, 1452);
+        let mut net = Net::new(&channels, link, 77);
+        net.conn(0).allow_large();
+        // Without short segments nothing at all gets through a path that shrinks.
+        let length = |i: usize| 7000 + if loss > 0.0 { i % 13 } else { 0 };
+        let mut i = 0;
+        let mut feed = |net: &mut Net, time| {
+            let end = net.now + time;
+            let (packets, bytes) = (net.packets[0], net.bytes[0]);
+            while net.now < end {
+                while net.send(0, 1, &numbered(i, length(i as usize))) {
+                    i += 1;
+                }
+                net.run_for(5 * MS);
+            }
+            (net.bytes[0] - bytes) as f64 / (net.packets[0] - packets) as f64
+        };
+        let grow = feed(&mut net, Duration::from_secs(2));
+        let average = feed(&mut net, Duration::from_secs(1));
+        assert!(average > 1350.0, "{average} after {grow}");
+        assert_eq!(net.conn(0).stats().packets_lost, 0);
+
+        let before = net.inbox[1].len();
+        (net.link.mtu, net.link.loss) = (after, Loss::Random(loss));
+        let average = feed(&mut net, Duration::from_secs(4));
+        assert!(after == 1452 || average < 1250.0, "{average} at {after}");
+        let more = net.inbox[1].len() - before;
+        assert!(more > 200, "only {more} at {after}");
+        net.run_for(Duration::from_secs(10));
+        let got = &net.inbox[1];
+        assert_eq!(got.len() as u32, i);
+        for (i, m) in got.iter().enumerate() {
+            assert_eq!((m.number as usize, m.len), (i, length(i)));
+        }
+    }
+}
+
+/// Segments cut for large datagrams must still leave when the window becomes small.
+#[test]
+fn a_tiny_window_does_not_strand_long_segments() {
+    let channels = [ChannelConfig::reliable(1).window(256).queue_bytes(1 << 20)];
+    for most in [1452, 8952] {
+        let mut link = Link::clean(10 * MS);
+        (link.rate, link.queue) = (Some(1e7), 50 * MS);
+        let mut net = Net::new(&channels, link, 5);
+        net.conn(0).tuning.max_datagram = most;
+        net.conn(0).allow_large();
+        for i in 0..200 {
+            while !net.send(0, 1, &numbered(i, 16_000)) {
+                net.run_for(5 * MS);
+            }
+        }
+        assert!(net.bytes[0] / net.packets[0] > most as u64 / 2);
+        for _ in 0..100 {
+            net.conn(0).recovery.squeeze();
+            net.run_for(5 * MS);
+        }
+        net.run_for(Duration::from_secs(1));
+        assert_eq!(net.inbox[1].len(), 200);
+    }
 }

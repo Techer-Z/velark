@@ -12,11 +12,11 @@
 use crate::{
     repair::{Capacity, Path},
     time::{Duration, Instant},
-    wire::{ACK_WORDS, Ack, MAX_DATAGRAM},
+    wire::{ACK_WORDS, Ack, BASE_DATAGRAM},
 };
 use std::{cmp::Ordering, collections::VecDeque};
 
-const MTU: u64 = MAX_DATAGRAM as u64;
+const MTU: u64 = BASE_DATAGRAM as u64;
 const INITIAL_WINDOW: u64 = 10 * MTU;
 const MIN_WINDOW: u64 = 4 * MTU;
 /// Bounds sender bookkeeping for one connection.
@@ -409,6 +409,10 @@ impl Recovery {
     }
     pub fn rtt(&self) -> Option<Duration> {
         self.srtt
+    }
+    #[cfg(test)]
+    pub fn squeeze(&mut self) {
+        self.window = MIN_WINDOW;
     }
     pub fn window(&self) -> u64 {
         self.window
@@ -1115,7 +1119,7 @@ mod tests {
             unit: 0,
             number: pn as u32,
         });
-        r.on_sent(now, pn, MAX_DATAGRAM, s);
+        r.on_sent(now, pn, BASE_DATAGRAM, s);
     }
 
     /// Feed a trend with loads around 50 and the given chance of loss for each.

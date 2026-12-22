@@ -3,7 +3,8 @@
 //! Client and server each run on their own thread with a single-threaded Tokio
 //! runtime. CPU time covers the whole process: both sides, user and kernel.
 //!
-//! `load bulk [seconds] [repeats]` sends one reliable stream in one direction.
+//! `load bulk [seconds] [repeats] [largest datagram]` sends one reliable stream in one
+//! direction. Both sides look for the largest datagram up to 1452 bytes, or the given size.
 //! `load first [one-way delay in ms] [repeats]` dials through a relay that delays every
 //! datagram and measures the time until the first message is answered.
 //! `load echo [sessions] [rounds] [repeats]` echoes a 100-byte datagram on every
@@ -15,7 +16,7 @@ use std::{
     net::SocketAddr,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering::Relaxed},
+        atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed},
         mpsc,
     },
     thread,
@@ -53,13 +54,29 @@ fn native(channel: ChannelConfig, sessions: usize) -> Result<(Config, Config), E
     let mut client = Config::new(c, vec![channel]);
     for config in [&mut server, &mut client] {
         config.max_sessions = sessions;
+        config.max_datagram = LARGEST.load(Relaxed);
         config.handshakes_per_second = 1_000_000;
         config.max_sessions_per_peer = sessions;
     }
     Ok((client, server))
 }
 
-/// Quinn with its default transport settings and mutual authentication.
+/// Quinn with default settings, except for `LARGEST`, and mutual authentication.
+fn transport() -> Arc<quinn::TransportConfig> {
+    let mut config = quinn::TransportConfig::default();
+    let mut search = quinn::MtuDiscoveryConfig::default();
+    search.upper_bound(LARGEST.load(Relaxed) as u16);
+    config.mtu_discovery_config(Some(search));
+    Arc::new(config)
+}
+fn quinn_endpoint(server: Option<quinn::ServerConfig>) -> Result<quinn::Endpoint, Error> {
+    let mut config = quinn::EndpointConfig::default();
+    // The default is 1472, just what the default search needs.
+    config.max_udp_payload_size(LARGEST.load(Relaxed).max(1472) as u16)?;
+    let socket = std::net::UdpSocket::bind(any())?;
+    let runtime = Arc::new(quinn::TokioRuntime);
+    Ok(quinn::Endpoint::new(config, server, socket, runtime)?)
+}
 fn quic() -> Result<(quinn::ClientConfig, quinn::ServerConfig), Error> {
     let identity = || -> Result<velark::tls::Identity, Error> {
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()])?;
@@ -71,11 +88,9 @@ fn quic() -> Result<(quinn::ClientConfig, quinn::ServerConfig), Error> {
     let (c, s) = (identity()?, identity()?);
     let (c_chain, s_chain) = (c.chain.clone(), s.chain.clone());
     let mut server = velark::tls::server(s, c_chain)?;
-    server
-        .transport_config(Arc::new(quinn::TransportConfig::default()))
-        .max_incoming(1 << 16);
+    server.transport_config(transport()).max_incoming(1 << 16);
     let mut client = velark::tls::client(c, s_chain)?;
-    client.transport_config(Arc::new(quinn::TransportConfig::default()));
+    client.transport_config(transport());
     Ok((client, server))
 }
 
@@ -87,6 +102,8 @@ struct Outcome {
     cpu: Duration,
 }
 
+/// Largest datagram either side may look for in a bulk transfer.
+static LARGEST: AtomicUsize = AtomicUsize::new(1452);
 /// Bytes that arrived at any bulk receiver.
 static RECEIVED: AtomicU64 = AtomicU64::new(0);
 
@@ -171,7 +188,7 @@ fn bulk_quinn(length: Duration) -> Result<Outcome, Error> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         run(async move {
-            let s = quinn::Endpoint::server(server, any())?;
+            let s = quinn_endpoint(Some(server))?;
             tx.send(s.local_addr()?)?;
             let conn = s.accept().await.ok_or("closed")?.await?;
             let mut stream = conn.accept_uni().await?;
@@ -183,7 +200,7 @@ fn bulk_quinn(length: Duration) -> Result<Outcome, Error> {
     });
     let to = rx.recv()?;
     run(async move {
-        let mut c = quinn::Endpoint::client(any())?;
+        let mut c = quinn_endpoint(None)?;
         c.set_default_client_config(client);
         let conn = c.connect(to, "localhost")?.await?;
         let mut stream = conn.open_uni().await?;
@@ -321,7 +338,7 @@ fn echo_quinn(sessions: usize, rounds: usize) -> Result<Outcome, Error> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         run(async move {
-            let s = quinn::Endpoint::server(server, any())?;
+            let s = quinn_endpoint(Some(server))?;
             tx.send(s.local_addr()?)?;
             let mut tasks = Vec::new();
             for _ in 0..sessions {
@@ -340,7 +357,7 @@ fn echo_quinn(sessions: usize, rounds: usize) -> Result<Outcome, Error> {
     });
     let to = rx.recv()?;
     run(async move {
-        let mut c = quinn::Endpoint::client(any())?;
+        let mut c = quinn_endpoint(None)?;
         c.set_default_client_config(client);
         let mut all = Vec::new();
         for _ in 0..sessions {
@@ -472,7 +489,7 @@ fn first_quinn(delay: Duration, repeats: usize) -> Result<Vec<Duration>, Error> 
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         run::<()>(async move {
-            let s = quinn::Endpoint::server(server, any())?;
+            let s = quinn_endpoint(Some(server))?;
             tx.send(s.local_addr()?)?;
             loop {
                 let conn = s.accept().await.ok_or("closed")?.await?;
@@ -489,7 +506,7 @@ fn first_quinn(delay: Duration, repeats: usize) -> Result<Vec<Duration>, Error> 
         let mut times = vec![];
         for _ in 0..repeats {
             let path = slow_path(to, delay)?;
-            let mut c = quinn::Endpoint::client(any())?;
+            let mut c = quinn_endpoint(None)?;
             c.set_default_client_config(client.clone());
             let begin = Instant::now();
             let conn = c.connect(path, "localhost")?.await?;
@@ -528,6 +545,7 @@ fn main() -> Result<(), Error> {
     let bulk = args.get(1).is_none_or(|s| s == "bulk");
     if bulk {
         let length = Duration::from_secs(number(2, 3)? as u64);
+        LARGEST.store(number(4, 1452)?, Relaxed);
         println!("| bulk transfer | MB/s | CPU ns per kB |\n|---|--:|--:|");
         for _ in 0..number(3, 3)? {
             for (name, f) in [("native", bulk_native as fn(_) -> _), ("quinn", bulk_quinn)] {

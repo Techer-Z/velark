@@ -1,7 +1,7 @@
 //! Noise IK through `snow`, plus the stateless address-validation cookie.
 use crate::{
     time::{Duration, Instant},
-    wire::{MAX_DATAGRAM, PKT_COOKIE, PKT_INIT, PKT_RESPONSE, Reader},
+    wire::{BASE_DATAGRAM, PKT_COOKIE, PKT_INIT, PKT_RESPONSE, Reader},
 };
 use ring::{
     aead::{AES_256_GCM, Aad, LessSafeKey, NONCE_LEN, Nonce, UnboundKey},
@@ -38,7 +38,7 @@ const EXTRA: usize = 4 + 1 + COOKIE;
 const MSG2_EXTENDED: usize = 48 + EXTRA;
 pub(crate) const RESPONSE_EXTENDED: usize = 5 + MSG2_EXTENDED;
 /// The payload of an extended INIT fills the datagram, so its size says nothing.
-const PLAIN: usize = MAX_DATAGRAM - PREFIX - COOKIE - MSG1;
+const PLAIN: usize = BASE_DATAGRAM - PREFIX - COOKIE - MSG1;
 /// Copy of the cookie, whether there is a message, its channel, its length.
 const EARLY_HEAD: usize = COOKIE + 4;
 /// Longest message that can travel with a handshake.
@@ -148,7 +148,7 @@ pub(crate) struct Initiator {
     /// part of the encrypted payload, and the server may answer any of them.
     noise: Vec<HandshakeState>,
     /// Complete padded INIT packet.
-    pub packet: Box<[u8; MAX_DATAGRAM]>,
+    pub packet: Box<[u8; BASE_DATAGRAM]>,
     extension: Option<Extension>,
     /// Index of the attempt that succeeded, and the server's connection id.
     done: Option<(usize, u32)>,
@@ -162,7 +162,7 @@ impl Initiator {
         nonce: [u8; 8],
         extension: Option<Extension>,
     ) -> Result<Self, snow::Error> {
-        let mut packet = Box::new([0; MAX_DATAGRAM]);
+        let mut packet = Box::new([0; BASE_DATAGRAM]);
         packet[..4].copy_from_slice(match extension {
             Some(_) => &MAGIC_EXTENDED,
             None => &MAGIC,
@@ -273,7 +273,7 @@ pub(crate) struct Init<'a> {
 impl<'a> Init<'a> {
     pub fn parse(datagram: &'a [u8]) -> Option<Self> {
         // The full-size requirement keeps our replies far smaller than the request.
-        if datagram.len() != MAX_DATAGRAM {
+        if datagram.len() != BASE_DATAGRAM {
             return None;
         }
         let extended = datagram[..4] == MAGIC_EXTENDED;
@@ -546,7 +546,7 @@ mod tests {
         let mut i = Initiator::new(&a, &b.public(), 5, [9; 8], None).unwrap();
         i.packet[4] ^= 1;
         assert!(Init::parse(&i.packet[..]).unwrap().respond(&b).is_none());
-        assert!(Init::parse(&i.packet[..MAX_DATAGRAM - 1]).is_none());
+        assert!(Init::parse(&i.packet[..BASE_DATAGRAM - 1]).is_none());
     }
 
     #[test]

@@ -653,6 +653,7 @@ impl Inbox {
                     && (1..=MAX_FRAGMENT).contains(&(last_len as usize))
                     && d.payload.len() == MAX_FRAGMENT
             }
+            Shard::Half { .. } => false,
         };
         if !len_ok {
             return Err(Violation);
@@ -706,6 +707,7 @@ impl Inbox {
                     p.len = start + d.payload.len();
                 }
             }
+            Shard::Half { .. } => return Err(Violation),
             Shard::Parity { row, last_len, .. } => {
                 if p.parity.iter().any(|(r, _)| *r == row as usize) {
                     return Ok(());

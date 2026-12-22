@@ -8,7 +8,8 @@ use crate::{
     },
     time::{Clock, Duration, Instant},
     wire::{
-        F_PATH_CHALLENGE, MAX_DATAGRAM, PKT_COOKIE, PKT_DATA, PKT_INIT, PKT_RESPONSE, PathToken,
+        BASE_DATAGRAM, F_PATH_CHALLENGE, MAX_DATAGRAM, PKT_COOKIE, PKT_DATA, PKT_INIT,
+        PKT_RESPONSE, PathToken,
     },
 };
 use ring::rand::{SecureRandom, SystemRandom};
@@ -52,6 +53,11 @@ pub struct Config {
     pub idle_timeout: time::Duration,
     /// Send a probe after this much silence, 1 ms to 60 s. Keeps NAT bindings alive.
     pub keepalive: Option<time::Duration>,
+    /// Largest datagram for bulk data, 1200 to [`MAX_DATAGRAM`]. A reliable channel with a
+    /// backlog looks for the largest size up to this that the path carries. The default
+    /// suits ordinary networks. More helps where every link has jumbo frames. Only the
+    /// Tokio driver goes beyond 1200, see [`Endpoint::allow_large_datagrams`].
+    pub max_datagram: usize,
 }
 impl Config {
     pub fn new(identity: Identity, channels: Vec<ChannelConfig>) -> Self {
@@ -65,6 +71,7 @@ impl Config {
             handshakes_per_second: 200,
             idle_timeout: time::Duration::from_secs(15),
             keepalive: Some(time::Duration::from_secs(5)),
+            max_datagram: 1452,
         }
     }
     pub fn allow(mut self, peer: PublicKey) -> Self {
@@ -86,6 +93,7 @@ impl Config {
             return Err(ConfigError::Channels);
         }
         if !(1..=0xffff).contains(&self.max_sessions)
+            || !(BASE_DATAGRAM..=MAX_DATAGRAM).contains(&self.max_datagram)
             || self.idle_timeout < time::Duration::from_millis(1)
             || self.idle_timeout > MAX_IDLE
             || self
@@ -193,6 +201,8 @@ struct Entry {
 pub struct Endpoint {
     config: Config,
     rng: SystemRandom,
+    /// Datagrams beyond the base size may be tried.
+    large: bool,
     cookies: CookieJar,
     tokens: TokenJar,
     clock: Clock,
@@ -223,6 +233,7 @@ impl Endpoint {
         rng.fill(&mut key).map_err(|_| ConfigError::Random)?;
         rng.fill(&mut token_key).map_err(|_| ConfigError::Random)?;
         Ok(Self {
+            large: false,
             cookies: CookieJar::new(&key),
             tokens: TokenJar::new(&token_key),
             rng,
@@ -241,6 +252,17 @@ impl Endpoint {
         })
     }
 
+    /// Let bulk data use datagrams of up to [`Config::max_datagram`] bytes. Call this only
+    /// if the socket forbids IP fragmentation, or the search for a size that fits would
+    /// find one that does not.
+    pub fn allow_large_datagrams(&mut self) {
+        self.large = true;
+        for e in self.entries.iter_mut().flatten() {
+            if let Kind::Open(s) = &mut e.kind {
+                s.conn.allow_large();
+            }
+        }
+    }
     pub fn public_key(&self) -> PublicKey {
         self.config.identity.public()
     }
@@ -702,6 +724,7 @@ impl Endpoint {
         Tuning {
             idle: self.config.idle_timeout.into(),
             keepalive: self.config.keepalive.map(Into::into),
+            max_datagram: self.config.max_datagram,
         }
     }
 
@@ -727,6 +750,9 @@ impl Endpoint {
             self.tuning(),
             u64::from_be_bytes(seed),
         );
+        if self.large {
+            conn.allow_large();
+        }
         conn.ping();
         if let Some((channel, data)) = &granted.refused {
             conn.queue(now, *channel, data);
@@ -825,7 +851,10 @@ impl Endpoint {
         } else if early.is_some() {
             self.cookies.spent.insert(now, init.cookie);
         }
-        let conn = Connection::new(now, &keys, &self.config.channels, self.tuning(), seed);
+        let mut conn = Connection::new(now, &keys, &self.config.channels, self.tuning(), seed);
+        if self.large {
+            conn.allow_large();
+        }
         let reply = response.copy_to(out);
         self.entries[id.index()] = Some(Entry {
             id,
@@ -933,8 +962,8 @@ impl Endpoint {
             let sent = match &mut e.kind {
                 Kind::Dialing(d) if d.due => {
                     d.due = false;
-                    out.copy_from_slice(&d.initiator.packet[..]);
-                    Some(MAX_DATAGRAM)
+                    out[..BASE_DATAGRAM].copy_from_slice(&d.initiator.packet[..]);
+                    Some(BASE_DATAGRAM)
                 }
                 Kind::Open(s) if s.usable() => {
                     if let Some(p) = s.probe.as_mut().filter(|p| p.due) {

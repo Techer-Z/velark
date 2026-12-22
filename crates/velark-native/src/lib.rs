@@ -25,6 +25,7 @@ mod crypto;
 mod endpoint;
 mod fec;
 mod handshake;
+mod mtu;
 pub mod net;
 mod recovery;
 mod repair;

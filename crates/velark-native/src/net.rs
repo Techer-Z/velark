@@ -504,7 +504,7 @@ mod with_tokio {
             let socket = async_bind(local)?;
             socket.connect(remote).await?;
             // Its options belong to one socket. A datagram it still held counts as lost.
-            self.batch.restart();
+            self.batch.restart(&socket);
             self.socket = socket;
             let now = self.core.rebound();
             self.flush(now).await;
