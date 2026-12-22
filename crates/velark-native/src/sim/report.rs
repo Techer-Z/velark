@@ -382,6 +382,171 @@ fn share(link: Link, rivals: usize) -> [f64; 3] {
     ]
 }
 
+/// Bytes of IPv4 and UDP headers around every datagram.
+const HEADERS: u64 = 28;
+/// What a game client sends in `velark-compare`, one way: 120 B of voice every 20 ms, worthless
+/// after 150 ms, and a reliable event of 40 B every 50 ms. Or the events alone, whose
+/// losses no later packet reveals for a long time.
+#[derive(Default)]
+struct Game {
+    voice: Flow,
+    event: Flow,
+    /// Bytes both ways with headers, and packets of the talking and of the listening end.
+    wire: u64,
+    packets: [u64; 2],
+    payload: u64,
+}
+fn game(link: Link, seed: u64, length: Duration, voice: bool) -> Game {
+    let channels = [
+        ChannelConfig::unordered(VOICE)
+            .priority(0)
+            .max_age(VOICE_DEADLINE.into()),
+        ChannelConfig::reliable(EVENT).priority(1),
+    ];
+    let mut net = Net::new(&channels, link, seed);
+    let mut score = Game::default();
+    let mut sent = [vec![], vec![]];
+    let ticks = ((WARMUP + length).as_micros() / 1000) as u32;
+    let warmup = (WARMUP.as_micros() / 1000) as u32;
+    let mut before = (0, [0; 2]);
+    let count = |net: &Net| {
+        let packets = [net.packets[0], net.packets[1]];
+        let bytes = net.bytes[0] + net.bytes[1] + HEADERS * (packets[0] + packets[1]);
+        (bytes, packets)
+    };
+    for tick in 0..ticks {
+        let now = net.start + tick * MS;
+        net.run(now).expect("session stays healthy");
+        if tick == warmup {
+            before = count(&net);
+        }
+        for (channel, every, len) in [(VOICE, 20, 120), (EVENT, 50, 40)] {
+            let sent = &mut sent[usize::from(channel == EVENT)];
+            if tick % every == 0 && (voice || channel == EVENT) {
+                assert!(net.send(0, channel, &numbered(sent.len() as u32, len)));
+                sent.push(now);
+                score.payload += if tick >= warmup { len as u64 } else { 0 };
+            }
+        }
+    }
+    let after = count(&net);
+    score.wire = after.0 - before.0;
+    score.packets = [0, 1].map(|i| after.1[i] - before.1[i]);
+    net.run_for(Duration::from_secs(5));
+    for (channel, times) in [(VOICE, &sent[0]), (EVENT, &sent[1])] {
+        let mut ages = vec![None; times.len()];
+        for m in net.inbox[1].iter().filter(|m| m.channel == channel) {
+            let age = &mut ages[m.number as usize];
+            assert!(age.is_none(), "delivered twice");
+            *age = Some(m.at - times[m.number as usize]);
+        }
+        let (flow, limit) = match channel {
+            VOICE => (&mut score.voice, VOICE_DEADLINE),
+            _ => (&mut score.event, Duration::MAX),
+        };
+        let begin = net.start + WARMUP;
+        for (age, _) in ages.iter().zip(times).filter(|(_, at)| **at >= begin) {
+            flow.sent += 1;
+            flow.lost += u64::from(age.is_none());
+            flow.late += u64::from(age.is_some_and(|a| a > limit));
+            // Lost ones count as the slowest.
+            flow.delays.push(age.unwrap_or(Duration::from_secs(9)));
+        }
+    }
+    score
+}
+
+/// Percentiles over all seeds, and of the 99th the range over single seeds.
+fn spread(flows: &mut [Flow]) -> String {
+    if flows[0].sent == 0 {
+        return "– | – | –".into();
+    }
+    let mut each: Vec<f64> = flows.iter_mut().map(|f| f.percentile(0.99)).collect();
+    each.sort_by(f64::total_cmp);
+    let mut all = Flow::default();
+    flows.iter_mut().for_each(|f| all.add(std::mem::take(f)));
+    format!(
+        "{:.1} | {:.1} ({:.1}–{:.1}) | {:.1}",
+        all.percentile(0.5),
+        all.percentile(0.99),
+        each[0],
+        each[each.len() - 1],
+        all.percentile(0.999),
+    )
+}
+
+#[test]
+#[ignore = "benchmark"]
+fn report_games() {
+    println!(
+        "| traffic | loss | RTT ms | voice missed % | voice p50 | p99 | p99.9 ms | event p50 | p99 | p99.9 ms | packets/s | back/s | wire/payload |"
+    );
+    println!("|---|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|");
+    let clean = Link::clean(Duration::ZERO);
+    let outages = Link {
+        loss: Loss::Burst(10.0, 6.0),
+        ..clean
+    };
+    let mut rows = vec![];
+    for voice in [false, true] {
+        for rtt in [10, 20, 40, 100] {
+            for loss in [0.0, 1.0, 5.0, 20.0] {
+                let link = Link {
+                    delay: rtt * MS / 2,
+                    loss: Loss::Random(loss),
+                    ..clean
+                };
+                rows.push((voice, rtt, format!("{loss} %"), link));
+            }
+        }
+        for rtt in [10, 100] {
+            let link = Link {
+                delay: rtt * MS / 2,
+                ..outages
+            };
+            rows.push((voice, rtt, "10 % in bursts of 6".into(), link));
+        }
+    }
+    let lines = std::thread::scope(|s| {
+        let workers: Vec<_> = (0..4)
+            .map(|worker| {
+                let rows = &rows;
+                s.spawn(move || {
+                    let mine = rows.iter().enumerate().skip(worker).step_by(4);
+                    mine.map(|(i, row)| (i, games_row(row))).collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        let mut lines: Vec<_> = workers
+            .into_iter()
+            .flat_map(|w| w.join().unwrap())
+            .collect();
+        lines.sort();
+        lines
+    });
+    lines.iter().for_each(|(_, line)| println!("{line}"));
+}
+fn games_row((voice, rtt, loss, link): &(bool, u32, String, Link)) -> String {
+    let mut runs: Vec<Game> = (1..=5)
+        .map(|seed| game(*link, seed * 1009, seconds(), *voice))
+        .collect();
+    let sum = |f: &dyn Fn(&Game) -> u64| runs.iter().map(f).sum::<u64>() as f64;
+    let missed = 100.0 * sum(&|g| g.voice.lost + g.voice.late) / sum(&|g| g.voice.sent).max(1.0);
+    let wire = sum(&|g| g.wire) / sum(&|g| g.payload);
+    let time = runs.len() as f64 * seconds().as_secs_f64();
+    let rate = [0, 1].map(|i| sum(&|g| g.packets[i]) / time);
+    let mut take = |f: &dyn Fn(&mut Game) -> &mut Flow| {
+        let mut flows: Vec<Flow> = runs.iter_mut().map(|g| std::mem::take(f(g))).collect();
+        spread(&mut flows)
+    };
+    let (said, pressed) = (take(&|g| &mut g.voice), take(&|g| &mut g.event));
+    let name = if *voice { "voice and events" } else { "events" };
+    format!(
+        "| {name} | {loss} | {rtt} | {missed:.3} | {said} | {pressed} | {:.0} | {:.0} | {wire:.2} |",
+        rate[0], rate[1]
+    )
+}
+
 #[test]
 fn moderate_loss_is_repaired_before_the_deadline() {
     for (delay, loss) in [
