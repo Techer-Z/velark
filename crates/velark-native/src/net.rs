@@ -342,7 +342,7 @@ impl Socket {
         }
         let (n, from) = match self.receive() {
             Ok(got) => got,
-            Err(e) if is_quiet(e.kind()) => {
+            Err(e) if is_quiet(&e) => {
                 self.attend(self.core.clock.now(), sink);
                 return Ok(());
             }
@@ -391,10 +391,17 @@ fn send_error(e: SendError) -> io::Error {
 /// A failed send counts as packet loss, whatever the error. Its destination may be
 /// a spoofed source address the kernel refuses, which must not stop a server.
 fn lossy(_: io::Result<usize>) {}
-/// ICMP errors are unauthenticated hints. They must not end a session.
-fn is_quiet(kind: ErrorKind) -> bool {
+/// Errors that a stranger can cause must not stop a driver. ICMP errors are
+/// unauthenticated hints, and Windows reports a datagram longer than the buffer as an
+/// error where other systems cut it short.
+fn is_quiet(e: &io::Error) -> bool {
+    const WSAEMSGSIZE: i32 = 10040;
+    const WSAENETRESET: i32 = 10052;
+    if cfg!(windows) && matches!(e.raw_os_error(), Some(WSAEMSGSIZE | WSAENETRESET)) {
+        return true;
+    }
     matches!(
-        kind,
+        e.kind(),
         ErrorKind::WouldBlock
             | ErrorKind::TimedOut
             | ErrorKind::Interrupted
@@ -623,7 +630,7 @@ mod with_tokio {
                 }
             };
             match result {
-                Err(e) if !is_quiet(e.kind()) => return Err(e),
+                Err(e) if !is_quiet(&e) => return Err(e),
                 _ => {}
             }
             if let Some(now) = now {
