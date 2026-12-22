@@ -423,8 +423,13 @@ packet. Long-term private keys, the OS random source and both hosts are trusted.
 * A server cannot move, and an outage longer than the idle timeout ends the session.
 * Moves were tested on loopback and through a simulated NAT, not on a phone
   switching between Wi-Fi and mobile data.
-* Redundancy costs bandwidth, up to 2.3 times the payload in simulation. It
-  also makes loss on the path visible to an observer through packet sizes and rate.
+* Redundancy costs bandwidth. In simulation all traffic together was up to 2.4 times the
+  payload for a remote desktop session and up to 5.8 times for voice with small events.
+  Events of 40 bytes alone took up to 16 times, 4.7 of which are due to headers and
+  acknowledgements even without loss. Redundancy also makes loss on the path visible to
+  an observer through packet sizes and rate.
+* Sums are a poor answer to long outages. With 10 % loss in bursts of 8 packets and a round
+  trip of 200 ms, 2.9 % of voice missed its deadline, where the copies used before missed 1.8 %.
 * With a bottleneck queue of about 5 ms, bulk traffic took up to 2.3 times the
   share of a Reno flow in simulation. With a 200 ms queue it took less than its share.
 * If the bottleneck buffers only about one packet, 20 to 60 % of a bulk sender's
@@ -435,6 +440,8 @@ packet. Long-term private keys, the OS random source and both hosts are trusted.
   peer can cause it. The default 64 KiB `max_message` allows at most 60 fragments.
 * A peer decides what loss its sender sees. It can lie to raise the sender's rate
   towards itself, limited by the 1024-packet window.
+* An attacker who forges source addresses can use up the requests that are answered
+  without a cookie. New clients then need a round trip more.
 * The handshake rate limit is global, so an attacker with many real addresses can
   delay new sessions. An accepted handshake also runs on the thread that serves
   existing sessions and delays them by its public-key work.

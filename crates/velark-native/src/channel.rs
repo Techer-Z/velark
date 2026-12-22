@@ -48,7 +48,7 @@ pub struct ChannelConfig {
     /// [`crate::Endpoint::connect_early`]. Off by default.
     pub early: bool,
     /// Protect messages against loss: retransmit unreliable ones while they are
-    /// useful and add parity or copies when the path needs it.
+    /// useful and add parity or sums when the path needs it.
     pub repair: bool,
 }
 impl ChannelConfig {
@@ -213,7 +213,7 @@ pub(crate) struct Violation;
 pub(crate) struct Written {
     pub number: u32,
     pub unit: u16,
-    /// Parity or an extra copy, which the redundancy budget pays for.
+    /// Parity, which the redundancy budget pays for.
     pub redundant: bool,
 }
 
