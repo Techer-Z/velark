@@ -64,7 +64,7 @@ datagram, so its size does not reveal whether a message is inside.
 
 | Packet | Layout | Bytes |
 | --- | --- | ---: |
-| Extended INIT | `01 56 4e 02`, client id (4), random nonce (8), cookie or token (36), Noise message 1 with 1052 bytes of payload | 1200 |
+| Extended INIT | `01 56 4e 04`, client id (4), random nonce (8), cookie or token (36), Noise message 1 with 1052 bytes of payload | 1200 |
 | its payload | copy of the cookie or token (36), `01` if a message follows (1), channel (1), length (2), nonce of the token the client started with or zeros (12), message, zero padding | 1052 |
 | Extended RESPONSE | `03`, client id (4), Noise message 2 carrying the server id (4), `01` if the message was taken (1), a resume token (36) | 94 |
 
@@ -109,14 +109,16 @@ acceptable.
 
 | Packet | Layout | Bytes |
 | --- | --- | ---: |
-| INIT | `01 56 4e 01`, client id (4), random nonce (8), cookie (36), Noise message 1 (96), zero padding | 1200 |
+| INIT | `01 56 4e 03`, client id (4), random nonce (8), cookie (36), Noise message 1 (96), zero padding | 1200 |
 | COOKIE | `02`, client id (4), nonce (8), issue time (4), HMAC-SHA256 (32) | 49 |
 | RESPONSE | `03`, client id (4), Noise message 2 carrying the server id (52) | 57 |
 
-* The Noise prologue is `velark-native/1` followed by the first 16 bytes of INIT.
+* The Noise prologue is `velark-native/2` followed by the first 16 bytes of INIT.
 * The cookie MAC covers source IP, port, client id, nonce and issue time. Its key
   is random per process. Cookies live 10 seconds.
-* An unknown INIT version is ignored.
+* An unknown INIT version is ignored. The number and the prologue change with every
+  incompatible change of the format, so ends that differ time out instead of misreading
+  each other.
 * The client retries INIT after 250 ms, doubling, and gives up after 5 seconds.
   A repeated INIT receives the stored response of the same half-open session.
 

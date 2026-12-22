@@ -20,10 +20,12 @@ use std::{
 use zeroize::Zeroizing;
 
 const PATTERN: &str = "Noise_IK_25519_ChaChaPoly_BLAKE2s";
-const LABEL: &[u8] = b"velark-native/1";
-const MAGIC: [u8; 4] = [PKT_INIT, b'V', b'N', 1];
+const LABEL: &[u8] = b"velark-native/2";
+/// Raise both numbers and `LABEL` with every incompatible change of the wire format, so that
+/// different versions ignore each other.
+const MAGIC: [u8; 4] = [PKT_INIT, b'V', b'N', 3];
 /// The same with a payload for the server and one from it.
-const MAGIC_EXTENDED: [u8; 4] = [PKT_INIT, b'V', b'N', 2];
+const MAGIC_EXTENDED: [u8; 4] = [PKT_INIT, b'V', b'N', 4];
 /// Type, magic, client connection id, random nonce.
 const PREFIX: usize = 16;
 /// Issue time and HMAC-SHA256.

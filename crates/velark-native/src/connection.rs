@@ -5,7 +5,7 @@ use crate::{
     crypto::{Opener, Sealer},
     handshake::Keys,
     mtu::Search,
-    recovery::{Fate, LAZY_ACK_DELAY, MAX_ACK_DELAY, Recovery, Segment, Segments},
+    recovery::{Fate, LAZY_ACK_DELAY, MAX_ACK_DELAY, MAX_TRACKED, Recovery, Segment, Segments},
     repair::Path,
     replay::Window,
     shield::{Rebuild, Shield},
@@ -1011,6 +1011,9 @@ impl Connection {
 
     #[inline(always)]
     fn on_ack(&mut self, now: Instant, mut ack: Ack) -> Result<(), crate::recovery::BogusAck> {
+        if ack.short && self.outdated() {
+            return Ok(());
+        }
         if ack.short {
             let largest = self.sealer.sent(ack.largest as u16);
             ack.largest = largest.ok_or(crate::recovery::BogusAck)? as u32;
@@ -1051,6 +1054,14 @@ impl Connection {
         }
         Ok(())
     }
+    /// Many packets overtook the one being processed. Between two packets of the peer at most
+    /// a full window of ours is new to it, so in a more recent one 16 bits cannot be taken for
+    /// a packet sent since. What an outdated one reports is repeated in later ones.
+    fn outdated(&self) -> bool {
+        const OVERTAKEN: u64 = 32;
+        const _: () = assert!((OVERTAKEN + 1) * (MAX_TRACKED as u64) < 1 << 16);
+        self.window.next() - self.newest > OVERTAKEN
+    }
     /// Plan repairs for the path and the rhythm of sending.
     fn adapt(&mut self) {
         self.lossy = !self.path.is_clean();
@@ -1074,6 +1085,9 @@ impl Connection {
     /// The peer rebuilt small frames of lost packets, so they need no retransmission.
     #[cold]
     fn on_rebuilt(&mut self, newest: u16, mask: u16) -> Option<()> {
+        if self.outdated() {
+            return Some(());
+        }
         let newest = self.sealer.sent(newest)?;
         let channels = &mut self.channels;
         for i in (0..16).filter(|i| mask >> i & 1 == 1) {
