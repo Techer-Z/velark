@@ -1,6 +1,6 @@
 //! Packet protection. This module owns the send counter, so a nonce cannot repeat.
 use crate::time::{Duration, Instant};
-use crate::wire::{HEADER, PKT_DATA, TAG};
+use crate::wire::{HEADER, PKT_DATA, PKT_DATA_SHORT, SHORT_HEADER, TAG};
 use ring::{
     aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey},
     hkdf,
@@ -70,6 +70,8 @@ pub(crate) struct Sealer {
     epoch: Epoch,
     next_pn: u64,
     since: Instant,
+    /// Numbers left out by the last change of keys.
+    gap: (u64, u64),
 }
 impl Sealer {
     pub fn new(split: &[u8; 32], transcript: &[u8], now: Instant) -> Self {
@@ -77,44 +79,72 @@ impl Sealer {
             epoch: Epoch::first(split, transcript),
             next_pn: 0,
             since: now,
+            gap: (0, 0),
         }
     }
     pub fn next_pn(&self) -> u64 {
         self.next_pn
+    }
+    /// The number `seal` would use at `now`.
+    #[inline(always)]
+    pub fn upcoming(&self, now: Instant) -> u64 {
+        if now.saturating_duration_since(self.since) < REKEY_AFTER {
+            return self.next_pn;
+        }
+        self.next_pn.max((self.epoch.number + 1) << EPOCH_BITS)
+    }
+    /// The newest packet sent whose number ends in these bits.
+    pub fn sent(&self, low: u16) -> Option<u64> {
+        let below = |end: u64| {
+            let last = end.checked_sub(1)?;
+            last.checked_sub((last as u16).wrapping_sub(low).into())
+        };
+        let pn = below(self.next_pn)?;
+        match (self.gap.0..self.gap.1).contains(&pn) {
+            true => below(self.gap.0),
+            false => Some(pn),
+        }
     }
     /// Leave a deliberate gap so acknowledgements of unsent packets are detectable.
     pub fn skip(&mut self) -> u64 {
         self.next_pn += 1;
         self.next_pn - 1
     }
-    /// Protect `buf[HEADER..end]` in place. Returns the packet number and total length.
+    /// Protect `buf[head..end]` in place. Returns the packet number and total length. With
+    /// a `SHORT_HEADER` the peer must be able to tell the number from its low 16 bits.
     #[inline(always)]
     pub fn seal(
         &mut self,
         now: Instant,
         cid: u32,
         buf: &mut [u8],
+        head: usize,
         end: usize,
     ) -> Option<(u64, usize)> {
-        if now.saturating_duration_since(self.since) >= REKEY_AFTER {
-            self.next_pn = self.next_pn.max((self.epoch.number + 1) << EPOCH_BITS);
-        }
-        let pn = self.next_pn;
+        let pn = self.upcoming(now);
         if pn >= PN_LIMIT {
             return None;
         }
         if pn >> EPOCH_BITS != self.epoch.number {
             self.epoch = self.epoch.next();
             self.since = now;
+            self.gap = (self.next_pn, pn);
         }
         debug_assert_eq!(pn >> EPOCH_BITS, self.epoch.number);
         // Consumed before use: no failure below can make this number available again.
-        self.next_pn += 1;
-        let (head, rest) = buf.split_at_mut(HEADER);
-        head[0] = PKT_DATA;
+        self.next_pn = pn + 1;
+        debug_assert!(head == HEADER || head == SHORT_HEADER);
+        let (head, rest) = buf.split_at_mut(head);
+        let low = (pn as u32).to_be_bytes();
         head[1..5].copy_from_slice(&cid.to_be_bytes());
-        head[5..9].copy_from_slice(&(pn as u32).to_be_bytes());
-        let (plain, rest) = rest.split_at_mut(end - HEADER);
+        if head.len() == HEADER {
+            head[0] = PKT_DATA;
+            head[5..].copy_from_slice(&low);
+        } else {
+            head[0] = PKT_DATA_SHORT;
+            head[5..].copy_from_slice(&low[2..]);
+        }
+        let (plain, rest) = rest.split_at_mut(end - head.len());
         let nonce = self.epoch.nonce(pn);
         let tag = self
             .epoch
@@ -142,8 +172,14 @@ impl Opener {
     }
     /// Authenticate and decrypt a data packet in place.
     #[inline(always)]
-    pub fn open<'a>(&mut self, now: Instant, pn: u64, packet: &'a mut [u8]) -> Option<&'a [u8]> {
-        let (head, body) = packet.split_at_mut_checked(HEADER)?;
+    pub fn open<'a>(
+        &mut self,
+        now: Instant,
+        pn: u64,
+        packet: &'a mut [u8],
+        head: usize,
+    ) -> Option<&'a [u8]> {
+        let (head, body) = packet.split_at_mut_checked(head)?;
         let number = pn >> EPOCH_BITS;
         let epoch = if number == self.current.number {
             &self.current
@@ -188,9 +224,13 @@ mod tests {
         )
     }
     fn seal(s: &mut Sealer, now: Instant) -> (u64, Vec<u8>) {
-        let mut buf = vec![0xaa; HEADER + 5 + TAG];
-        let (pn, n) = s.seal(now, 1, &mut buf, HEADER + 5).unwrap();
-        assert_eq!(n, buf.len());
+        seal_with(s, now, HEADER)
+    }
+    fn seal_with(s: &mut Sealer, now: Instant, head: usize) -> (u64, Vec<u8>) {
+        let expected = s.upcoming(now);
+        let mut buf = vec![0xaa; head + 5 + TAG];
+        let (pn, n) = s.seal(now, 1, &mut buf, head, head + 5).unwrap();
+        assert_eq!((pn, n), (expected, buf.len()));
         (pn, buf)
     }
 
@@ -198,17 +238,19 @@ mod tests {
     fn every_byte_is_authenticated() {
         let now = Instant::now();
         let (mut s, mut o) = pair(now);
-        let (pn, good) = seal(&mut s, now);
-        for i in 0..good.len() {
-            let mut bad = good.clone();
-            bad[i] ^= 1;
-            assert!(o.open(now, pn, &mut bad).is_none(), "byte {i}");
+        for head in [HEADER, SHORT_HEADER] {
+            let (pn, good) = seal_with(&mut s, now, head);
+            for i in 0..good.len() {
+                let mut bad = good.clone();
+                bad[i] ^= 1;
+                assert!(o.open(now, pn, &mut bad, head).is_none(), "byte {i}");
+            }
+            for n in 0..good.len() {
+                assert!(o.open(now, pn, &mut good.clone()[..n], head).is_none());
+            }
+            assert!(o.open(now, pn + 1, &mut good.clone(), head).is_none());
+            assert_eq!(o.open(now, pn, &mut good.clone(), head).unwrap(), [0xaa; 5]);
         }
-        for n in 0..good.len() {
-            assert!(o.open(now, pn, &mut good.clone()[..n]).is_none());
-        }
-        assert!(o.open(now, pn + 1, &mut good.clone()).is_none());
-        assert_eq!(o.open(now, pn, &mut good.clone()).unwrap(), [0xaa; 5]);
     }
 
     #[test]
@@ -223,18 +265,18 @@ mod tests {
         // A forged packet for the next epoch must not advance the receiver.
         let mut forged = pb.clone();
         forged[HEADER] ^= 1;
-        assert!(o.open(now, b, &mut forged).is_none());
+        assert!(o.open(now, b, &mut forged, HEADER).is_none());
         assert_eq!(o.current.number, 0);
-        assert!(o.open(now, b, &mut pb).is_some());
+        assert!(o.open(now, b, &mut pb, HEADER).is_some());
         assert_eq!(o.current.number, 1);
         // Reordered packets from the old epoch stay readable, then the key is gone.
-        assert!(o.open(now, a, &mut pa).is_some());
+        assert!(o.open(now, a, &mut pa, HEADER).is_some());
         o.expire(now + KEY_GRACE);
-        assert!(o.open(now, old_pn, &mut old.clone()).is_none());
+        assert!(o.open(now, old_pn, &mut old.clone(), HEADER).is_none());
         let later = now + REKEY_AFTER;
         let (c, mut pc) = seal(&mut s, later);
         assert_eq!(c, 2 << EPOCH_BITS);
-        assert!(o.open(later, c, &mut pc).is_some());
+        assert!(o.open(later, c, &mut pc, HEADER).is_some());
         assert_eq!(seal(&mut s, later).0, c + 1);
     }
 
@@ -254,6 +296,28 @@ mod tests {
         }
         s.next_pn = PN_LIMIT;
         s.epoch.number = PN_LIMIT >> EPOCH_BITS;
-        assert!(s.seal(now, 1, &mut [0; 64], 20).is_none());
+        assert!(s.seal(now, 1, &mut [0; 64], HEADER, 20).is_none());
+    }
+
+    /// Acknowledgements carry 16 bits of a packet number, and a change of keys skips many.
+    #[test]
+    fn sixteen_bits_name_the_newest_packet_sent_with_them() {
+        let now = Instant::now();
+        let (mut s, _) = pair(now);
+        assert_eq!(s.sent(0), None);
+        for _ in 0..70_000 {
+            s.next_pn += 1;
+        }
+        assert_eq!(s.sent(69_999u32 as u16), Some(69_999));
+        assert_eq!(s.sent(70_000u32 as u16), Some(70_000 - (1 << 16)));
+        assert_eq!(s.upcoming(now), 70_000);
+        let later = now + REKEY_AFTER;
+        assert_eq!(s.upcoming(later), 1 << EPOCH_BITS);
+        let (pn, _) = seal(&mut s, later);
+        assert_eq!(pn, 1 << EPOCH_BITS);
+        assert_eq!(s.sent(0), Some(pn));
+        // Numbers that were never used cannot be meant.
+        assert_eq!(s.sent(69_999u32 as u16), Some(69_999));
+        assert_eq!(s.sent(u16::MAX), Some(u16::MAX.into()));
     }
 }

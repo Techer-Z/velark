@@ -236,7 +236,7 @@ fn random_datagrams_never_panic_or_create_sessions() {
         match i % 5 {
             0 if len >= 9 => d[..9].copy_from_slice(&template[..9]),
             1 if len >= 4 => d[..4].copy_from_slice(&[1, b'V', b'N', 1]),
-            2 if len >= 1 => d[0] = [1, 2, 3, 0x40][next() as usize % 4],
+            2 if len >= 1 => d[0] = [1, 2, 3, 0x40, 0x41][next() as usize % 5],
             _ => {}
         }
         for peer in [&mut p.client, &mut p.server] {

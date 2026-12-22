@@ -8,8 +8,8 @@ use crate::{
     },
     time::{Clock, Duration, Instant},
     wire::{
-        BASE_DATAGRAM, F_PATH_CHALLENGE, MAX_DATAGRAM, PKT_COOKIE, PKT_DATA, PKT_INIT,
-        PKT_RESPONSE, PathToken,
+        BASE_DATAGRAM, F_PATH_CHALLENGE, MAX_DATAGRAM, PKT_COOKIE, PKT_DATA, PKT_DATA_SHORT,
+        PKT_INIT, PKT_RESPONSE, PathToken,
     },
 };
 use ring::rand::{SecureRandom, SystemRandom};
@@ -553,7 +553,7 @@ impl Endpoint {
         if datagram.len() > MAX_DATAGRAM || from.port() == 0 {
             return None;
         }
-        if *datagram.first()? != PKT_DATA {
+        if !matches!(*datagram.first()?, PKT_DATA | PKT_DATA_SHORT) {
             return self.receive_handshake(now, from, datagram, out, &mut sink);
         }
         let id = ConnId(u32::from_be_bytes(datagram.get(1..5)?.try_into().ok()?));

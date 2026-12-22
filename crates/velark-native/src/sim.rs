@@ -131,8 +131,9 @@ fn echo_uses_one_packet_per_message_and_no_waiting() {
     net.run_for(MS);
     let before = net.bytes[1];
     net.send(1, 1, &numbered(200, 100));
-    let message = HEADER + 6 + 100 + TAG;
-    assert_eq!(net.bytes[1] - before, (message + 18) as u64);
+    // The message asks for no hurry in one byte. An acknowledgement takes six.
+    let message = SHORT_HEADER + 1 + 4 + 100 + TAG;
+    assert_eq!(net.bytes[1] - before, (message + 6) as u64);
 }
 
 #[test]
@@ -201,10 +202,12 @@ fn authenticated_garbage_never_panics_or_grows_memory() {
         for _ in 0..20 {
             let mut plain: Vec<u8> = (0..rng.next() % 60).map(|_| rng.next() as u8).collect();
             if let Some(kind) = plain.first_mut() {
-                *kind = [
-                    1, 2, 3, 4, 5, 0x10, 0x11, 0x12, 0x13, 0x14, 0x20, 0x22, 0x24, 0x30, 0x31,
-                    0x32, *kind,
-                ][rng.next() as usize % 17];
+                const KINDS: [u8; 26] = [
+                    1, 2, 3, 4, 5, 6, 7, 8, 0x10, 0x11, 0x12, 0x13, 0x14, 0x18, 0x20, 0x22, 0x24,
+                    0x28, 0x30, 0x31, 0x32, 0x38, 0x40, 0x41, 0x42, 0x43,
+                ];
+                let i = rng.next() as usize % (KINDS.len() + 1);
+                *kind = KINDS.get(i).copied().unwrap_or(*kind);
             }
             // Bias channel, sequence and counts towards values that get further.
             for (i, b) in plain.iter_mut().enumerate().skip(1) {
@@ -239,6 +242,7 @@ fn peers_that_break_channel_rules_are_cut_off() {
         mode: mode as u8,
         channel,
         seq,
+        short: false,
         shard: shard.map(|(index, count)| Shard::Data { index, count }),
         more,
         payload,
@@ -568,4 +572,97 @@ fn datagrams_grow_again_after_a_blackout() {
     assert_eq!(feed(&mut net, Duration::from_secs(3)), 1200);
     net.link.loss = Loss::Random(0.0);
     assert_eq!(feed(&mut net, Duration::from_secs(4)), 1452);
+}
+
+#[test]
+fn broken_repairs_are_cut_off() {
+    let channels = [ChannelConfig::unordered(1), ChannelConfig::reliable(2)];
+    let sum = |back, mask: u64, body: &[u8]| {
+        let mut buf = [0; MAX_DATAGRAM];
+        let mut w = Writer {
+            buf: &mut buf,
+            at: 0,
+            end: MAX_DATAGRAM,
+        };
+        Repair::write_head(0, back, mask, body.len(), &mut w);
+        w.put(body);
+        let end = w.at;
+        buf[..end].to_vec()
+    };
+    let bad = [
+        ("before the first packet", sum(200, 1, &[0; 9])),
+        ("from before the first packet", sum(1, 1 << 63 | 1, &[0; 9])),
+        ("too many", sum(1, 0x1ffff, &[0; 9])),
+        ("without the newest", sum(1, 2, &[0; 9])),
+        ("of nothing", sum(1, 0, &[0; 9])),
+        ("about itself", sum(0, 1, &[0; 9])),
+        ("too short", sum(1, 1, &[0; 1])),
+        ("too long", sum(1, 1, &[0; MAX_SUM + 1])),
+        ("rebuilt but never sent", vec![F_REBUILT, 0xff, 0xff, 0, 1]),
+        (
+            "rebuilt before the first",
+            vec![F_REBUILT, 0, 0, 0xff, 0xff],
+        ),
+        ("cut off", vec![F_REPAIR, 0, 1]),
+    ];
+    for (name, frame) in bad {
+        let mut net = Net::new(&channels, Link::clean(MS), 1);
+        // Packet 0 went each way, and packet 1 is being processed.
+        net.send(0, 1, &numbered(0, 4));
+        net.send(1, 1, &numbered(0, 4));
+        net.run_for(50 * MS);
+        let now = net.now;
+        let result = net.conn(0).process(now, &frame, |_, _| {});
+        assert!(
+            matches!(result, Err(Fatal(CloseReason::Protocol))),
+            "{name}: {result:?}"
+        );
+    }
+}
+
+/// Whatever a peer hides in a sum, only messages come out of it.
+#[test]
+fn sums_cannot_smuggle_other_frames() {
+    let channels = [ChannelConfig::unordered(1), ChannelConfig::reliable(2)];
+    for smuggled in [&[F_PING][..], &[F_CLOSE, 0, 0], &[F_LAZY], &[0xee]] {
+        let mut net = Net::new(&channels, Link::clean(MS), 1);
+        net.link.loss = Loss::Random(100.0);
+        net.send(1, 1, b"lost");
+        net.run_for(MS);
+        net.link.loss = Loss::Random(0.0);
+        let mut buf = [0; MAX_DATAGRAM];
+        let n = crate::shield::tests::sum_of_packet_0(smuggled, &mut buf);
+        let now = net.now;
+        let result = net.conn(0).pretend(now, 1, &buf[..n]);
+        assert!(
+            matches!(result, Err(Fatal(CloseReason::Protocol))),
+            "{smuggled:?}: {result:?}"
+        );
+    }
+}
+
+/// A change of keys leaves out up to a million packet numbers, while packets and
+/// acknowledgements carry only the low bits of theirs.
+#[test]
+fn sessions_outlive_many_key_changes_under_loss() {
+    let channels = [ChannelConfig::reliable(1), ChannelConfig::unordered(2)];
+    let link = Link {
+        loss: Loss::Random(10.0),
+        ..Link::clean(20 * MS)
+    };
+    let mut net = Net::new(&channels, link, 5);
+    for i in 0..12_000u32 {
+        for end in [0, 1] {
+            assert!(net.send(end, 1, &numbered(i, 20)));
+            assert!(net.send(end, 2, &numbered(i, 20)));
+        }
+        net.run(net.now + 100 * MS).expect("session stays healthy");
+    }
+    net.run_for(Duration::from_secs(2));
+    for end in [0, 1] {
+        let sent = |m: &&Got| m.channel == 1;
+        assert_eq!(net.inbox[end].iter().filter(sent).count(), 12_000);
+        let rtt = net.conn(end).stats().smoothed_rtt;
+        assert!(rtt < Some((60 * MS).into()), "{rtt:?}");
+    }
 }

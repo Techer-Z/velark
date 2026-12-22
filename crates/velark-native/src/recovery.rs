@@ -31,6 +31,8 @@ const GRANULARITY: Duration = Duration::from_millis(1);
 const INITIAL_RTT: Duration = Duration::from_millis(100);
 /// Receivers hold an acknowledgement at most this long.
 pub(crate) const MAX_ACK_DELAY: Duration = Duration::from_millis(5);
+/// And this long if the sender expects a later packet to reveal a loss.
+pub(crate) const LAZY_ACK_DELAY: Duration = Duration::from_millis(50);
 /// Longest wait between tail probes. A blackout ends within this time.
 const MAX_PROBE_WAIT: Duration = Duration::from_millis(200);
 /// Stop growing the window once this much queueing delay has built up.
@@ -68,6 +70,8 @@ pub(crate) struct Segments {
     numbers: [u32; MAX_SEGMENTS],
     units: [u16; MAX_SEGMENTS],
     channels: [u8; MAX_SEGMENTS],
+    /// Bit `i`: a sum over several packets may rebuild frame `i`, see `shield`.
+    covered: u16,
     len: u8,
 }
 impl Segments {
@@ -77,6 +81,11 @@ impl Segments {
         self.units[i] = s.unit;
         self.numbers[i] = s.number;
         self.len += 1;
+    }
+    /// The same for a small frame that `shield` took.
+    pub fn push_covered(&mut self, s: Segment) {
+        self.covered |= 1 << self.len;
+        self.push(s);
     }
     pub fn full(&self) -> bool {
         self.len as usize == MAX_SEGMENTS
@@ -102,6 +111,8 @@ struct Packet {
     at: Instant,
     bytes: u16,
     status: Status,
+    /// Its acknowledgement may take `LAZY_ACK_DELAY`.
+    lazy: bool,
     /// Bytes in flight including this packet.
     load: u32,
     /// Recent bytes including this packet.
@@ -421,6 +432,15 @@ impl Recovery {
     pub fn window(&self) -> u64 {
         self.window
     }
+    /// One past the newest packet the peer is known to have.
+    pub fn arrived(&self) -> u64 {
+        self.largest_acked.map_or(0, |pn| pn + 1)
+    }
+    /// Nothing has come back for several round trips, so the window is scarce and needed for
+    /// whatever finds out when that ends.
+    pub fn silent(&self) -> bool {
+        self.timeouts > 1
+    }
     pub fn in_flight(&self) -> u64 {
         self.in_flight
     }
@@ -522,7 +542,7 @@ impl Recovery {
     }
 
     #[inline(always)]
-    pub fn on_sent(&mut self, now: Instant, pn: u64, bytes: usize, segments: Segments) {
+    pub fn on_sent(&mut self, now: Instant, pn: u64, bytes: usize, lazy: bool, segments: Segments) {
         self.in_flight += bytes as u64;
         let idle = now.saturating_duration_since(self.recent_at).as_secs_f64();
         self.recent_bytes = self.recent_bytes / (1.0 + idle / 0.01) + bytes as f64;
@@ -533,6 +553,7 @@ impl Recovery {
             at: now,
             bytes: bytes as u16,
             status: Status::Flying,
+            lazy,
             load: self.in_flight as u32,
             burst: self.recent_bytes as u32,
             segments,
@@ -598,20 +619,28 @@ impl Recovery {
             if usize::from(p.bytes) > BASE_DATAGRAM {
                 self.larger.arrived(p.pn);
             }
-            newest = Some((p.pn, p.at));
+            newest = Some((p.pn, p.at, p.lazy));
             p.segments.iter().for_each(|s| fate(s, Fate::Acked));
         }
-        let Some((pn, at)) = newest else {
+        let Some((pn, at, lazy)) = newest else {
             return Ok(());
         };
         if late && let Some((window, threshold)) = self.undo.take() {
             self.window = self.window.max(window);
             self.threshold = self.threshold.max(threshold);
         }
-        let took = now.saturating_duration_since(at);
+        let mut took = now.saturating_duration_since(at);
         if pn == largest {
-            let delay = Duration::from_micros(ack.delay_us.into()).min(MAX_ACK_DELAY);
+            let most = match lazy {
+                true => LAZY_ACK_DELAY + MAX_ACK_DELAY,
+                false => MAX_ACK_DELAY,
+            };
+            let delay = Duration::from_micros(ack.delay_us.into()).min(most);
             self.sample(now, took, delay);
+            if lazy {
+                // An earlier packet did not have to wait for this acknowledgement.
+                took = took.saturating_sub(delay);
+            }
             if already.is_none_or(|a| pn > a) {
                 let newest = self.recent[self.samples.wrapping_sub(1) % 8];
                 let packets = pn - already.unwrap_or(0);
@@ -680,10 +709,19 @@ impl Recovery {
     }
 
     fn sample(&mut self, now: Instant, rtt: Duration, ack_delay: Duration) {
+        let mut least = rtt;
+        let mut ack_delay = ack_delay;
+        if ack_delay > MAX_ACK_DELAY {
+            // Some paths only ever see late acknowledgements. A peer that lies about the
+            // delay makes the path look full and slows down what it receives itself.
+            least = rtt.saturating_sub(ack_delay);
+            ack_delay = rtt - least;
+        }
         self.latest = rtt;
-        if rtt <= self.min_rtt.0 {
-            self.min_rtt = (rtt, now);
-        } else if rtt - self.min_rtt.0 <= GRANULARITY.max(self.min_rtt.0 / 32) + self.reorder / 2 {
+        if least <= self.min_rtt.0 {
+            self.min_rtt = (least, now);
+        } else if least - self.min_rtt.0 <= GRANULARITY.max(self.min_rtt.0 / 32) + self.reorder / 2
+        {
             // Close enough to confirm it.
             self.min_rtt.1 = now;
         }
@@ -915,6 +953,18 @@ impl Recovery {
         }
     }
 
+    /// The small frames of a packet that got lost but which the peer rebuilt. For congestion
+    /// control it stays lost.
+    pub fn rebuilt(&self, pn: u64, mut settled: impl FnMut(Segment)) {
+        let i = self.sent.partition_point(|p| p.pn < pn);
+        if let Some(p) = self.sent.get(i).filter(|p| p.pn == pn) {
+            let covered = |i: &usize| p.segments.covered >> i & 1 == 1;
+            let all = p.segments.iter().enumerate();
+            all.filter(|(i, _)| covered(i))
+                .for_each(|(_, s)| settled(s));
+        }
+    }
+
     /// Drop settled packets in sending order and learn from them.
     fn forget(&mut self, now: Instant) {
         let patience = self.srtt.unwrap_or(INITIAL_RTT) + self.reorder;
@@ -954,11 +1004,12 @@ impl Recovery {
         }
     }
 
-    fn base_timeout(&self) -> Duration {
-        self.srtt.unwrap_or(INITIAL_RTT) + (self.rttvar * 4).max(GRANULARITY) + MAX_ACK_DELAY
+    fn base_timeout(&self, lazy: bool) -> Duration {
+        let delay = if lazy { LAZY_ACK_DELAY } else { MAX_ACK_DELAY };
+        self.srtt.unwrap_or(INITIAL_RTT) + (self.rttvar * 4).max(GRANULARITY) + delay
     }
-    fn timeout(&self) -> Duration {
-        let base = self.base_timeout();
+    fn timeout(&self, lazy: bool) -> Duration {
+        let base = self.base_timeout(lazy);
         // The first probes repair a lost tail. Later ones back off.
         (base * (1 << self.timeouts.saturating_sub(2).min(6))).min(MAX_PROBE_WAIT.max(base))
     }
@@ -967,8 +1018,16 @@ impl Recovery {
             return None;
         }
         self.loss_time.or_else(|| {
-            let oldest = self.sent.iter().find(|p| p.status == Status::Flying)?.at;
-            Some(self.probed_at.map_or(oldest, |t| t.max(oldest)) + self.timeout())
+            let mut flying = self.sent.iter().filter(|p| p.status == Status::Flying);
+            let due =
+                |p: &Packet| self.probed_at.map_or(p.at, |t| t.max(p.at)) + self.timeout(p.lazy);
+            let oldest = flying.next()?;
+            // A later one can be due sooner only if this one is in no hurry.
+            let hasty = match oldest.lazy {
+                true => flying.find(|p| !p.lazy),
+                false => None,
+            };
+            Some(hasty.map_or(due(oldest), |p| due(p).min(due(oldest))))
         })
     }
     /// Run expired timers. `lost` receives frames to retransmit.
@@ -983,9 +1042,10 @@ impl Recovery {
         self.probes = 2;
         // Everything this old counts as lost, so that it no longer blocks newer
         // data. A late acknowledgement takes that back.
-        let old = self.base_timeout();
+        let old = [false, true].map(|lazy| self.base_timeout(lazy));
         let mut any = false;
         for p in &mut self.sent {
+            let old = old[usize::from(p.lazy)];
             if p.status != Status::Flying || now.saturating_duration_since(p.at) < old {
                 continue;
             }
@@ -1130,6 +1190,7 @@ mod tests {
     fn ack(largest: u32, bits: u64) -> Ack {
         Ack {
             largest,
+            short: false,
             delay_us: 0,
             words: [bits, 0, 0, 0],
             len: 1,
@@ -1142,7 +1203,7 @@ mod tests {
             unit: 0,
             number: pn as u32,
         });
-        r.on_sent(now, pn, BASE_DATAGRAM, s);
+        r.on_sent(now, pn, BASE_DATAGRAM, false, s);
     }
 
     /// Feed a trend with loads around 50 and the given chance of loss for each.

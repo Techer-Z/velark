@@ -30,6 +30,7 @@ pub mod net;
 mod recovery;
 mod repair;
 mod replay;
+mod shield;
 mod time;
 mod unreliable;
 mod wire;

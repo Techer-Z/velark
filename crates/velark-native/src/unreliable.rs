@@ -5,16 +5,12 @@ use crate::{
     repair::{Capacity, Path},
     replay::Window,
     time::{Duration, Instant},
-    wire::{Data, MAX_FRAGMENT, Shard, expand},
+    wire::{Data, MAX_FRAGMENT, Shard, short_enough},
 };
 use std::collections::VecDeque;
 
 /// Messages one channel may keep, sent or not.
 const MAX_KEPT: usize = 4096;
-/// Recent messages considered when filling spare room with copies.
-const COPY_SCAN: usize = 24;
-/// Larger messages are not duplicated, only retransmitted.
-pub(crate) const MAX_COPIED: usize = 300;
 const SPARE: usize = 8;
 /// Most messages in reassembly at once, whatever their size.
 const MAX_PARTIALS: usize = 64;
@@ -69,9 +65,6 @@ struct Message {
     acked: u16,
     flying: u16,
     lost: u16,
-    /// Transmissions of an unfragmented message.
-    sends: u8,
-    last_sent: Instant,
     /// Unsent parts are worthless from here on.
     stale: Instant,
     /// Repairs must arrive before this.
@@ -98,6 +91,8 @@ pub(crate) struct Outbox {
     /// Contiguous sequence numbers starting at `base`.
     kept: VecDeque<Message>,
     base: u32,
+    /// The newest message known to have arrived.
+    heard: u32,
     bytes: usize,
     /// Index of the first message with units never sent.
     fresh: usize,
@@ -105,8 +100,6 @@ pub(crate) struct Outbox {
     lossy: bool,
     spare: Vec<(Vec<u8>, Vec<Unit>)>,
     path: Path,
-    copies: u8,
-    spacing: Duration,
     /// Parity counts already worked out for the current path.
     plans: Vec<(u16, u16)>,
     parity: Box<[u8; MAX_FRAGMENT]>,
@@ -124,13 +117,12 @@ impl Outbox {
             repair: cfg.repair,
             kept: VecDeque::new(),
             base: 0,
+            heard: 0,
             bytes: 0,
             fresh: 0,
             lossy: false,
             spare: Vec::new(),
             path: Path::default(),
-            copies: 0,
-            spacing: Duration::ZERO,
             plans: Vec::new(),
             parity: Box::new([0; MAX_FRAGMENT]),
             dropped: 0,
@@ -139,13 +131,7 @@ impl Outbox {
 
     /// Plan for changed path conditions.
     pub fn adapt(&mut self, path: &Path) {
-        if !self.repair {
-            return;
-        }
-        let lifetime = Path::lifetime(self.max_age);
         self.path = *path;
-        self.copies = path.copies(lifetime);
-        self.spacing = path.spacing(lifetime, self.copies);
         self.plans.clear();
     }
     fn plan(&mut self, k: usize) -> usize {
@@ -192,8 +178,6 @@ impl Outbox {
             acked: 0,
             flying: 0,
             lost: 0,
-            sends: 0,
-            last_sent: now,
             stale: self.max_age.map_or(Instant::FAR, |age| now + age),
             expires: now + Path::lifetime(self.max_age),
             done: false,
@@ -219,8 +203,12 @@ impl Outbox {
         m.units.set(0, Unit::Flying);
         m.next = 1;
         m.flying = 1;
-        m.sends = 1;
         self.fresh = self.kept.len();
+    }
+    /// Whether the peer can tell the number of the next message from its low 16 bits.
+    #[inline(always)]
+    pub fn short(&self) -> bool {
+        short_enough(self.next_number(), self.heard)
     }
     /// The number of the next message. Making room does not change it.
     pub fn next_number(&self) -> u32 {
@@ -373,7 +361,7 @@ impl Outbox {
             if let Some(i) = (0..self.kept.len()).find(|&i| self.kept[i].wants_repair(arrival)) {
                 let m = &self.kept[i];
                 let unit = m.units.first_lost()?;
-                return Some(self.write_unit(now, i, unit, write).then(|| Written {
+                return Some(self.write_unit(i, unit, write).then(|| Written {
                     number: self.base.wrapping_add(i as u32),
                     unit: unit as u16,
                     redundant: false,
@@ -393,7 +381,7 @@ impl Outbox {
         }
         let redundant = unit >= m.k as usize;
         let number = self.base.wrapping_add(i as u32);
-        let wrote = self.write_unit(now, i, unit, write);
+        let wrote = self.write_unit(i, unit, write);
         if wrote {
             self.kept[i].next += 1;
             if !self.repair && self.kept[i].next as usize == self.kept[i].units.len() {
@@ -408,13 +396,7 @@ impl Outbox {
         }))
     }
 
-    fn write_unit(
-        &mut self,
-        now: Instant,
-        i: usize,
-        unit: usize,
-        write: impl FnOnce(&Data<'_>) -> bool,
-    ) -> bool {
+    fn write_unit(&mut self, i: usize, unit: usize, write: impl FnOnce(&Data<'_>) -> bool) -> bool {
         let m = &mut self.kept[i];
         let k = m.k as usize;
         let last_len = m.data.len() - (k - 1) * MAX_FRAGMENT;
@@ -437,10 +419,12 @@ impl Outbox {
             };
             (Some(shard), &self.parity[..])
         };
+        let seq = self.base.wrapping_add(i as u32);
         let wrote = write(&Data {
             mode: self.mode as u8,
             channel: self.id,
-            seq: self.base.wrapping_add(i as u32),
+            seq,
+            short: short_enough(seq, self.heard),
             shard,
             more: false,
             payload,
@@ -451,47 +435,8 @@ impl Outbox {
             }
             m.units.set(unit, Unit::Flying);
             m.flying += 1;
-            m.sends = m.sends.saturating_add(1);
-            m.last_sent = now;
         }
         wrote
-    }
-
-    /// Copies are due for small recent messages.
-    pub fn copying(&self) -> bool {
-        self.copies > 0
-    }
-    pub fn wants_copies(&self) -> bool {
-        self.copies > 0 && !self.kept.is_empty()
-    }
-    /// Offer one extra copy of a small unacknowledged message, newest first.
-    pub fn next_copy(
-        &mut self,
-        now: Instant,
-        write: impl FnOnce(&Data<'_>) -> bool,
-    ) -> Option<Written> {
-        if self.copies == 0 {
-            return None;
-        }
-        let arrival = now + self.path.one_way();
-        let i = (0..self.fresh).rev().take(COPY_SCAN).find(|&i| {
-            let m = &self.kept[i];
-            !m.done
-                && m.k == 1
-                && m.data.len() <= MAX_COPIED
-                && m.acked == 0
-                && m.sends > 0
-                && m.sends <= self.copies
-                && m.last_sent < now
-                && now.saturating_duration_since(m.last_sent) >= self.spacing
-                && arrival <= m.expires
-        })?;
-        let number = self.base.wrapping_add(i as u32);
-        self.write_unit(now, i, 0, write).then_some(Written {
-            number,
-            unit: 0,
-            redundant: true,
-        })
     }
 
     fn index(&self, number: u32) -> Option<usize> {
@@ -500,6 +445,9 @@ impl Outbox {
     }
     #[inline(always)]
     pub fn acked(&mut self, number: u32, unit: u16) {
+        if number.wrapping_sub(self.heard) < 1 << 31 {
+            self.heard = number;
+        }
         let Some(i) = self.index(number) else { return };
         let m = &mut self.kept[i];
         let Some(u) = m.units.get(unit as usize) else {
@@ -626,7 +574,7 @@ impl Inbox {
         d: &Data<'_>,
         mut deliver: impl FnMut(&[u8]),
     ) -> Result<(), Violation> {
-        let Some(seq) = expand(d.seq, self.newest) else {
+        let Some(seq) = d.number(self.newest) else {
             return Ok(());
         };
         let Some(shard) = d.shard else {
@@ -796,6 +744,7 @@ mod tests {
             mode: mode as u8,
             channel: 1,
             seq: f.0,
+            short: false,
             shard: f.1,
             more: false,
             payload: &f.2,
@@ -852,29 +801,6 @@ mod tests {
         // Afterwards nothing is kept.
         drain(&mut o, t + 150 * MS, true);
         assert_eq!((o.kept.len(), o.bytes, o.base), (0, 0, 1));
-    }
-
-    #[test]
-    fn copies_stop_at_their_plan_or_an_acknowledgement() {
-        let cfg = ChannelConfig::latest(1).max_age((100 * MS).into());
-        let t = Instant::now();
-        let mut o = Outbox::new(&cfg);
-        o.adapt(&lossy_path());
-        let planned = o.copies;
-        assert!((1..=4).contains(&planned));
-        let first = o.next_number();
-        o.direct(t, b"state");
-        let mut copies = 0;
-        for i in 1..20 {
-            copies += u8::from(o.next_copy(t + i * MS, |_| true).is_some());
-        }
-        assert_eq!(copies, planned);
-        let second = o.next_number();
-        o.direct(t + 20 * MS, b"newer");
-        assert_eq!(second, first + 1);
-        o.acked(second, 0);
-        assert!(o.next_copy(t + 21 * MS, |_| true).is_none());
-        assert_eq!((o.kept.len(), o.bytes), (0, 0));
     }
 
     #[test]
