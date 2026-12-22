@@ -4,7 +4,7 @@ use crate::{
     connection::{CloseReason, Connection, Fatal, MAX_CHANNELS, SendError, Sent, Stats, Tuning},
     handshake::{
         COOKIE_REPLY, CookieJar, Extension, Identity, Init, Initiator, MAX_EARLY, PublicKey,
-        Response, ResumeToken, TokenJar,
+        Response, ResumeToken, Spent, TokenJar, token_id,
     },
     time::{Clock, Duration, Instant},
     wire::{
@@ -22,6 +22,9 @@ use zeroize::Zeroizing;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const HANDSHAKE_RETRY: Duration = Duration::from_millis(250);
+/// Seconds after a dial's message arrived in which another INIT of it may be valid: the
+/// client can ask for cookies until its handshake times out, and one lasts 10 seconds.
+const DIAL_LIFETIME: u32 = 20;
 /// An address can be probed with at most this many cookies per attempt.
 const MAX_COOKIES: u8 = 8;
 const MAX_IDLE: time::Duration = time::Duration::from_secs(60);
@@ -205,6 +208,8 @@ pub struct Endpoint {
     large: bool,
     cookies: CookieJar,
     tokens: TokenJar,
+    /// Dials whose early message was delivered: client key, connection id and nonce.
+    delivered: Spent<(PublicKey, u32, [u8; 8])>,
     clock: Clock,
     started: Instant,
     entries: Vec<Option<Entry>>,
@@ -236,6 +241,11 @@ impl Endpoint {
             large: false,
             cookies: CookieJar::new(&key),
             tokens: TokenJar::new(&token_key),
+            // Handshakes are limited per second, so this has room for all of them.
+            delivered: Spent::new(
+                DIAL_LIFETIME,
+                (DIAL_LIFETIME as usize + 3).saturating_mul(config.handshakes_per_second as usize),
+            ),
             rng,
             clock,
             started: now,
@@ -795,7 +805,7 @@ impl Endpoint {
             && init.extended
             && match known {
                 Some(_) => self.tokens.opens(ip, init.cookie, secs),
-                None => self.tokens.valid(now, ip, init.cookie, secs),
+                None => self.tokens.valid(ip, init.cookie, secs),
             };
         if !by_cookie && !by_token {
             let reply = self.cookies.issue(from, &init, secs);
@@ -811,10 +821,7 @@ impl Endpoint {
             }
             return None;
         }
-        if self.cookies.spent.contains(init.cookie)
-            || self.attempts.len() >= self.config.max_half_open
-            || !self.handshake_allowed(now)
-        {
+        if self.attempts.len() >= self.config.max_half_open || !self.handshake_allowed(now) {
             return None;
         }
         let responder = init.respond(&self.config.identity)?;
@@ -822,8 +829,8 @@ impl Endpoint {
         if !self.config.allowed_peers.contains(&peer) {
             return None;
         }
-        // The cookie or token inside is recent and remembered from now on, so an
-        // early message cannot be a recording and will not be taken again.
+        // One dial may produce several valid INITs, with different cookies or from different
+        // addresses. Its message is delivered with the first and only confirmed to the others.
         let early = responder
             .early()
             .filter(|(channel, data)| {
@@ -831,8 +838,20 @@ impl Endpoint {
                 let c = channels.iter().find(|c| c.id == *channel && c.early);
                 c.is_some_and(|c| data.len() <= c.max_message)
             })
-            .filter(|_| by_token || self.cookies.spent.room(now))
             .map(|(channel, data)| (channel, Zeroizing::new(data.to_vec())));
+        let dial = (peer, init.cid, init.nonce);
+        let room = self.delivered.room(now);
+        let repeated = early.is_some() && self.delivered.contains(&dial);
+        if early.is_some() && !repeated && !room {
+            // What cannot be remembered must not be delivered.
+            return None;
+        }
+        let shown = by_token.then(|| token_id(init.cookie));
+        let used = shown.or_else(|| early.as_ref().and(responder.token()));
+        if used.is_some() && !self.tokens.spent.room(now) {
+            // Rather than forget a used token, let all of them lapse.
+            self.tokens = TokenJar::new(&self.random()?);
+        }
         let extra = match init.extended {
             true => Some((
                 early.is_some(),
@@ -846,10 +865,12 @@ impl Endpoint {
             self.release(id);
             return None;
         };
-        if by_token {
-            self.tokens.spent.insert(now, init.cookie);
-        } else if early.is_some() {
-            self.cookies.spent.insert(now, init.cookie);
+        if let Some(token) = used {
+            self.tokens.spent.insert(now, token);
+        }
+        let taken = early.filter(|_| !repeated);
+        if taken.is_some() {
+            self.delivered.insert(now, dial);
         }
         let mut conn = Connection::new(now, &keys, &self.config.channels, self.tuning(), seed);
         if self.large {
@@ -867,7 +888,7 @@ impl Endpoint {
                 half_open: Some(HalfOpen {
                     attempt,
                     response,
-                    announced: early.is_some(),
+                    announced: taken.is_some(),
                 }),
                 inbound: true,
                 probe: None,
@@ -876,7 +897,7 @@ impl Endpoint {
         });
         self.attempts.insert(attempt, id);
         self.wake_at(id, now + HANDSHAKE_TIMEOUT);
-        if let Some((channel, payload)) = early {
+        if let Some((channel, payload)) = taken {
             self.limit_peer(&peer);
             sink(Event::Connected { conn: id, peer });
             sink(Event::Message {
@@ -1087,5 +1108,55 @@ impl Entry {
             }
             Kind::Open(s) => s.conn.on_timeout(now),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// More tokens are used than the server can remember. None of them may work again.
+    #[test]
+    fn a_full_list_of_used_tokens_voids_them_all() {
+        let start = time::Instant::now();
+        let (c, s) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+        let channels = vec![ChannelConfig::reliable(1).early(true)];
+        let config = Config::new(s.clone(), channels.clone()).allow(c.public());
+        let mut server = Endpoint::new(start, config).unwrap();
+        let mut client = Endpoint::new(start, Config::new(c, channels)).unwrap();
+        let from: SocketAddr = "192.0.2.1:9".parse().unwrap();
+        let issue = |server: &Endpoint, n| server.tokens.issue(from.ip(), 0, [n; 12]).unwrap();
+        let (used, unused) = (issue(&server, 1), issue(&server, 2));
+        let mut early = |server: &mut Endpoint, token| {
+            let mut out = [0; MAX_DATAGRAM];
+            client
+                .connect_early(start, from, s.public(), Some(token), Some((1, b"x")))
+                .unwrap();
+            let (n, _) = client.poll_transmit(start, &mut out).unwrap();
+            let mut init = out[..n].to_vec();
+            let mut messages = 0;
+            server.receive(start, from, &mut init, &mut out, |e| {
+                messages += u32::from(matches!(e, Event::Message { .. }));
+            });
+            messages
+        };
+        assert_eq!(early(&mut server, used), 1);
+        let now = server.clock.read(start);
+        let mut n = 0u32;
+        while server.tokens.spent.room(now) {
+            n += 1;
+            let mut id = [9; 12];
+            id[..4].copy_from_slice(&n.to_be_bytes());
+            server.tokens.spent.insert(now, id);
+        }
+        // Still remembered, and still good for one that has not been used.
+        assert_eq!(early(&mut server, used), 0);
+        assert_eq!(early(&mut server, unused), 1);
+        // That made room by forgetting, so the old tokens must be void.
+        assert!(server.tokens.spent.room(now));
+        assert_eq!(early(&mut server, used), 0);
+        assert_eq!(early(&mut server, unused), 0);
+        let fresh = issue(&server, 3);
+        assert_eq!(early(&mut server, fresh), 1);
     }
 }

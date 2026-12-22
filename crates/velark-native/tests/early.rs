@@ -246,7 +246,12 @@ fn a_recorded_handshake_is_never_delivered_twice() {
         for (wait, from) in [(0, w.client.addr), (9, w.client.addr), (0, elsewhere)] {
             w.now += Duration::from_secs(wait);
             for (_, reply) in w.server.feed(w.now, from, &recorded) {
-                // At most a cookie. Put into the recording, it proves the address
+                // While its cookie lasts, a recording can at most open a session that
+                // nobody can use and that says nothing to the application.
+                if reply.len() == 94 {
+                    continue;
+                }
+                // Later it earns a cookie. Put into the recording, it proves the address
                 // but does not belong to the message inside.
                 assert_eq!(reply.len(), 49);
                 let mut forged = recorded.clone();
@@ -254,6 +259,11 @@ fn a_recorded_handshake_is_never_delivered_twice() {
                 assert_eq!(w.server.feed(w.now, from, &forged), []);
             }
         }
+        for _ in 0..12 {
+            w.now += Duration::from_millis(500);
+            w.server.tick(w.now);
+        }
+        assert_eq!(w.server.take(), []);
         // A restarted server knows nothing, and does not trust its old cookies.
         let config = World::server_config(&w.keys, true);
         let mut restarted = Peer::new(w.now, w.server.addr, config);
@@ -439,4 +449,72 @@ fn forged_cookies_do_not_derail_a_handshake() {
     w.settle(rest);
     assert_eq!(w.server.take(), [Connected, say("once")]);
     assert_eq!(w.client.take(), [Connected, say("yes")]);
+}
+
+/// One dial can produce several valid handshakes: whoever watches the network can
+/// request another cookie for it at any time, and hold back what the client sends.
+/// However they are kept and ordered, the message inside is delivered once.
+#[test]
+fn several_handshakes_of_one_dial_deliver_once() {
+    // Another cookie for the client's current attempt, and what the client makes of it.
+    fn provoke(w: &mut World, init: &[u8]) -> Vec<Datagram> {
+        w.now += Duration::from_millis(1100);
+        let mut bare = init.to_vec();
+        bare[16..52].fill(0);
+        let cookie = w.up(&[(w.server.addr, bare)]);
+        assert_eq!(cookie[0].1.len(), 49);
+        w.down(&cookie)
+    }
+    for with_token in [false, true] {
+        for held_first in [false, true] {
+            // Up to the lifetime of what each handshake shows: a token lasts an hour.
+            for wait in [0, 3, 8, 12, 1800] {
+                let mut w = World::new(true);
+                let token = with_token.then(|| w.token());
+                let mut one = w.dial(token, Some(b"pay"));
+                if !with_token {
+                    let cookie = w.up(&one);
+                    one = w.down(&cookie);
+                }
+                let two = provoke(&mut w, &one[0].1.clone());
+                assert_ne!(one[0].1, two[0].1);
+                let (used, held) = if held_first { (two, one) } else { (one, two) };
+                let back = w.up(&used);
+                let rest = w.down(&back);
+                w.settle(rest);
+                let case = format!("token {with_token}, first held {held_first}, {wait} s");
+                assert_eq!(w.server.take(), [Connected, say("pay")], "{case}");
+                w.now += Duration::from_secs(wait);
+                w.server.tick(w.now);
+                w.server.take();
+                w.up(&held);
+                let got = w.server.take();
+                assert!(!got.contains(&say("pay")), "delivered twice: {case}");
+            }
+        }
+    }
+}
+
+/// The client moves to another network before it hears back, and has to dial again from
+/// there although its message already arrived.
+#[test]
+fn a_move_during_the_handshake_does_not_repeat_the_message() {
+    let mut w = World::new(true);
+    let first = w.dial(None, Some(b"pay"));
+    let cookie = w.up(&first);
+    let init = w.down(&cookie);
+    w.up(&init);
+    assert_eq!(w.server.take(), [Connected, say("pay")]);
+    // The answer never makes it back.
+    w.client.addr = addr(3, 3);
+    let id = w.client.conn.unwrap();
+    w.client.end.path_changed(w.now, id);
+    let again = w.client.drain(w.now);
+    assert_eq!(again[0].1.len(), INIT);
+    w.settle(again);
+    assert_eq!(w.client.take(), [Connected]);
+    assert_eq!(w.server.take(), [Connected]);
+    let (_, more) = w.client.message(w.now, 1, b"more");
+    w.up(&[(w.server.addr, more)]);
+    assert_eq!(w.server.take(), [say("more")]);
 }

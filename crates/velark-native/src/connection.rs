@@ -625,11 +625,11 @@ impl Connection {
         let end = w.at;
         self.finish(now, out, end, None)
     }
-    /// The token of a path response in the packet processed last.
     /// Whether the packet processed last held a path response.
     pub fn has_path_response(&self) -> bool {
         self.path_response.is_some()
     }
+    /// The token of a path response in the packet processed last.
     pub fn take_path_response(&mut self) -> Option<PathToken> {
         self.path_response.take()
     }
@@ -641,8 +641,6 @@ impl Connection {
     pub fn awaiting(&self) -> Option<Instant> {
         self.awaiting
     }
-    /// Continue on another path: resend what was in flight, and tell the peer at
-    /// once what arrived, since earlier acknowledgements may be lost too.
     /// The socket never fragments, so larger datagrams may be tried.
     pub fn allow_large(&mut self) {
         self.mtu.allow(self.tuning.max_datagram);
@@ -678,6 +676,8 @@ impl Connection {
         self.mtu.sent(now, pn, size);
         Some(len)
     }
+    /// Continue on another path: resend what was in flight, and tell the peer at
+    /// once what arrived, since earlier acknowledgements may be lost too.
     pub fn path_changed(&mut self, now: Instant, new_network: bool) {
         self.shrink(now, false);
         let channels = &mut self.channels;

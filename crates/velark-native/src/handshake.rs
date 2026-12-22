@@ -14,6 +14,7 @@ use snow::{
 };
 use std::{
     collections::{HashSet, VecDeque},
+    hash::Hash,
     net::{IpAddr, SocketAddr},
 };
 use zeroize::Zeroizing;
@@ -39,8 +40,9 @@ const MSG2_EXTENDED: usize = 48 + EXTRA;
 pub(crate) const RESPONSE_EXTENDED: usize = 5 + MSG2_EXTENDED;
 /// The payload of an extended INIT fills the datagram, so its size says nothing.
 const PLAIN: usize = BASE_DATAGRAM - PREFIX - COOKIE - MSG1;
-/// Copy of the cookie, whether there is a message, its channel, its length.
-const EARLY_HEAD: usize = COOKIE + 4;
+/// Copy of the cookie, whether there is a message, its channel, its length, and the id of
+/// the token this client started with.
+const EARLY_HEAD: usize = COOKIE + 4 + NONCE_LEN;
 /// Longest message that can travel with a handshake.
 pub const MAX_EARLY: usize = 1000;
 const _: () = assert!(EARLY_HEAD + MAX_EARLY <= PLAIN);
@@ -125,6 +127,17 @@ impl ResumeToken {
     pub fn from_bytes(bytes: [u8; COOKIE]) -> Self {
         Self(bytes)
     }
+    fn id(&self) -> TokenId {
+        token_id(&self.0)
+    }
+}
+
+/// The random nonce in front of a token, which names it.
+pub(crate) type TokenId = [u8; NONCE_LEN];
+pub(crate) fn token_id(token: &[u8; COOKIE]) -> TokenId {
+    let mut id = [0; NONCE_LEN];
+    id.copy_from_slice(&token[..NONCE_LEN]);
+    id
 }
 
 /// What a client wants beyond a plain handshake.
@@ -203,8 +216,11 @@ impl Initiator {
                     && cookie != [0; COOKIE]
                 {
                     plain[COOKIE..COOKIE + 2].copy_from_slice(&[1, *channel]);
-                    plain[COOKIE + 2..EARLY_HEAD]
+                    plain[COOKIE + 2..COOKIE + 4]
                         .copy_from_slice(&(data.len() as u16).to_be_bytes());
+                    if let Some(token) = &x.token {
+                        plain[COOKIE + 4..EARLY_HEAD].copy_from_slice(&token.id());
+                    }
                     plain[EARLY_HEAD..][..data.len()].copy_from_slice(data);
                 }
                 noise.write_message(&plain[..], message)?
@@ -331,6 +347,12 @@ impl Responder {
         let data = self.plain[EARLY_HEAD..PLAIN].get(..len)?;
         (has == 1 && len <= MAX_EARLY).then_some((channel, data))
     }
+    /// The token the client started with, even if this INIT shows a cookie. The server must
+    /// not take it any more, or an INIT held back with it would deliver the message again.
+    pub fn token(&self) -> Option<TokenId> {
+        let id = *self.plain[COOKIE + 4..].first_chunk()?;
+        (id != [0; NONCE_LEN]).then_some(id)
+    }
     /// Answer with our connection id, and for an extended INIT with whether its
     /// message was taken and a token.
     pub fn accept(
@@ -370,25 +392,25 @@ impl Response {
     }
 }
 
-/// Cookies or tokens that were used up, each remembered until it would expire anyway.
-pub(crate) struct Spent {
+/// Things that must not count twice, each remembered until it would expire anyway.
+pub(crate) struct Spent<K> {
     lifetime: Duration,
-    known: HashSet<[u8; COOKIE]>,
-    order: VecDeque<(Instant, [u8; COOKIE])>,
+    most: usize,
+    known: HashSet<K>,
+    order: VecDeque<(Instant, K)>,
 }
-impl Spent {
-    /// About half a megabyte.
-    const MOST: usize = 4096;
-    fn new(lifetime: u32) -> Self {
+impl<K: Copy + Eq + Hash> Spent<K> {
+    pub fn new(lifetime: u32, most: usize) -> Self {
         Self {
             // Lifetimes are counted in whole seconds.
             lifetime: Duration::from_secs(u64::from(lifetime) + 1),
+            most,
             known: HashSet::new(),
             order: VecDeque::new(),
         }
     }
-    pub fn contains(&self, cookie: &[u8; COOKIE]) -> bool {
-        self.known.contains(cookie)
+    pub fn contains(&self, key: &K) -> bool {
+        self.known.contains(key)
     }
     /// Whether another one can be remembered. What cannot must not be accepted.
     pub fn room(&mut self, now: Instant) -> bool {
@@ -398,11 +420,11 @@ impl Spent {
             self.known.remove(old);
             self.order.pop_front();
         }
-        self.order.len() < Self::MOST
+        self.order.len() < self.most
     }
-    pub fn insert(&mut self, now: Instant, cookie: &[u8; COOKIE]) {
-        if self.known.insert(*cookie) {
-            self.order.push_back((now, *cookie));
+    pub fn insert(&mut self, now: Instant, key: K) {
+        if self.known.insert(key) {
+            self.order.push_back((now, key));
         }
     }
 }
@@ -411,15 +433,17 @@ impl Spent {
 /// authenticated session.
 pub(crate) struct TokenJar {
     key: LessSafeKey,
-    pub spent: Spent,
+    pub spent: Spent<TokenId>,
 }
 impl TokenJar {
     const LIFETIME: u32 = 3600;
+    /// A quarter of a megabyte.
+    const MOST: usize = 4096;
     pub fn new(key: &[u8; 32]) -> Self {
         let key = UnboundKey::new(&AES_256_GCM, key).expect("the key length is right");
         Self {
             key: LessSafeKey::new(key),
-            spent: Spent::new(Self::LIFETIME),
+            spent: Spent::new(Self::LIFETIME, Self::MOST),
         }
     }
     /// The nonce must be random. Its 96 bits suffice for far more tokens than a
@@ -442,8 +466,8 @@ impl TokenJar {
         Some(ResumeToken(token))
     }
     /// Whether the token is ours, for this address, and has not expired or been used.
-    pub fn valid(&mut self, now: Instant, from: IpAddr, token: &[u8; COOKIE], secs: u32) -> bool {
-        self.opens(from, token, secs) && !self.spent.contains(token) && self.spent.room(now)
+    pub fn valid(&self, from: IpAddr, token: &[u8; COOKIE], secs: u32) -> bool {
+        self.opens(from, token, secs) && !self.spent.contains(&token_id(token))
     }
     /// The same, but it may have been used before.
     pub fn opens(&self, from: IpAddr, token: &[u8; COOKIE], secs: u32) -> bool {
@@ -471,14 +495,11 @@ fn octets(ip: IpAddr) -> [u8; 16] {
 /// Issues cookies bound to a source address without storing anything per client.
 pub(crate) struct CookieJar {
     key: hmac::Key,
-    /// Those that came with an early message, which must be delivered only once.
-    pub spent: Spent,
 }
 impl CookieJar {
     pub fn new(key: &[u8; 32]) -> Self {
         Self {
             key: hmac::Key::new(hmac::HMAC_SHA256, key),
-            spent: Spent::new(COOKIE_LIFETIME),
         }
     }
     fn input(from: SocketAddr, init: &Init<'_>, time: [u8; 4]) -> [u8; 34] {
@@ -550,19 +571,19 @@ mod tests {
     }
 
     #[test]
-    fn spent_cookies_are_remembered_for_their_lifetime_within_bounds() {
+    fn the_spent_are_remembered_for_their_lifetime_within_bounds() {
         let start = Instant::now();
-        let mut spent = Spent::new(COOKIE_LIFETIME);
+        let mut spent = Spent::new(10, 4096);
         let name = |i: usize| {
             let mut c = [0; COOKIE];
             c[..8].copy_from_slice(&i.to_be_bytes());
             c
         };
-        for i in 0..Spent::MOST {
+        for i in 0..4096 {
             assert!(spent.room(start));
-            spent.insert(start, &name(i));
+            spent.insert(start, name(i));
         }
-        let late = start + Duration::from_secs(COOKIE_LIFETIME.into());
+        let late = start + Duration::from_secs(10);
         assert!(!spent.room(late) && spent.contains(&name(0)));
         assert!(spent.room(late + Duration::from_secs(1)));
         assert!(!spent.contains(&name(0)));
@@ -573,17 +594,17 @@ mod tests {
         let mut jar = TokenJar::new(&[1; 32]);
         let (now, ip): (_, IpAddr) = (Instant::now(), [192, 0, 2, 1].into());
         let ResumeToken(token) = jar.issue(ip, 50, [7; NONCE_LEN]).unwrap();
-        assert!(jar.valid(now, ip, &token, 50) && jar.valid(now, ip, &token, 3650));
-        assert!(!jar.valid(now, ip, &token, 49) && !jar.valid(now, ip, &token, 3651));
-        assert!(!jar.valid(now, [192, 0, 2, 2].into(), &token, 50));
-        assert!(!TokenJar::new(&[2; 32]).valid(now, ip, &token, 50));
+        assert!(jar.valid(ip, &token, 50) && jar.valid(ip, &token, 3650));
+        assert!(!jar.valid(ip, &token, 49) && !jar.valid(ip, &token, 3651));
+        assert!(!jar.valid([192, 0, 2, 2].into(), &token, 50));
+        assert!(!TokenJar::new(&[2; 32]).valid(ip, &token, 50));
         for i in 0..COOKIE {
             let mut bad = token;
             bad[i] ^= 1;
-            assert!(!jar.valid(now, ip, &bad, 50));
+            assert!(!jar.valid(ip, &bad, 50));
         }
-        jar.spent.insert(now, &token);
-        assert!(!jar.valid(now, ip, &token, 50) && jar.opens(ip, &token, 50));
+        jar.spent.insert(now, token_id(&token));
+        assert!(!jar.valid(ip, &token, 50) && jar.opens(ip, &token, 50));
     }
 
     #[test]

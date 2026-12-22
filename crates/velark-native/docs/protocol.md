@@ -34,7 +34,7 @@ datagram, so its size does not reveal whether a message is inside.
 | Packet | Layout | Bytes |
 | --- | --- | ---: |
 | Extended INIT | `01 56 4e 02`, client id (4), random nonce (8), cookie or token (36), Noise message 1 with 1052 bytes of payload | 1200 |
-| its payload | copy of the cookie or token (36), `01` if a message follows (1), channel (1), length (2), message, zero padding | 1052 |
+| its payload | copy of the cookie or token (36), `01` if a message follows (1), channel (1), length (2), nonce of the token the client started with or zeros (12), message, zero padding | 1052 |
 | Extended RESPONSE | `03`, client id (4), Noise message 2 carrying the server id (4), `01` if the message was taken (1), a resume token (36) | 94 |
 
 **Resume tokens.** The server gives every such session a token. It is a random nonce
@@ -57,10 +57,18 @@ may answer at once. If the client never confirms, the session ends after 5 secon
 A recorded INIT must not be delivered again. So the encrypted payload repeats the
 cookie or token in front of it, and a mismatch ends the handshake. That ties the
 message to a value which this server process issued to this address within the last
-10 seconds, or hour for a token. The server remembers every value that came with an
-accepted message until it would have expired. If it cannot remember more, it takes no
-message. A server that takes none says so in RESPONSE, and the client sends an
-ordinary message instead.
+10 seconds, or hour for a token.
+
+One dial can still produce several valid INITs, because the client answers every
+cookie it gets and starts again after a move. So the server remembers each dial, by
+client key, client id and nonce, for 20 seconds after it delivered the message. The
+client stops after 5 seconds and a cookie lasts 10, so no INIT outlives that. A later
+INIT of the same dial opens a session but its message is only confirmed, not
+delivered. A token lasts longer, so the server marks it as used even if the message
+came with a cookie instead. If it runs out of room for used tokens, it changes the
+key, which voids them all. If it cannot remember a dial, it does not answer. A server
+that takes no message says so in RESPONSE, and the client sends an ordinary one
+instead.
 
 An early message is weaker in two ways, as with any Noise IK first message. It is not
 forward secret: later theft of the server's static key exposes it. And a thief of
@@ -294,7 +302,7 @@ packet. Long-term private keys, the OS random source and both hosts are trusted.
 | Reading or changing traffic | AEAD over payload and header |
 | Impersonation | Noise IK mutual authentication with pinned keys |
 | Later theft of static keys | Ephemeral Diffie-Hellman protects past sessions once both ephemerals are erased |
-| Replay | Monotonic packet numbers and a sliding window. A message inside INIT is tied to a cookie or token that is accepted once |
+| Replay | Monotonic packet numbers and a sliding window. A message inside INIT is tied to a recent cookie or token and delivered once per dial |
 | Nonce reuse | Counter owned by the sealer, consumed before use, never reset |
 | Spoofed-source floods | Stateless cookie first; replies at most 5 % of the request |
 | Memory exhaustion | Caps on sessions, half-open sessions, channels, windows, queues and reassembly, listed above |
@@ -343,8 +351,8 @@ packet. Long-term private keys, the OS random source and both hosts are trusted.
 * CLOSE is sent once. If it is lost the peer waits for its idle timeout.
 * An early message has weaker protection than the rest of a session. Whoever steals the
   server's static key can read recorded ones and forge new ones from any client.
-* A server accepts at most 4096 resume tokens per hour and 4096 early messages per
-  11 seconds. Beyond that, new handshakes fall back to the full exchange. Resume
+* A server remembers 4096 used resume tokens. When that is full, all tokens it issued
+  become void and clients fall back to the full exchange. Resume
   tokens do not survive a server restart and are not shared between servers.
 * There is no ECN. Larger datagrams are only tried by the Tokio driver, and the search for
   them was tested in simulation and on loopback, not on a real path with a smaller MTU.
