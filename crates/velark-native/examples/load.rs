@@ -1,0 +1,406 @@
+//! Throughput and scale over loopback: this crate against Quinn.
+//!
+//! Client and server each run on their own thread with a single-threaded Tokio
+//! runtime. CPU time covers the whole process: both sides, user and kernel.
+//!
+//! `load bulk [seconds] [repeats]` sends one reliable stream in one direction.
+//! `load echo [sessions] [rounds] [repeats]` echoes a 100-byte datagram on every
+//! session, 50 sessions at a time, from one client socket to one server socket. Raw
+//! UDP does the same on one unconnected socket pair, as the floor.
+use quinn::rustls::pki_types::PrivatePkcs8KeyDer;
+use std::{
+    future::Future,
+    net::SocketAddr,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering::Relaxed},
+        mpsc,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+use velark_native::{ChannelConfig, Config, Event, Identity, net::AsyncSocket};
+
+type Error = Box<dyn std::error::Error + Send + Sync>;
+const CHUNK: usize = 16 * 1024;
+const SMALL: usize = 100;
+/// Sessions with a message in flight at once. More would overflow socket buffers,
+/// and Quinn does not repair lost datagrams.
+const GROUP: usize = 50;
+
+fn any() -> SocketAddr {
+    ([127, 0, 0, 1], 0).into()
+}
+fn run<T>(f: impl Future<Output = Result<T, Error>>) -> Result<T, Error> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(f)
+}
+/// CPU time of the whole process, in the kernel's 10 ms ticks.
+fn cpu() -> Duration {
+    let stat = std::fs::read_to_string("/proc/self/stat").unwrap_or_default();
+    let fields = stat.rsplit(')').next().unwrap_or_default();
+    let ticks = fields.split_whitespace().skip(11).take(2);
+    Duration::from_millis(10 * ticks.filter_map(|t| t.parse::<u64>().ok()).sum::<u64>())
+}
+
+fn native(channel: ChannelConfig, sessions: usize) -> Result<(Config, Config), Error> {
+    let (c, s) = (Identity::generate()?, Identity::generate()?);
+    let mut server = Config::new(s, vec![channel.clone()]).allow(c.public());
+    let mut client = Config::new(c, vec![channel]);
+    for config in [&mut server, &mut client] {
+        config.max_sessions = sessions;
+        config.handshakes_per_second = 1_000_000;
+        config.max_sessions_per_peer = sessions;
+    }
+    Ok((client, server))
+}
+
+/// Quinn with its default transport settings and mutual authentication.
+fn quic() -> Result<(quinn::ClientConfig, quinn::ServerConfig), Error> {
+    let identity = || -> Result<velark::tls::Identity, Error> {
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()])?;
+        Ok(velark::tls::Identity {
+            chain: vec![cert.cert.der().clone()],
+            key: PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()).into(),
+        })
+    };
+    let (c, s) = (identity()?, identity()?);
+    let (c_chain, s_chain) = (c.chain.clone(), s.chain.clone());
+    let mut server = velark::tls::server(s, c_chain)?;
+    server
+        .transport_config(Arc::new(quinn::TransportConfig::default()))
+        .max_incoming(1 << 16);
+    let mut client = velark::tls::client(c, s_chain)?;
+    client.transport_config(Arc::new(quinn::TransportConfig::default()));
+    Ok((client, server))
+}
+
+#[derive(Default)]
+struct Outcome {
+    /// Bytes delivered, or echoes completed.
+    amount: u64,
+    time: Duration,
+    cpu: Duration,
+}
+
+/// Bytes that arrived at any bulk receiver.
+static RECEIVED: AtomicU64 = AtomicU64::new(0);
+
+/// Measures what arrives between a short warm-up and the end of sending, so that
+/// neither start-up nor closing counts.
+struct Clock {
+    start: Instant,
+    length: Duration,
+    base: Option<(Instant, Duration, u64)>,
+    outcome: Outcome,
+}
+impl Clock {
+    const WARMUP: Duration = Duration::from_millis(300);
+    fn new(length: Duration) -> Self {
+        Self {
+            start: Instant::now(),
+            length: length + Self::WARMUP,
+            base: None,
+            outcome: Outcome::default(),
+        }
+    }
+    fn running(&mut self) -> bool {
+        let elapsed = self.start.elapsed();
+        if self.base.is_none() && elapsed >= Self::WARMUP {
+            self.base = Some((Instant::now(), cpu(), RECEIVED.load(Relaxed)));
+        }
+        if elapsed < self.length {
+            return true;
+        }
+        if let Some((start, before, received)) = self.base {
+            self.outcome = Outcome {
+                amount: RECEIVED.load(Relaxed) - received,
+                time: start.elapsed(),
+                cpu: cpu() - before,
+            };
+        }
+        false
+    }
+}
+
+fn bulk_native(length: Duration) -> Result<Outcome, Error> {
+    let channel = ChannelConfig::reliable(1).window(512).queue_bytes(1 << 20);
+    let (client, server) = native(channel, 4)?;
+    let key = server.identity.public();
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        run(async move {
+            let mut s = AsyncSocket::listen(any(), server).await?;
+            tx.send(s.local_addr()?)?;
+            let mut stop = false;
+            while !stop {
+                s.recv(|e| match e {
+                    Event::Message { payload, .. } => {
+                        RECEIVED.fetch_add(payload.len() as u64, Relaxed);
+                    }
+                    Event::Closed { .. } => stop = true,
+                    Event::Connected { .. } => {}
+                })
+                .await?;
+            }
+            Ok(())
+        })
+    });
+    let to = rx.recv()?;
+    run(async move {
+        let (mut c, id) = AsyncSocket::connect(any(), to, key, client).await?;
+        let mut clock = Clock::new(length);
+        let data = [7; CHUNK];
+        while clock.running() {
+            match c.send(id, 1, &data).await {
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => c.recv(|_| {}).await?,
+                other => other?,
+            }
+        }
+        c.close(id, 0).await?;
+        Ok(clock.outcome)
+    })
+}
+
+fn bulk_quinn(length: Duration) -> Result<Outcome, Error> {
+    let (client, server) = quic()?;
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        run(async move {
+            let s = quinn::Endpoint::server(server, any())?;
+            tx.send(s.local_addr()?)?;
+            let conn = s.accept().await.ok_or("closed")?.await?;
+            let mut stream = conn.accept_uni().await?;
+            while let Ok(Some(chunk)) = stream.read_chunk(CHUNK, true).await {
+                RECEIVED.fetch_add(chunk.bytes.len() as u64, Relaxed);
+            }
+            Ok(())
+        })
+    });
+    let to = rx.recv()?;
+    run(async move {
+        let mut c = quinn::Endpoint::client(any())?;
+        c.set_default_client_config(client);
+        let conn = c.connect(to, "localhost")?.await?;
+        let mut stream = conn.open_uni().await?;
+        let mut clock = Clock::new(length);
+        let data = [7; CHUNK];
+        while clock.running() {
+            stream.write_all(&data).await?;
+        }
+        conn.close(0u32.into(), b"");
+        c.wait_idle().await;
+        Ok(clock.outcome)
+    })
+}
+
+fn echo_native(sessions: usize, rounds: usize) -> Result<Outcome, Error> {
+    let (client, server) = native(ChannelConfig::unordered(1), sessions)?;
+    let key = server.identity.public();
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        run(async move {
+            let mut s = AsyncSocket::listen(any(), server).await?;
+            tx.send(s.local_addr()?)?;
+            let mut messages = Vec::new();
+            loop {
+                let mut closed = false;
+                messages.clear();
+                s.recv(|e| match e {
+                    Event::Message { conn, payload, .. } => {
+                        let mut data = [0; SMALL];
+                        data.copy_from_slice(payload);
+                        messages.push((conn, data));
+                    }
+                    Event::Closed { .. } => closed = true,
+                    Event::Connected { .. } => {}
+                })
+                .await?;
+                for (id, data) in &messages {
+                    s.send(*id, 1, data).await?;
+                }
+                if closed {
+                    return Ok(());
+                }
+            }
+        })
+    });
+    let to = rx.recv()?;
+    run(async move {
+        let (mut c, first) = AsyncSocket::connect(any(), to, key, client).await?;
+        let mut ids = vec![first];
+        while ids.len() < sessions {
+            // One at a time, so that the handshake rate limit is not in the way.
+            let id = c
+                .endpoint()
+                .connect(Instant::now(), to, key)
+                .ok_or("connect")?;
+            let mut up = false;
+            while !up {
+                c.recv(|e| up |= matches!(e, Event::Connected { .. }))
+                    .await?;
+            }
+            ids.push(id);
+        }
+        let (mut begin, mut before) = (Instant::now(), cpu());
+        for round in 0..rounds + 10 {
+            if round == 10 {
+                (begin, before) = (Instant::now(), cpu());
+            }
+            for group in ids.chunks(GROUP) {
+                for id in group {
+                    c.send(*id, 1, &[7; SMALL]).await?;
+                }
+                let mut back = 0;
+                while back < group.len() {
+                    c.recv(|e| back += usize::from(matches!(e, Event::Message { .. })))
+                        .await?;
+                }
+            }
+        }
+        let (time, cpu) = (begin.elapsed(), cpu() - before);
+        for id in ids {
+            c.close(id, 0).await?;
+        }
+        Ok(Outcome {
+            amount: (sessions * rounds) as u64,
+            time,
+            cpu,
+        })
+    })
+}
+
+fn echo_raw(sessions: usize, rounds: usize) -> Result<Outcome, Error> {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        run(async move {
+            let s = tokio::net::UdpSocket::bind(any()).await?;
+            tx.send(s.local_addr()?)?;
+            let mut buf = [0; 1500];
+            loop {
+                let (n, from) = s.recv_from(&mut buf).await?;
+                if n == 0 {
+                    return Ok(());
+                }
+                s.send_to(&buf[..n], from).await?;
+            }
+        })
+    });
+    let to = rx.recv()?;
+    run(async move {
+        let c = tokio::net::UdpSocket::bind(any()).await?;
+        let mut buf = [0; 1500];
+        let (begin, before) = (Instant::now(), cpu());
+        for _ in 0..rounds {
+            for left in (1..=sessions).rev().step_by(GROUP) {
+                let group = left.min(GROUP);
+                for _ in 0..group {
+                    c.send_to(&[7; SMALL], to).await?;
+                }
+                for _ in 0..group {
+                    c.recv_from(&mut buf).await?;
+                }
+            }
+        }
+        let (time, cpu) = (begin.elapsed(), cpu() - before);
+        c.send_to(&[], to).await?;
+        Ok(Outcome {
+            amount: (sessions * rounds) as u64,
+            time,
+            cpu,
+        })
+    })
+}
+
+fn echo_quinn(sessions: usize, rounds: usize) -> Result<Outcome, Error> {
+    let (client, server) = quic()?;
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        run(async move {
+            let s = quinn::Endpoint::server(server, any())?;
+            tx.send(s.local_addr()?)?;
+            let mut tasks = Vec::new();
+            for _ in 0..sessions {
+                let conn = s.accept().await.ok_or("closed")?.await?;
+                tasks.push(tokio::spawn(async move {
+                    while let Ok(m) = conn.read_datagram().await {
+                        let _ = conn.send_datagram(m);
+                    }
+                }));
+            }
+            for t in tasks {
+                t.await?;
+            }
+            Ok(())
+        })
+    });
+    let to = rx.recv()?;
+    run(async move {
+        let mut c = quinn::Endpoint::client(any())?;
+        c.set_default_client_config(client);
+        let mut all = Vec::new();
+        for _ in 0..sessions {
+            all.push(c.connect(to, "localhost")?.await?);
+        }
+        let (mut begin, mut before) = (Instant::now(), cpu());
+        for round in 0..rounds + 10 {
+            if round == 10 {
+                (begin, before) = (Instant::now(), cpu());
+            }
+            for group in all.chunks(GROUP) {
+                for conn in group {
+                    conn.send_datagram(bytes::Bytes::from_static(&[7; SMALL]))?;
+                }
+                for conn in group {
+                    conn.read_datagram().await?;
+                }
+            }
+        }
+        let (time, cpu) = (begin.elapsed(), cpu() - before);
+        for conn in all {
+            conn.close(0u32.into(), b"");
+        }
+        c.wait_idle().await;
+        Ok(Outcome {
+            amount: (sessions * rounds) as u64,
+            time,
+            cpu,
+        })
+    })
+}
+
+fn main() -> Result<(), Error> {
+    let args: Vec<String> = std::env::args().collect();
+    let number = |i: usize, default| args.get(i).map_or(Ok(default), |s| s.parse::<usize>());
+    let bulk = args.get(1).is_none_or(|s| s == "bulk");
+    if bulk {
+        let length = Duration::from_secs(number(2, 3)? as u64);
+        println!("| bulk transfer | MB/s | CPU ns per kB |\n|---|--:|--:|");
+        for _ in 0..number(3, 3)? {
+            for (name, f) in [("native", bulk_native as fn(_) -> _), ("quinn", bulk_quinn)] {
+                let o = f(length)?;
+                let (mb, kb) = (o.amount as f64 / 1e6, o.amount as f64 / 1e3);
+                let (rate, cost) = (mb / o.time.as_secs_f64(), o.cpu.as_nanos() as f64 / kb);
+                println!("| {name} | {rate:.1} | {cost:.0} |");
+            }
+        }
+    } else {
+        let (sessions, rounds) = (number(2, 100)?, number(3, 200)?);
+        println!("| {sessions} sessions, echo | echoes/s | CPU us per echo |\n|---|--:|--:|");
+        for _ in 0..number(4, 3)? {
+            for (name, f) in [
+                ("native", echo_native as fn(_, _) -> _),
+                ("quinn", echo_quinn),
+                ("raw UDP", echo_raw),
+            ] {
+                let o = f(sessions, rounds)?;
+                let rate = o.amount as f64 / o.time.as_secs_f64();
+                let cost = o.cpu.as_nanos() as f64 / 1e3 / o.amount as f64;
+                println!("| {name} | {rate:.0} | {cost:.1} |");
+            }
+        }
+    }
+    Ok(())
+}

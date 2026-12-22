@@ -1,5 +1,9 @@
-//! Per-channel queues, fragmentation, reassembly and reliable ordering.
-use crate::wire::{Data, MAX_FRAGMENT, expand};
+//! Per-channel settings, reliable ordering, and dispatch by delivery mode.
+use crate::{
+    repair::{Capacity, Path},
+    unreliable::{Inbox, MAX_COPIED, Outbox},
+    wire::{Data, MAX_FRAGMENT, expand},
+};
 use std::{
     collections::VecDeque,
     time::{Duration, Instant},
@@ -8,8 +12,10 @@ use std::{
 /// Largest accepted `max_message`.
 pub(crate) const MAX_MESSAGE: usize = 1024 * MAX_FRAGMENT;
 pub(crate) const MAX_RELIABLE_WINDOW: usize = 512;
-/// Unordered messages that may be reassembled at the same time.
-const PARTIALS: usize = 4;
+/// Recent segments considered when filling spare room with copies.
+const COPY_SCAN: usize = 24;
+/// Target for getting a reliable message through, beyond the one-way delay.
+const PROMPT: Duration = Duration::from_millis(50);
 const SPARE_BUFFERS: usize = 32;
 
 /// How a channel delivers messages.
@@ -36,10 +42,14 @@ pub struct ChannelConfig {
     /// Bytes that may wait locally. An unordered channel drops its oldest
     /// message to stay within this. A reliable channel reports [`crate::SendError::Full`].
     pub queue_bytes: usize,
-    /// Drop unreliable messages that waited locally for this long.
+    /// Useful lifetime of an unreliable message. It is dropped after waiting this
+    /// long locally, and not repaired if the repair would arrive later than this.
     pub max_age: Option<Duration>,
     /// Reliable segments that may be unacknowledged, at most 512.
     pub window: usize,
+    /// Protect messages against loss: retransmit unreliable ones while they are
+    /// useful and add parity or copies when the path needs it.
+    pub repair: bool,
 }
 impl ChannelConfig {
     fn new(id: u8, mode: Mode) -> Self {
@@ -51,6 +61,7 @@ impl ChannelConfig {
             queue_bytes: 256 * 1024,
             max_age: None,
             window: 128,
+            repair: true,
         }
     }
     pub fn unordered(id: u8) -> Self {
@@ -83,6 +94,12 @@ impl ChannelConfig {
         self
     }
 
+    /// Turn protection against loss off or on. It is on by default.
+    pub fn repair(mut self, on: bool) -> Self {
+        self.repair = on;
+        self
+    }
+
     pub(crate) fn valid(&self) -> bool {
         (1..=MAX_MESSAGE).contains(&self.max_message)
             && self.queue_bytes >= self.max_message
@@ -92,19 +109,10 @@ impl ChannelConfig {
     pub(crate) fn receive_memory(&self) -> usize {
         let whole = self.max_message.div_ceil(MAX_FRAGMENT) * MAX_FRAGMENT;
         match self.mode {
-            Mode::Unordered => PARTIALS * whole,
-            Mode::Latest => whole,
+            Mode::Unordered | Mode::Latest => Inbox::budget(self),
             Mode::Reliable => self.window * MAX_FRAGMENT + whole,
         }
     }
-}
-
-struct Queued {
-    seq: u32,
-    next: u16,
-    count: u16,
-    expires: Option<Instant>,
-    data: Vec<u8>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -117,17 +125,8 @@ enum State {
 struct Outgoing {
     state: State,
     more: bool,
-    data: Vec<u8>,
-}
-
-#[derive(Default)]
-struct Partial {
-    /// Zero while the slot is unused.
-    count: u16,
-    got: u16,
-    seq: u64,
-    len: usize,
-    have: Vec<u64>,
+    sends: u8,
+    last_sent: Instant,
     data: Vec<u8>,
 }
 
@@ -142,28 +141,30 @@ struct Incoming {
 #[derive(Debug)]
 pub(crate) struct Violation;
 
+/// A frame that was written and must be tracked until its packet is settled.
+#[derive(Clone, Copy)]
+pub(crate) struct Written {
+    pub number: u32,
+    pub unit: u16,
+    /// Parity or an extra copy, which the redundancy budget pays for.
+    pub redundant: bool,
+}
+
 pub(crate) struct Channel {
     pub cfg: ChannelConfig,
-    spare: Vec<Vec<u8>>,
-    /// Messages dropped locally before being sent completely.
-    pub dropped: u64,
-
-    // Unreliable, sending.
-    next_seq: u32,
-    queue: VecDeque<Queued>,
-    queued: usize,
+    pub outbox: Outbox,
+    pub inbox: Inbox,
 
     // Reliable, sending. `out[0]` is segment `base`.
+    spare: Vec<Vec<u8>>,
+    queued: usize,
     base: u64,
     out: VecDeque<Outgoing>,
     /// Index into `out` of the first segment never sent.
     fresh: usize,
     lost: usize,
-
-    // Unreliable, receiving.
-    partials: Vec<Partial>,
-    newest: u64,
-    delivered: Option<u64>,
+    copies: u8,
+    spacing: Duration,
 
     // Reliable, receiving.
     expected: u64,
@@ -174,32 +175,26 @@ pub(crate) struct Channel {
 
 impl Channel {
     pub fn new(cfg: ChannelConfig) -> Self {
-        let slots = match cfg.mode {
-            Mode::Unordered => PARTIALS,
-            Mode::Latest => 1,
-            Mode::Reliable => 0,
-        };
         Self {
+            outbox: Outbox::new(&cfg),
+            inbox: Inbox::new(&cfg),
             spare: Vec::new(),
-            dropped: 0,
-            next_seq: 0,
-            queue: VecDeque::new(),
             queued: 0,
             base: 0,
             out: VecDeque::new(),
             fresh: 0,
             lost: 0,
-            partials: std::iter::repeat_with(Partial::default)
-                .take(slots)
-                .collect(),
-            newest: 0,
-            delivered: None,
+            copies: 0,
+            spacing: Duration::ZERO,
             expected: 0,
             held: Vec::new(),
             waiting: 0,
             whole: Vec::new(),
             cfg,
         }
+    }
+    fn reliable(&self) -> bool {
+        self.cfg.mode == Mode::Reliable
     }
 
     fn store(&mut self, bytes: &[u8]) -> Vec<u8> {
@@ -209,34 +204,47 @@ impl Channel {
         v
     }
     fn recycle(&mut self, v: Vec<u8>) {
-        if self.spare.len() < SPARE_BUFFERS && v.capacity() <= 2 * MAX_FRAGMENT {
+        if self.spare.len() < SPARE_BUFFERS {
             self.spare.push(v);
         }
     }
 
     // ---- sending ----
 
+    /// Plan repairs for changed path conditions.
+    pub fn adapt(&mut self, path: &Path) {
+        if !self.reliable() {
+            self.outbox.adapt(path);
+        } else if self.cfg.repair {
+            // Retransmission always succeeds in the end. Copies only save time.
+            let soon = path.one_way() + PROMPT;
+            self.copies = path.copies(soon);
+            self.spacing = path.spacing(soon, self.copies);
+        }
+    }
+
     /// Nothing is waiting, so a new message may go straight into a packet.
     pub fn idle(&self) -> bool {
-        self.queue.is_empty()
-            && self.lost == 0
-            && self.fresh == self.out.len()
-            && self.out.len() < self.cfg.window
+        if self.reliable() {
+            self.lost == 0 && self.fresh == self.out.len() && self.out.len() < self.cfg.window
+        } else {
+            self.outbox.idle()
+        }
     }
-
     pub fn waiting_to_send(&self) -> bool {
-        !self.queue.is_empty() || self.lost > 0 || self.fresh < self.out.len().min(self.cfg.window)
+        if self.reliable() {
+            self.lost > 0 || self.fresh < self.out.len().min(self.cfg.window)
+        } else {
+            self.outbox.waiting()
+        }
     }
 
-    /// Sequence number for a message sent without queueing.
-    pub fn direct(&mut self) -> u32 {
-        let seq = self.next_seq;
-        self.next_seq = seq.wrapping_add(1);
-        seq
-    }
-    /// Record a single-segment reliable message that is being sent right now.
-    /// `None` means the byte limit is reached.
-    pub fn direct_reliable(&mut self, payload: &[u8]) -> Option<u32> {
+    /// Record an unfragmented message that is being sent right now and return its
+    /// number. `None` means a reliable channel reached its byte limit.
+    pub fn direct(&mut self, now: Instant, payload: &[u8]) -> Option<u32> {
+        if !self.reliable() {
+            return Some(self.outbox.direct(now, payload));
+        }
         if self.queued + payload.len() > self.cfg.queue_bytes {
             return None;
         }
@@ -245,6 +253,8 @@ impl Channel {
         self.out.push_back(Outgoing {
             state: State::Sent,
             more: false,
+            sends: 1,
+            last_sent: now,
             data,
         });
         self.fresh = self.out.len();
@@ -253,121 +263,109 @@ impl Channel {
 
     /// Returns false if a reliable queue has no room.
     pub fn enqueue(&mut self, now: Instant, payload: &[u8]) -> bool {
-        let count = payload.len().div_ceil(MAX_FRAGMENT).max(1);
-        if self.cfg.mode == Mode::Reliable {
-            // Empty and tiny messages still cost a segment, so bound the count too.
-            if self.queued + payload.len() > self.cfg.queue_bytes
-                || self.out.len() + count > self.cfg.window.max(count) + MAX_RELIABLE_WINDOW * 8
-            {
-                return false;
-            }
-            self.queued += payload.len();
-            for i in 0..count {
-                let end = payload.len().min((i + 1) * MAX_FRAGMENT);
-                let data = self.store(&payload[i * MAX_FRAGMENT..end]);
-                self.out.push_back(Outgoing {
-                    state: State::Unsent,
-                    more: i + 1 < count,
-                    data,
-                });
-            }
+        if !self.reliable() {
+            self.outbox.enqueue(now, payload);
             return true;
         }
-        // A message already partly on the wire is finished; anything else can go.
-        let keep = usize::from(self.queue.front().is_some_and(|q| q.next > 0));
-        let latest = self.cfg.mode == Mode::Latest;
-        while self.queue.len() > keep
-            && (latest
-                || self.queue.len() >= 4096
-                || self.queued + payload.len() > self.cfg.queue_bytes)
+        let count = payload.len().div_ceil(MAX_FRAGMENT).max(1);
+        // Empty and tiny messages still cost a segment, so bound the count too.
+        if self.queued + payload.len() > self.cfg.queue_bytes
+            || self.out.len() + count > self.cfg.window.max(count) + MAX_RELIABLE_WINDOW * 8
         {
-            if let Some(old) = self.queue.remove(keep) {
-                self.discard(old);
-            }
+            return false;
         }
-        let data = self.store(payload);
-        self.queued += data.len();
-        let seq = self.direct();
-        self.queue.push_back(Queued {
-            seq,
-            next: 0,
-            count: count as u16,
-            expires: self.cfg.max_age.and_then(|age| now.checked_add(age)),
-            data,
-        });
+        self.queued += payload.len();
+        for i in 0..count {
+            let end = payload.len().min((i + 1) * MAX_FRAGMENT);
+            let data = self.store(&payload[i * MAX_FRAGMENT..end]);
+            self.out.push_back(Outgoing {
+                state: State::Unsent,
+                more: i + 1 < count,
+                sends: 0,
+                last_sent: now,
+                data,
+            });
+        }
         true
-    }
-    fn discard(&mut self, old: Queued) {
-        self.dropped += 1;
-        self.queued -= old.data.len();
-        self.recycle(old.data);
     }
 
     /// Offer the next frame to `write`, which returns false if it does not fit.
-    /// The result is `None` when nothing can be sent, else whether it was written
-    /// and the reliable segment number involved.
+    /// `None` means nothing can be sent, `Some(None)` that the frame did not fit.
     pub fn next_frame(
         &mut self,
         now: Instant,
+        capacity: &Capacity,
+        allow_parity: bool,
         write: impl FnOnce(&Data<'_>) -> bool,
-    ) -> Option<(bool, Option<u32>)> {
-        let (mode, channel) = (self.cfg.mode as u8, self.cfg.id);
-        if self.cfg.mode == Mode::Reliable {
-            let i = if self.lost > 0 {
-                self.out.iter().position(|s| s.state == State::Lost)?
-            } else if self.fresh < self.out.len().min(self.cfg.window) {
-                self.fresh
-            } else {
-                return None;
-            };
-            let seg = &mut self.out[i];
-            let number = (self.base + i as u64) as u32;
-            let wrote = write(&Data {
-                mode,
-                channel,
-                seq: number,
-                fragment: None,
-                more: seg.more,
-                payload: &seg.data,
-            });
-            if wrote {
-                match seg.state {
-                    State::Lost => self.lost -= 1,
-                    _ => self.fresh += 1,
-                }
-                seg.state = State::Sent;
-            }
-            return Some((wrote, Some(number)));
+    ) -> Option<Option<Written>> {
+        if !self.reliable() {
+            return self.outbox.next_frame(now, capacity, allow_parity, write);
         }
-        while self
-            .queue
-            .front()
-            .is_some_and(|q| q.expires.is_some_and(|t| t <= now))
-        {
-            let old = self.queue.pop_front()?;
-            self.discard(old);
-        }
-        let q = self.queue.front_mut()?;
-        let start = q.next as usize * MAX_FRAGMENT;
-        let end = q.data.len().min(start + MAX_FRAGMENT);
+        let i = if self.lost > 0 {
+            self.out.iter().position(|s| s.state == State::Lost)?
+        } else if self.fresh < self.out.len().min(self.cfg.window) {
+            self.fresh
+        } else {
+            return None;
+        };
+        Some(self.write_segment(now, i, false, write))
+    }
+    fn write_segment(
+        &mut self,
+        now: Instant,
+        i: usize,
+        redundant: bool,
+        write: impl FnOnce(&Data<'_>) -> bool,
+    ) -> Option<Written> {
+        let seg = &mut self.out[i];
+        let number = (self.base + i as u64) as u32;
         let wrote = write(&Data {
-            mode,
-            channel,
-            seq: q.seq,
-            fragment: (q.count > 1).then_some((q.next, q.count)),
-            more: false,
-            payload: &q.data[start..end],
+            mode: Mode::Reliable as u8,
+            channel: self.cfg.id,
+            seq: number,
+            shard: None,
+            more: seg.more,
+            payload: &seg.data,
         });
-        if wrote {
-            q.next += 1;
-            if q.next == q.count
-                && let Some(done) = self.queue.pop_front()
-            {
-                self.queued -= done.data.len();
-                self.recycle(done.data);
-            }
+        if !wrote {
+            return None;
         }
-        Some((wrote, None))
+        match seg.state {
+            State::Lost => self.lost -= 1,
+            State::Unsent => self.fresh += 1,
+            _ => {}
+        }
+        seg.state = State::Sent;
+        seg.sends = seg.sends.saturating_add(1);
+        seg.last_sent = now;
+        Some(Written {
+            number,
+            unit: 0,
+            redundant,
+        })
+    }
+
+    pub fn wants_copies(&self) -> bool {
+        self.outbox.wants_copies() || (self.copies > 0 && !self.out.is_empty())
+    }
+    /// Offer one more copy of a small message that is not acknowledged yet.
+    pub fn next_copy(
+        &mut self,
+        now: Instant,
+        write: impl FnOnce(&Data<'_>) -> bool,
+    ) -> Option<Written> {
+        if !self.reliable() {
+            return self.outbox.next_copy(now, write);
+        }
+        let i = (0..self.fresh).rev().take(COPY_SCAN).find(|&i| {
+            let s = &self.out[i];
+            s.state == State::Sent
+                && s.data.len() <= MAX_COPIED
+                && s.sends <= self.copies
+                && s.last_sent < now
+                && now.saturating_duration_since(s.last_sent) >= self.spacing
+        })?;
+        self.write_segment(now, i, true, write)
     }
 
     /// Where a segment sits in `out`, unless it was acknowledged already.
@@ -375,13 +373,14 @@ impl Channel {
         let i = number.wrapping_sub(self.base as u32) as usize;
         (i < self.out.len()).then_some(i)
     }
-    pub fn acked(&mut self, number: u32) {
+    pub fn acked(&mut self, number: u32, unit: u16) {
+        if !self.reliable() {
+            return self.outbox.acked(number, unit);
+        }
         let Some(i) = self.position(number) else {
             return;
         };
-        let Some(seg) = self.out.get_mut(i) else {
-            return;
-        };
+        let seg = &mut self.out[i];
         if seg.state == State::Lost {
             self.lost -= 1;
         }
@@ -395,111 +394,36 @@ impl Channel {
             }
         }
     }
-    pub fn mark_lost(&mut self, number: u32) {
-        if let Some(i) = self.position(number)
-            && let Some(seg) = self.out.get_mut(i)
-            && seg.state == State::Sent
-        {
-            seg.state = State::Lost;
-            self.lost += 1;
+    /// A packet with this frame is gone, or is suspected to be. Returns true if the
+    /// frame will be sent again.
+    pub fn lost(&mut self, number: u32, unit: u16) -> bool {
+        if !self.reliable() {
+            return self.outbox.lost(number, unit);
         }
+        let Some(i) = self.position(number) else {
+            return false;
+        };
+        let seg = &mut self.out[i];
+        if seg.state != State::Sent {
+            return false;
+        }
+        seg.state = State::Lost;
+        self.lost += 1;
+        true
     }
 
     // ---- receiving ----
 
     /// Accept an authenticated frame and hand complete messages to `deliver`.
-    pub fn receive(
-        &mut self,
-        d: &Data<'_>,
-        mut deliver: impl FnMut(&[u8]),
-    ) -> Result<(), Violation> {
+    pub fn receive(&mut self, d: &Data<'_>, deliver: impl FnMut(&[u8])) -> Result<(), Violation> {
         if d.mode != self.cfg.mode as u8 {
             return Err(Violation);
         }
-        if self.cfg.mode == Mode::Reliable {
-            return self.receive_reliable(d, deliver);
+        if self.reliable() {
+            self.receive_reliable(d, deliver)
+        } else {
+            self.inbox.receive(d, deliver)
         }
-        let Some(seq) = expand(d.seq, self.newest) else {
-            return Ok(());
-        };
-        let latest = self.cfg.mode == Mode::Latest;
-        if latest && self.delivered.is_some_and(|last| seq <= last) {
-            return Ok(());
-        }
-        let Some((index, count)) = d.fragment else {
-            if d.payload.len() > self.cfg.max_message {
-                return Err(Violation);
-            }
-            self.newest = self.newest.max(seq);
-            self.delivered = Some(seq);
-            deliver(d.payload);
-            return Ok(());
-        };
-        let last = index.checked_add(1) == Some(count);
-        if count < 2
-            || index >= count
-            || count as usize > self.cfg.max_message.div_ceil(MAX_FRAGMENT)
-            || if last {
-                d.payload.is_empty()
-            } else {
-                d.payload.len() != MAX_FRAGMENT
-            }
-        {
-            return Err(Violation);
-        }
-        // Continue this message, else take a free slot, else evict an older message.
-        let slot = match self
-            .partials
-            .iter()
-            .position(|p| p.count > 0 && p.seq == seq)
-        {
-            Some(i) => i,
-            None => {
-                let i = (0..self.partials.len())
-                    .min_by_key(|&i| {
-                        let p = &self.partials[i];
-                        (p.count > 0, p.seq)
-                    })
-                    .ok_or(Violation)?;
-                let p = &mut self.partials[i];
-                if p.count > 0 && p.seq > seq {
-                    return Ok(());
-                }
-                p.count = count;
-                p.got = 0;
-                p.seq = seq;
-                p.len = 0;
-                p.have.clear();
-                p.have.resize((count as usize).div_ceil(64), 0);
-                p.data.resize(count as usize * MAX_FRAGMENT, 0);
-                i
-            }
-        };
-        self.newest = self.newest.max(seq);
-        let p = &mut self.partials[slot];
-        if p.count != count {
-            return Err(Violation);
-        }
-        let (word, bit) = (index as usize / 64, 1u64 << (index % 64));
-        if p.have[word] & bit != 0 {
-            return Ok(());
-        }
-        p.have[word] |= bit;
-        p.got += 1;
-        let start = index as usize * MAX_FRAGMENT;
-        p.data[start..start + d.payload.len()].copy_from_slice(d.payload);
-        if last {
-            p.len = start + d.payload.len();
-        }
-        if p.got == count {
-            p.count = 0;
-            if p.len > self.cfg.max_message {
-                return Err(Violation);
-            }
-            self.delivered = Some(seq);
-            deliver(&p.data[..p.len]);
-        }
-        Ok(())
     }
 
     fn receive_reliable(

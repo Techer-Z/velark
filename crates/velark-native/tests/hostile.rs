@@ -323,3 +323,51 @@ fn bad_configuration_is_rejected() {
     config.idle_timeout = Duration::from_secs(3600);
     assert!(Endpoint::new(now, config).is_err());
 }
+
+/// Each session keeps its own timers, also in a slot that was used before.
+#[test]
+fn a_silent_session_ends_on_time_and_leaves_others_alone() {
+    let now = Instant::now();
+    let (c, s) = (identity(), identity());
+    let sk = s.public();
+    let mut config = Config::new(s, channels()).allow(c.public());
+    config.idle_timeout = Duration::from_secs(4);
+    config.keepalive = None;
+    let mut server = Peer::new(now, 2, config);
+    let join = |at: Instant, port, server: &mut Peer| {
+        let mut client = Peer::new(at, port, Config::new(c.clone(), channels()));
+        let id = client.end.connect(at, server.addr, sk).unwrap();
+        let first = client.drain(at);
+        settle(at, &mut client, server, first);
+        assert_eq!(client.got, [Got::Connected(id, sk)]);
+        (client, id)
+    };
+    let (mut talking, id) = join(now, 10, &mut server);
+    join(now, 11, &mut server);
+    let mut ended = vec![];
+    for ms in (0..12_000).step_by(50) {
+        let at = now + Duration::from_millis(ms);
+        if ms == 6000 {
+            join(at, 12, &mut server);
+        }
+        let hello = talking.message(at, id, b"here");
+        for reply in server.feed(at, talking.addr, &hello) {
+            talking.feed(at, server.addr, &reply);
+        }
+        // As a driver does: only when the endpoint asks for it.
+        if server.end.next_timeout().is_some_and(|t| t <= at) {
+            server.tick(at);
+        }
+        for reply in server.drain(at) {
+            talking.feed(at, server.addr, &reply);
+        }
+        if server.got.contains(&Got::Closed(CloseReason::Idle)) {
+            ended.push(ms);
+        }
+        server.got.clear();
+    }
+    assert_eq!(ended.len(), 2, "{ended:?}");
+    assert!((4000..=4100).contains(&ended[0]), "{ended:?}");
+    assert!((10_000..=10_100).contains(&ended[1]), "{ended:?}");
+    assert_eq!(server.end.sessions(), 1);
+}
