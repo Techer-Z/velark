@@ -44,7 +44,8 @@ fn a_destination_the_kernel_refuses_does_not_stop_the_driver() {
     let refused = "127.0.0.1:0".parse().unwrap();
     let any = "127.0.0.1:0".parse().unwrap();
     let raw = std::net::UdpSocket::bind(any).unwrap();
-    assert!(raw.send_to(b"x", refused).is_err());
+    // Windows takes it and drops it silently.
+    assert!(cfg!(windows) || raw.send_to(b"x", refused).is_err());
 
     let config = || {
         Config::new(
@@ -72,5 +73,23 @@ fn packets_from_port_zero_get_no_reply() {
     for (from, replies) in [("192.0.2.1:0", false), ("192.0.2.1:1", true)] {
         let reply = b.receive(now, from.parse().unwrap(), &mut init[..n], &mut out, |_| {});
         assert_eq!(reply.is_some(), replies);
+    }
+}
+
+/// Some systems report a datagram longer than the buffer as an error. Anyone can send one.
+#[test]
+fn oversize_datagrams_do_not_stop_the_driver() {
+    let any = "127.0.0.1:0".parse().unwrap();
+    let config = Config::new(
+        Identity::generate().unwrap(),
+        vec![ChannelConfig::latest(1)],
+    );
+    let mut server = velark_native::net::Socket::listen(any, config).unwrap();
+    let raw = std::net::UdpSocket::bind(any).unwrap();
+    let to = server.local_addr().unwrap();
+    for len in [MAX_DATAGRAM, MAX_DATAGRAM + 1, MAX_DATAGRAM + 2, 20_000] {
+        // The system may refuse the largest one.
+        let _ = raw.send_to(&vec![0x40; len], to);
+        server.poll(Duration::from_millis(20), |_| {}).unwrap();
     }
 }
