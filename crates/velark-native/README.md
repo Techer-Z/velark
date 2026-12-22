@@ -51,4 +51,5 @@ slow work in the event callback: hand payloads off instead.
 `cargo run --release -p velark-native --example echo` compares latency with raw
 UDP, Quinn and Velark. `--example load` measures throughput and many sessions, and
 `--example costs` breaks the overhead down. Results, loss simulations and
-their conditions are in [docs/benchmark.md](docs/benchmark.md).
+their conditions are in [docs/benchmark.md](docs/benchmark.md). A comparison
+with Quinn and ENet on lossy paths is in [velark-compare](../velark-compare/README.md).
