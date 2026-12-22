@@ -9,7 +9,7 @@ use crate::{
 
 /// Stop searching when the answer is known this closely.
 const CLOSE_ENOUGH: usize = 32;
-const TRIES: u8 = 2;
+const TRIES: u8 = 3;
 /// Paths change, so look again after this long.
 const AGAIN: Duration = Duration::from_secs(600);
 /// The same after larger datagrams stopped getting through.
@@ -107,6 +107,59 @@ impl Search {
             self.tries = 0;
             self.under_way = None;
         }
+    }
+}
+
+/// Tells a path that stopped carrying larger datagrams from one that loses some of all
+/// sizes. A burst of loss takes neighbors of any size together. But if the size is the
+/// reason, then smaller packets arrive from in between the larger ones that get lost.
+#[derive(Default)]
+pub(crate) struct Doubt {
+    /// A larger packet at or after `from` got lost.
+    lost: bool,
+    /// Rounds in which larger packets were lost and a smaller one sent after them arrived,
+    /// but no larger one. Packets before `from` belong to an earlier round.
+    rounds: u8,
+    from: u64,
+}
+impl Doubt {
+    const ROUNDS: u8 = 3;
+
+    /// A larger packet was acknowledged.
+    #[inline]
+    pub fn arrived(&mut self, pn: u64) {
+        (self.lost, self.rounds, self.from) = (false, 0, self.from.max(pn + 1));
+    }
+    /// A larger packet was lost.
+    #[inline]
+    pub fn lost(&mut self, pn: u64) {
+        self.lost |= pn >= self.from;
+    }
+    /// Whether anything calls for `examine`.
+    #[inline]
+    pub fn any(&self) -> bool {
+        self.lost
+    }
+    /// Look at settled packets in sending order: number, whether larger, whether lost.
+    /// The next round begins with `next_pn`.
+    #[cold]
+    pub fn examine(&mut self, next_pn: u64, settled: impl Iterator<Item = (u64, bool, bool)>) {
+        let mut pending = false;
+        for (pn, large, lost) in settled {
+            if pn < self.from {
+                continue;
+            }
+            if large && lost {
+                pending = true;
+            } else if pending && !large && !lost {
+                self.rounds = self.rounds.saturating_add(1);
+                (self.lost, self.from) = (false, next_pn);
+                return;
+            }
+        }
+    }
+    pub fn certain(&self) -> bool {
+        self.rounds >= Self::ROUNDS
     }
 }
 

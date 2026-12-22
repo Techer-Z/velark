@@ -286,9 +286,14 @@ async fn bulk_grows_its_datagrams() {
             got
         });
         let (mut client, id) = AsyncSocket::connect(any(), to, key, c).await.unwrap();
+        // A busy machine loses some, which says nothing about their size.
+        let arrived = |client: &mut AsyncSocket| {
+            let stats = client.endpoint().stats(id).unwrap();
+            stats.packets_sent - stats.packets_lost
+        };
         let mut sent = 0;
         for round in 1..=2 {
-            let before = client.endpoint().stats(id).unwrap().packets_sent;
+            let before = arrived(&mut client);
             while sent < round * 200 {
                 if client.send(id, 2, &[sent as u8; 20_000]).await.is_ok() {
                     sent += 1;
@@ -298,7 +303,7 @@ async fn bulk_grows_its_datagrams() {
             while client.endpoint().stats(id).unwrap().bytes_in_flight > 0 {
                 client.recv(|_| {}).await.unwrap();
             }
-            let packets = client.endpoint().stats(id).unwrap().packets_sent - before;
+            let packets = arrived(&mut client) - before;
             let each = 200 * 20_000 / packets;
             assert!(
                 each > average && each <= largest as u64,

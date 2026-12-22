@@ -505,3 +505,67 @@ fn a_tiny_window_does_not_strand_long_segments() {
         assert_eq!(net.inbox[1].len(), 200);
     }
 }
+
+/// Whole bursts that overflow a short queue say nothing about size: larger datagrams sent
+/// afterwards arrive.
+#[test]
+fn bursts_of_loss_do_not_shrink_datagrams() {
+    let channels = [ChannelConfig::reliable(1).window(512).queue_bytes(1 << 20)];
+    for (loss, queue, seed) in [
+        (Loss::Random(0.0), 5, 1),
+        (Loss::Random(5.0), 100, 2),
+        (Loss::Random(30.0), 100, 3),
+        (Loss::Random(20.0), 20, 4),
+        (Loss::Burst(5.0, 3.0), 20, 5),
+    ] {
+        let mut link = Link::clean(10 * MS);
+        (link.rate, link.queue, link.mtu) = (Some(4e6), queue * MS, 1452);
+        let mut net = Net::new(&channels, link, seed);
+        net.conn(0).allow_large();
+        let mut i = 0;
+        for second in 0..12 {
+            if second == 2 {
+                net.link.loss = loss;
+            }
+            let end = net.now + Duration::from_secs(1);
+            while net.now < end {
+                while net.send(0, 1, &numbered(i, 7000)) {
+                    i += 1;
+                }
+                net.run_for(5 * MS);
+            }
+            let size = net.conn(0).fitted;
+            assert!(
+                second < 2 || size == 1452,
+                "{size} in second {second}, seed {seed}"
+            );
+        }
+        assert!(net.conn(0).stats().packets_lost > 30);
+    }
+}
+
+/// Silence says nothing about size either, so larger datagrams return soon after it.
+#[test]
+fn datagrams_grow_again_after_a_blackout() {
+    let channels = [ChannelConfig::reliable(1).window(512).queue_bytes(1 << 20)];
+    let mut link = Link::clean(10 * MS);
+    (link.rate, link.queue, link.mtu) = (Some(4e6), 100 * MS, 1452);
+    let mut net = Net::new(&channels, link, 6);
+    net.conn(0).allow_large();
+    let mut i = 0;
+    let mut feed = |net: &mut Net, time| {
+        let end = net.now + time;
+        while net.now < end {
+            while net.send(0, 1, &numbered(i, 7000)) {
+                i += 1;
+            }
+            net.run_for(5 * MS);
+        }
+        net.conn(0).fitted
+    };
+    assert_eq!(feed(&mut net, Duration::from_secs(1)), 1452);
+    net.link.loss = Loss::Random(100.0);
+    assert_eq!(feed(&mut net, Duration::from_secs(3)), 1200);
+    net.link.loss = Loss::Random(0.0);
+    assert_eq!(feed(&mut net, Duration::from_secs(4)), 1452);
+}
