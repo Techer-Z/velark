@@ -5,7 +5,8 @@
 //!
 //! `load bulk [seconds] [repeats]` sends one reliable stream in one direction.
 //! `load echo [sessions] [rounds] [repeats]` echoes a 100-byte datagram on every
-//! session at once, from one client socket to one server socket.
+//! session, 50 sessions at a time, from one client socket to one server socket. Raw
+//! UDP does the same on one unconnected socket pair, as the floor.
 use quinn::rustls::pki_types::PrivatePkcs8KeyDer;
 use std::{
     future::Future,
@@ -23,6 +24,9 @@ use velark_native::{ChannelConfig, Config, Event, Identity, net::AsyncSocket};
 type Error = Box<dyn std::error::Error + Send + Sync>;
 const CHUNK: usize = 16 * 1024;
 const SMALL: usize = 100;
+/// Sessions with a message in flight at once. More would overflow socket buffers,
+/// and Quinn does not repair lost datagrams.
+const GROUP: usize = 50;
 
 fn any() -> SocketAddr {
     ([127, 0, 0, 1], 0).into()
@@ -47,6 +51,7 @@ fn native(channel: ChannelConfig, sessions: usize) -> Result<(Config, Config), E
     let mut client = Config::new(c, vec![channel]);
     for config in [&mut server, &mut client] {
         config.max_sessions = sessions;
+        config.handshakes_per_second = 1_000_000;
         config.max_sessions_per_peer = sessions;
     }
     Ok((client, server))
@@ -244,19 +249,63 @@ fn echo_native(sessions: usize, rounds: usize) -> Result<Outcome, Error> {
             if round == 10 {
                 (begin, before) = (Instant::now(), cpu());
             }
-            for id in &ids {
-                c.send(*id, 1, &[7; SMALL]).await?;
-            }
-            let mut back = 0;
-            while back < sessions {
-                c.recv(|e| back += usize::from(matches!(e, Event::Message { .. })))
-                    .await?;
+            for group in ids.chunks(GROUP) {
+                for id in group {
+                    c.send(*id, 1, &[7; SMALL]).await?;
+                }
+                let mut back = 0;
+                while back < group.len() {
+                    c.recv(|e| back += usize::from(matches!(e, Event::Message { .. })))
+                        .await?;
+                }
             }
         }
         let (time, cpu) = (begin.elapsed(), cpu() - before);
         for id in ids {
             c.close(id, 0).await?;
         }
+        Ok(Outcome {
+            amount: (sessions * rounds) as u64,
+            time,
+            cpu,
+        })
+    })
+}
+
+fn echo_raw(sessions: usize, rounds: usize) -> Result<Outcome, Error> {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        run(async move {
+            let s = tokio::net::UdpSocket::bind(any()).await?;
+            tx.send(s.local_addr()?)?;
+            let mut buf = [0; 1500];
+            loop {
+                let (n, from) = s.recv_from(&mut buf).await?;
+                if n == 0 {
+                    return Ok(());
+                }
+                s.send_to(&buf[..n], from).await?;
+            }
+        })
+    });
+    let to = rx.recv()?;
+    run(async move {
+        let c = tokio::net::UdpSocket::bind(any()).await?;
+        let mut buf = [0; 1500];
+        let (begin, before) = (Instant::now(), cpu());
+        for _ in 0..rounds {
+            for left in (1..=sessions).rev().step_by(GROUP) {
+                let group = left.min(GROUP);
+                for _ in 0..group {
+                    c.send_to(&[7; SMALL], to).await?;
+                }
+                for _ in 0..group {
+                    c.recv_from(&mut buf).await?;
+                }
+            }
+        }
+        let (time, cpu) = (begin.elapsed(), cpu() - before);
+        c.send_to(&[], to).await?;
         Ok(Outcome {
             amount: (sessions * rounds) as u64,
             time,
@@ -300,11 +349,13 @@ fn echo_quinn(sessions: usize, rounds: usize) -> Result<Outcome, Error> {
             if round == 10 {
                 (begin, before) = (Instant::now(), cpu());
             }
-            for conn in &all {
-                conn.send_datagram(bytes::Bytes::from_static(&[7; SMALL]))?;
-            }
-            for conn in &all {
-                conn.read_datagram().await?;
+            for group in all.chunks(GROUP) {
+                for conn in group {
+                    conn.send_datagram(bytes::Bytes::from_static(&[7; SMALL]))?;
+                }
+                for conn in group {
+                    conn.read_datagram().await?;
+                }
             }
         }
         let (time, cpu) = (begin.elapsed(), cpu() - before);
@@ -342,6 +393,7 @@ fn main() -> Result<(), Error> {
             for (name, f) in [
                 ("native", echo_native as fn(_, _) -> _),
                 ("quinn", echo_quinn),
+                ("raw UDP", echo_raw),
             ] {
                 let o = f(sessions, rounds)?;
                 let rate = o.amount as f64 / o.time.as_secs_f64();

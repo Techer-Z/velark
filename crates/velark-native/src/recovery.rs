@@ -40,9 +40,9 @@ const MIN_ROUND: Duration = Duration::from_millis(5);
 const MIN_RTT_WINDOW: Duration = Duration::from_secs(10);
 /// Queueing delay that marks a loss as an overflow.
 const QUEUE_EVIDENCE: Duration = Duration::from_millis(4);
-/// Loss below this fraction never counts as congestion without a queue.
 /// Standard errors that make a dependence on load certain.
 const SURE: f64 = 3.0;
+/// Loss below this fraction never counts as congestion without a queue.
 const TOLERATED: f64 = 0.005;
 /// How long another sender is assumed to keep filling the queue.
 const CONTENDED: Duration = Duration::from_secs(10);

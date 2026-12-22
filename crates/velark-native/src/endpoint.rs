@@ -179,6 +179,9 @@ pub struct Endpoint {
     closed: Vec<(ConnId, CloseReason)>,
     /// Never later than the earliest real deadline.
     wake: Option<Instant>,
+    /// When each entry needs its timer at the latest, by index. Scanning this is much
+    /// cheaper than visiting every session.
+    due: Vec<Instant>,
     handshake_credit: u32,
     credit_at: Instant,
 }
@@ -199,6 +202,7 @@ impl Endpoint {
             active: VecDeque::new(),
             closed: Vec::new(),
             wake: None,
+            due: Vec::new(),
             handshake_credit: config.handshakes_per_second,
             credit_at: now,
             config,
@@ -242,6 +246,7 @@ impl Endpoint {
             Some(i) => i,
             None if self.entries.len() < self.config.max_sessions => {
                 self.entries.push(None);
+                self.due.push(self.started);
                 (self.entries.len() - 1) as u16
             }
             None => return None,
@@ -270,7 +275,8 @@ impl Endpoint {
         self.release(id);
         announce
     }
-    fn wake_at(&mut self, at: Instant) {
+    fn wake_at(&mut self, id: ConnId, at: Instant) {
+        self.due[id.index()] = at;
         self.wake = Some(self.wake.map_or(at, |w| w.min(at)));
     }
     /// Let `poll_transmit` visit a session, which also refreshes its timer.
@@ -332,7 +338,7 @@ impl Endpoint {
             self.touch(id);
         } else {
             let at = s.conn.next_timeout();
-            self.wake_at(at);
+            self.wake_at(id, at);
         }
         Ok((sent, addr))
     }
@@ -541,7 +547,7 @@ impl Endpoint {
             })),
         });
         self.attempts.insert(attempt, id);
-        self.wake_at(now + HANDSHAKE_TIMEOUT);
+        self.wake_at(id, now + HANDSHAKE_TIMEOUT);
         out[..RESPONSE].copy_from_slice(&response);
         Some(RESPONSE)
     }
@@ -616,7 +622,7 @@ impl Endpoint {
             }
             if let Some(e) = self.entry(id) {
                 let at = e.next_timeout();
-                self.wake_at(at);
+                self.wake_at(id, at);
             }
         }
         None
@@ -636,12 +642,17 @@ impl Endpoint {
         if self.wake.is_some_and(|w| w <= now) {
             self.wake = None;
             for i in 0..self.entries.len() {
+                if self.due[i] > now {
+                    // Free slots only cause a needless wake-up.
+                    self.wake = Some(self.wake.map_or(self.due[i], |w| w.min(self.due[i])));
+                    continue;
+                }
                 let Some(e) = &mut self.entries[i] else {
                     continue;
                 };
                 let (id, at) = (e.id, e.next_timeout());
                 if at > now {
-                    self.wake_at(at);
+                    self.wake_at(id, at);
                     continue;
                 }
                 match e.on_timeout(now) {

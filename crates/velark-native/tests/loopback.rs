@@ -149,3 +149,49 @@ async fn an_unlisted_client_cannot_connect() {
         () = serve => unreachable!(),
     }
 }
+/// The Tokio driver takes several datagrams per system call, some of them joined by
+/// the kernel. Garbage among them must not disturb a session.
+#[tokio::test]
+async fn garbage_between_batched_datagrams_is_ignored() {
+    let (c, s) = configs();
+    let key = s.identity.public();
+    let mut server = AsyncSocket::listen(any(), s).await.unwrap();
+    let to = server.local_addr().unwrap();
+    let flood = std::net::UdpSocket::bind(any()).unwrap();
+    let noise = move || {
+        for len in [0, 1, 8, 1200, 1200, 1201, 9000, 60_000] {
+            for first in [0x01, 0x40, 0xff] {
+                // The kernel may refuse the largest ones.
+                let _ = flood.send_to(&vec![first; len], to);
+            }
+        }
+    };
+    let receiver = tokio::spawn(async move {
+        let (mut got, mut open) = (0, true);
+        while open {
+            server
+                .recv(|e| match e {
+                    Event::Message { payload, .. } => {
+                        assert!(payload.iter().all(|b| *b == payload[0]));
+                        got += payload.len();
+                    }
+                    Event::Closed { .. } => open = false,
+                    Event::Connected { .. } => {}
+                })
+                .await
+                .unwrap();
+        }
+        got
+    });
+    let (mut client, id) = AsyncSocket::connect(any(), to, key, c).await.unwrap();
+    for i in 0..50 {
+        noise();
+        client.send(id, 2, &[i; 10_000]).await.unwrap();
+        let _ = tokio::time::timeout(Duration::from_millis(1), client.recv(|_| {})).await;
+    }
+    while client.endpoint().stats(id).unwrap().bytes_in_flight > 0 {
+        client.recv(|_| {}).await.unwrap();
+    }
+    client.close(id, 0).await.unwrap();
+    assert_eq!(receiver.await.unwrap(), 500_000);
+}

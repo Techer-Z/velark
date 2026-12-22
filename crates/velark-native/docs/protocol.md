@@ -82,15 +82,20 @@ that acknowledges a skipped number is guessing, and the session ends.
 | `01` PING | none |
 | `02` CLOSE | application code (2) |
 | `03` ACK | low 32 bits of highest packet (4), delay in µs (4), word count 1 to 4 (1), 64-bit words. Bit `i` of the concatenated bitmap, least significant first, acknowledges `highest - i` |
-| `1x` unordered | channel (1), sequence (4), optional fragment index (2) and count (2), optional length (2), bytes |
+| `1x` unordered | channel (1), sequence (4), optional fragment or parity header, optional length (2), bytes |
 | `2x` latest | same as unordered |
 | `3x` reliable | channel (1), segment number (4), optional length (2), bytes |
 
-Data flag bit 0 means the length field is present. Without it the frame runs to
-the end of the packet. Bit 1 means a fragment header follows, or, for reliable
-data, that the message continues in the next segment. Other bits must be zero.
-Each frame carries at most 1120 bytes, and every fragment but the last carries
-exactly that. A malformed frame, an undeclared channel, a mode mismatch or a
+The low four bits of a data frame are flags. Undefined bits must be zero.
+
+| Bit | Meaning |
+| --- | --- |
+| 0 | The length field is present. Without it the frame runs to the end of the packet |
+| 1 | Unordered and latest: a fragment header follows, index (2) and count (2). Reliable: the message continues in the next segment |
+| 2 | Unordered and latest only: a parity header follows, row (1), fragment count (2) and length of the last fragment (2). Excludes bit 1 |
+
+Each frame carries at most 1120 bytes. Parity and every fragment but the last
+carry exactly that. A malformed frame, an undeclared channel, a mode mismatch or a
 window violation ends the session.
 
 A lone message costs 31 bytes on top of UDP: 9 header, 6 frame, 16 tag. An
@@ -98,31 +103,91 @@ acknowledgement adds 18 to 42 bytes and usually shares a packet with data.
 
 ## Delivery
 
-* **Unordered** messages are never retransmitted. Up to four may be in
-  reassembly per channel, and a fifth evicts the oldest.
+* **Unordered** messages are each delivered at most once, in any order.
 * **Latest** messages replace queued older ones, except one already partly sent.
   The receiver drops anything not newer than the last delivery.
 * **Reliable** channels number their segments independently. The sender may have
   `window` segments beyond the oldest unacknowledged one. A gap delays only its
   own channel.
 
-Both peers need identical channel settings, agreed out of band.
+Both peers need identical channel settings, agreed out of band. `repair` and
+`max_age` only affect the sender.
 
 Channels share one congestion controller and are served in strict priority
 order. A busy high-priority channel can therefore starve the rest.
 
-## Loss, congestion and pacing
+## Repairing loss
 
-These follow RFC 9002: smoothed RTT, three-packet and 9/8-RTT loss thresholds,
-probe timeouts with backoff, and NewReno with a ten-packet initial window. Two
-differences aim at lower delay. The window stops growing while queueing delay
-exceeds 30 ms over the 10-second minimum RTT. Pacing lets bursts of ten packets
-or 2 ms of data through and does not apply while fewer than ten packets are in
-flight, so request and response traffic never waits for it. All
-channels, reliable or not, obey the window. ACK-only and CLOSE packets do not.
+Unordered and latest messages may still be lost, but the sender works against that
+for as long as a message is useful. That is `max_age`, or 500 ms without one.
+`ChannelConfig::repair(false)` turns all of this off for a channel.
 
+* **Retransmission.** A lost message or fragment is sent again if it can still
+  arrive in time. A newer latest-wins message cancels repair of the older one once
+  it is acknowledged.
+* **Parity.** A message of 2 to 128 fragments can carry up to 64 parity frames, never
+  more than it has fragments. They form a systematic Reed-Solomon code over GF(2^8)
+  with polynomial `11d`. Row `r` weights fragment `i` with the scaled Cauchy coefficient
+  `(255 XOR i) / ((255 - r) XOR i)`, so row 0 is a plain XOR. The last fragment is
+  padded with zeros. Any `count` of the frames rebuild the message.
+* **Copies.** Unacknowledged messages of up to 300 bytes ride along in later packets,
+  at most four times. The receiver drops duplicates. Reliable segments are copied
+  too when a retransmission would add more than about 50 ms.
+
+The sender chooses the amount from measured loss, burst length and round-trip time,
+aiming to miss 0.02 % of messages. If retransmission alone gets there in time, it
+sends no redundancy. Redundancy obeys three limits:
+
+1. It counts against the congestion window and pacing like any other data.
+2. Its running total cannot exceed the primary bytes sent plus 256 bytes per
+   data packet, with at most 64 KiB of unused allowance.
+3. After a sign of congestion, parity and all but one copy stop for one second or
+   four round trips, whichever is longer.
+
+## Loss detection, congestion and pacing
+
+The base is RFC 9002: smoothed RTT, probe timeouts with backoff and a ten-packet
+initial window. It departs from it for interactive traffic on lossy links.
+
+* **Loss detection.** Without observed reordering, three later packets or a short
+  time margin prove a loss. Once reordering is seen, the sender waits for as long
+  as the path has been reordering instead. A late acknowledgement takes a loss back.
+* **Tail loss.** Probe timeouts never exceed 200 ms or one base timeout, whichever
+  is longer, so a session recovers quickly after a blackout.
+* **Random or congestion loss.** A standing queue marks loss as congestion. Without
+  a queue the sender regresses loss on the amount in flight and on recent burst
+  size over about 512 packets. Loss that clearly grows with load is congestion.
+  Loss that clearly does not is the path's own and leaves the window alone. While
+  undecided, the sender reduces once and watches. Congestion reduces the window to
+  70 %, with the growth rate matched to that of a sender that halves.
+* **Delay.** The window stops growing at 25 ms of queueing over the 10-second
+  minimum RTT and drains a standing queue. If the queue stays, somebody else is
+  filling it, and the sender stops yielding for ten seconds.
+* **Pacing** lets bursts of ten packets or 2 ms of data through. It does not apply
+  while fewer than ten packets are in flight, so request and response traffic never
+  waits for it. If bursts themselves cause loss, it tightens to two packets.
+
+All channels, reliable or not, obey the window. ACK-only and CLOSE packets do not.
 Receivers acknowledge every eighth packet, after 5 ms, or at once when a packet
 arrives out of sequence.
+
+## Memory held for a peer
+
+An authenticated peer can make the other side hold state. It is bounded per session.
+
+| State | Bound |
+| --- | --- |
+| Reassembly, per unreliable channel | Four times the largest message, rounded up to whole fragments, and 64 messages. The oldest is evicted |
+| Duplicate detection, per channel | One fixed window |
+| Reliable receive, per channel | `window` segments and one message |
+| Sent messages awaiting acknowledgement, per unreliable channel | `queue_bytes` and 4096 messages |
+| Sent packets | 1024 and 16 probes |
+| Parity plans, per channel | 32 |
+
+`Config::receive_memory_per_session` gives the payload total. The first fragment of a
+message allocates room for all of it, within that budget. Rebuilding a message
+costs at most 64 row operations over 143 KB, plus the inversion of a 64 by 64
+matrix. The Tokio driver holds 1 MiB of receive buffer per socket, not per session.
 
 ## Threat model
 
@@ -137,7 +202,8 @@ packet. Long-term private keys, the OS random source and both hosts are trusted.
 | Replay | Monotonic packet numbers and a sliding window; INIT cannot carry data |
 | Nonce reuse | Counter owned by the sealer, consumed before use, never reset |
 | Spoofed-source floods | Stateless cookie first; replies at most 5 % of the request |
-| Memory exhaustion | Caps on sessions, half-open sessions, channels, windows, queues and reassembly. `Config::receive_memory_per_session` gives the payload bound |
+| Memory exhaustion | Caps on sessions, half-open sessions, channels, windows, queues and reassembly, listed above |
+| Misuse of repair | Parity rows, counts and lengths are checked before use. A finished message ignores further frames. Forged loss reports only make a sender spend its own bounded redundancy |
 | CPU exhaustion by handshake | Cookie first, then a global rate limit |
 | Optimistic ACKs | Random skipped packet numbers |
 | ICMP forgeries | Ignored; only the idle timeout ends a silent session |
@@ -155,9 +221,12 @@ packet. Long-term private keys, the OS random source and both hosts are trusted.
   packets, count them and see timing and sizes. There is no padding.
 * A client's identity is encrypted to the server's static key. Theft of that key
   exposes the client identities in recorded handshakes.
-* Reordering by three or more packets counts as loss, as in RFC 9002. Links with
-  heavy jitter or random loss therefore see a small congestion window, and
-  low-priority channels suffer first.
+* Redundancy costs bandwidth, up to 2.3 times the payload in simulation. It
+  also makes loss on the path visible to an observer through packet sizes and rate.
+* With a bottleneck queue of about 5 ms, bulk traffic took up to five times the
+  share of a Reno flow in simulation. With a 200 ms queue it took less than its share.
+* A peer decides what loss its sender sees. It can lie to raise the sender's rate
+  towards itself, limited by the 1024-packet window.
 * No connection migration. An address change (mobile hand-over, NAT rebinding)
   ends the session by timeout and the client must reconnect.
 * The handshake rate limit is global, so an attacker with many real addresses can
@@ -165,7 +234,7 @@ packet. Long-term private keys, the OS random source and both hosts are trusted.
   existing sessions and delays them by its public-key work.
 * CLOSE is sent once. If it is lost the peer waits for its idle timeout.
 * Datagram size is fixed at 1200 bytes. There is no path MTU discovery or ECN.
-* Congestion control was tested in simulation only, not against competing
-  traffic on real networks. The delay limit makes it yield to loss-based flows.
+* Congestion control and repair were tested in simulation only, never on real
+  networks.
 * A failed socket send is treated as packet loss, because its destination may be
   spoofed. A blocked or missing network therefore appears as a timeout.
