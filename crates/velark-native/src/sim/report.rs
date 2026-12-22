@@ -318,7 +318,7 @@ fn report_loss() {
     }
 }
 
-/// Bulk transfer against bulk competitors at one bottleneck of 20 Mbit/s.
+/// Bulk transfer against bulk competitors at one bottleneck of about 20 Mbit/s.
 #[test]
 #[ignore = "benchmark"]
 fn report_sharing() {
@@ -326,48 +326,62 @@ fn report_sharing() {
         "| RTT ms | queue ms | loss % | rivals | ours Mbit/s | each rival Mbit/s | our overflow % |"
     );
     println!("|--:|--:|--:|--:|--:|--:|--:|");
-    let bulk = [ChannelConfig::reliable(1).window(512).queue_bytes(1 << 20)];
+    std::thread::scope(|s| {
+        let tables = [5, 30, 200].map(|queue| s.spawn(move || sharing(queue)));
+        for t in tables {
+            print!("{}", t.join().unwrap());
+        }
+    });
+}
+fn sharing(queue: u32) -> String {
+    let mut table = String::new();
     for rtt in [20, 80] {
-        for queue in [5, 30, 200] {
-            for (loss, rivals) in [(0.0, 0), (5.0, 0), (0.0, 1), (0.0, 3)] {
+        for (loss, rivals) in [(0.0, 0), (5.0, 0), (0.0, 1), (0.0, 3)] {
+            // Without randomness flows can lock into a pattern that favors one of
+            // them, so average over slightly different links.
+            let runs = [0.94, 1.0, 1.07].map(|scale| {
                 let link = Link {
-                    rate: Some(2.5e6),
+                    rate: Some(2.5e6 * scale),
                     queue: queue * MS,
                     loss: Loss::Random(loss),
                     ..Link::clean(rtt * MS / 2)
                 };
-                let mut net = Net::new(&bulk, link, 9);
-                let sinks: Vec<_> = (0..rivals).map(|_| net.add_reno()).collect();
-                let (mut i, total) = (0u32, 40);
-                let mut from = (0, vec![0; rivals]);
-                for step in 0..total * 100 {
-                    while net.send(0, 1, &numbered(i, 1100)) {
-                        i += 1;
-                    }
-                    net.run_for(10 * MS);
-                    if step == 1000 {
-                        from = (
-                            net.inbox[1].len(),
-                            sinks.iter().map(|s| net.sunk(*s)).collect(),
-                        );
-                    }
-                }
-                let time = (total - 10) as f64;
-                let ours: usize = net.inbox[1][from.0..].iter().map(|m| m.len).sum();
-                let rival: u64 = sinks
-                    .iter()
-                    .zip(&from.1)
-                    .map(|(s, b)| net.sunk(*s) - b)
-                    .sum();
-                println!(
-                    "| {rtt} | {queue} | {loss} | {rivals} | {:.2} | {:.2} | {:.2} |",
-                    ours as f64 * 8e-6 / time,
-                    rival as f64 * 8e-6 / time / rivals.max(1) as f64,
-                    100.0 * net.overflowed[0] as f64 / net.packets[0] as f64,
-                );
-            }
+                share(link, rivals)
+            });
+            let mean = |i: usize| runs.iter().map(|r| r[i]).sum::<f64>() / runs.len() as f64;
+            table += &format!(
+                "| {rtt} | {queue} | {loss} | {rivals} | {:.2} | {:.2} | {:.2} |\n",
+                mean(0),
+                mean(1),
+                mean(2),
+            );
         }
     }
+    table
+}
+/// Our rate and that of each rival in Mbit/s after 10 s, and our overflow in percent.
+fn share(link: Link, rivals: usize) -> [f64; 3] {
+    let bulk = [ChannelConfig::reliable(1).window(512).queue_bytes(1 << 20)];
+    let mut net = Net::new(&bulk, link, 9);
+    let sinks: Vec<_> = (0..rivals).map(|_| net.add_reno()).collect();
+    let sunk = |net: &Net| sinks.iter().map(|s| net.sunk(*s)).sum::<u64>();
+    let (mut i, mut from) = (0, (0, 0));
+    for step in 0..4000 {
+        while net.send(0, 1, &numbered(i, 1100)) {
+            i += 1;
+        }
+        net.run_for(10 * MS);
+        if step == 1000 {
+            from = (net.inbox[1].len(), sunk(&net));
+        }
+    }
+    let ours: usize = net.inbox[1][from.0..].iter().map(|m| m.len).sum();
+    let theirs = sunk(&net) - from.1;
+    [
+        ours as f64 * 8e-6 / 30.0,
+        theirs as f64 * 8e-6 / 30.0 / rivals.max(1) as f64,
+        100.0 * net.overflowed[0] as f64 / net.packets[0] as f64,
+    ]
 }
 
 #[test]
@@ -458,5 +472,31 @@ fn a_shrinking_link_is_not_flooded() {
             eprintln!("queue {queue} loss {loss}: overflow {dropped:.3} rate {rate:.2} Mbit/s");
             assert!(dropped < 0.2, "{dropped}");
         }
+    }
+}
+
+/// A buffer this small never delays packets enough to stand out from noise, and a Reno
+/// flow keeps the loss below what a lossy path would show.
+#[test]
+fn a_small_buffer_is_shared_with_reno_flows() {
+    let ratio = |rivals| {
+        let runs = std::thread::scope(|s| {
+            let runs = [0.94, 1.0, 1.07].map(|scale| {
+                let link = Link {
+                    rate: Some(2.5e6 * scale),
+                    queue: 5 * MS,
+                    ..Link::clean(10 * MS)
+                };
+                s.spawn(move || share(link, rivals))
+            });
+            runs.map(|r| r.join().unwrap())
+        });
+        let sum = |i: usize| runs.iter().map(|r| r[i]).sum::<f64>();
+        sum(0) / sum(1)
+    };
+    for rivals in [1, 3] {
+        let ratio = ratio(rivals);
+        eprintln!("{rivals} rivals: {ratio:.2} times the share of each");
+        assert!((0.5..2.0).contains(&ratio), "{ratio}");
     }
 }

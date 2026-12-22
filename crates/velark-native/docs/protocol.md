@@ -182,7 +182,9 @@ initial window. It departs from it for interactive traffic on lossy links.
   as the path has been reordering instead. A late acknowledgement takes a loss back.
 * **Tail loss.** Probe timeouts never exceed 200 ms or one base timeout, whichever
   is longer, so a session recovers quickly after a blackout.
-* **Random or congestion loss.** A standing queue marks loss as congestion. Without
+* **Random or congestion loss.** A standing queue marks loss as congestion. So do
+  losses that keep striking while the delay is near the top of its recent range, which
+  reveals a full buffer too small to add much delay. Without either sign of
   a queue the sender regresses loss on the amount in flight and on recent burst
   size over about 512 packets. Loss that clearly grows with load is congestion.
   Loss that clearly does not is the path's own and leaves the window alone. While
@@ -260,7 +262,7 @@ packet. Long-term private keys, the OS random source and both hosts are trusted.
   switching between Wi-Fi and mobile data.
 * Redundancy costs bandwidth, up to 2.3 times the payload in simulation. It
   also makes loss on the path visible to an observer through packet sizes and rate.
-* With a bottleneck queue of about 5 ms, bulk traffic took up to five times the
+* With a bottleneck queue of about 5 ms, bulk traffic took up to 2.3 times the
   share of a Reno flow in simulation. With a 200 ms queue it took less than its share.
 * If the bottleneck buffers only about one packet, 20 to 60 % of a bulk sender's
   packets overflow, because the window never falls below four packets. A Reno flow
