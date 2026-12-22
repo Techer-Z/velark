@@ -10,12 +10,10 @@
 //!   much is in flight is the path's own.
 use crate::{
     repair::{Capacity, Path},
+    time::{Duration, Instant},
     wire::{ACK_WORDS, Ack, MAX_DATAGRAM},
 };
-use std::{
-    collections::VecDeque,
-    time::{Duration, Instant},
-};
+use std::collections::VecDeque;
 
 const MTU: u64 = MAX_DATAGRAM as u64;
 const INITIAL_WINDOW: u64 = 10 * MTU;
@@ -443,6 +441,7 @@ impl Recovery {
             .then(|| self.refilled + Duration::from_secs_f64(short / self.rate()) + TICK)
     }
 
+    #[inline(always)]
     pub fn on_sent(&mut self, now: Instant, pn: u64, bytes: usize, segments: Segments) {
         self.in_flight += bytes as u64;
         let idle = now.saturating_duration_since(self.recent_at).as_secs_f64();
@@ -467,6 +466,7 @@ impl Recovery {
         self.probes = self.probes.saturating_sub(1);
     }
 
+    #[inline(always)]
     pub fn on_ack(
         &mut self,
         now: Instant,

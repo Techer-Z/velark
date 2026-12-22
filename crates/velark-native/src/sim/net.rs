@@ -1,14 +1,12 @@
 //! A discrete-event network: impaired links, a shared bottleneck, competing flows.
+use crate::time::{Duration, Instant};
 use crate::{
     channel::ChannelConfig,
     connection::{Connection, Fatal, Sent, Tuning},
     handshake::Keys,
     wire::MAX_DATAGRAM,
 };
-use std::{
-    collections::BTreeMap,
-    time::{Duration, Instant},
-};
+use std::collections::BTreeMap;
 use zeroize::Zeroizing;
 
 pub const MS: Duration = Duration::from_millis(1);
@@ -201,7 +199,7 @@ impl Net {
         }
         let copies = 1 + u64::from(self.rng.chance(self.link.duplicate));
         for _ in 0..copies {
-            let jitter = match self.link.jitter.as_nanos() as u64 {
+            let jitter = match self.link.jitter.as_nanos() {
                 0 => 0,
                 j => self.rng.next() % j,
             };
@@ -228,7 +226,7 @@ impl Net {
     pub fn send(&mut self, end: usize, channel: u8, payload: &[u8]) -> bool {
         let mut out = [0; MAX_DATAGRAM];
         let now = self.now;
-        match self.conn(end).send(now, channel, payload, &mut out) {
+        match self.conn(end).send(now, channel, payload, &mut out, |_| {}) {
             Ok(Sent::Datagram(n)) => self.launch(end, out[..n].to_vec()),
             Ok(Sent::Queued) => self.flush(end),
             Err(_) => return false,
@@ -242,7 +240,10 @@ impl Net {
             let mut timer = until + MS;
             for e in &self.ends {
                 let at = match e {
-                    End::Conn(c) => c.next_timeout(),
+                    End::Conn(c) => {
+                        assert!(c.due() <= c.next_timeout(), "woken too late");
+                        c.next_timeout()
+                    }
                     End::Reno(r) => r.timeout(),
                     End::RenoSink { .. } => continue,
                 };

@@ -1,13 +1,11 @@
 //! Per-channel settings, reliable ordering, and dispatch by delivery mode.
 use crate::{
     repair::{Capacity, Path},
+    time::{Duration, Instant},
     unreliable::{Inbox, MAX_COPIED, Outbox},
     wire::{Data, MAX_FRAGMENT, expand},
 };
-use std::{
-    collections::VecDeque,
-    time::{Duration, Instant},
-};
+use std::collections::VecDeque;
 
 /// Largest accepted `max_message`.
 pub(crate) const MAX_MESSAGE: usize = 1024 * MAX_FRAGMENT;
@@ -44,7 +42,7 @@ pub struct ChannelConfig {
     pub queue_bytes: usize,
     /// Useful lifetime of an unreliable message. It is dropped after waiting this
     /// long locally, and not repaired if the repair would arrive later than this.
-    pub max_age: Option<Duration>,
+    pub max_age: Option<std::time::Duration>,
     /// Reliable segments that may be unacknowledged, at most 512.
     pub window: usize,
     /// Protect messages against loss: retransmit unreliable ones while they are
@@ -85,7 +83,7 @@ impl ChannelConfig {
         self.queue_bytes = bytes;
         self
     }
-    pub fn max_age(mut self, age: Duration) -> Self {
+    pub fn max_age(mut self, age: std::time::Duration) -> Self {
         self.max_age = Some(age);
         self
     }
@@ -224,6 +222,7 @@ impl Channel {
     }
 
     /// Nothing is waiting, so a new message may go straight into a packet.
+    #[inline(always)]
     pub fn idle(&self) -> bool {
         if self.reliable() {
             self.lost == 0 && self.fresh == self.out.len() && self.out.len() < self.cfg.window
@@ -241,12 +240,10 @@ impl Channel {
 
     /// Record an unfragmented message that is being sent right now and return its
     /// number. `None` means a reliable channel reached its byte limit.
-    pub fn direct(&mut self, now: Instant, payload: &[u8]) -> Option<u32> {
+    #[inline(always)]
+    pub fn direct(&mut self, now: Instant, payload: &[u8]) {
         if !self.reliable() {
-            return Some(self.outbox.direct(now, payload));
-        }
-        if self.queued + payload.len() > self.cfg.queue_bytes {
-            return None;
+            return self.outbox.direct(now, payload);
         }
         let data = self.store(payload);
         self.queued += payload.len();
@@ -258,7 +255,15 @@ impl Channel {
             data,
         });
         self.fresh = self.out.len();
-        Some((self.base + self.out.len() as u64 - 1) as u32)
+    }
+    /// The number `direct` will give to a message, unless there is no room for it.
+    #[inline(always)]
+    pub fn next_number(&self, len: usize) -> Option<u32> {
+        if !self.reliable() {
+            return Some(self.outbox.next_number());
+        }
+        let fits = self.queued + len <= self.cfg.queue_bytes;
+        fits.then_some((self.base + self.out.len() as u64) as u32)
     }
 
     /// Returns false if a reliable queue has no room.
@@ -373,12 +378,15 @@ impl Channel {
         let i = number.wrapping_sub(self.base as u32) as usize;
         (i < self.out.len()).then_some(i)
     }
-    pub fn acked(&mut self, number: u32, unit: u16) {
+    /// The peer has this frame. Returns true if that made room to send more.
+    #[inline(always)]
+    pub fn acked(&mut self, number: u32, unit: u16) -> bool {
         if !self.reliable() {
-            return self.outbox.acked(number, unit);
+            self.outbox.acked(number, unit);
+            return false;
         }
         let Some(i) = self.position(number) else {
-            return;
+            return false;
         };
         let seg = &mut self.out[i];
         if seg.state == State::Lost {
@@ -393,6 +401,11 @@ impl Channel {
                 self.fresh -= 1;
             }
         }
+        self.waiting_to_send()
+    }
+    /// Copies of small messages are wanted once there is something to copy.
+    pub fn copying(&self) -> bool {
+        self.copies > 0 || self.outbox.copying()
     }
     /// A packet with this frame is gone, or is suspected to be. Returns true if the
     /// frame will be sent again.
@@ -415,6 +428,7 @@ impl Channel {
     // ---- receiving ----
 
     /// Accept an authenticated frame and hand complete messages to `deliver`.
+    #[inline(always)]
     pub fn receive(&mut self, d: &Data<'_>, deliver: impl FnMut(&[u8])) -> Result<(), Violation> {
         if d.mode != self.cfg.mode as u8 {
             return Err(Violation);

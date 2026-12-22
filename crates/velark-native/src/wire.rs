@@ -58,9 +58,6 @@ impl<'a> Reader<'a> {
     pub fn u16(&mut self) -> Option<u16> {
         self.array().map(u16::from_be_bytes)
     }
-    pub fn u32(&mut self) -> Option<u32> {
-        self.array().map(u32::from_be_bytes)
-    }
     pub fn u64(&mut self) -> Option<u64> {
         self.array().map(u64::from_be_bytes)
     }
@@ -116,6 +113,14 @@ impl Data<'_> {
         };
         6 + shard + if with_len { 2 } else { 0 }
     }
+    /// Write an unfragmented message as the last frame of its packet, where the
+    /// length is implied.
+    #[inline]
+    pub fn write_last(&self, w: &mut Writer<'_>) {
+        let s = self.seq.to_be_bytes();
+        w.put(&[self.mode << 4, self.channel, s[0], s[1], s[2], s[3]]);
+        w.put(self.payload);
+    }
     pub fn write(&self, w: &mut Writer<'_>, with_len: bool) {
         let flag = match self.shard {
             Some(Shard::Data { .. }) => FRAG,
@@ -167,6 +172,7 @@ pub(crate) enum Frame<'a> {
     Data(Data<'a>),
 }
 
+#[inline(always)]
 pub(crate) fn read_frame<'a>(r: &mut Reader<'a>) -> Option<Frame<'a>> {
     let kind = r.u8()?;
     Some(match kind {
@@ -175,21 +181,27 @@ pub(crate) fn read_frame<'a>(r: &mut Reader<'a>) -> Option<Frame<'a>> {
         F_PATH_CHALLENGE => Frame::PathChallenge(r.array()?),
         F_PATH_RESPONSE => Frame::PathResponse(r.array()?),
         F_ACK => {
-            let (largest, delay_us, len) = (r.u32()?, r.u32()?, r.u8()? as usize);
+            let [a, b, c, d, e, f, g, h, len] = r.array()?;
+            let len = len as usize;
             let mut words = [0; ACK_WORDS];
-            for w in words.get_mut(..len).filter(|w| !w.is_empty())? {
+            if len == 0 || len > ACK_WORDS {
+                return None;
+            }
+            words[0] = r.u64()?;
+            for w in &mut words[1..len] {
                 *w = r.u64()?;
             }
             Frame::Ack(Ack {
-                largest,
-                delay_us,
+                largest: u32::from_be_bytes([a, b, c, d]),
+                delay_us: u32::from_be_bytes([e, f, g, h]),
                 words,
                 len,
             })
         }
         0x10..=0x3f if kind & 0x08 == 0 => {
             let mode = kind >> 4;
-            let (channel, seq) = (r.u8()?, r.u32()?);
+            let [channel, a, b, c, d] = r.array()?;
+            let seq = u32::from_be_bytes([a, b, c, d]);
             let shard = match kind & (FRAG | PARITY) {
                 FRAG if mode != 3 => Some(Shard::Data {
                     index: r.u16()?,

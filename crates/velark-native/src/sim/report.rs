@@ -4,10 +4,8 @@
 //! Set `SIM_SECONDS` for a quicker or longer run (default 120 per seed).
 use super::net::*;
 use crate::channel::ChannelConfig;
-use std::{
-    collections::HashMap,
-    time::{Duration, Instant},
-};
+use crate::time::{Duration, Instant};
+use std::collections::HashMap;
 
 const VOICE: u8 = 1;
 const VIDEO: u8 = 2;
@@ -23,11 +21,11 @@ fn channels() -> Vec<ChannelConfig> {
         ChannelConfig::latest(INPUT).priority(0),
         ChannelConfig::unordered(VOICE)
             .priority(1)
-            .max_age(VOICE_DEADLINE),
+            .max_age(VOICE_DEADLINE.into()),
         ChannelConfig::reliable(EVENT).priority(2),
         ChannelConfig::unordered(VIDEO)
             .priority(3)
-            .max_age(VIDEO_DEADLINE),
+            .max_age(VIDEO_DEADLINE.into()),
     ]
 }
 
@@ -229,7 +227,7 @@ fn row(name: &str, link: Link) {
     }
     println!(
         "| {name} | {} | {:.3} | {:.0} | {:.3} | {:.0} / {:.0} | {:.0} / {:.0} | {:.0} / {:.0} | {} | {:.2} | {:.2} | {:.1} | {} |",
-        link.delay.as_millis() * 2,
+        link.delay.as_micros() / 500,
         all.voice.missed(),
         all.voice.percentile(0.99),
         all.video.missed(),

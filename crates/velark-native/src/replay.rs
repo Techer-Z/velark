@@ -17,6 +17,7 @@ impl Window {
     }
 
     /// True if `pn` is neither a duplicate nor older than the window.
+    #[inline(always)]
     pub fn fresh(&self, pn: u64) -> bool {
         pn >= self.next
             || (self.next - pn <= SPAN
@@ -24,6 +25,7 @@ impl Window {
     }
 
     /// Record an authenticated packet. Call only after `fresh` and decryption succeed.
+    #[inline(always)]
     pub fn commit(&mut self, pn: u64) {
         if pn >= self.next {
             // `next` may point at a word not yet entered, so clear from there.
@@ -40,11 +42,12 @@ impl Window {
     }
 
     /// Bitmap counting down from the highest packet: bit `i` is `highest - i`.
-    /// The second value is how many words carry information.
-    pub fn ack(&self) -> ([u64; ACK_WORDS], usize) {
+    /// At most `most` words, and the second value is how many carry information.
+    #[inline(always)]
+    pub fn ack(&self, most: usize) -> ([u64; ACK_WORDS], usize) {
         let mut out = [0; ACK_WORDS];
         let mut len = 1;
-        for (k, slot) in out.iter_mut().enumerate() {
+        for (k, slot) in out.iter_mut().take(most).enumerate() {
             let Some(hi) = self.next.checked_sub(1 + 64 * k as u64) else {
                 break;
             };
@@ -88,7 +91,7 @@ mod tests {
                 base = w.next;
                 assert!(!w.fresh(pn));
             }
-            let (words, len) = w.ack();
+            let (words, len) = w.ack(ACK_WORDS);
             assert!((1..=ACK_WORDS).contains(&len));
             assert_eq!(words[0] & 1, 1);
             for i in 0..64 * ACK_WORDS as u64 {

@@ -2,13 +2,13 @@
 pub(crate) mod net;
 mod report;
 
+use crate::time::Duration;
 use crate::{
     channel::{ChannelConfig, Mode},
     connection::{CloseReason, Fatal},
     wire::*,
 };
 use net::*;
-use std::time::Duration;
 
 #[test]
 fn every_mode_keeps_its_promise_on_a_terrible_link() {
@@ -125,6 +125,13 @@ fn echo_uses_one_packet_per_message_and_no_waiting() {
     }
     assert_eq!(net.packets, [200, 200]);
     assert_eq!(net.conn(0).stats().packets_lost, 0);
+    // Acknowledgements stay small, since the peer confirmed the earlier ones.
+    net.send(0, 1, &numbered(200, 100));
+    net.run_for(MS);
+    let before = net.bytes[1];
+    net.send(1, 1, &numbered(200, 100));
+    let message = HEADER + 6 + 100 + TAG;
+    assert_eq!(net.bytes[1] - before, (message + 18) as u64);
 }
 
 #[test]
@@ -291,7 +298,7 @@ fn peers_that_break_channel_rules_are_cut_off() {
 fn stale_unreliable_data_is_dropped_locally() {
     let channels = [
         ChannelConfig::latest(1),
-        ChannelConfig::unordered(2).max_age(30 * MS),
+        ChannelConfig::unordered(2).max_age((30 * MS).into()),
         ChannelConfig::unordered(3).queue_bytes(70_000),
     ];
     let mut net = Net::new(&channels, Link::clean(50 * MS), 1);
@@ -392,7 +399,11 @@ fn a_new_network_does_not_inherit_the_redundancy_of_the_old_one() {
         loss: Loss::Random(20.0),
         ..Link::clean(100 * MS)
     };
-    let mut net = Net::new(&[ChannelConfig::unordered(1).max_age(150 * MS)], lossy, 5);
+    let mut net = Net::new(
+        &[ChannelConfig::unordered(1).max_age((150 * MS).into())],
+        lossy,
+        5,
+    );
     let talk = |net: &mut Net, count: u32| {
         let before = net.conn(0).stats().redundant_bytes;
         for i in 0..count {

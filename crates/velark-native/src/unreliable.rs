@@ -4,12 +4,10 @@ use crate::{
     fec,
     repair::{Capacity, Path},
     replay::Window,
+    time::{Duration, Instant},
     wire::{Data, MAX_FRAGMENT, Shard, expand},
 };
-use std::{
-    collections::VecDeque,
-    time::{Duration, Instant},
-};
+use std::collections::VecDeque;
 
 /// Messages one channel may keep, sent or not.
 const MAX_KEPT: usize = 4096;
@@ -31,10 +29,39 @@ enum Unit {
     Acked,
 }
 
+/// The state of every unit of a message. Most messages have just one.
+struct Units {
+    one: Unit,
+    /// Empty unless there are several.
+    many: Vec<Unit>,
+}
+impl Units {
+    fn len(&self) -> usize {
+        self.many.len().max(1)
+    }
+    fn get(&self, i: usize) -> Option<Unit> {
+        if self.many.is_empty() {
+            (i == 0).then_some(self.one)
+        } else {
+            self.many.get(i).copied()
+        }
+    }
+    fn set(&mut self, i: usize, unit: Unit) {
+        if self.many.is_empty() {
+            self.one = unit;
+        } else {
+            self.many[i] = unit;
+        }
+    }
+    fn first_lost(&self) -> Option<usize> {
+        (0..self.len()).find(|&i| self.get(i) == Some(Unit::Lost))
+    }
+}
+
 /// One message. Its units are the data shards followed by parity shards.
 struct Message {
     data: Vec<u8>,
-    units: Vec<Unit>,
+    units: Units,
     /// Data shards. The receiver needs this many distinct units.
     k: u16,
     /// Units before this one were sent at least once.
@@ -46,7 +73,7 @@ struct Message {
     sends: u8,
     last_sent: Instant,
     /// Unsent parts are worthless from here on.
-    stale: Option<Instant>,
+    stale: Instant,
     /// Repairs must arrive before this.
     expires: Instant,
     done: bool,
@@ -92,7 +119,7 @@ impl Outbox {
         Self {
             mode: cfg.mode,
             id: cfg.id,
-            max_age: cfg.max_age,
+            max_age: cfg.max_age.map(Into::into),
             max_bytes: cfg.queue_bytes,
             repair: cfg.repair,
             kept: VecDeque::new(),
@@ -143,17 +170,23 @@ impl Outbox {
         !self.idle() || self.lossy
     }
 
+    #[inline(always)]
     fn insert(&mut self, now: Instant, payload: &[u8], parity: usize) -> &mut Message {
         let k = payload.len().div_ceil(MAX_FRAGMENT).max(1);
-        let (mut data, mut units) = self.spare.pop().unwrap_or_default();
+        let (mut data, mut many) = self.spare.pop().unwrap_or_default();
         data.clear();
         data.extend_from_slice(payload);
-        units.clear();
-        units.resize(k + parity, Unit::Unsent);
+        many.clear();
+        if k + parity > 1 {
+            many.resize(k + parity, Unit::Unsent);
+        }
         self.bytes += payload.len();
         self.kept.push_back(Message {
             data,
-            units,
+            units: Units {
+                one: Unit::Unsent,
+                many,
+            },
             k: k as u16,
             next: 0,
             acked: 0,
@@ -161,10 +194,8 @@ impl Outbox {
             lost: 0,
             sends: 0,
             last_sent: now,
-            stale: self.max_age.and_then(|age| now.checked_add(age)),
-            expires: now
-                .checked_add(Path::lifetime(self.max_age))
-                .unwrap_or(now + Duration::from_secs(3600)),
+            stale: self.max_age.map_or(Instant::FAR, |age| now + age),
+            expires: now + Path::lifetime(self.max_age),
             done: false,
         });
         let last = self.kept.len() - 1;
@@ -172,25 +203,28 @@ impl Outbox {
     }
 
     /// Account for an unfragmented message that is being sent right now.
-    pub fn direct(&mut self, now: Instant, payload: &[u8]) -> u32 {
-        let seq = self.base.wrapping_add(self.kept.len() as u32);
+    #[inline(always)]
+    pub fn direct(&mut self, now: Instant, payload: &[u8]) {
         if !self.repair {
             // Nothing is kept, and `idle` held, so the deque is empty.
             self.base = self.base.wrapping_add(1);
-            return seq;
+            return;
         }
         if self.mode == Mode::Latest {
             // This message replaces everything before it.
-            self.retire_before(self.kept.len());
+            self.clear();
         }
         self.make_room(payload.len());
         let m = self.insert(now, payload, 0);
-        m.units[0] = Unit::Flying;
+        m.units.set(0, Unit::Flying);
         m.next = 1;
         m.flying = 1;
         m.sends = 1;
         self.fresh = self.kept.len();
-        seq
+    }
+    /// The number of the next message. Making room does not change it.
+    pub fn next_number(&self) -> u32 {
+        self.base.wrapping_add(self.kept.len() as u32)
     }
 
     pub fn enqueue(&mut self, now: Instant, payload: &[u8]) {
@@ -228,20 +262,38 @@ impl Outbox {
     }
 
     /// Release a message. Its slot stays until everything before it is gone too.
+    /// Settle everything at once, the usual end of a lone message.
+    fn clear(&mut self) {
+        while let Some(m) = self.kept.pop_front() {
+            self.base = self.base.wrapping_add(1);
+            if !m.done {
+                self.dropped += u64::from(m.next < m.k);
+                self.recycle(m.data, m.units.many);
+            }
+        }
+        self.bytes = 0;
+        self.fresh = 0;
+    }
+    fn recycle(&mut self, data: Vec<u8>, units: Vec<Unit>) {
+        if self.spare.len() < SPARE && data.capacity() <= 64 * 1024 {
+            self.spare.push((data, units));
+        }
+    }
     fn finish(&mut self, i: usize) {
         let m = &mut self.kept[i];
         if m.done {
             return;
         }
-        if (m.next as usize) < m.units.len() && m.next < m.k {
+        if m.next < m.k {
             self.dropped += 1;
         }
         m.done = true;
         self.bytes -= m.data.len();
-        let buffers = (std::mem::take(&mut m.data), std::mem::take(&mut m.units));
-        if self.spare.len() < SPARE && buffers.0.capacity() <= 64 * 1024 {
-            self.spare.push(buffers);
-        }
+        let (data, units) = (
+            std::mem::take(&mut m.data),
+            std::mem::take(&mut m.units.many),
+        );
+        self.recycle(data, units);
     }
     fn retire_before(&mut self, end: usize) {
         for i in 0..end {
@@ -271,7 +323,7 @@ impl Outbox {
             && if self.fresh > 0 {
                 m.expires <= now
             } else {
-                m.stale.is_some_and(|t| t <= now)
+                m.stale <= now
             }
         {
             self.finish(0);
@@ -279,7 +331,7 @@ impl Outbox {
         }
         // Unsent messages can be stale while one before them is under repair.
         while let Some(m) = self.kept.get(self.fresh)
-            && m.stale.is_some_and(|t| t <= now)
+            && m.stale <= now
         {
             self.finish(self.fresh);
             self.settle();
@@ -291,13 +343,13 @@ impl Outbox {
     fn skip_hopeless(&mut self, now: Instant, capacity: &Capacity) {
         while self.fresh + 1 < self.kept.len() {
             let m = &self.kept[self.fresh];
-            let (Some(age), Some(stale)) = (self.max_age, m.stale) else {
+            let (Some(age), stale) = (self.max_age, m.stale) else {
                 return;
             };
             // With some margin: finishing just too late is the worst outcome.
             let needed =
                 capacity.time_for(m.data.len()) * 3 / 2 + self.path.one_way().min(age / 2) + MARGIN;
-            if m.next > 0 || now.checked_add(needed).is_some_and(|t| t <= stale) {
+            if m.next > 0 || now + needed <= stale {
                 return;
             }
             self.finish(self.fresh);
@@ -320,7 +372,7 @@ impl Outbox {
             let arrival = now + self.path.one_way();
             if let Some(i) = (0..self.kept.len()).find(|&i| self.kept[i].wants_repair(arrival)) {
                 let m = &self.kept[i];
-                let unit = m.units.iter().position(|u| *u == Unit::Lost)?;
+                let unit = m.units.first_lost()?;
                 return Some(self.write_unit(now, i, unit, write).then(|| Written {
                     number: self.base.wrapping_add(i as u32),
                     unit: unit as u16,
@@ -335,7 +387,7 @@ impl Outbox {
         if unit >= m.k as usize && !allow_parity {
             // Over budget: this message goes without the rest of its parity.
             let m = &mut self.kept[i];
-            m.units.truncate(unit);
+            m.units.many.truncate(unit);
             self.settle();
             return self.next_frame(now, capacity, allow_parity, write);
         }
@@ -394,10 +446,10 @@ impl Outbox {
             payload,
         });
         if wrote {
-            if m.units[unit] == Unit::Lost {
+            if m.units.get(unit) == Some(Unit::Lost) {
                 m.lost -= 1;
             }
-            m.units[unit] = Unit::Flying;
+            m.units.set(unit, Unit::Flying);
             m.flying += 1;
             m.sends = m.sends.saturating_add(1);
             m.last_sent = now;
@@ -406,6 +458,9 @@ impl Outbox {
     }
 
     /// Copies are due for small recent messages.
+    pub fn copying(&self) -> bool {
+        self.copies > 0
+    }
     pub fn wants_copies(&self) -> bool {
         self.copies > 0 && !self.kept.is_empty()
     }
@@ -443,21 +498,26 @@ impl Outbox {
         let i = number.wrapping_sub(self.base) as usize;
         (i < self.kept.len() && !self.kept[i].done).then_some(i)
     }
+    #[inline(always)]
     pub fn acked(&mut self, number: u32, unit: u16) {
         let Some(i) = self.index(number) else { return };
         let m = &mut self.kept[i];
-        let Some(u) = m.units.get_mut(unit as usize) else {
+        let Some(u) = m.units.get(unit as usize) else {
             return;
         };
-        match *u {
+        match u {
             Unit::Acked => return,
             Unit::Lost => m.lost -= 1,
             Unit::Flying => m.flying -= 1,
             Unit::Unsent => return,
         }
-        *u = Unit::Acked;
+        m.units.set(unit as usize, Unit::Acked);
         m.acked += 1;
         if m.acked >= m.k {
+            let last = i + 1 == self.kept.len();
+            if last && (i == 0 || self.mode == Mode::Latest) {
+                return self.clear();
+            }
             if self.mode == Mode::Latest {
                 self.retire_before(i);
                 // `retire_before` may have shifted the deque.
@@ -476,17 +536,17 @@ impl Outbox {
             return false;
         };
         let m = &mut self.kept[i];
-        let Some(u) = m.units.get_mut(unit as usize) else {
+        let Some(u) = m.units.get(unit as usize) else {
             return false;
         };
-        if *u != Unit::Flying {
+        if u != Unit::Flying {
             return false;
         }
         m.flying -= 1;
         if m.k == 1 && m.flying > 0 {
             return false; // Another copy is still on its way.
         }
-        *u = Unit::Lost;
+        m.units.set(unit as usize, Unit::Lost);
         m.lost += 1;
         self.lossy = true;
         true
@@ -743,7 +803,7 @@ mod tests {
 
     #[test]
     fn parity_replaces_any_lost_fragments_and_duplicates_are_ignored() {
-        let cfg = ChannelConfig::unordered(1).max_age(150 * MS);
+        let cfg = ChannelConfig::unordered(1).max_age((150 * MS).into());
         let now = Instant::now();
         let mut o = Outbox::new(&cfg);
         o.adapt(&lossy_path());
@@ -770,7 +830,7 @@ mod tests {
 
     #[test]
     fn lost_fragments_are_repaired_only_while_useful_and_needed() {
-        let cfg = ChannelConfig::unordered(1).max_age(150 * MS);
+        let cfg = ChannelConfig::unordered(1).max_age((150 * MS).into());
         let t = Instant::now();
         let mut o = Outbox::new(&cfg);
         o.adapt(&Path {
@@ -794,19 +854,21 @@ mod tests {
 
     #[test]
     fn copies_stop_at_their_plan_or_an_acknowledgement() {
-        let cfg = ChannelConfig::latest(1).max_age(100 * MS);
+        let cfg = ChannelConfig::latest(1).max_age((100 * MS).into());
         let t = Instant::now();
         let mut o = Outbox::new(&cfg);
         o.adapt(&lossy_path());
         let planned = o.copies;
         assert!((1..=4).contains(&planned));
-        let first = o.direct(t, b"state");
+        let first = o.next_number();
+        o.direct(t, b"state");
         let mut copies = 0;
         for i in 1..20 {
             copies += u8::from(o.next_copy(t + i * MS, |_| true).is_some());
         }
         assert_eq!(copies, planned);
-        let second = o.direct(t + 20 * MS, b"newer");
+        let second = o.next_number();
+        o.direct(t + 20 * MS, b"newer");
         assert_eq!(second, first + 1);
         o.acked(second, 0);
         assert!(o.next_copy(t + 21 * MS, |_| true).is_none());
@@ -835,7 +897,7 @@ mod tests {
 
     #[test]
     fn overdue_messages_make_way_for_newer_ones() {
-        let cfg = ChannelConfig::unordered(1).max_age(100 * MS);
+        let cfg = ChannelConfig::unordered(1).max_age((100 * MS).into());
         let t = Instant::now();
         let mut o = Outbox::new(&cfg);
         o.enqueue(t, &[1; 20_000]);

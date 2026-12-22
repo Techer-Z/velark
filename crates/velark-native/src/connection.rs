@@ -1,4 +1,5 @@
 //! One established session: packet assembly, acknowledgements and timers.
+use crate::time::{Duration, Instant};
 use crate::{
     channel::{Channel, ChannelConfig, Mode},
     crypto::{Opener, Sealer},
@@ -8,7 +9,6 @@ use crate::{
     replay::Window,
     wire::*,
 };
-use std::time::{Duration, Instant};
 
 /// Acknowledge at least once per this many ack-eliciting packets.
 const ACK_EVERY: u32 = 8;
@@ -86,7 +86,7 @@ pub struct Stats {
     pub messages_rebuilt: u64,
     /// Unreliable messages dropped locally by replacement, age or queue limits.
     pub messages_dropped: u64,
-    pub smoothed_rtt: Option<Duration>,
+    pub smoothed_rtt: Option<std::time::Duration>,
     pub congestion_window: u64,
     pub bytes_in_flight: u64,
     /// Times the peer proved a new address.
@@ -103,6 +103,50 @@ pub(crate) struct Tuning {
 #[derive(Debug)]
 pub(crate) struct Fatal(pub CloseReason);
 
+/// Which received packets the peer already knows we have, so that acknowledgements
+/// need not repeat them.
+#[derive(Default)]
+struct Reported {
+    /// The peer saw the acknowledgement of everything received below this.
+    known: u64,
+    /// A packet of ours with an acknowledgement, and what it reported up to.
+    mark: Option<(u64, u64)>,
+}
+impl Reported {
+    /// Give up on a mark the peer has not confirmed after this many packets.
+    const PATIENCE: u64 = 128;
+
+    /// Words an acknowledgement in packet `pn` needs, if `next` is the next packet
+    /// expected from the peer.
+    #[inline(always)]
+    fn words(&mut self, pn: u64, next: u64) -> usize {
+        if self.mark.is_none_or(|(at, _)| pn > at + Self::PATIENCE) {
+            self.mark = Some((pn, next));
+        }
+        let span = next.saturating_sub(self.known);
+        (span as usize).div_ceil(64).clamp(1, ACK_WORDS)
+    }
+    /// A packet arrived. If it is a late one, no earlier report mentioned it.
+    #[inline(always)]
+    fn received(&mut self, pn: u64) {
+        if self.mark.is_some_and(|(_, below)| pn < below) {
+            self.mark = None;
+        }
+        self.known = self.known.min(pn);
+    }
+    /// The peer acknowledged packets of ours.
+    #[inline(always)]
+    fn confirmed(&mut self, ack: &Ack) {
+        if let Some((pn, below)) = self.mark {
+            let back = ack.largest.wrapping_sub(pn as u32) as usize;
+            if back < 64 * ACK_WORDS && ack.words[back / 64] >> (back % 64) & 1 == 1 {
+                self.known = below;
+                self.mark = None;
+            }
+        }
+    }
+}
+
 pub(crate) struct Connection {
     remote_cid: u32,
     sealer: Sealer,
@@ -118,8 +162,8 @@ pub(crate) struct Connection {
     backlog: bool,
 
     unacked: u32,
-    /// An acknowledgement is owed by this time. `None` when nothing is owed.
-    ack_by: Option<Instant>,
+    /// An acknowledgement is owed by this time, `FAR` when nothing is owed.
+    ack_by: Instant,
     /// The latest packet arrived out of sequence.
     hurry: bool,
     newest_at: Instant,
@@ -131,6 +175,11 @@ pub(crate) struct Connection {
     path_challenge: Option<PathToken>,
     path_response: Option<PathToken>,
     closing: Option<u16>,
+    /// See [`Self::due`].
+    due: Instant,
+    reported: Reported,
+    /// Some channel adds copies of small messages to later packets.
+    copying: bool,
 
     /// Redundant bytes that may still be sent.
     credit: usize,
@@ -164,7 +213,7 @@ impl Connection {
             lookup,
             backlog: false,
             unacked: 0,
-            ack_by: None,
+            ack_by: Instant::FAR,
             hurry: false,
             newest_at: now,
             last_received: now,
@@ -174,6 +223,9 @@ impl Connection {
             path_challenge: None,
             path_response: None,
             closing: None,
+            due: now,
+            reported: Reported::default(),
+            copying: false,
             credit: 0,
             skip_at: 0,
             rng: seed,
@@ -188,7 +240,7 @@ impl Connection {
             packets_lost: self.recovery.lost,
             messages_dropped: self.channels.iter().map(|c| c.outbox.dropped).sum(),
             messages_rebuilt: self.channels.iter().map(|c| c.inbox.rebuilt).sum(),
-            smoothed_rtt: self.recovery.rtt(),
+            smoothed_rtt: self.recovery.rtt().map(Into::into),
             congestion_window: self.recovery.window(),
             bytes_in_flight: self.recovery.in_flight(),
             ..self.stats
@@ -224,6 +276,7 @@ impl Connection {
         channel: u8,
         payload: &[u8],
         out: &mut [u8; MAX_DATAGRAM],
+        emit: impl FnOnce(&[u8]),
     ) -> Result<Sent, SendError> {
         if self.closing() {
             return Err(SendError::NotConnected);
@@ -247,7 +300,8 @@ impl Connection {
             self.backlog = true;
             return Ok(Sent::Queued);
         }
-        let number = c.direct(now, payload).ok_or(SendError::Full)?;
+        let number = c.next_number(payload.len()).ok_or(SendError::Full)?;
+        let tracked = c.cfg.repair || c.cfg.mode == Mode::Reliable;
         let frame = Data {
             mode: c.cfg.mode as u8,
             channel,
@@ -256,27 +310,38 @@ impl Connection {
             more: false,
             payload,
         };
-        let mut w = Writer {
-            buf: out,
-            at: HEADER,
-        };
         let mut segments = Segments::default();
-        if c.cfg.repair || c.cfg.mode == Mode::Reliable {
+        if tracked {
             segments.push(Segment {
                 channel: i,
                 unit: 0,
                 number,
             });
         }
+        let mut w = Writer {
+            buf: out,
+            at: HEADER,
+        };
         self.write_ack(now, &mut w);
-        let reserved = frame.header_len(false) + payload.len();
-        let extra = self.write_copies(now, &mut w, &mut segments, reserved);
-        frame.write(&mut w, false);
+        let mut extra = 0;
+        let copying = self.copying;
+        if copying {
+            // Copies go by what is kept, which this message may replace.
+            self.channels[i as usize].direct(now, payload);
+            let reserved = frame.header_len(false) + payload.len();
+            extra = self.write_copies(now, &mut w, &mut segments, reserved);
+        }
+        frame.write_last(&mut w);
         let end = w.at;
+        let (pn, len) = self.seal(now, out, end).ok_or(SendError::NotConnected)?;
+        // The rest is bookkeeping, which the datagram need not wait for.
+        emit(&out[..len]);
+        if !copying {
+            self.channels[i as usize].direct(now, payload);
+        }
         self.credit(end - extra);
-        self.finish(now, out, end, Some(segments))
-            .map(Sent::Datagram)
-            .ok_or(SendError::NotConnected)
+        self.track(now, pn, len, segments);
+        Ok(Sent::Datagram(len))
     }
 
     /// Primary traffic earns the right to send as many redundant bytes.
@@ -318,24 +383,30 @@ impl Connection {
         w.at - from
     }
 
+    #[inline(always)]
     fn write_ack(&mut self, now: Instant, w: &mut Writer<'_>) {
-        if self.ack_by.is_none() {
+        if self.ack_by == Instant::FAR {
             return;
         }
-        let (words, len) = self.window.ack();
+        let next = self.window.next();
+        let most = self.reported.words(self.sealer.next_pn(), next);
+        let (words, len) = self.window.ack(most);
         let delay = now.saturating_duration_since(self.newest_at).as_micros();
-        w.put(&[F_ACK]);
-        w.put(&(self.window.next().wrapping_sub(1) as u32).to_be_bytes());
-        w.put(&u32::try_from(delay).unwrap_or(u32::MAX).to_be_bytes());
-        w.put(&[len as u8]);
-        for word in &words[..len] {
+        let mut head = [F_ACK; 18];
+        head[1..5].copy_from_slice(&(next.wrapping_sub(1) as u32).to_be_bytes());
+        head[5..9].copy_from_slice(&u32::try_from(delay).unwrap_or(u32::MAX).to_be_bytes());
+        head[9] = len as u8;
+        head[10..].copy_from_slice(&words[0].to_be_bytes());
+        w.put(&head);
+        for word in &words[1..len] {
             w.put(&word.to_be_bytes());
         }
-        self.ack_by = None;
+        self.ack_by = Instant::FAR;
         self.unacked = 0;
     }
 
     /// Seal the packet. `tracked` marks it ack-eliciting.
+    #[inline(always)]
     fn finish(
         &mut self,
         now: Instant,
@@ -343,30 +414,73 @@ impl Connection {
         end: usize,
         tracked: Option<Segments>,
     ) -> Option<usize> {
+        let (pn, len) = self.seal(now, out, end)?;
+        if let Some(segments) = tracked {
+            self.track(now, pn, len, segments);
+        }
+        Some(len)
+    }
+    /// Protect a packet. Returns its number and length.
+    #[inline(always)]
+    fn seal(
+        &mut self,
+        now: Instant,
+        out: &mut [u8; MAX_DATAGRAM],
+        end: usize,
+    ) -> Option<(u64, usize)> {
         if self.sealer.next_pn() >= self.skip_at {
             self.recovery.skipped = Some(self.sealer.skip());
             self.schedule_skip();
         }
-        let Some((pn, len)) = self.sealer.seal(now, self.remote_cid, out, end) else {
+        let sealed = self.sealer.seal(now, self.remote_cid, out, end);
+        if sealed.is_none() {
             self.closing = Some(0);
-            return None;
-        };
-        if let Some(segments) = tracked {
-            self.recovery.on_sent(now, pn, len, segments);
-            self.awaiting.get_or_insert(now);
         }
         self.last_sent = now;
-        self.stats.packets_sent += 1;
-        Some(len)
+        self.stats.packets_sent += u64::from(sealed.is_some());
+        sealed
+    }
+    /// Expect an acknowledgement of a packet.
+    #[inline(always)]
+    fn track(&mut self, now: Instant, pn: u64, len: usize, segments: Segments) {
+        let first = self.recovery.in_flight() == 0;
+        self.recovery.on_sent(now, pn, len, segments);
+        self.awaiting.get_or_insert(now);
+        // With packets in flight already, an earlier deadline is known.
+        if first && let Some(at) = self.recovery.deadline() {
+            self.sooner(at);
+        }
+    }
+
+    /// Something needs attention at `at`, maybe before anything else does.
+    fn sooner(&mut self, at: Instant) {
+        self.due = self.due.min(at);
+    }
+    /// Never later than the first real deadline. Being early costs one visit.
+    pub fn due(&self) -> Instant {
+        self.due
+    }
+    /// Work out the exact deadline again.
+    pub fn refresh_due(&mut self) -> Instant {
+        self.due = self.next_timeout();
+        self.due
+    }
+    /// `poll_transmit` may have something to send.
+    #[inline]
+    pub fn wants_transmit(&self, now: Instant) -> bool {
+        self.backlog
+            | self.ping
+            | (self.ack_by <= now)
+            | self.recovery.can_probe()
+            | self.closing.is_some()
+            | self.path_challenge.is_some()
     }
 
     /// Produce the next due datagram, or `None` when nothing may leave now.
     pub fn poll_transmit(&mut self, now: Instant, out: &mut [u8; MAX_DATAGRAM]) -> Option<usize> {
-        let ack_due = self.ack_by.is_some_and(|t| t <= now);
+        let ack_due = self.ack_by <= now;
         let probe = self.recovery.can_probe();
-        if !(self.backlog || ack_due || probe || self.ping || self.closing())
-            && self.path_challenge.is_none()
-        {
+        if !self.wants_transmit(now) {
             return None;
         }
         let mut w = Writer {
@@ -428,7 +542,9 @@ impl Connection {
             if eliciting {
                 self.credit -= self.credit.min(redundant);
                 self.stats.redundant_bytes += redundant as u64;
-                redundant += self.write_copies(now, &mut w, &mut segments, 0);
+                if self.copying {
+                    redundant += self.write_copies(now, &mut w, &mut segments, 0);
+                }
                 self.credit(w.at - redundant);
             }
         } else if ack_due {
@@ -470,6 +586,10 @@ impl Connection {
         self.finish(now, out, end, None)
     }
     /// The token of a path response in the packet processed last.
+    /// Whether the packet processed last held a path response.
+    pub fn has_path_response(&self) -> bool {
+        self.path_response.is_some()
+    }
     pub fn take_path_response(&mut self) -> Option<PathToken> {
         self.path_response.take()
     }
@@ -491,10 +611,11 @@ impl Connection {
         if new_network {
             // Redundancy chosen for the old path says nothing about this one.
             channels.iter_mut().for_each(|c| c.adapt(&Path::default()));
+            self.copying = false;
         }
         self.backlog |= self.channels.iter().any(|c| c.waiting_to_send());
         if self.window.next() > 0 {
-            self.ack_by = Some(now);
+            self.ack_by = now;
         }
         self.ping = true;
     }
@@ -505,7 +626,7 @@ impl Connection {
     // ---- receiving ----
 
     /// Authenticate a packet. No state changes unless this succeeds.
-    #[inline]
+    #[inline(always)]
     pub fn open<'a>(&mut self, now: Instant, packet: &'a mut [u8]) -> Option<&'a [u8]> {
         let low = packet.get(5..HEADER)?.try_into().ok()?;
         let next = self.window.next();
@@ -519,6 +640,10 @@ impl Connection {
             return None;
         };
         self.window.commit(pn);
+        self.reported.received(pn);
+        if let Some(at) = self.opener.expiry() {
+            self.sooner(at);
+        }
         self.last_received = now;
         self.awaiting = None;
         self.stats.packets_received += 1;
@@ -531,6 +656,7 @@ impl Connection {
     }
 
     /// Act on the frames of an authenticated packet.
+    #[inline(always)]
     pub fn process(
         &mut self,
         now: Instant,
@@ -565,28 +691,34 @@ impl Connection {
             } else {
                 now + MAX_ACK_DELAY
             };
-            self.ack_by = Some(self.ack_by.map_or(by, |t| t.min(by)));
+            self.ack_by = self.ack_by.min(by);
+            self.sooner(by);
         }
         Ok(())
     }
 
+    #[inline(always)]
     fn on_ack(&mut self, now: Instant, ack: &Ack) -> Result<(), crate::recovery::BogusAck> {
         let next = self.sealer.next_pn();
         let channels = &mut self.channels;
+        let mut ready = false;
         self.recovery.on_ack(now, next, ack, |s, fate| {
             let c = &mut channels[s.channel as usize];
-            match fate {
+            ready |= match fate {
                 Fate::Acked => c.acked(s.number, s.unit),
-                Fate::Lost => {
-                    c.lost(s.number, s.unit);
-                }
-            }
+                Fate::Lost => c.lost(s.number, s.unit),
+            };
         })?;
+        self.reported.confirmed(ack);
+        // Either may have unblocked a reliable channel.
+        self.backlog |= ready;
         if let Some(path) = self.recovery.changed_path(now) {
             self.channels.iter_mut().for_each(|c| c.adapt(&path));
+            self.copying = self.channels.iter().any(|c| c.copying());
         }
-        // Either may have unblocked a reliable channel.
-        self.backlog |= self.channels.iter().any(|c| c.waiting_to_send());
+        if let Some(at) = self.recovery.deadline() {
+            self.sooner(at);
+        }
         Ok(())
     }
 
@@ -599,7 +731,7 @@ impl Connection {
                 at = at.min(t);
             }
         };
-        consider(self.ack_by);
+        consider(Some(self.ack_by));
         consider(self.recovery.deadline());
         consider(self.opener.expiry());
         consider(self.tuning.keepalive.map(|k| self.last_sent + k));
@@ -628,5 +760,67 @@ impl Connection {
             self.ping = true;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sim::net::Rng;
+    use std::collections::HashSet;
+
+    #[test]
+    fn acknowledgements_shrink_but_never_hide_a_packet() {
+        let mut rng = Rng(3);
+        let (mut window, mut reported) = (Window::default(), Reported::default());
+        // What arrived, what the peer knows of it, and acknowledgements under way.
+        let (mut got, mut known) = (HashSet::new(), HashSet::<u64>::new());
+        let mut flying = vec![];
+        let (mut short, mut full) = (0, 0);
+        for pn in 0..20_000u64 {
+            let late = pn.saturating_sub(rng.next() % 40);
+            for (n, chance) in [(pn, 80.0), (late, 3.0)] {
+                if window.fresh(n) && rng.chance(chance) {
+                    window.commit(n);
+                    reported.received(n);
+                    got.insert(n);
+                }
+            }
+            let next = window.next();
+            if next == 0 {
+                continue;
+            }
+            let most = reported.words(pn, next);
+            let (words, len) = window.ack(most);
+            short += u64::from(len == 1);
+            full += u64::from(len == ACK_WORDS);
+            let told: Vec<u64> = (0..64 * len as u64)
+                .filter(|i| words[*i as usize / 64] >> (i % 64) & 1 == 1)
+                .map(|i| next - 1 - i)
+                .collect();
+            let reach = 64 * ACK_WORDS as u64;
+            for n in got.iter().filter(|n| **n + reach >= next) {
+                assert!(told.contains(n) || known.contains(n), "{n} at {next}");
+            }
+            flying.push((pn, told));
+            // The peer hears of a third of our packets, some round trips later, and
+            // of none for a while now and then.
+            if pn % 2000 > 300 && rng.chance(33.0) {
+                let (own, _) = flying[rng.next() as usize % flying.len()];
+                let heard = flying
+                    .iter()
+                    .filter(|(n, _)| (own.saturating_sub(63)..=own).contains(n));
+                known.extend(heard.flat_map(|(_, told)| told));
+                reported.confirmed(&Ack {
+                    largest: own as u32,
+                    delay_us: 0,
+                    words: [u64::MAX, 0, 0, 0],
+                    len: 1,
+                });
+                flying.retain(|(n, _)| n + 50 > pn);
+            }
+            got.retain(|n| n + 300 > next);
+        }
+        assert!(short > 5000 && full > 500, "{short} {full}");
     }
 }

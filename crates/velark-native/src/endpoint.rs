@@ -3,6 +3,7 @@ use crate::{
     channel::ChannelConfig,
     connection::{CloseReason, Connection, Fatal, MAX_CHANNELS, SendError, Sent, Stats, Tuning},
     handshake::{COOKIE_REPLY, CookieJar, Identity, Init, Initiator, PublicKey, RESPONSE},
+    time::{Clock, Duration, Instant},
     wire::{
         F_PATH_CHALLENGE, MAX_DATAGRAM, PKT_COOKIE, PKT_DATA, PKT_INIT, PKT_RESPONSE, PathToken,
     },
@@ -11,14 +12,14 @@ use ring::rand::{SecureRandom, SystemRandom};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     net::SocketAddr,
-    time::{Duration, Instant},
+    time,
 };
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const HANDSHAKE_RETRY: Duration = Duration::from_millis(250);
 /// An address can be probed with at most this many cookies per attempt.
 const MAX_COOKIES: u8 = 8;
-const MAX_IDLE: Duration = Duration::from_secs(60);
+const MAX_IDLE: time::Duration = time::Duration::from_secs(60);
 
 /// Opaque session handle, valid until its [`Event::Closed`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -44,9 +45,9 @@ pub struct Config {
     /// Inbound handshakes that may reach public-key cryptography each second.
     pub handshakes_per_second: u32,
     /// Between 1 ms and 60 s.
-    pub idle_timeout: Duration,
+    pub idle_timeout: time::Duration,
     /// Send a probe after this much silence, 1 ms to 60 s. Keeps NAT bindings alive.
-    pub keepalive: Option<Duration>,
+    pub keepalive: Option<time::Duration>,
 }
 impl Config {
     pub fn new(identity: Identity, channels: Vec<ChannelConfig>) -> Self {
@@ -58,8 +59,8 @@ impl Config {
             max_half_open: 64,
             max_sessions_per_peer: 4,
             handshakes_per_second: 200,
-            idle_timeout: Duration::from_secs(15),
-            keepalive: Some(Duration::from_secs(5)),
+            idle_timeout: time::Duration::from_secs(15),
+            keepalive: Some(time::Duration::from_secs(5)),
         }
     }
     pub fn allow(mut self, peer: PublicKey) -> Self {
@@ -81,11 +82,11 @@ impl Config {
             return Err(ConfigError::Channels);
         }
         if !(1..=0xffff).contains(&self.max_sessions)
-            || self.idle_timeout < Duration::from_millis(1)
+            || self.idle_timeout < time::Duration::from_millis(1)
             || self.idle_timeout > MAX_IDLE
             || self
                 .keepalive
-                .is_some_and(|k| k < Duration::from_millis(1) || k > MAX_IDLE)
+                .is_some_and(|k| k < time::Duration::from_millis(1) || k > MAX_IDLE)
         {
             return Err(ConfigError::Limits);
         }
@@ -180,6 +181,7 @@ pub struct Endpoint {
     config: Config,
     rng: SystemRandom,
     cookies: CookieJar,
+    clock: Clock,
     started: Instant,
     entries: Vec<Option<Entry>>,
     free: Vec<u16>,
@@ -189,7 +191,7 @@ pub struct Endpoint {
     /// Sessions removed outside an event callback.
     closed: Vec<(ConnId, CloseReason)>,
     /// Never later than the earliest real deadline.
-    wake: Option<Instant>,
+    wake: Instant,
     /// When each entry needs its timer at the latest, by index. Scanning this is much
     /// cheaper than visiting every session.
     due: Vec<Instant>,
@@ -198,7 +200,9 @@ pub struct Endpoint {
 }
 
 impl Endpoint {
-    pub fn new(now: Instant, config: Config) -> Result<Self, ConfigError> {
+    pub fn new(now: time::Instant, config: Config) -> Result<Self, ConfigError> {
+        let clock = Clock::new(now);
+        let now = clock.read(now);
         config.check()?;
         let rng = SystemRandom::new();
         let mut key = [0; 32];
@@ -206,13 +210,14 @@ impl Endpoint {
         Ok(Self {
             cookies: CookieJar::new(&key),
             rng,
+            clock,
             started: now,
             entries: Vec::new(),
             free: Vec::new(),
             attempts: HashMap::new(),
             active: VecDeque::new(),
             closed: Vec::new(),
-            wake: None,
+            wake: Instant::FAR,
             due: Vec::new(),
             handshake_credit: config.handshakes_per_second,
             credit_at: now,
@@ -288,7 +293,14 @@ impl Endpoint {
     }
     fn wake_at(&mut self, id: ConnId, at: Instant) {
         self.due[id.index()] = at;
-        self.wake = Some(self.wake.map_or(at, |w| w.min(at)));
+        self.wake = self.wake.min(at);
+    }
+    /// The same if `at` is news, which is rare while traffic flows.
+    #[inline]
+    fn wake_by(&mut self, id: ConnId, at: Instant) {
+        if at < self.due[id.index()] {
+            self.wake_at(id, at);
+        }
     }
     /// Let `poll_transmit` visit a session, which also refreshes its timer.
     #[inline]
@@ -301,7 +313,13 @@ impl Endpoint {
     }
 
     /// Start a handshake with the holder of `peer`. Call `poll_transmit` next.
-    pub fn connect(&mut self, now: Instant, addr: SocketAddr, peer: PublicKey) -> Option<ConnId> {
+    pub fn connect(
+        &mut self,
+        now: time::Instant,
+        addr: SocketAddr,
+        peer: PublicKey,
+    ) -> Option<ConnId> {
+        let now = self.clock.read(now);
         let nonce = self.random()?;
         let id = self.allocate()?;
         let Ok(initiator) = Initiator::new(&self.config.identity, &peer, id.0, nonce) else {
@@ -327,14 +345,26 @@ impl Endpoint {
     }
 
     /// Send a message. For [`Sent::Datagram`] transmit `out` to [`Endpoint::address`].
-    #[inline]
     pub fn send(
+        &mut self,
+        now: time::Instant,
+        id: ConnId,
+        channel: u8,
+        payload: &[u8],
+        out: &mut [u8; MAX_DATAGRAM],
+    ) -> Result<(Sent, SocketAddr), SendError> {
+        self.send_at(self.clock.read(now), id, channel, payload, out, |_, _| {})
+    }
+    /// Also calls `emit` with the datagram, if there is one, as soon as it is complete.
+    #[inline]
+    pub(crate) fn send_at(
         &mut self,
         now: Instant,
         id: ConnId,
         channel: u8,
         payload: &[u8],
         out: &mut [u8; MAX_DATAGRAM],
+        emit: impl FnOnce(&[u8], SocketAddr),
     ) -> Result<(Sent, SocketAddr), SendError> {
         let e = self.entry_mut(id).ok_or(SendError::NotConnected)?;
         let addr = e.addr;
@@ -344,12 +374,14 @@ impl Endpoint {
         if s.half_open.is_some() {
             return Err(SendError::NotConnected);
         }
-        let sent = s.conn.send(now, channel, payload, out)?;
+        let sent = s
+            .conn
+            .send(now, channel, payload, out, |data| emit(data, addr))?;
+        let due = s.conn.due();
         if sent == Sent::Queued {
             self.touch(id);
         } else {
-            let at = s.conn.next_timeout();
-            self.wake_at(id, at);
+            self.wake_by(id, due);
         }
         Ok((sent, addr))
     }
@@ -396,6 +428,17 @@ impl Endpoint {
     /// to `from`. Call `poll_transmit` until empty afterwards.
     pub fn receive(
         &mut self,
+        now: time::Instant,
+        from: SocketAddr,
+        datagram: &mut [u8],
+        out: &mut [u8; MAX_DATAGRAM],
+        sink: impl FnMut(Event<'_>),
+    ) -> Option<usize> {
+        self.receive_at(self.clock.read(now), from, datagram, out, sink)
+    }
+    #[inline]
+    pub(crate) fn receive_at(
+        &mut self,
         now: Instant,
         from: SocketAddr,
         datagram: &mut [u8],
@@ -406,65 +449,103 @@ impl Endpoint {
         if datagram.len() > MAX_DATAGRAM || from.port() == 0 {
             return None;
         }
+        if *datagram.first()? != PKT_DATA {
+            return self.receive_handshake(now, from, datagram, out, &mut sink);
+        }
+        let id = ConnId(u32::from_be_bytes(datagram.get(1..5)?.try_into().ok()?));
+        let e = self.entry_mut(id)?;
+        let moved = e.addr != from;
+        let Kind::Open(s) = &mut e.kind else {
+            return None;
+        };
+        let half_open = s.half_open.is_some();
+        // Only an established inbound session may turn up at another address.
+        if moved && (half_open || !s.inbound) {
+            return None;
+        }
+        let before = s.conn.received();
+        let plain = s.conn.open(now, datagram)?;
+        let newest = s.conn.received() > before;
+        let s = if half_open {
+            self.confirm(now, id, &mut sink)?
+        } else {
+            s
+        };
+        let result = s.conn.process(now, plain, |channel, payload| {
+            sink(Event::Message {
+                conn: id,
+                channel,
+                payload,
+            });
+        });
+        let ready = s.conn.wants_transmit(now);
+        let (due, answered) = (s.conn.due(), s.conn.has_path_response());
+        if let Err(Fatal(reason)) = result {
+            self.end(id, reason);
+        } else if moved || answered {
+            self.track_path(now, id, from, newest);
+            self.touch(id);
+        } else if ready {
+            self.touch(id);
+        } else {
+            self.wake_by(id, due);
+        }
+        self.report(&mut sink);
+        None
+    }
+    /// The client of a half-open session proved that it holds the keys.
+    #[cold]
+    fn confirm(
+        &mut self,
+        now: Instant,
+        id: ConnId,
+        sink: &mut impl FnMut(Event<'_>),
+    ) -> Option<&mut Session> {
+        let s = self.session_mut(id)?;
+        let h = s.half_open.take()?;
+        s.opened = now;
+        let peer = s.peer;
+        self.attempts.remove(&h.attempt);
+        self.limit_peer(&peer);
+        sink(Event::Connected { conn: id, peer });
+        self.session_mut(id)
+    }
+    fn session_mut(&mut self, id: ConnId) -> Option<&mut Session> {
+        match &mut self.entry_mut(id)?.kind {
+            Kind::Open(s) => Some(s),
+            Kind::Dialing(_) => None,
+        }
+    }
+
+    #[cold]
+    fn receive_handshake(
+        &mut self,
+        now: Instant,
+        from: SocketAddr,
+        datagram: &mut [u8],
+        out: &mut [u8; MAX_DATAGRAM],
+        sink: &mut impl FnMut(Event<'_>),
+    ) -> Option<usize> {
         let kind = *datagram.first()?;
         if kind == PKT_INIT {
             return self.on_init(now, from, datagram, out);
         }
         let id = ConnId(u32::from_be_bytes(datagram.get(1..5)?.try_into().ok()?));
-        let e = self.entry_mut(id)?;
-        // Only an established inbound session may turn up at another address.
-        if e.addr != from && !matches!(&e.kind, Kind::Open(s) if s.inbound && s.half_open.is_none())
-        {
+        let e = self.entry_mut(id).filter(|e| e.addr == from)?;
+        let Kind::Dialing(d) = &mut e.kind else {
             return None;
-        }
-        match (&mut e.kind, kind) {
-            (Kind::Open(s), PKT_DATA) => {
-                let before = s.conn.received();
-                let plain = s.conn.open(now, datagram)?;
-                let newest = s.conn.received() > before;
-                if let Some(h) = s.half_open.take() {
-                    s.opened = now;
-                    let peer = s.peer;
-                    self.attempts.remove(&h.attempt);
-                    self.limit_peer(&peer);
-                    sink(Event::Connected { conn: id, peer });
-                }
-                let Kind::Open(s) = &mut self.entry_mut(id)?.kind else {
-                    return None;
-                };
-                let result = s.conn.process(now, plain, |channel, payload| {
-                    sink(Event::Message {
-                        conn: id,
-                        channel,
-                        payload,
-                    });
-                });
-                if let Err(Fatal(reason)) = result {
-                    self.end(id, reason);
-                } else {
-                    self.track_path(now, id, from, newest);
-                    self.touch(id);
-                }
-                self.report(&mut sink);
+        };
+        if kind == PKT_COOKIE && d.cookies < MAX_COOKIES && d.initiator.cookie(datagram) {
+            d.cookies += 1;
+            d.due = true;
+            self.touch(id);
+        } else if kind == PKT_RESPONSE && d.initiator.response(datagram) {
+            let peer = d.peer;
+            self.established(now, id, peer);
+            if self.entry(id).is_some() {
+                sink(Event::Connected { conn: id, peer });
             }
-            (Kind::Dialing(d), PKT_COOKIE) => {
-                if d.cookies < MAX_COOKIES && d.initiator.cookie(datagram) {
-                    d.cookies += 1;
-                    d.due = true;
-                    self.touch(id);
-                }
-            }
-            (Kind::Dialing(d), PKT_RESPONSE) => {
-                if d.initiator.response(datagram) {
-                    let peer = d.peer;
-                    self.established(now, id, peer);
-                    if self.entry(id).is_some() {
-                        sink(Event::Connected { conn: id, peer });
-                    }
-                    self.report(&mut sink);
-                }
-            }
-            _ => {}
+            self.report(sink);
         }
         None
     }
@@ -517,7 +598,8 @@ impl Endpoint {
 
     /// Tell a dialed session that this host now sends from another address.
     /// The server follows after one round trip. Call `poll_transmit` next.
-    pub fn path_changed(&mut self, now: Instant, id: ConnId) {
+    pub fn path_changed(&mut self, now: time::Instant, id: ConnId) {
+        let now = self.clock.read(now);
         if let Some(e) = self.entry_mut(id) {
             match &mut e.kind {
                 Kind::Open(s) => s.conn.path_changed(now, true),
@@ -532,7 +614,10 @@ impl Endpoint {
     }
     /// Since when `id` has been waiting for any sign of life after sending
     /// something that calls for a reply.
-    pub fn unanswered_since(&self, id: ConnId) -> Option<Instant> {
+    pub fn unanswered_since(&self, id: ConnId) -> Option<time::Instant> {
+        self.unanswered_at(id).map(|at| self.clock.show(at))
+    }
+    pub(crate) fn unanswered_at(&self, id: ConnId) -> Option<Instant> {
         match &self.entry(id)?.kind {
             Kind::Open(s) => s.conn.awaiting(),
             Kind::Dialing(_) => None,
@@ -541,8 +626,8 @@ impl Endpoint {
 
     fn tuning(&self) -> Tuning {
         Tuning {
-            idle: self.config.idle_timeout,
-            keepalive: self.config.keepalive,
+            idle: self.config.idle_timeout.into(),
+            keepalive: self.config.keepalive.map(Into::into),
         }
     }
 
@@ -594,7 +679,8 @@ impl Endpoint {
             return None;
         }
         let init = Init::parse(datagram)?;
-        let secs = now.saturating_duration_since(self.started).as_secs() as u32;
+        let secs = now.saturating_duration_since(self.started).as_micros() / 1_000_000;
+        let secs = secs as u32;
         if !self.cookies.valid(from, &init, secs) {
             let reply = self.cookies.issue(from, &init, secs);
             out[..COOKIE_REPLY].copy_from_slice(&reply);
@@ -682,7 +768,29 @@ impl Endpoint {
     }
 
     /// Next datagram due, with its length in `out`. Call until `None`.
+    #[inline]
     pub fn poll_transmit(
+        &mut self,
+        now: time::Instant,
+        out: &mut [u8; MAX_DATAGRAM],
+    ) -> Option<(usize, SocketAddr)> {
+        if self.active.is_empty() {
+            return None;
+        }
+        self.poll_transmit_at(self.clock.read(now), out)
+    }
+    #[inline]
+    pub(crate) fn poll_transmit_at(
+        &mut self,
+        now: Instant,
+        out: &mut [u8; MAX_DATAGRAM],
+    ) -> Option<(usize, SocketAddr)> {
+        if self.active.is_empty() {
+            return None;
+        }
+        self.next_transmit(now, out)
+    }
+    fn next_transmit(
         &mut self,
         now: Instant,
         out: &mut [u8; MAX_DATAGRAM],
@@ -723,8 +831,8 @@ impl Endpoint {
                 self.touch(id);
                 return Some((n, addr));
             }
-            if let Some(e) = self.entry(id) {
-                let at = e.next_timeout();
+            if let Some(e) = self.entry_mut(id) {
+                let at = e.refresh();
                 self.wake_at(id, at);
             }
         }
@@ -733,27 +841,44 @@ impl Endpoint {
 
     /// Call [`Endpoint::on_timeout`] at or after this time.
     /// Valid once `poll_transmit` has returned `None`.
-    pub fn next_timeout(&self) -> Option<Instant> {
-        // A session that ended outside a callback is reported at once.
-        (!self.closed.is_empty())
-            .then_some(self.started)
-            .or(self.wake)
+    pub fn next_timeout(&self) -> Option<time::Instant> {
+        let at = self.next_timeout_at();
+        (at < Instant::FAR).then(|| self.clock.show(at))
+    }
+    pub(crate) fn next_timeout_at(&self) -> Instant {
+        if self.closed.is_empty() {
+            self.wake
+        } else {
+            // A session that ended outside a callback is reported at once.
+            self.started
+        }
+    }
+    /// Neither a timer nor anything to transmit needs a visit yet.
+    #[inline]
+    pub(crate) fn at_rest(&self, now: Instant) -> bool {
+        self.active.is_empty() && self.next_timeout_at() > now
+    }
+    pub(crate) fn clock(&self) -> Clock {
+        self.clock
     }
 
     /// Run expired timers. Call `poll_transmit` until empty afterwards.
-    pub fn on_timeout(&mut self, now: Instant, mut sink: impl FnMut(Event<'_>)) {
-        if self.wake.is_some_and(|w| w <= now) {
-            self.wake = None;
+    pub fn on_timeout(&mut self, now: time::Instant, sink: impl FnMut(Event<'_>)) {
+        self.on_timeout_at(self.clock.read(now), sink);
+    }
+    pub(crate) fn on_timeout_at(&mut self, now: Instant, mut sink: impl FnMut(Event<'_>)) {
+        if self.wake <= now {
+            self.wake = Instant::FAR;
             for i in 0..self.entries.len() {
                 if self.due[i] > now {
                     // Free slots only cause a needless wake-up.
-                    self.wake = Some(self.wake.map_or(self.due[i], |w| w.min(self.due[i])));
+                    self.wake = self.wake.min(self.due[i]);
                     continue;
                 }
                 let Some(e) = &mut self.entries[i] else {
                     continue;
                 };
-                let (id, at) = (e.id, e.next_timeout());
+                let (id, at) = (e.id, e.refresh());
                 if at > now {
                     self.wake_at(id, at);
                     continue;
@@ -775,11 +900,12 @@ impl Entry {
             Kind::Open(s) => &s.peer,
         }
     }
-    fn next_timeout(&self) -> Instant {
-        match &self.kind {
+    /// The exact time of the next timer.
+    fn refresh(&mut self) -> Instant {
+        match &mut self.kind {
             Kind::Dialing(d) => d.deadline.min(d.retry_at),
             Kind::Open(s) if s.half_open.is_some() => s.opened + HANDSHAKE_TIMEOUT,
-            Kind::Open(s) => s.conn.next_timeout(),
+            Kind::Open(s) => s.conn.refresh_due(),
         }
     }
     fn on_timeout(&mut self, now: Instant) -> Result<(), Fatal> {
@@ -788,7 +914,7 @@ impl Entry {
             Kind::Dialing(d) if d.deadline <= now => Err(LATE),
             Kind::Dialing(d) => {
                 d.due = true;
-                d.retry *= 2;
+                d.retry = d.retry * 2;
                 d.retry_at = now + d.retry;
                 Ok(())
             }
