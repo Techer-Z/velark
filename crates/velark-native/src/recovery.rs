@@ -5,7 +5,8 @@
 //!
 //! * A packet is lost once a later one arrived and the path's observed reordering
 //!   has had time to play out, instead of after three packets.
-//! * Loss alone does not shrink the window. Loss with a standing queue does, and
+//! * Loss alone does not shrink the window. Loss with a standing queue does, so does
+//!   loss that strikes whenever the queue is fuller than usual for the path, and
 //!   so does loss that strikes harder the more is in flight. Loss that ignores how
 //!   much is in flight is the path's own.
 use crate::{
@@ -13,7 +14,7 @@ use crate::{
     time::{Duration, Instant},
     wire::{ACK_WORDS, Ack, MAX_DATAGRAM},
 };
-use std::collections::VecDeque;
+use std::{cmp::Ordering, collections::VecDeque};
 
 const MTU: u64 = MAX_DATAGRAM as u64;
 const INITIAL_WINDOW: u64 = 10 * MTU;
@@ -40,7 +41,10 @@ const MIN_RTT_WINDOW: Duration = Duration::from_secs(10);
 const QUEUE_EVIDENCE: Duration = Duration::from_millis(4);
 /// Standard errors that make a dependence on load certain.
 const SURE: f64 = 3.0;
-/// Loss below this fraction never counts as congestion without a queue.
+/// The same for losses that strike while the queue is fuller than usual. At 3 some
+/// lossy links with jitter were taken for full ones.
+const SURE_FULL: f64 = 3.5;
+/// Loss below this fraction never counts as congestion without signs of a queue.
 const TOLERATED: f64 = 0.005;
 /// How long another sender is assumed to keep filling the queue.
 const CONTENDED: Duration = Duration::from_secs(10);
@@ -188,6 +192,72 @@ impl Trend {
     }
 }
 
+/// Tells whether losses strike while the queue is fuller than usual for this path.
+///
+/// A full queue drops packets, so those losses come with a delay near the top of what
+/// the path shows. Losses that have nothing to do with load come at any delay. Ranks
+/// compare the two without assuming how large the buffer is or how much delay varies.
+#[derive(Clone, Copy)]
+struct Fullness {
+    /// Microseconds of delay of every so many packets, spread over the recent round trips. Counting
+    /// packets matters: a sender of bursts meets its own queue more often than a clock.
+    delays: [u32; 64],
+    len: usize,
+    /// Packets since the last sample.
+    skipped: u64,
+    /// Sum of the ranks at recent losses and their number, forgetting old ones.
+    ranks: f64,
+    losses: f64,
+}
+impl Fullness {
+    fn new() -> Self {
+        Self {
+            delays: [0; 64],
+            len: 0,
+            skipped: 0,
+            ranks: 0.0,
+            losses: 0.0,
+        }
+    }
+    /// Samples a few delays per round trip, so that they cover many of them.
+    fn sample(&mut self, delay: Duration, packets: u64, round: u64) {
+        self.skipped += packets;
+        if self.skipped * 4 >= round {
+            self.delays[self.len % 64] = delay.as_micros() as u32;
+            self.len += 1;
+            self.skipped = 0;
+        }
+    }
+    /// Share of recent delays below this one. Equal ones count half.
+    fn rank(&self, delay: Duration) -> Option<f64> {
+        let seen = &self.delays[..self.len.min(64)];
+        if seen.len() < 16 {
+            return None;
+        }
+        let delay = delay.as_micros() as u32;
+        let points: usize = seen
+            .iter()
+            .map(|d| match d.cmp(&delay) {
+                Ordering::Less => 2,
+                Ordering::Equal => 1,
+                Ordering::Greater => 0,
+            })
+            .sum();
+        Some(points as f64 / (2 * seen.len()) as f64)
+    }
+    /// Whether this loss came from a full queue. Ranks of unrelated losses are uniform:
+    /// their mean is 1/2 and its variance 1/12 by the number of losses.
+    fn overflowed(&mut self, delay: Duration) -> bool {
+        let Some(rank) = self.rank(delay) else {
+            return false;
+        };
+        self.ranks = self.ranks * (15.0 / 16.0) + rank;
+        self.losses = self.losses * (15.0 / 16.0) + 1.0;
+        let excess = self.ranks / self.losses - 0.5;
+        rank > 0.5 && excess * (12.0 * self.losses).sqrt() > SURE_FULL
+    }
+}
+
 /// A deliberate dip of the window to see the queue empty.
 #[derive(Clone, Copy)]
 struct Drain {
@@ -253,6 +323,7 @@ pub(crate) struct Recovery {
     trusted: f64,
     /// Relates losses to the bytes sent within the last few milliseconds.
     bursts: Trend,
+    fullness: Fullness,
     recent_bytes: f64,
     recent_at: Instant,
     /// The path drops bursts: pace everything.
@@ -312,6 +383,7 @@ impl Recovery {
             trend: Trend::default(),
             trusted: 0.0,
             bursts: Trend::default(),
+            fullness: Fullness::new(),
             recent_bytes: 0.0,
             recent_at: now,
             tight: None,
@@ -529,6 +601,11 @@ impl Recovery {
         if pn == largest {
             let delay = Duration::from_micros(ack.delay_us.into()).min(MAX_ACK_DELAY);
             self.sample(now, took, delay);
+            if already.is_none_or(|a| pn > a) {
+                let newest = self.recent[self.samples.wrapping_sub(1) % 8];
+                let packets = pn - already.unwrap_or(0);
+                self.fullness.sample(newest, packets, self.peak / MTU);
+            }
         }
         if already.is_none_or(|a| pn > a) {
             self.largest_acked = Some(pn);
@@ -669,7 +746,8 @@ impl Recovery {
     /// Decide what new losses mean, at most once per round trip.
     fn on_loss(&mut self, now: Instant) {
         self.judged_at = Some(now);
-        let queue = self.standing_queue() > self.evidence();
+        let newest = self.recent[self.samples.wrapping_sub(1) % 8];
+        let queue = self.fullness.overflowed(newest) || self.standing_queue() > self.evidence();
         if !queue && self.slow.rate().max(self.trend.loss()) < TOLERATED && self.fast < 0.1 {
             return;
         }
@@ -952,6 +1030,36 @@ const TICK: Duration = Duration::from_micros(1);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_losses_near_the_top_of_the_delay_range_mean_a_full_queue() {
+        let delay = |i: u64| Duration::from_micros(20_000 + i * 7919 % 5000);
+        let run = |lossy: &dyn Fn(u64, Duration) -> bool| {
+            let mut f = Fullness::new();
+            let mut found = 0;
+            for i in 0..20_000 {
+                f.sample(delay(i), 1, 4);
+                if lossy(i, delay(i)) {
+                    found += u32::from(f.overflowed(delay(i)));
+                }
+            }
+            found
+        };
+        // The queue drops what would wait longest.
+        assert!(run(&|_, d| d > Duration::from_micros(24_900)) > 300);
+        // Every 97th packet is lost, whatever its delay.
+        assert_eq!(run(&|i, _| i % 97 == 0), 0);
+        // Losses at low delay do not come from our queue either.
+        assert_eq!(run(&|_, d| d < Duration::from_micros(20_100)), 0);
+    }
+    #[test]
+    fn a_constant_delay_says_nothing_about_the_queue() {
+        let mut f = Fullness::new();
+        for _ in 0..1000 {
+            f.sample(Duration::from_millis(20), 1, 4);
+            assert!(!f.overflowed(Duration::from_millis(20)));
+        }
+    }
 
     #[test]
     fn pacing_keeps_its_rate_with_millisecond_timers() {

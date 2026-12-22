@@ -73,43 +73,52 @@ shows before → after.
 
 ### Does it still back off?
 
-Bulk transfer over a 20 Mbit/s bottleneck, alone or against simulated Reno flows, in
-Mbit/s. Overflow is the share of this sender's packets dropped by the full queue.
+Bulk transfer over a bottleneck of about 20 Mbit/s, alone or against simulated Reno
+flows, in Mbit/s. Each row averages links of 18.8, 20 and 21.4 Mbit/s, because flows
+without any randomness can lock into a pattern that favors one of them. "Before" is the
+version that only trusted a queueing delay of 4 ms or more. Overflow is the share of
+this sender's packets dropped by the full queue.
 
 | RTT ms | Queue ms | Random loss | Reno flows | Ours before | Ours after | Each rival before | Each rival after | Overflow after |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 20 | 5 | 0 % | 0 | 15.49 | 18.08 | – | – | 0.28 % |
-| 20 | 5 | 5 % | 0 | 1.75 | 13.55 | – | – | 0.97 % |
-| 20 | 5 | 0 % | 1 | 7.50 | 15.62 | 9.41 | 3.43 | 1.74 % |
-| 20 | 5 | 0 % | 3 | 3.88 | 9.07 | 4.92 | 3.49 | 5.43 % |
-| 20 | 30 | 0 % | 0 | 19.38 | 19.38 | – | – | 0.12 % |
-| 20 | 30 | 5 % | 0 | 1.75 | 16.93 | – | – | 0.14 % |
-| 20 | 30 | 0 % | 1 | 8.32 | 10.59 | 11.43 | 9.08 | 0.18 % |
-| 20 | 30 | 0 % | 3 | 3.64 | 5.93 | 5.41 | 4.63 | 0.39 % |
-| 20 | 200 | 0 % | 0 | 19.41 | 19.38 | – | – | 0.00 % |
-| 20 | 200 | 5 % | 0 | 1.75 | 16.96 | – | – | 0.00 % |
-| 20 | 200 | 0 % | 1 | 3.74 | 3.35 | 16.14 | 16.54 | 0.09 % |
-| 20 | 200 | 0 % | 3 | 2.21 | 1.95 | 5.91 | 5.99 | 0.34 % |
-| 80 | 5 | 0 % | 0 | 14.94 | 17.58 | – | – | 0.65 % |
-| 80 | 5 | 5 % | 0 | 0.56 | 10.24 | – | – | 1.33 % |
-| 80 | 5 | 0 % | 1 | 8.73 | 12.89 | 7.61 | 4.73 | 1.14 % |
-| 80 | 5 | 0 % | 3 | 4.92 | 11.52 | 4.09 | 2.38 | 1.51 % |
-| 80 | 30 | 0 % | 0 | 17.65 | 19.31 | – | – | 0.17 % |
-| 80 | 30 | 5 % | 0 | 0.56 | 15.00 | – | – | 0.18 % |
-| 80 | 30 | 0 % | 1 | 9.08 | 10.45 | 9.24 | 8.84 | 0.14 % |
-| 80 | 30 | 0 % | 3 | 7.18 | 3.72 | 4.05 | 5.17 | 0.36 % |
-| 80 | 200 | 0 % | 0 | 19.41 | 19.32 | – | – | 0.00 % |
-| 80 | 200 | 5 % | 0 | 0.56 | 15.86 | – | – | 0.00 % |
-| 80 | 200 | 0 % | 1 | 4.97 | 2.63 | 14.87 | 17.28 | 0.29 % |
-| 80 | 200 | 0 % | 3 | 1.94 | 4.14 | 6.00 | 5.24 | 0.27 % |
+| 20 | 5 | 0 % | 0 | 18.31 | 18.03 | – | – | 0.38 % |
+| 20 | 5 | 5 % | 0 | 13.67 | 14.08 | – | – | 0.79 % |
+| 20 | 5 | 0 % | 1 | 15.63 | 9.68 | 3.44 | 8.91 | 1.60 % |
+| 20 | 5 | 0 % | 3 | 10.32 | 3.59 | 3.08 | 5.21 | 5.46 % |
+| 20 | 30 | 0 % | 0 | 19.44 | 19.44 | – | – | 0.09 % |
+| 20 | 30 | 5 % | 0 | 17.02 | 16.96 | – | – | 0.12 % |
+| 20 | 30 | 0 % | 1 | 8.97 | 8.97 | 10.82 | 10.82 | 0.24 % |
+| 20 | 30 | 0 % | 3 | 4.35 | 4.35 | 5.19 | 5.19 | 0.65 % |
+| 20 | 200 | 0 % | 0 | 19.44 | 19.44 | – | – | 0.00 % |
+| 20 | 200 | 5 % | 0 | 16.86 | 16.86 | – | – | 0.00 % |
+| 20 | 200 | 0 % | 1 | 3.66 | 3.66 | 16.29 | 16.29 | 0.13 % |
+| 20 | 200 | 0 % | 3 | 2.44 | 2.40 | 5.85 | 5.86 | 0.27 % |
+| 80 | 5 | 0 % | 0 | 16.88 | 16.77 | – | – | 0.59 % |
+| 80 | 5 | 5 % | 0 | 9.85 | 9.85 | – | – | 1.38 % |
+| 80 | 5 | 0 % | 1 | 14.09 | 12.25 | 3.89 | 5.39 | 0.98 % |
+| 80 | 5 | 0 % | 3 | 12.32 | 5.66 | 2.14 | 4.01 | 1.78 % |
+| 80 | 30 | 0 % | 0 | 19.33 | 19.33 | – | – | 0.19 % |
+| 80 | 30 | 5 % | 0 | 15.11 | 15.11 | – | – | 0.14 % |
+| 80 | 30 | 0 % | 1 | 8.67 | 8.67 | 10.53 | 10.53 | 0.20 % |
+| 80 | 30 | 0 % | 3 | 3.27 | 3.27 | 5.33 | 5.33 | 0.58 % |
+| 80 | 200 | 0 % | 0 | 19.36 | 19.36 | – | – | 0.00 % |
+| 80 | 200 | 5 % | 0 | 15.23 | 15.23 | – | – | 0.00 % |
+| 80 | 200 | 0 % | 1 | 3.87 | 3.87 | 16.08 | 16.08 | 0.16 % |
+| 80 | 200 | 0 % | 3 | 3.18 | 3.18 | 5.59 | 5.59 | 0.39 % |
 
-* **Real congestion.** With no random loss and queues of 30 ms or more it takes at most
-  30 % more than a Reno flow, and often less. When a link shrinks from 10 to 1 Mbit/s,
-  the sender settles at 0.70 to 0.87 Mbit/s and 0 to 2.7 % of its packets overflow.
-* **Weakness: tiny queues.** With 5 ms of queue it takes up to five times the share of a
-  Reno flow. This got worse.
+* **Real congestion.** With queues of 30 ms or more it takes no more than a Reno flow.
+  When a link shrinks from 10 to 1 Mbit/s, the sender settles at 0.70 to 0.87 Mbit/s
+  and 0 to 2.7 % of its packets overflow.
+* **Tiny queues.** With 5 ms of queue it used to take up to 5.8 times the share of a
+  Reno flow. Now it takes 0.7 to 1.4 times as much in three of four cases.
+* **Weakness: one rival, tiny queue, long path.** At 80 ms RTT it still takes 2.3 times
+  the share of a single Reno flow. The two keep that queue full all the time, so no
+  loss stands out from the rest.
 * **Weakness: large queues.** With 200 ms of queue Reno fills it, and this sender,
   which avoids delay, gets less than its share.
+* **Unknown: links whose random losses come with delay**, such as Wi-Fi that repeats a
+  packet several times before it gives up. Such losses can pass for a full queue and
+  slow the sender down. The simulation has no such link.
 * The rivals are a simple simulated Reno, not a real TCP stack. CUBIC and BBR were not
   simulated.
 
