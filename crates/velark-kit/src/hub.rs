@@ -313,6 +313,10 @@ impl Hub {
 
 #[cfg(test)]
 impl Hub {
+    /// Claim to take larger messages than any node does.
+    pub fn boast(&mut self, message: u32) {
+        self.hello.message = message;
+    }
     /// Pretend to be another version.
     pub fn speak(&mut self, version: u16) {
         self.hello.version = version;

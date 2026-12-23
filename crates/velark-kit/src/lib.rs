@@ -29,3 +29,6 @@ pub use rooms::{JoinError, JoinRequest, RoomError};
 pub use state::StateError;
 pub use streams::{Route, Stream, StreamError, StreamId, StreamKind};
 pub use velark_native::{Identity, PublicKey};
+
+#[cfg(test)]
+mod attack;
