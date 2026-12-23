@@ -93,6 +93,40 @@ fn simulations_are_reproducible() {
     assert_eq!(run(), run());
 }
 
+/// The sender knows an old round trip time, or none, and takes every packet for lost before
+/// the acknowledgement can be here. It has to learn better from the late ones.
+#[test]
+fn a_round_trip_much_longer_than_expected_is_learned() {
+    // One way in ms, before and after, and how many messages went well before.
+    for (before, after, warm) in [
+        (200, 200, 0),
+        (1000, 1000, 0),
+        (20, 200, 0),
+        (20, 200, 50),
+        (1, 1000, 50),
+        (50, 300, 50),
+    ] {
+        let mut net = Net::new(&[ChannelConfig::reliable(1)], Link::clean(before * MS), 5);
+        for i in 0..warm {
+            net.send(0, 1, &numbered(i, 100));
+            net.run_for(20 * MS);
+        }
+        net.run_for(5 * before * MS);
+        net.link.delay = after * MS;
+        let start = net.now;
+        net.send(0, 1, &numbered(9999, 60_000));
+        while !net.inbox[1].iter().any(|m| m.number == 9999) {
+            // Four round trips when nothing is known, more to unlearn a wrong idea.
+            assert!(
+                net.now - start < 24 * after * MS,
+                "{before} to {after} ms after {warm}: {:?}",
+                net.conn(0).stats()
+            );
+            net.run_for(10 * MS);
+        }
+    }
+}
+
 #[test]
 fn a_gap_on_one_channel_does_not_delay_another() {
     let channels = [ChannelConfig::reliable(1), ChannelConfig::reliable(2)];
