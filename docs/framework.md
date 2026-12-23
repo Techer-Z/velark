@@ -100,7 +100,8 @@ ids that do not belong to the sender are violations, and end the session. Applic
 bytes. A `serde` feature adds typed helpers on top and does not change the format.
 
 **Hello**, first message on channel 0 in both directions: kit version (2), feature bits (4),
-largest room message accepted (4), most calls in flight accepted (2). Peers use the lower
+largest room message accepted (4), most calls in flight accepted (2), keys (4) and bytes (4) of
+state that one room may hold. Peers use the lower
 version and the features both have. Without a common version the session closes with a code
 that says so. Fields that a later version adds at the end are ignored.
 
@@ -108,7 +109,9 @@ that says so. Fields that a later version adds at the end are ignored.
 because channels do not wait for each other: a call could overtake a hello that got lost.
 This costs no extra round trip, since the welcome comes back together with the other hello.
 
-**Rooms.** A join holds a request id, a name of up to 64 bytes and a ticket of up to 1024
+**Rooms.** A server refuses a join of a peer that accepts smaller messages or less state than
+the server is set to use. Limits are compared then and never again: afterwards the server's own
+limits count, for every member alike. A join holds a request id, a name of up to 64 bytes and a ticket of up to 1024
 bytes, which only the application understands. The answer assigns a room id (2) and a
 member id (4). A room id names the room while it exists, a member id is never used twice in a
 room. Room messages carry the room id, and

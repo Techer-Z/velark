@@ -596,7 +596,10 @@ impl Client {
                 }
                 // Catching up in pieces can hold a little more than the room ever did.
                 // Twice as much means that something is wrong, so start over.
-                if replica.map.over(2 * self.caps.keys, 2 * self.caps.bytes) {
+                if replica.map.over(
+                    self.caps.keys.saturating_mul(2),
+                    self.caps.bytes.saturating_mul(2),
+                ) {
                     self.nonce += 1;
                     replica.nonce = self.nonce;
                     replica.applied = 0;

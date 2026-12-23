@@ -1,5 +1,7 @@
 //! Failing proofs of the attack review. Each is ignored; run with `--ignored`.
-use crate::{Event, Identity, Limits, MemberId, Node, Reason, Room, RoomError, StreamKind};
+use crate::{
+    Event, Identity, JoinError, Limits, MemberId, Node, Reason, Room, RoomError, StreamKind,
+};
 use std::{collections::BTreeMap, net::Ipv4Addr, task::Poll, time::Duration};
 use tokio::time::{sleep, timeout};
 
@@ -109,7 +111,6 @@ async fn a_client_that_sends_ten_large_messages_stays() {
 }
 
 #[tokio::test]
-#[ignore = "attack: one member with a small Limits::message silences the whole room"]
 async fn a_member_that_takes_little_does_not_silence_the_others() {
     let l = Limits::default();
     let mut small = l;
@@ -117,7 +118,8 @@ async fn a_member_that_takes_little_does_not_silence_the_others() {
     let (mut server, mut c) = nodes(l, &[l, l, small]).await;
     let (room, _, speaker) = enter(&mut server, &c[0]).await;
     enter(&mut server, &c[1]).await;
-    enter(&mut server, &c[2]).await;
+    let kept_out = soon(c[2].join("a", b"")).await.map(|_| ());
+    assert_eq!(kept_out, Err(JoinError::LimitsTooSmall));
     let sent = room.send_to_others(speaker, &[1; 100]).await;
     let heard = messages(&drain(&mut c[1]).await);
     assert_eq!((sent, heard), (Ok::<_, RoomError>(()), 1));
@@ -163,7 +165,6 @@ async fn cancelled_opens_leave_no_stream_behind() {
 }
 
 #[tokio::test]
-#[ignore = "attack: a server with larger state limits than the client gets the client cut off"]
 async fn state_larger_than_the_client_allows_does_not_end_its_session() {
     let l = Limits::default();
     let mut small = l;
@@ -173,7 +174,8 @@ async fn state_larger_than_the_client_allows_does_not_end_its_session() {
     for key in 0..20 {
         room.set(key, b"v").await.unwrap();
     }
-    enter(&mut server, &c[1]).await;
+    let kept_out = soon(c[1].join("a", b"")).await.map(|_| ());
+    assert_eq!(kept_out, Err(JoinError::LimitsTooSmall));
     assert_eq!(lost(&drain(&mut c[1]).await), None);
 }
 
@@ -209,7 +211,6 @@ async fn a_leave_and_join_does_not_bring_back_a_removed_key() {
 }
 
 #[tokio::test]
-#[ignore = "attack: state_keys = usize::MAX overflows and stops the client node"]
 async fn the_largest_state_limit_works() {
     let l = Limits::default();
     let mut most = l;
@@ -220,4 +221,34 @@ async fn the_largest_state_limit_works() {
     room.set(1, b"v").await.unwrap();
     sleep(Duration::from_millis(500)).await;
     assert_eq!(mine.get(1).await, Ok(Some(b"v".to_vec())));
+}
+
+#[tokio::test]
+async fn limits_of_zero_refuse_things_and_break_nothing() {
+    let none = Limits {
+        message: 0,
+        calls: 0,
+        streams: 0,
+        incoming_streams: 0,
+        state_keys: 0,
+        state_bytes: 0,
+        state_removals: 0,
+        state_rate: 0,
+        ..Limits::default()
+    };
+    let (mut server, c) = nodes(none, &[none]).await;
+    let (room, mine, _) = enter(&mut server, &c[0]).await;
+    assert_eq!(room.send(b"x").await, Err(RoomError::TooLarge));
+    assert_eq!(mine.send(b"x").await, Err(RoomError::TooLarge));
+    assert!(room.set(1, b"v").await.is_err());
+    assert!(mine.open_stream(StreamKind::Voice).await.is_err());
+    let call = c[0].call(1, b"", Duration::from_secs(1));
+    assert!(soon(call).await.is_err());
+
+    let mut alone = none;
+    alone.rooms = 0;
+    alone.members = 0;
+    let (_server, c) = nodes(alone, &[alone]).await;
+    let joined = soon(c[0].join("a", b"")).await.map(|_| ());
+    assert_eq!(joined, Err(JoinError::Full));
 }
