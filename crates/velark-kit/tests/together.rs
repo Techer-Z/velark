@@ -558,8 +558,6 @@ async fn two_rooms_share_nothing() {
 }
 
 #[tokio::test]
-#[ignore = "bug: more than 256 KiB of room messages in a row ends the session as Slow, \
-            though every send returned Ok and the receiver was reading"]
 async fn a_burst_of_long_messages_does_not_end_the_session() {
     let ids = friends::<1>();
     let server = Server::start(&ids).await;

@@ -101,9 +101,9 @@ Defaults are in `Limits`. Fixed sizes are not configurable.
 | State per room | 4096 keys, 1 MiB, 1024 bytes per value, sent 20 times a second |
 | Open streams per client | 8 |
 | Voice frame, video frame | 2027 bytes, 256 KiB less 21 bytes |
-| Room messages waiting to be sent to one peer | 256 KiB |
+| Room messages waiting to be sent to one peer | 1 MiB |
 
-* **Do not send long messages in a burst.** `send` returns `Ok` before delivery and does not slow you down. Past 256 KiB waiting for one peer, that session ends with `Reason::Slow`. On a busy machine this can happen with a few long messages each second.
+* **`send` returns before delivery.** On a client it waits while a lot is on its way. On a server it never waits, since one slow member would hold up all others: a member that falls 1 MiB behind is disconnected with `Reason::Slow`.
 * An application that stops calling `next` does not stall voice or other sessions. A client that keeps sending to it is cut off.
 * A peer that disappears without a word is noticed after 15 seconds.
 
@@ -111,7 +111,7 @@ Defaults are in `Limits`. Fixed sizes are not configurable.
 
 * **No end-to-end encryption between members.** Traffic is encrypted between each client and the server. The server sees everything, including all voice.
 * **No direct connections** between clients. Everything goes through the server.
-* No reconnecting. After `Disconnected`, make a new node and join again.
+* No reopening of streams after a lost connection. The client dials and joins its rooms again by itself, but the application has to open its streams anew after `Rejoined`.
 * No audio or video capture, codecs or playback. Frames are bytes.
 * No browsers.
 

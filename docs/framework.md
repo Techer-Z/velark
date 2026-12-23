@@ -126,9 +126,21 @@ so a lost update needs no repair: the next one contains it. A new member, or one
 behind the oldest remembered removal, gets a full snapshot on channel 6.
 
 **Calls.** A request holds an id (4), a method (2), the time the caller will still wait in
-milliseconds (4), and up to 60,000 bytes. An answer holds the id, a status and a body. The
-server drops requests whose time ran out before they started, and says so. A cancelled call
-may still have run.
+milliseconds (4), and up to 60,000 bytes (kind `0x30`). An answer (`0x31`) holds the id, a
+status (1: 0 answered, 1 refused with a code of 2 bytes, 2 not run, 3 let go of, so unknown)
+and a body. Either side may call. The callee drops requests whose time ran out before they
+started, and says so. A cancelled call may still have run, and counts until its answer left.
+
+The engine ends a session whose channel queue overflows, so calls keep a window of their own.
+A side counts each request and answer that it sends, as 64 bytes at least, and has at most
+150,000 uncounted back. `SEEN` (`0x32`) holds the number of bytes (4) that have arrived since
+the last one, sent once that reaches 16 KiB. It is not counted itself. A request beyond the
+window is not sent. An answer beyond it waits.
+
+A callee holds at most about 4 MB for one peer. Each call that its application has not
+answered sets aside room for a full answer, for 64 calls, so no more run at once even if
+`Limits::calls` is higher. Further requests wait, unseen, in up to 256 KiB, and are otherwise
+not run.
 
 **Streams.** Only clients open them. The client gives each a stream id (2), from 1 upwards, not
 used again in the session. A kind (1) is 0 for voice and 1 for video.
