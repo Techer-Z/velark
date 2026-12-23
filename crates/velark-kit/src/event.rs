@@ -45,6 +45,26 @@ pub enum Event {
     /// A peer asks for something. See `Call`.
     Call(Call),
     // ---- streams ----
+    /// A member started a stream. Always comes before its first frame.
+    StreamOpened {
+        room: RoomId,
+        from: MemberId,
+        stream: StreamId,
+        kind: StreamKind,
+    },
+    /// A frame to play or show now. Clients only.
+    Stream {
+        room: RoomId,
+        from: MemberId,
+        stream: StreamId,
+        kind: StreamKind,
+        frame: Frame,
+    },
+    StreamClosed {
+        room: RoomId,
+        from: MemberId,
+        stream: StreamId,
+    },
 }
 impl Event {
     /// Parts know no handles. Give one to the events that the application can answer.

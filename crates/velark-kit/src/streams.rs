@@ -1,25 +1,1642 @@
-//! Voice and video frames that arrive in time or not at all. Not built yet, see `docs/framework.md`.
+//! Voice and video frames that arrive in time or not at all, see "Streams" in
+//! `docs/framework.md`.
+//!
+//! A client opens and closes streams on the control channel and sends frames on the voice
+//! or video channel. The server relays them, stamping the member id of the sender. Channels
+//! do not wait for each other, so a frame may come before the open of its stream.
 use crate::{
+    event::Event,
+    handle::{Handle, Room},
     hello::Limits,
-    part::{Out, Part, PeerId, Role, Violation},
+    jitter::{Frame, Jitter, newer},
+    node::Error,
+    part::{MemberId, Membership, Out, Part, PeerId, Role, RoomId, Violation},
+    wire::{Channel, Reader},
 };
-use std::time::Instant;
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
+    },
+    time::{Duration, Instant},
+};
 
-pub(crate) struct Streams;
-impl Streams {
-    pub fn new(_role: Role, _limits: &Limits) -> Self {
-        Self
+// From a client.
+const OPEN: u8 = 0x40;
+const CLOSE: u8 = 0x41;
+const VOICE: u8 = 0x42;
+const VIDEO: u8 = 0x43;
+// From the server. Kinds of their own, so that neither can pass for the other.
+const OPENED: u8 = 0x48;
+const CLOSED: u8 = 0x49;
+const HEARD_VOICE: u8 = 0x4a;
+const HEARD_VIDEO: u8 = 0x4b;
+
+/// Kind, room, member, stream, number and capture time of a relayed frame.
+const HEADER: usize = 1 + 2 + 4 + 2 + 4 + 8;
+/// What fits the voice and video channels once the server has added its header.
+const MAX_VOICE: usize = 2 * 1024 - HEADER;
+const MAX_VIDEO: usize = 256 * 1024 - HEADER;
+
+/// Every open is passed on to a whole room on a reliable channel, so they are rationed. A
+/// client holds itself to the stricter rate, and delay on the way cannot push it past the
+/// other one.
+const CLIENT_OPENS: Ration = Ration {
+    burst: 16,
+    every: Duration::from_secs(1),
+};
+const SERVER_OPENS: Ration = Ration {
+    burst: 48,
+    every: Duration::from_millis(500),
+};
+/// Closed streams that a client remembers, so that late frames do not revive them.
+const REMEMBERED: usize = 256;
+/// Members that one route can name.
+const MAX_LISTENERS: usize = 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StreamKind {
+    /// Frames of at most 2027 bytes, played through a jitter buffer.
+    Voice,
+    /// Frames of at most 256 KiB less 21 bytes. The newest wins and nothing waits.
+    Video,
+}
+impl StreamKind {
+    fn max_frame(self) -> usize {
+        match self {
+            Self::Voice => MAX_VOICE,
+            Self::Video => MAX_VIDEO,
+        }
+    }
+    fn byte(self) -> u8 {
+        match self {
+            Self::Voice => 0,
+            Self::Video => 1,
+        }
+    }
+    fn from_byte(byte: u8) -> Option<Self> {
+        match byte {
+            0 => Some(Self::Voice),
+            1 => Some(Self::Video),
+            _ => None,
+        }
+    }
+    fn channel(self) -> Channel {
+        match self {
+            Self::Voice => Channel::Voice,
+            Self::Video => Channel::Video,
+        }
     }
 }
+
+/// Names one stream of a member. The member does not use it again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct StreamId(pub(crate) u16);
+
+/// Who hears a member. Nobody hears themselves, whatever the route says.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Route {
+    #[default]
+    Everyone,
+    /// Only these members. An empty list means nobody.
+    Only(Vec<MemberId>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum StreamError {
+    /// This client is not in the room, or this is a server.
+    NotInRoom,
+    /// As many streams are open as `Limits::streams` allows.
+    TooMany,
+    /// Streams were opened too often. Try again in a second.
+    TooFast,
+    /// The frame is larger than its kind allows.
+    TooLarge,
+    /// The node has too much to do. The frame is dropped.
+    Busy,
+    /// The stream, the room, the session or the node is gone.
+    Closed,
+}
+impl std::fmt::Display for StreamError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(self, f)
+    }
+}
+impl std::error::Error for StreamError {}
+
+/// Set once a stream is over, by whoever ends it.
+type Over = Arc<AtomicBool>;
+
+/// A stream of this client. Dropping it closes it.
+#[derive(Debug)]
+pub struct Stream {
+    id: StreamId,
+    kind: StreamKind,
+    over: Over,
+    next: AtomicU32,
+    handle: Handle,
+}
+impl Stream {
+    pub fn id(&self) -> StreamId {
+        self.id
+    }
+    pub fn kind(&self) -> StreamKind {
+        self.kind
+    }
+    /// Send one encoded unit that was captured at `captured_at` of your own clock. Never
+    /// waits: if the node is busy the frame is dropped.
+    pub fn push(&self, captured_at: Duration, data: &[u8]) -> Result<(), StreamError> {
+        if self.over.load(Relaxed) {
+            return Err(StreamError::Closed);
+        }
+        if data.len() > self.kind.max_frame() {
+            return Err(StreamError::TooLarge);
+        }
+        // A dropped frame keeps its number, so that receivers see the gap.
+        let number = self.next.fetch_add(1, Relaxed);
+        let micros = u64::try_from(captured_at.as_micros()).unwrap_or(u64::MAX);
+        let (id, over, data) = (self.id, self.over.clone(), data.to_vec());
+        self.handle
+            .try_with(move |parts, _, out| {
+                parts.streams.send(id, &over, number, micros, &data, out);
+            })
+            .map_err(|gone| match gone {
+                true => StreamError::Closed,
+                false => StreamError::Busy,
+            })
+    }
+    /// The same as dropping it.
+    pub fn close(self) {}
+}
+impl Drop for Stream {
+    fn drop(&mut self) {
+        let (id, over) = (self.id, self.over.clone());
+        // Queued behind the frames pushed before, so that they still go out.
+        let asked = self
+            .handle
+            .try_with(move |parts, _, out| parts.streams.close(id, &over, out));
+        if asked.is_err() {
+            // The queue is full, so the task is busy and will look at this in `tick`.
+            self.over.store(true, Relaxed);
+        }
+    }
+}
+
+impl Room {
+    /// Start talking or showing in this room. Clients only.
+    pub async fn open_stream(&self, kind: StreamKind) -> Result<Stream, StreamError> {
+        let room = self.id;
+        let opened = self
+            .handle
+            .with(move |parts, now, out| parts.streams.open(now, room, kind, out))
+            .await;
+        let (id, over) = opened.map_err(|_| StreamError::Closed)??;
+        Ok(Stream {
+            id,
+            kind,
+            over,
+            next: AtomicU32::new(0),
+            handle: self.handle.clone(),
+        })
+    }
+    /// Choose who hears all streams of a member, also those it opens later. Servers only.
+    /// Forgotten when the member leaves.
+    pub async fn route(&self, member: MemberId, route: Route) -> Result<(), Error> {
+        let room = self.id;
+        self.handle
+            .with(move |parts, _, _| parts.streams.route(room, member, None, route))
+            .await
+    }
+    /// Choose who hears one stream, instead of what `route` says about its member. Ignored
+    /// until `Event::StreamOpened` has told of the stream.
+    pub async fn route_stream(
+        &self,
+        member: MemberId,
+        stream: StreamId,
+        route: Route,
+    ) -> Result<(), Error> {
+        let room = self.id;
+        self.handle
+            .with(move |parts, _, _| parts.streams.route(room, member, Some(stream), route))
+            .await
+    }
+}
+
+struct Ration {
+    burst: u32,
+    every: Duration,
+}
+impl Ration {
+    /// `spent` is the time until which the past has used up the ration.
+    fn take(&self, spent: &mut Option<Instant>, now: Instant) -> bool {
+        let from = spent.map_or(now, |s| s.max(now));
+        if from - now > self.every * (self.burst - 1) {
+            return false;
+        }
+        *spent = Some(from + self.every);
+        true
+    }
+}
+
+/// Listeners as a set, for a quick look on every frame. `None` means everyone.
+type Listeners = Option<BTreeSet<MemberId>>;
+fn listeners(route: Route) -> Listeners {
+    match route {
+        Route::Everyone => None,
+        Route::Only(members) => Some(members.into_iter().take(MAX_LISTENERS).collect()),
+    }
+}
+
+// ---- server ----
+
+struct Member {
+    peer: PeerId,
+    heard_by: Listeners,
+}
+
+/// A stream of a client, as the server knows it.
+struct Source {
+    room: RoomId,
+    member: MemberId,
+    kind: StreamKind,
+    heard_by: Option<Listeners>,
+    /// Opened too often. Nobody hears of it.
+    muted: bool,
+}
+
+#[derive(Default)]
+struct Speaker {
+    sources: BTreeMap<u16, Source>,
+    /// The highest id that an open has named. Opens arrive in order, so a frame of a lower
+    /// id without a source belongs to a closed stream.
+    opened: u16,
+    spent: Option<Instant>,
+}
+
+// ---- client ----
+
+struct Local {
+    room: RoomId,
+    kind: StreamKind,
+    over: Over,
+}
+
+/// Room, member and stream of somebody else.
+type Key = (RoomId, MemberId, u16);
+
+struct Incoming {
+    kind: StreamKind,
+    voice: Jitter,
+    /// The number of the newest video frame.
+    newest: Option<u32>,
+    heard: Instant,
+    /// Closed by the sender, and only playing out what arrived.
+    closing: bool,
+}
+
+pub(crate) struct Streams {
+    role: Role,
+    /// Streams that one client may have open.
+    most: usize,
+    /// Streams of others that a client keeps.
+    most_incoming: usize,
+
+    // Server.
+    members: BTreeMap<(RoomId, MemberId), Member>,
+    seats: BTreeMap<(PeerId, RoomId), MemberId>,
+    speakers: BTreeMap<PeerId, Speaker>,
+
+    // Client.
+    rooms: BTreeMap<RoomId, PeerId>,
+    local: BTreeMap<u16, Local>,
+    last_id: u16,
+    spent: Option<Instant>,
+    incoming: BTreeMap<Key, Incoming>,
+    closed: VecDeque<Key>,
+}
+impl Streams {
+    pub fn new(role: Role, limits: &Limits) -> Self {
+        Self {
+            role,
+            most: limits.streams.into(),
+            most_incoming: usize::from(limits.incoming_streams).max(1),
+            members: BTreeMap::new(),
+            seats: BTreeMap::new(),
+            speakers: BTreeMap::new(),
+            rooms: BTreeMap::new(),
+            local: BTreeMap::new(),
+            last_id: 0,
+            spent: None,
+            incoming: BTreeMap::new(),
+            closed: VecDeque::new(),
+        }
+    }
+
+    // ---- what a client does ----
+
+    fn open(
+        &mut self,
+        now: Instant,
+        room: RoomId,
+        kind: StreamKind,
+        out: &mut Out,
+    ) -> Result<(StreamId, Over), StreamError> {
+        let &server = self.rooms.get(&room).ok_or(StreamError::NotInRoom)?;
+        self.sweep(out);
+        if self.local.len() >= self.most {
+            return Err(StreamError::TooMany);
+        }
+        // All ids of a session used up.
+        let id = self.last_id.checked_add(1).ok_or(StreamError::TooMany)?;
+        if !CLIENT_OPENS.take(&mut self.spent, now) {
+            return Err(StreamError::TooFast);
+        }
+        self.last_id = id;
+        let over = Over::default();
+        let local = Local {
+            room,
+            kind,
+            over: over.clone(),
+        };
+        self.local.insert(id, local);
+        let mut message = vec![OPEN];
+        message.extend(room.0.to_be_bytes());
+        message.extend(id.to_be_bytes());
+        message.push(kind.byte());
+        out.send(server, Channel::Control, message);
+        Ok((StreamId(id), over))
+    }
+
+    fn send(
+        &mut self,
+        id: StreamId,
+        over: &Over,
+        number: u32,
+        micros: u64,
+        data: &[u8],
+        out: &mut Out,
+    ) {
+        // The flag tells a stream of an earlier session from one with the same id now.
+        let Some(local) = self.local.get(&id.0) else {
+            return;
+        };
+        let Some(&server) = self.rooms.get(&local.room) else {
+            return;
+        };
+        if !Arc::ptr_eq(&local.over, over) || data.len() > local.kind.max_frame() {
+            return;
+        }
+        let kind = match local.kind {
+            StreamKind::Voice => VOICE,
+            StreamKind::Video => VIDEO,
+        };
+        let mut message = Vec::with_capacity(17 + data.len());
+        message.push(kind);
+        message.extend(local.room.0.to_be_bytes());
+        message.extend(id.0.to_be_bytes());
+        message.extend(number.to_be_bytes());
+        message.extend(micros.to_be_bytes());
+        message.extend(data);
+        out.send(server, local.kind.channel(), message);
+    }
+
+    fn close(&mut self, id: StreamId, over: &Over, out: &mut Out) {
+        if self
+            .local
+            .get(&id.0)
+            .is_some_and(|l| Arc::ptr_eq(&l.over, over))
+        {
+            over.store(true, Relaxed);
+            self.sweep(out);
+        }
+    }
+
+    /// Tell the server about the streams that are over.
+    fn sweep(&mut self, out: &mut Out) {
+        let rooms = &self.rooms;
+        self.local.retain(|&id, l| {
+            let over = l.over.load(Relaxed);
+            if over && let Some(&server) = rooms.get(&l.room) {
+                let mut message = vec![CLOSE];
+                message.extend(l.room.0.to_be_bytes());
+                message.extend(id.to_be_bytes());
+                out.send(server, Channel::Control, message);
+            }
+            !over
+        });
+    }
+
+    // ---- what a server does ----
+
+    fn route(&mut self, room: RoomId, member: MemberId, stream: Option<StreamId>, route: Route) {
+        let Some(m) = self.members.get_mut(&(room, member)) else {
+            return;
+        };
+        let Some(stream) = stream else {
+            m.heard_by = listeners(route);
+            return;
+        };
+        let source = self
+            .speakers
+            .get_mut(&m.peer)
+            .and_then(|s| s.sources.get_mut(&stream.0));
+        if let Some(source) = source
+            && source.room == room
+        {
+            source.heard_by = Some(listeners(route));
+        }
+    }
+
+    fn client_said(
+        &mut self,
+        now: Instant,
+        peer: PeerId,
+        kind: u8,
+        body: &[u8],
+        out: &mut Out,
+    ) -> Result<(), Violation> {
+        let mut r = Reader(body);
+        let room = RoomId(r.u16().ok_or(Violation)?);
+        let id = r.u16().ok_or(Violation)?;
+        match kind {
+            OPEN => {
+                let kind = r.u8().and_then(StreamKind::from_byte).ok_or(Violation)?;
+                if !r.0.is_empty() {
+                    return Err(Violation);
+                }
+                self.opened(now, peer, room, id, kind, out)
+            }
+            CLOSE => {
+                if !r.0.is_empty() {
+                    return Err(Violation);
+                }
+                let speaker = self.speakers.get_mut(&peer).ok_or(Violation)?;
+                // The open came before on the same channel.
+                if id > speaker.opened {
+                    return Err(Violation);
+                }
+                if speaker.sources.get(&id).is_some_and(|s| s.room == room)
+                    && let Some(source) = speaker.sources.remove(&id)
+                {
+                    self.ended(id, &source, out);
+                }
+                Ok(())
+            }
+            VOICE | VIDEO => {
+                let media = match kind {
+                    VOICE => StreamKind::Voice,
+                    _ => StreamKind::Video,
+                };
+                let header = r.bytes(12).ok_or(Violation)?;
+                if id == 0 || r.0.len() > media.max_frame() {
+                    return Err(Violation);
+                }
+                self.relay(now, peer, room, id, media, header, r.0, out)
+            }
+            _ => Err(Violation),
+        }
+    }
+
+    fn opened(
+        &mut self,
+        now: Instant,
+        peer: PeerId,
+        room: RoomId,
+        id: u16,
+        kind: StreamKind,
+        out: &mut Out,
+    ) -> Result<(), Violation> {
+        let speaker = self.speakers.entry(peer).or_default();
+        if id <= speaker.opened {
+            return Err(Violation);
+        }
+        speaker.opened = id;
+        if let Some(source) = speaker.sources.get(&id) {
+            // Its frames came first.
+            let same = source.kind == kind && source.room == room;
+            return same.then_some(()).ok_or(Violation);
+        }
+        // Too many is refused and not punished: the other side may allow more than we do.
+        let open = speaker.sources.range(..=id).count();
+        if open < self.most && speaker.sources.len() < 2 * self.most {
+            self.add(now, peer, room, id, kind, out);
+        }
+        Ok(())
+    }
+
+    /// Keep a new stream and tell the room, if the peer is in it.
+    fn add(
+        &mut self,
+        now: Instant,
+        peer: PeerId,
+        room: RoomId,
+        id: u16,
+        kind: StreamKind,
+        out: &mut Out,
+    ) {
+        // Not in the room any more.
+        let Some(&member) = self.seats.get(&(peer, room)) else {
+            return;
+        };
+        let speaker = self.speakers.entry(peer).or_default();
+        let muted = !SERVER_OPENS.take(&mut speaker.spent, now);
+        let source = Source {
+            room,
+            member,
+            kind,
+            heard_by: None,
+            muted,
+        };
+        speaker.sources.insert(id, source);
+        if muted {
+            return;
+        }
+        for (&(_, other), m) in members_of(&self.members, room) {
+            if other != member {
+                out.send(m.peer, Channel::Control, opened(room, member, id, kind));
+            }
+        }
+        out.event(Event::StreamOpened {
+            room,
+            from: member,
+            stream: StreamId(id),
+            kind,
+        });
+    }
+
+    fn ended(&self, id: u16, source: &Source, out: &mut Out) {
+        if source.muted {
+            return;
+        }
+        let (room, member) = (source.room, source.member);
+        for (&(_, other), m) in members_of(&self.members, room) {
+            if other != member {
+                let mut message = vec![CLOSED];
+                message.extend(room.0.to_be_bytes());
+                message.extend(member.0.to_be_bytes());
+                message.extend(id.to_be_bytes());
+                out.send(m.peer, Channel::Control, message);
+            }
+        }
+        out.event(Event::StreamClosed {
+            room,
+            from: member,
+            stream: StreamId(id),
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn relay(
+        &mut self,
+        now: Instant,
+        peer: PeerId,
+        room: RoomId,
+        id: u16,
+        kind: StreamKind,
+        header: &[u8],
+        data: &[u8],
+        out: &mut Out,
+    ) -> Result<(), Violation> {
+        let speaker = self.speakers.entry(peer).or_default();
+        if !speaker.sources.contains_key(&id) {
+            // It may have overtaken its open. Only so many can be ahead.
+            let ahead = id > speaker.opened
+                && speaker.sources.len() < 2 * self.most
+                && speaker.sources.range(speaker.opened + 1..).count() < self.most;
+            if ahead {
+                self.add(now, peer, room, id, kind, out);
+            }
+        }
+        let Some(source) = self.speakers.get(&peer).and_then(|s| s.sources.get(&id)) else {
+            return Ok(());
+        };
+        if source.kind != kind {
+            return Err(Violation);
+        }
+        if source.room != room || source.muted {
+            return Ok(());
+        }
+        let member = source.member;
+        let Some(sender) = self.members.get(&(room, member)) else {
+            return Ok(());
+        };
+        let heard_by = source.heard_by.as_ref().unwrap_or(&sender.heard_by);
+        let mut message = Vec::with_capacity(HEADER + data.len());
+        message.push(match kind {
+            StreamKind::Voice => HEARD_VOICE,
+            StreamKind::Video => HEARD_VIDEO,
+        });
+        message.extend(room.0.to_be_bytes());
+        message.extend(member.0.to_be_bytes());
+        message.extend(id.to_be_bytes());
+        message.extend(header);
+        message.extend(data);
+        // One copy for every listener.
+        for (&(_, other), m) in members_of(&self.members, room) {
+            if other != member && heard_by.as_ref().is_none_or(|l| l.contains(&other)) {
+                out.send(m.peer, kind.channel(), message.clone());
+            }
+        }
+        Ok(())
+    }
+
+    /// A member left: its streams are over, and it hears nothing any more.
+    fn left(&mut self, peer: PeerId, room: RoomId, out: &mut Out) {
+        let Some(member) = self.seats.remove(&(peer, room)) else {
+            return;
+        };
+        self.members.remove(&(room, member));
+        let Some(speaker) = self.speakers.get_mut(&peer) else {
+            return;
+        };
+        let ids: Vec<_> = (speaker.sources.iter())
+            .filter(|(_, s)| s.room == room)
+            .map(|(&id, _)| id)
+            .collect();
+        let sources: Vec<_> = (ids.iter())
+            .filter_map(|id| speaker.sources.remove_entry(id))
+            .collect();
+        for (id, source) in sources {
+            self.ended(id, &source, out);
+        }
+    }
+
+    fn entered(&mut self, peer: PeerId, room: RoomId, member: MemberId, out: &mut Out) {
+        self.seats.insert((peer, room), member);
+        let new = Member {
+            peer,
+            heard_by: None,
+        };
+        self.members.insert((room, member), new);
+        // Tell the newcomer who is already talking.
+        for (&(_, other), m) in members_of(&self.members, room) {
+            let Some(speaker) = self.speakers.get(&m.peer).filter(|_| other != member) else {
+                continue;
+            };
+            for (&id, s) in &speaker.sources {
+                if s.room == room && !s.muted {
+                    out.send(peer, Channel::Control, opened(room, other, id, s.kind));
+                }
+            }
+        }
+    }
+
+    // ---- what a client hears ----
+
+    fn server_said(
+        &mut self,
+        now: Instant,
+        kind: u8,
+        body: &[u8],
+        out: &mut Out,
+    ) -> Result<(), Violation> {
+        let mut r = Reader(body);
+        let room = RoomId(r.u16().ok_or(Violation)?);
+        let member = MemberId(r.u32().ok_or(Violation)?);
+        let key = (room, member, r.u16().ok_or(Violation)?);
+        let inside = self.rooms.contains_key(&room);
+        match kind {
+            OPENED => {
+                let media = r.u8().and_then(StreamKind::from_byte).ok_or(Violation)?;
+                if !r.0.is_empty() {
+                    return Err(Violation);
+                }
+                if inside {
+                    self.incoming(now, key, media, out);
+                }
+            }
+            CLOSED => {
+                if !r.0.is_empty() {
+                    return Err(Violation);
+                }
+                if inside {
+                    self.finish(key, out);
+                }
+            }
+            HEARD_VOICE | HEARD_VIDEO => {
+                let media = match kind {
+                    HEARD_VOICE => StreamKind::Voice,
+                    _ => StreamKind::Video,
+                };
+                let number = r.u32().ok_or(Violation)?;
+                let micros = r.u64().ok_or(Violation)?;
+                if r.0.len() > media.max_frame() {
+                    return Err(Violation);
+                }
+                if !inside {
+                    return Ok(());
+                }
+                let Some(stream) = self.incoming(now, key, media, out) else {
+                    return Ok(());
+                };
+                let frame = Frame {
+                    number,
+                    captured_at: Duration::from_micros(micros),
+                    data: r.0.to_vec(),
+                };
+                if media == StreamKind::Voice {
+                    stream.voice.push(now, frame);
+                } else if stream.newest.is_none_or(|n| newer(number, n)) {
+                    stream.newest = Some(number);
+                    out.event(heard(key, media, frame));
+                }
+            }
+            _ => return Err(Violation),
+        }
+        Ok(())
+    }
+
+    /// The stream of somebody else, new if need be. `None` if it was closed, or the server
+    /// says one thing and then another about it.
+    fn incoming(
+        &mut self,
+        now: Instant,
+        key: Key,
+        kind: StreamKind,
+        out: &mut Out,
+    ) -> Option<&mut Incoming> {
+        if !self.incoming.contains_key(&key) {
+            if self.closed.contains(&key) {
+                return None;
+            }
+            if self.incoming.len() >= self.most_incoming {
+                // Make room by giving up the one that has been silent the longest.
+                let quiet = self.incoming.iter().min_by_key(|(_, s)| s.heard);
+                let quiet = *quiet?.0;
+                self.incoming.remove(&quiet);
+                out.event(closed(quiet));
+            }
+            let new = Incoming {
+                kind,
+                voice: Jitter::default(),
+                newest: None,
+                heard: now,
+                closing: false,
+            };
+            self.incoming.insert(key, new);
+            let (room, from, stream) = key;
+            out.event(Event::StreamOpened {
+                room,
+                from,
+                stream: StreamId(stream),
+                kind,
+            });
+        }
+        let stream = self.incoming.get_mut(&key).filter(|s| s.kind == kind)?;
+        stream.heard = now;
+        Some(stream)
+    }
+
+    /// The sender closed a stream. What waits still plays.
+    fn finish(&mut self, key: Key, out: &mut Out) {
+        match self.incoming.get_mut(&key) {
+            Some(s) if !s.voice.is_empty() => s.closing = true,
+            Some(_) => {
+                self.incoming.remove(&key);
+                out.event(closed(key));
+                self.remember(key);
+            }
+            None => self.remember(key),
+        }
+    }
+    fn remember(&mut self, key: Key) {
+        if self.closed.contains(&key) {
+            return;
+        }
+        if self.closed.len() >= REMEMBERED {
+            self.closed.pop_front();
+        }
+        self.closed.push_back(key);
+    }
+
+    /// This client left a room.
+    fn leave(&mut self, room: RoomId, out: &mut Out) {
+        self.rooms.remove(&room);
+        self.local.retain(|_, l| {
+            if l.room == room {
+                l.over.store(true, Relaxed);
+            }
+            l.room != room
+        });
+        self.incoming.retain(|&key, _| {
+            if key.0 == room {
+                out.event(closed(key));
+            }
+            key.0 != room
+        });
+        self.closed.retain(|key| key.0 != room);
+    }
+
+    fn play(&mut self, now: Instant, out: &mut Out) -> Option<Instant> {
+        let mut next: Option<Instant> = None;
+        let mut done = vec![];
+        for (&key, stream) in &mut self.incoming {
+            while let Some(frame) = stream.voice.pop(now) {
+                out.event(heard(key, StreamKind::Voice, frame));
+            }
+            match stream.voice.wake() {
+                Some(at) => next = Some(next.map_or(at, |n| n.min(at))),
+                None if stream.closing => done.push(key),
+                None => {}
+            }
+        }
+        for key in done {
+            self.finish(key, out);
+        }
+        next
+    }
+}
+
+fn members_of(
+    members: &BTreeMap<(RoomId, MemberId), Member>,
+    room: RoomId,
+) -> impl Iterator<Item = (&(RoomId, MemberId), &Member)> {
+    members.range((room, MemberId(0))..=(room, MemberId(u32::MAX)))
+}
+fn opened(room: RoomId, member: MemberId, id: u16, kind: StreamKind) -> Vec<u8> {
+    let mut message = vec![OPENED];
+    message.extend(room.0.to_be_bytes());
+    message.extend(member.0.to_be_bytes());
+    message.extend(id.to_be_bytes());
+    message.push(kind.byte());
+    message
+}
+fn heard((room, from, stream): Key, kind: StreamKind, frame: Frame) -> Event {
+    Event::Stream {
+        room,
+        from,
+        stream: StreamId(stream),
+        kind,
+        frame,
+    }
+}
+fn closed((room, from, stream): Key) -> Event {
+    Event::StreamClosed {
+        room,
+        from,
+        stream: StreamId(stream),
+    }
+}
+
 impl Part for Streams {
     fn receive(
         &mut self,
-        _now: Instant,
-        _from: PeerId,
-        _kind: u8,
-        _body: &[u8],
-        _out: &mut Out,
+        now: Instant,
+        from: PeerId,
+        kind: u8,
+        body: &[u8],
+        out: &mut Out,
     ) -> Result<(), Violation> {
-        Err(Violation)
+        match self.role {
+            Role::Server => self.client_said(now, from, kind, body, out),
+            Role::Client => self.server_said(now, kind, body, out),
+        }
+    }
+    fn moved(&mut self, _now: Instant, m: Membership, out: &mut Out) {
+        match (self.role, m.inside) {
+            (Role::Server, true) => self.entered(m.peer, m.room, m.member, out),
+            (Role::Server, false) => self.left(m.peer, m.room, out),
+            (Role::Client, true) => {
+                self.rooms.insert(m.room, m.peer);
+            }
+            (Role::Client, false) => self.leave(m.room, out),
+        }
+    }
+    fn tick(&mut self, now: Instant, out: &mut Out) -> Option<Instant> {
+        self.sweep(out);
+        self.play(now, out)
+    }
+    fn gone(&mut self, _now: Instant, peer: PeerId, out: &mut Out) {
+        match self.role {
+            Role::Server => {
+                let rooms: Vec<_> = (self
+                    .seats
+                    .range((peer, RoomId(0))..=(peer, RoomId(u16::MAX))))
+                .map(|(&(_, room), _)| room)
+                .collect();
+                for room in rooms {
+                    self.left(peer, room, out);
+                }
+                self.speakers.remove(&peer);
+            }
+            Role::Client => {
+                let rooms: Vec<_> = self.rooms.keys().copied().collect();
+                for room in rooms {
+                    self.leave(room, out);
+                }
+                // The next session starts over. Old handles are already marked as over.
+                self.last_id = 0;
+                self.spent = None;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        Identity, Node,
+        sim::{Link, World},
+    };
+    use velark_native::PublicKey;
+
+    const ROOM: RoomId = RoomId(1);
+    const MS: Duration = Duration::from_millis(1);
+
+    fn member(i: usize) -> MemberId {
+        MemberId(i as u32 * 10)
+    }
+
+    /// A server and clients that are all in one room, without the part that would do this.
+    struct Call {
+        w: World,
+        /// The server's name for each client, and the client's for the server.
+        peers: Vec<(PeerId, PeerId)>,
+        /// What each node has heard, and when.
+        heard: Vec<Vec<(Instant, Event)>>,
+    }
+    impl Call {
+        fn new(seed: u64, clients: usize, link: Link) -> Self {
+            let mut w = World::new(seed, clients, link);
+            let connected = |e: &Event| match e {
+                Event::Connected { peer, .. } => Some(*peer),
+                _ => None,
+            };
+            let mut peers = vec![(PeerId(0), PeerId(0))];
+            for i in 1..=clients {
+                w.dial(i);
+                let met =
+                    |w: &mut World| w.nodes[0].events.len() == i && !w.nodes[i].events.is_empty();
+                assert!(w.run(Duration::from_secs(20), met));
+                let there = connected(&w.nodes[0].events[i - 1]).unwrap();
+                peers.push((there, connected(&w.nodes[i].events[0]).unwrap()));
+            }
+            let mut call = Self {
+                w,
+                peers,
+                heard: vec![vec![]; clients + 1],
+            };
+            for i in 1..=clients {
+                call.join(i);
+            }
+            call.run(200 * MS);
+            call
+        }
+        fn moved(&mut self, i: usize, inside: bool) {
+            let (there, here) = self.peers[i];
+            for (node, peer) in [(0, there), (i, here)] {
+                let m = Membership {
+                    room: ROOM,
+                    peer,
+                    member: member(i),
+                    inside,
+                };
+                let now = self.w.now;
+                self.w.nodes[node].hub.with(now, |_, _, out| out.moved(m));
+            }
+        }
+        fn join(&mut self, i: usize) {
+            self.moved(i, true);
+        }
+        fn with<T>(&mut self, i: usize, f: impl FnOnce(&mut Streams, Instant, &mut Out) -> T) -> T {
+            let now = self.w.now;
+            self.w.nodes[i]
+                .hub
+                .with(now, |p, now, out| f(&mut p.streams, now, out))
+        }
+        fn open(&mut self, i: usize, kind: StreamKind) -> (StreamId, Over) {
+            self.with(i, |s, now, out| s.open(now, ROOM, kind, out))
+                .unwrap()
+        }
+        fn push(&mut self, i: usize, stream: &(StreamId, Over), number: u32, captured: Duration) {
+            let data = number.to_be_bytes();
+            let micros = captured.as_micros() as u64;
+            self.with(i, |s, _, out| {
+                s.send(stream.0, &stream.1, number, micros, &data, out)
+            });
+        }
+        fn run(&mut self, time: Duration) {
+            let heard = &mut self.heard;
+            self.w.run(time, |w| {
+                for (i, n) in w.nodes.iter_mut().enumerate() {
+                    heard[i].extend(n.events.drain(..).map(|e| (w.now, e)));
+                }
+                false
+            });
+        }
+        /// Numbers and playout times of the frames that reached a node.
+        fn frames(&self, i: usize) -> Vec<(u32, Instant)> {
+            let all = self.heard[i].iter();
+            all.filter_map(|(at, e)| match e {
+                Event::Stream { frame, .. } => {
+                    assert_eq!(frame.data, frame.number.to_be_bytes());
+                    Some((frame.number, *at))
+                }
+                _ => None,
+            })
+            .collect()
+        }
+        fn count(&self, i: usize, f: impl Fn(&Event) -> bool) -> usize {
+            self.heard[i].iter().filter(|(_, e)| f(e)).count()
+        }
+    }
+
+    /// Talk for so many frames, 20 ms apart. Returns the percent that played and how long
+    /// the slowest and the median one took.
+    fn talk(seed: u64, link: Link, frames: u32) -> (f64, Duration, Duration) {
+        let mut call = Call::new(seed, 2, link);
+        let stream = call.open(1, StreamKind::Voice);
+        let mut sent = vec![];
+        for i in 0..frames {
+            sent.push(call.w.now);
+            call.push(1, &stream, i, Duration::from_secs(99) + i * 20 * MS);
+            call.run(20 * MS);
+        }
+        call.run(Duration::from_secs(1));
+        let played = call.frames(2);
+        assert!(played.windows(2).all(|w| w[1].0 > w[0].0), "out of order");
+        let mut took: Vec<_> = played
+            .iter()
+            .map(|&(n, at)| at - sent[n as usize])
+            .collect();
+        took.sort();
+        let percent = 100.0 * played.len() as f64 / f64::from(frames);
+        (percent, took[took.len() - 1], took[took.len() / 2])
+    }
+
+    /// Two legs of 20 ms each.
+    const PATH: Duration = Duration::from_millis(40);
+
+    #[test]
+    fn voice_plays_in_order_and_in_time_on_a_bad_link() {
+        for seed in 1..6 {
+            for loss in [10, 20] {
+                let (percent, worst, median) = talk(seed, Link::bad(loss), 500);
+                println!(
+                    "seed {seed} loss {loss}: {percent}% played, median {median:?}, worst {worst:?}"
+                );
+                // Both legs lose.
+                let arrive = ((100 - loss) * (100 - loss)) as f64 / 100.0;
+                assert!(percent > arrive - 6.0, "seed {seed}: {percent}");
+                // The jitter of the first leg counts against the fastest path too.
+                assert!(
+                    worst <= PATH + MAX_DELAY_AND_SLACK,
+                    "seed {seed}: {worst:?}"
+                );
+            }
+        }
+    }
+    const MAX_DELAY_AND_SLACK: Duration = Duration::from_millis(160);
+
+    #[test]
+    fn a_clean_link_adds_little_delay() {
+        let (percent, worst, median) = talk(1, Link::good(), 500);
+        println!(
+            "clean: median added {:?}, worst {:?}",
+            median - PATH,
+            worst - PATH
+        );
+        assert_eq!(percent, 100.0);
+        assert!(median <= PATH + 12 * MS, "{median:?}");
+        assert!(worst <= PATH + 22 * MS, "{worst:?}");
+    }
+
+    #[test]
+    fn a_routed_stream_reaches_only_its_listeners() {
+        let mut call = Call::new(2, 4, Link::good());
+        let route = |c: &mut Call, stream, route: Route| {
+            c.with(0, |s, _, _| s.route(ROOM, member(1), stream, route))
+        };
+        // Set before the stream exists, so not even its first frame leaks.
+        route(&mut call, None, Route::Only(vec![member(2), member(1)]));
+        let first = call.open(1, StreamKind::Voice);
+        let second = call.open(1, StreamKind::Video);
+        call.push(1, &first, 0, Duration::ZERO);
+        call.run(200 * MS);
+        let got = |c: &Call| [1, 2, 3, 4].map(|i| c.frames(i).len());
+        assert_eq!(got(&call), [0, 1, 0, 0]);
+        route(&mut call, Some(second.0), Route::Only(vec![member(3)]));
+        call.push(1, &first, 1, 200 * MS);
+        call.push(1, &second, 2, Duration::ZERO);
+        call.run(200 * MS);
+        assert_eq!(got(&call), [0, 2, 1, 0]);
+        route(&mut call, None, Route::Everyone);
+        route(&mut call, Some(second.0), Route::Only(vec![]));
+        call.push(1, &first, 3, 400 * MS);
+        call.push(1, &second, 4, 200 * MS);
+        call.run(200 * MS);
+        assert_eq!(got(&call), [0, 3, 2, 1]);
+    }
+
+    #[test]
+    fn newcomers_hear_of_streams_and_leaving_ends_them() {
+        let mut call = Call::new(3, 3, Link::good());
+        call.moved(3, false);
+        call.run(200 * MS);
+        let stream = call.open(1, StreamKind::Video);
+        call.run(200 * MS);
+        let opened = |e: &Event| matches!(e, Event::StreamOpened { .. });
+        let closed = |e: &Event| matches!(e, Event::StreamClosed { .. });
+        assert_eq!([0, 2, 3].map(|i| call.count(i, opened)), [1, 1, 0]);
+        call.join(3);
+        call.run(200 * MS);
+        assert_eq!(call.count(3, opened), 1);
+        call.moved(1, false);
+        call.run(200 * MS);
+        assert_eq!([0, 2, 3].map(|i| call.count(i, closed)), [1, 1, 1]);
+        assert!(stream.1.load(Relaxed), "the handle knows");
+        call.push(1, &stream, 0, Duration::ZERO);
+        call.run(200 * MS);
+        assert_eq!(call.frames(2).len(), 0);
+    }
+
+    #[test]
+    fn a_lost_session_ends_its_streams_on_both_sides() {
+        let mut call = Call::new(4, 2, Link::good());
+        let stream = call.open(1, StreamKind::Voice);
+        call.push(1, &stream, 0, Duration::ZERO);
+        call.run(200 * MS);
+        let there = call.peers[1].0;
+        call.w.nodes[0].hub.disconnect(there, 1);
+        call.run(Duration::from_secs(1));
+        assert!(stream.1.load(Relaxed));
+        let closed = |e: &Event| matches!(e, Event::StreamClosed { .. });
+        assert_eq!([0, 2].map(|i| call.count(i, closed)), [1, 1]);
+    }
+
+    #[test]
+    fn closing_tells_the_others_and_dropping_the_room_is_quiet() {
+        let mut call = Call::new(5, 2, Link::bad(20));
+        for _ in 0..5 {
+            let stream = call.open(1, StreamKind::Voice);
+            call.push(1, &stream, 0, Duration::ZERO);
+            call.with(1, |s, _, out| s.close(stream.0, &stream.1, out));
+            call.run(Duration::from_secs(2));
+        }
+        let closed = |e: &Event| matches!(e, Event::StreamClosed { .. });
+        assert_eq!([0, 2].map(|i| call.count(i, closed)), [5, 5]);
+        assert!(call.with(2, |s, _, _| s.incoming.is_empty()));
+    }
+
+    // ---- the part alone ----
+
+    const PEER: PeerId = PeerId(1);
+
+    struct Alone {
+        part: Streams,
+        out: Out,
+        now: Instant,
+    }
+    impl Alone {
+        fn new(role: Role, limits: Limits) -> Self {
+            let mut alone = Self {
+                part: Streams::new(role, &limits),
+                out: Out::default(),
+                now: Instant::now(),
+            };
+            match role {
+                Role::Server => {
+                    alone.enter(PEER, 10, true);
+                    alone.enter(PeerId(2), 20, true);
+                }
+                Role::Client => alone.enter(PEER, 10, true),
+            }
+            alone
+        }
+        fn server() -> Self {
+            Self::new(Role::Server, Limits::default())
+        }
+        fn client() -> Self {
+            Self::new(Role::Client, Limits::default())
+        }
+        fn enter(&mut self, peer: PeerId, id: u32, inside: bool) {
+            let m = Membership {
+                room: ROOM,
+                peer,
+                member: MemberId(id),
+                inside,
+            };
+            self.part.moved(self.now, m, &mut self.out);
+        }
+        fn hear(&mut self, message: &[u8]) -> Result<(), Violation> {
+            let (&kind, body) = message.split_first().unwrap();
+            self.part.receive(self.now, PEER, kind, body, &mut self.out)
+        }
+        fn events(&mut self) -> Vec<Event> {
+            std::mem::take(&mut self.out.events)
+        }
+        /// How many messages went out.
+        fn sent(&mut self) -> usize {
+            std::mem::take(&mut self.out.sends).len()
+        }
+        fn tick(&mut self, after: Duration) -> Option<Instant> {
+            self.now += after;
+            self.part.tick(self.now, &mut self.out)
+        }
+    }
+
+    fn bytes(parts: &[&[u8]]) -> Vec<u8> {
+        parts.concat()
+    }
+    fn open(id: u16, kind: u8) -> Vec<u8> {
+        bytes(&[&[OPEN], &ROOM.0.to_be_bytes(), &id.to_be_bytes(), &[kind]])
+    }
+    fn close(id: u16) -> Vec<u8> {
+        bytes(&[&[CLOSE], &ROOM.0.to_be_bytes(), &id.to_be_bytes()])
+    }
+    fn frame(kind: u8, room: u16, id: u16, number: u32, data: usize) -> Vec<u8> {
+        let head = bytes(&[&[kind], &room.to_be_bytes(), &id.to_be_bytes()]);
+        bytes(&[&head, &number.to_be_bytes(), &[0; 8], &vec![7; data]])
+    }
+    fn voice(id: u16) -> Vec<u8> {
+        frame(VOICE, ROOM.0, id, 0, 3)
+    }
+    fn relayed(kind: u8, id: u16, number: u32) -> Vec<u8> {
+        let head = bytes(&[&[kind], &ROOM.0.to_be_bytes(), &30u32.to_be_bytes()]);
+        let micros = u64::from(number) * 20_000;
+        bytes(&[
+            &head,
+            &id.to_be_bytes(),
+            &number.to_be_bytes(),
+            &micros.to_be_bytes(),
+            b"hi",
+        ])
+    }
+    fn announced(id: u16, kind: u8) -> Vec<u8> {
+        let mut m = opened(ROOM, MemberId(30), id, StreamKind::Voice);
+        *m.last_mut().unwrap() = kind;
+        m
+    }
+    fn gone(id: u16) -> Vec<u8> {
+        let head = bytes(&[&[CLOSED], &ROOM.0.to_be_bytes(), &30u32.to_be_bytes()]);
+        bytes(&[&head, &id.to_be_bytes()])
+    }
+
+    #[test]
+    fn cut_off_and_misdirected_messages_are_violations() {
+        // With how much of each must be there.
+        let client_says = [(open(1, 0), 6), (close(1), 5), (voice(1), 17)];
+        let server_says = [
+            (announced(1, 0), 10),
+            (gone(1), 9),
+            (relayed(HEARD_VOICE, 1, 0), 21),
+            (relayed(HEARD_VIDEO, 2, 0), 21),
+        ];
+        for (role, says, others) in [
+            (Role::Server, &client_says[..], &server_says[..]),
+            (Role::Client, &server_says[..], &client_says[..]),
+        ] {
+            for (message, needed) in says {
+                for n in 1..*needed {
+                    let mut a = Alone::new(role, Limits::default());
+                    assert_eq!(a.hear(&message[..n]), Err(Violation), "{message:?} {n}");
+                }
+            }
+            for (message, _) in others {
+                let mut a = Alone::new(role, Limits::default());
+                assert_eq!(a.hear(message), Err(Violation), "{message:?}");
+            }
+            let mut a = Alone::new(role, Limits::default());
+            assert_eq!(a.hear(&[0x4f, 0, 1, 0, 1, 0, 0, 0, 0]), Err(Violation));
+        }
+    }
+
+    #[test]
+    fn impossible_ids_and_sizes_are_violations() {
+        let cases: [&[Vec<u8>]; 9] = [
+            &[open(0, 0)],
+            &[open(2, 0), open(2, 0)],
+            &[open(1, 2)],
+            &[bytes(&[&open(1, 0), &[0]])],
+            &[close(1)],
+            &[open(1, 0), close(2)],
+            &[voice(0)],
+            &[open(1, 1), voice(1)],
+            &[frame(VOICE, 1, 1, 0, MAX_VOICE + 1)],
+        ];
+        for case in cases {
+            let mut a = Alone::server();
+            let (last, first) = case.split_last().unwrap();
+            for message in first {
+                a.hear(message).unwrap();
+            }
+            assert_eq!(a.hear(last), Err(Violation), "{case:?}");
+        }
+        let mut a = Alone::server();
+        a.hear(&frame(VOICE, 1, 1, 0, MAX_VOICE)).unwrap();
+        a.hear(&frame(VIDEO, 1, 2, 0, MAX_VIDEO)).unwrap();
+        assert_eq!(
+            a.hear(&frame(VIDEO, 1, 3, 0, MAX_VIDEO + 1)),
+            Err(Violation)
+        );
+        let mut c = Alone::client();
+        assert_eq!(c.hear(&announced(1, 9)), Err(Violation));
+    }
+
+    #[test]
+    fn a_forged_room_or_stream_reaches_nobody_and_members_are_stamped() {
+        let mut a = Alone::server();
+        a.hear(&open(1, 0)).unwrap();
+        a.sent();
+        // A room that the peer is not in, and a stream that is in another room.
+        for message in [frame(VOICE, 9, 1, 0, 3), frame(VOICE, 9, 2, 0, 3)] {
+            assert_eq!(a.hear(&message), Ok(()));
+            assert_eq!(a.sent(), 0);
+        }
+        a.hear(&voice(1)).unwrap();
+        let (to, channel, message) = a.out.sends.pop().unwrap();
+        assert_eq!((to, channel), (PeerId(2), Channel::Voice));
+        // Whatever the client thinks, this is member 10.
+        assert_eq!(message[..7], [HEARD_VOICE, 0, 1, 0, 0, 0, 10]);
+    }
+
+    #[test]
+    fn a_frame_may_overtake_its_open_but_not_outlive_its_close() {
+        let mut a = Alone::server();
+        a.hear(&voice(1)).unwrap();
+        assert_eq!(a.sent(), 2, "told and relayed");
+        a.hear(&open(1, 0)).unwrap();
+        assert_eq!((a.sent(), a.events().len()), (0, 1));
+        a.hear(&close(1)).unwrap();
+        assert_eq!(a.sent(), 1);
+        a.hear(&voice(1)).unwrap();
+        assert_eq!(a.sent(), 0);
+
+        let mut c = Alone::client();
+        c.hear(&relayed(HEARD_VOICE, 1, 0)).unwrap();
+        c.hear(&announced(1, 0)).unwrap();
+        assert!(matches!(c.events()[..], [Event::StreamOpened { .. }]));
+        c.hear(&gone(1)).unwrap();
+        assert!(c.events().is_empty(), "still to play");
+        c.tick(20 * MS);
+        assert!(matches!(
+            c.events()[..],
+            [Event::Stream { .. }, Event::StreamClosed { .. }]
+        ));
+        c.hear(&relayed(HEARD_VOICE, 1, 1)).unwrap();
+        c.hear(&announced(1, 0)).unwrap();
+        assert_eq!((c.tick(MS), c.events().len()), (None, 0));
+    }
+
+    #[test]
+    fn the_wake_time_is_the_playout_time_and_none_when_idle() {
+        let mut c = Alone::client();
+        assert_eq!(c.tick(MS), None);
+        c.hear(&relayed(HEARD_VOICE, 1, 0)).unwrap();
+        c.events();
+        let due = c.tick(Duration::ZERO).unwrap();
+        assert_eq!(due - c.now, 20 * MS);
+        c.tick(due - c.now - MS);
+        assert!(c.events().is_empty());
+        assert_eq!(c.tick(MS), None);
+        assert_eq!(c.events().len(), 1);
+    }
+
+    #[test]
+    fn a_frame_for_a_room_we_are_not_in_is_ignored() {
+        let mut c = Alone::client();
+        c.enter(PEER, 10, false);
+        c.hear(&announced(1, 0)).unwrap();
+        c.hear(&relayed(HEARD_VIDEO, 2, 0)).unwrap();
+        c.hear(&gone(3)).unwrap();
+        assert!(c.events().is_empty() && c.part.incoming.is_empty());
+        assert!(c.part.closed.is_empty());
+    }
+
+    #[test]
+    fn only_newer_video_is_shown_and_without_delay() {
+        let mut c = Alone::client();
+        for number in [u32::MAX - 1, 0, u32::MAX, 0, 2, 1] {
+            c.hear(&relayed(HEARD_VIDEO, 1, number)).unwrap();
+        }
+        let shown: Vec<_> = c
+            .events()
+            .into_iter()
+            .filter_map(|e| match e {
+                Event::Stream { frame, .. } => Some(frame.number),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(shown, [u32::MAX - 1, 0, 2]);
+        assert_eq!(c.tick(MS), None);
+    }
+
+    #[test]
+    fn a_client_opens_only_so_many_so_fast() {
+        let mut c = Alone::client();
+        let open = |c: &mut Alone| c.part.open(c.now, ROOM, StreamKind::Voice, &mut c.out);
+        let mut all: Vec<_> = (0..8).map(|_| open(&mut c).unwrap()).collect();
+        assert_eq!(open(&mut c).unwrap_err(), StreamError::TooMany);
+        for _ in 0..8 {
+            all.remove(0).1.store(true, Relaxed);
+            all.push(open(&mut c).unwrap());
+        }
+        all.remove(0).1.store(true, Relaxed);
+        assert_eq!(open(&mut c).unwrap_err(), StreamError::TooFast);
+        c.now += Duration::from_secs(1);
+        assert!(open(&mut c).is_ok());
+        c.enter(PEER, 10, false);
+        assert_eq!(open(&mut c).unwrap_err(), StreamError::NotInRoom);
+        assert!(all.iter().all(|s| s.1.load(Relaxed)));
+    }
+
+    #[test]
+    fn a_server_keeps_and_announces_only_so_much() {
+        let mut a = Alone::server();
+        for id in 1..=20 {
+            a.hear(&open(id, 0)).unwrap();
+        }
+        assert_eq!((a.sent(), a.events().len()), (8, 8));
+        // Frames that run ahead of their opens have the same bound.
+        for id in 21..=60 {
+            a.hear(&voice(id)).unwrap();
+        }
+        assert_eq!(a.part.speakers[&PEER].sources.len(), 16);
+        // A stream past the limit stays silent, without a violation.
+        a.sent();
+        a.hear(&voice(9)).unwrap();
+        assert_eq!(a.sent(), 0);
+        // Nor does skipping the opens of streams that ran ahead add up.
+        for round in 1..100 {
+            for i in 0..9 {
+                a.hear(&voice(round * 100 + i)).unwrap();
+            }
+            a.hear(&open(round * 100 + 50, 0)).unwrap();
+        }
+        assert!(a.part.speakers[&PEER].sources.len() <= 16);
+        // Opening and closing in a loop stops reaching the others.
+        let mut a = Alone::server();
+        for id in 1..=1000 {
+            a.hear(&open(id, 0)).unwrap();
+            a.hear(&close(id)).unwrap();
+        }
+        assert_eq!(a.sent(), 2 * 48);
+        a.now += Duration::from_secs(1);
+        a.hear(&open(1001, 0)).unwrap();
+        assert_eq!(a.sent(), 1);
+    }
+
+    #[test]
+    fn a_client_keeps_only_so_much_of_a_hostile_server() {
+        let limits = Limits {
+            incoming_streams: 4,
+            ..Limits::default()
+        };
+        let mut c = Alone::new(Role::Client, limits);
+        for id in 0..1000 {
+            c.now += MS;
+            c.hear(&relayed(HEARD_VOICE, id, 0)).unwrap();
+            c.hear(&gone(id.wrapping_add(10_000))).unwrap();
+        }
+        assert_eq!(c.part.incoming.len(), 4);
+        assert_eq!(c.part.closed.len(), REMEMBERED);
+        assert!(c.part.incoming.keys().all(|k| k.2 >= 996), "quietest go");
+        // Video claimed for a voice stream is dropped.
+        c.events();
+        c.hear(&relayed(HEARD_VIDEO, 999, 5)).unwrap();
+        assert!(c.events().is_empty());
+    }
+
+    #[test]
+    fn a_route_names_only_so_many() {
+        let names = (0..5000).map(MemberId).collect();
+        assert_eq!(listeners(Route::Only(names)).unwrap().len(), MAX_LISTENERS);
+    }
+
+    // ---- the handle ----
+
+    #[test]
+    fn a_stream_never_waits_and_closes_when_dropped() {
+        let (handle, mut commands) = Handle::new();
+        let stream = |id| Stream {
+            id: StreamId(id),
+            kind: StreamKind::Voice,
+            over: Over::default(),
+            next: AtomicU32::new(0),
+            handle: handle.clone(),
+        };
+        let (first, second) = (stream(1), stream(2));
+        let big = vec![0; MAX_VOICE + 1];
+        assert_eq!(first.push(MS, &big), Err(StreamError::TooLarge));
+        let mut queued = 0;
+        while first.push(MS, b"x").is_ok() {
+            queued += 1;
+        }
+        assert_eq!(first.push(MS, b"x"), Err(StreamError::Busy));
+        assert!(queued >= 100);
+        let over = second.over.clone();
+        drop(second);
+        assert!(over.load(Relaxed), "left for tick");
+        while commands.try_recv().is_ok() {}
+        let over = first.over.clone();
+        drop(first);
+        assert!(!over.load(Relaxed) && commands.try_recv().is_ok());
+        drop(commands);
+        assert_eq!(stream(3).push(MS, b"x"), Err(StreamError::Closed));
+    }
+
+    #[tokio::test]
+    async fn voice_gets_from_one_node_to_another() {
+        use tokio::time::timeout;
+        async fn soon<T>(f: impl Future<Output = T>) -> T {
+            timeout(Duration::from_secs(10), f).await.expect("stuck")
+        }
+        async fn joins(server: &Node, client: &Node, there: PeerId, here: PeerId, id: u32) {
+            for (node, peer) in [(server, there), (client, here)] {
+                let m = Membership {
+                    room: ROOM,
+                    peer,
+                    member: MemberId(id),
+                    inside: true,
+                };
+                node.handle()
+                    .with(move |_, _, out| out.moved(m))
+                    .await
+                    .unwrap();
+            }
+        }
+        let limits = Limits::default();
+        let identity = Identity::generate().unwrap();
+        let key: PublicKey = identity.public();
+        let ids = [0; 2].map(|_| Identity::generate().unwrap());
+        let keys: Vec<_> = ids.iter().map(Identity::public).collect();
+        let local = "127.0.0.1:0".parse().unwrap();
+        let mut server = Node::listen(local, identity, keys, limits).await.unwrap();
+        let mut clients = vec![];
+        for (i, id) in ids.into_iter().enumerate() {
+            let mut client = soon(Node::connect(server.local_addr(), key, id, limits))
+                .await
+                .unwrap();
+            let Event::Connected { peer: there, .. } = soon(server.next()).await.unwrap() else {
+                panic!("not connected");
+            };
+            let Event::Connected { peer: here, .. } = soon(client.next()).await.unwrap() else {
+                panic!("not connected");
+            };
+            joins(&server, &client, there, here, i as u32 + 1).await;
+            clients.push(client);
+        }
+        let room = Room {
+            id: ROOM,
+            handle: clients[0].handle(),
+        };
+        let mic = soon(room.open_stream(StreamKind::Voice)).await.unwrap();
+        let routed = Room {
+            id: ROOM,
+            handle: server.handle(),
+        };
+        soon(routed.route(MemberId(1), Route::Only(vec![MemberId(2)])))
+            .await
+            .unwrap();
+        mic.push(MS, b"hello").unwrap();
+        // Nothing else happens now, so the playout alarm alone has to deliver it.
+        let frame = loop {
+            let event = timeout(Duration::from_millis(500), clients[1].next()).await;
+            match event.expect("late").unwrap() {
+                Event::Stream { frame, .. } => break frame,
+                Event::StreamOpened { .. } => {}
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!((frame.number, &frame.data[..]), (0, &b"hello"[..]));
+        // The largest frames of both kinds pass the channels.
+        let screen = soon(room.open_stream(StreamKind::Video)).await.unwrap();
+        for (stream, size) in [(&mic, MAX_VOICE), (&screen, MAX_VIDEO)] {
+            stream.push(MS, &vec![1; size]).unwrap();
+            loop {
+                if let Event::Stream { frame, .. } = soon(clients[1].next()).await.unwrap() {
+                    assert_eq!(frame.data.len(), size);
+                    break;
+                }
+            }
+        }
+        // A link that has gone quiet: the frame is handed to the part directly, so that no
+        // datagram wakes the node and the playout alarm has to do it all.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let injected = relayed(HEARD_VOICE, 700, 0);
+        clients[1]
+            .handle()
+            .with(move |p, now, out| {
+                p.streams
+                    .receive(now, PeerId(1), injected[0], &injected[1..], out)
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        loop {
+            let event = timeout(Duration::from_millis(500), clients[1].next()).await;
+            if let Event::Stream { .. } = event.expect("late").unwrap() {
+                break;
+            }
+        }
+        mic.close();
+        loop {
+            if let Event::StreamClosed { .. } = soon(clients[1].next()).await.unwrap() {
+                break;
+            }
+        }
     }
 }
