@@ -216,14 +216,11 @@ impl Outbox {
     }
 
     pub fn enqueue(&mut self, now: Instant, payload: &[u8]) {
-        if self.mode == Mode::Latest {
-            // A message already partly on the wire is finished; other unsent ones
-            // are replaced.
-            for i in self.fresh..self.kept.len() {
-                if self.kept[i].next == 0 {
-                    self.finish(i);
-                }
-            }
+        // Each Latest enqueue replaces the previous unsent message. Only the
+        // tail can still be wholly unsent. Earlier slots are already on the
+        // wire or were retired behind a message that is still in progress.
+        if self.mode == Mode::Latest && self.kept.back().is_some_and(|m| m.next == 0) {
+            self.finish(self.kept.len() - 1);
         }
         self.make_room(payload.len());
         let k = payload.len().div_ceil(MAX_FRAGMENT).max(1);
