@@ -2,10 +2,11 @@
 //! queue, so a slow application cannot stall the network.
 use crate::{
     event::{Event, Reason},
-    handle::{Command, Handle},
+    handle::{Command, Handle, Room},
     hello::Limits,
     hub::{Action, Hub},
     part::{PeerId, Role},
+    rooms::JoinError,
     wire::channels,
 };
 use std::{
@@ -214,6 +215,12 @@ impl Node {
                 _ = &mut self.task => {}
             }
         }
+    }
+
+    /// Client only: ask to join the room of this name. Returns once the application of the
+    /// server has decided. Cancelling it leaves nothing behind.
+    pub async fn join(&self, name: &str, ticket: &[u8]) -> Result<Room, JoinError> {
+        crate::rooms::join(&self.handle, name, ticket).await
     }
 
     /// End the session with a peer and tell it `code`. Does nothing if the peer has left.
