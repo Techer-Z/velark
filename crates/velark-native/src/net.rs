@@ -12,7 +12,7 @@ use std::{
     net::{SocketAddr, UdpSocket},
     time,
 };
-use velark_timer::FineTimer;
+use velark_timer::{FineTimer, wait_readable};
 
 fn invalid(e: impl std::error::Error + Send + Sync + 'static) -> io::Error {
     io::Error::new(ErrorKind::InvalidInput, e)
@@ -199,6 +199,14 @@ fn transmit(socket: &UdpSocket, data: &[u8], to: SocketAddr, connected: bool) {
     });
 }
 
+/// Whether to wait for a datagram before reading it. A read timeout loses some on Windows.
+const WAITS_FIRST: bool = cfg!(windows);
+fn bind_std(local: SocketAddr, busy: bool) -> io::Result<UdpSocket> {
+    let socket = bind(local)?;
+    socket.set_nonblocking(busy || WAITS_FIRST)?;
+    Ok(socket)
+}
+
 /// Blocking driver over a standard UDP socket.
 pub struct Socket {
     core: Core,
@@ -212,7 +220,7 @@ impl Socket {
     pub fn listen(local: SocketAddr, config: Config) -> io::Result<Self> {
         Ok(Self {
             core: Core::new(config, local)?,
-            socket: bind(local)?,
+            socket: bind_std(local, false)?,
             busy: false,
             timeout: 0,
         })
@@ -269,7 +277,7 @@ impl Socket {
     /// Spin instead of sleeping: [`Socket::poll`] then returns at once when idle.
     /// Lowest latency, at the cost of a full CPU core.
     pub fn set_busy_poll(&mut self, busy: bool) -> io::Result<()> {
-        self.socket.set_nonblocking(busy)?;
+        self.socket.set_nonblocking(busy || WAITS_FIRST)?;
         self.busy = busy;
         Ok(())
     }
@@ -281,9 +289,8 @@ impl Socket {
     /// socket stays in use.
     pub fn rebind(&mut self, local: SocketAddr) -> io::Result<()> {
         let remote = self.core.remote.ok_or(ErrorKind::NotConnected)?;
-        let socket = bind(local)?;
+        let socket = bind_std(local, self.busy)?;
         socket.connect(remote)?;
-        socket.set_nonblocking(self.busy)?;
         self.socket = socket;
         self.core.local = local;
         self.timeout = 0;
@@ -292,8 +299,9 @@ impl Socket {
         Ok(())
     }
     /// Rebind by itself once the server has been silent for this long while
-    /// owing a reply, then with backoff. It keeps the local IP and takes any port. `None` disables it. Clients that
-    /// bind port 0 start with one second, others with `None`.
+    /// owing a reply, then with backoff. It keeps the local IP and takes any port.
+    /// `None` disables it. Clients that bind port 0 start with one second, others with
+    /// `None`.
     pub fn set_auto_rebind(&mut self, after: Option<time::Duration>) {
         self.core.set_auto_rebind(after);
     }
@@ -355,7 +363,11 @@ impl Socket {
         }
         if !self.busy {
             let until = self.core.deadline().saturating_duration_since(now);
-            self.set_timeout(until.min(wait.into()))?;
+            let until = until.min(wait.into());
+            match WAITS_FIRST {
+                true => wait_readable(&self.socket, until.into())?,
+                false => self.set_timeout(until)?,
+            }
         }
         let (n, from) = match self.receive() {
             Ok(got) => got,
@@ -545,8 +557,9 @@ mod with_tokio {
             Ok(())
         }
         /// Rebind by itself once the server has been silent for this long while
-        /// owing a reply, then with backoff. It keeps the local IP and takes any port. `None` disables it. Clients that
-        /// bind port 0 start with one second, others with `None`.
+        /// owing a reply, then with backoff. It keeps the local IP and takes any port.
+        /// `None` disables it. Clients that bind port 0 start with one second, others with
+        /// `None`.
         pub fn set_auto_rebind(&mut self, after: Option<time::Duration>) {
             self.core.set_auto_rebind(after);
         }

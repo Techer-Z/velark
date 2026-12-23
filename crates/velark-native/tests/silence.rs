@@ -39,11 +39,8 @@ fn echo(c: &mut Socket, id: ConnId, limit: Duration) -> bool {
     c.send(id, 1, b"x").unwrap();
     let (t, mut done) = (Instant::now(), false);
     while !done && t.elapsed() < limit {
-        c.poll(MS * 5, |e| match e {
-            Event::Message { .. } => done = true,
-            _ => {}
-        })
-        .unwrap();
+        c.poll(MS * 5, |e| done |= matches!(e, Event::Message { .. }))
+            .unwrap();
     }
     done
 }
@@ -116,4 +113,21 @@ fn auto_rebind_works_with_a_fixed_port_when_asked() {
     thread::sleep(MS * 1100);
     echo(&mut c, id, MS * 1500);
     assert_ne!(c.local_addr().unwrap(), port);
+}
+/// Windows can drop a datagram that arrives while a receive times out. After a rest both
+/// sides wake up on the same tick, which makes that likely.
+#[test]
+fn a_datagram_arriving_at_a_timeout_is_not_lost() {
+    let (to, key, config) = server(Duration::from_secs(30));
+    let (mut c, id) = Socket::connect(any(), to, key, config).unwrap();
+    for _ in 0..400 {
+        let rest = Instant::now();
+        while rest.elapsed() < MS * 3 {
+            c.poll(MS * 3, |_| {}).unwrap();
+        }
+        assert!(echo(&mut c, id, Duration::from_secs(5)));
+    }
+    let stats = c.endpoint().stats(id).unwrap();
+    let (lost, sent) = (stats.packets_lost, stats.packets_sent);
+    assert!(lost * 50 < sent, "{lost} of {sent} lost");
 }
