@@ -1239,6 +1239,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "velark-kit"
+version = "0.1.0"
+dependencies = [
+ "tokio",
+ "velark-native",
+]
+
+[[package]]
 name = "velark-native"
 version = "0.1.0"
 dependencies = [
