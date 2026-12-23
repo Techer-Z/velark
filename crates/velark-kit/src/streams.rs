@@ -50,7 +50,6 @@ const SERVER_OPENS: Ration = Ration {
     burst: 48,
     every: Duration::from_millis(500),
 };
-/// Closed streams that a client remembers, so that late frames do not revive them.
 /// Channels do not wait for each other, so the last frames can arrive after the close. A
 /// closed stream takes them for this long: longer than either channel keeps trying.
 const LINGER: Duration = Duration::from_millis(250);
@@ -66,6 +65,7 @@ const BYTES: Ration = Ration {
     burst: 4_000_000,
     every: Duration::from_nanos(125),
 };
+/// Closed streams that a client remembers, so that late frames do not revive them.
 const REMEMBERED: usize = 256;
 /// Members that one route can name.
 const MAX_LISTENERS: usize = 1024;
