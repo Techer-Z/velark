@@ -43,6 +43,23 @@ impl Handle {
     }
 }
 
+/// The way back to the node in something that the application answers later. Empty until
+/// `Event::attach`, and of no interest when events are compared.
+#[derive(Clone, Default)]
+#[allow(dead_code)] // The parts will use it.
+pub(crate) struct Back(pub Option<Handle>);
+impl PartialEq for Back {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+impl Eq for Back {}
+impl std::fmt::Debug for Back {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Back")
+    }
+}
+
 /// A room of the server, or one that this client is in. Every part adds its own methods in
 /// its own file. Cheap to clone, and it does not keep the room alive.
 #[derive(Clone)]

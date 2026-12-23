@@ -1,5 +1,5 @@
 //! What the application gets to see.
-use crate::part::PeerId;
+use crate::{handle::Handle, part::PeerId};
 use velark_native::{CloseReason, PublicKey};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -9,6 +9,17 @@ pub enum Event {
     Connected { peer: PeerId, key: PublicKey },
     /// The last event about this peer.
     Disconnected { peer: PeerId, reason: Reason },
+    // ---- rooms ----
+    // ---- state ----
+    // ---- calls ----
+    // ---- streams ----
+}
+impl Event {
+    /// Parts know no handles. Give one to the events that the application can answer.
+    pub(crate) fn attach(&mut self, _handle: &Handle) {
+        // ---- rooms ----
+        // ---- calls ----
+    }
 }
 
 /// Why a session ended.

@@ -197,7 +197,8 @@ impl Node {
         loop {
             {
                 let mut waiting = self.inbox.lock();
-                if let Some(event) = waiting.events.pop_front() {
+                if let Some(mut event) = waiting.events.pop_front() {
+                    event.attach(&self.handle);
                     return Ok(event);
                 }
                 if let Some(error) = waiting.ended.take() {
