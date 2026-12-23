@@ -4,6 +4,7 @@
 
 mod calls;
 mod event;
+mod handle;
 mod hello;
 mod hub;
 mod node;
@@ -17,7 +18,8 @@ mod wire;
 mod sim;
 
 pub use event::{Event, Reason};
+pub use handle::Room;
 pub use hello::Limits;
 pub use node::{Error, Node};
-pub use part::PeerId;
+pub use part::{MemberId, PeerId, RoomId};
 pub use velark_native::{Identity, PublicKey};
