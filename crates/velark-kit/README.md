@@ -12,7 +12,9 @@ cargo run -p velark-kit --example room -- join <addr> <key> ann  # on each other
 cargo run -p velark-kit --example room -- selftest               # all of it on one machine
 ```
 
-[The example](examples/room.rs) has chat, a position in shared state, a call and voice. The voice is a generated tone. No audio device is used.
+[The example](examples/room.rs) has chat, a position in shared state, a call, voice and reconnecting. The voice is a generated tone. No audio device is used. `selftest` includes a server that stops and starts again.
+
+The server of the example makes a new key with every start, so a client does not find it again after you restart it. Your server has to keep its key: store `Identity::private` and restore it with `Identity::from_private`.
 
 ## A short example
 
@@ -73,6 +75,42 @@ Every event about a room carries a `Room`, which you can act on at once. `room.m
 
 A `Room` stops working when what it named has ended: on a server the room, on a client the session. It then fails with `Gone`, or `Closed` for streams.
 
+## Losing the connection
+
+A client that loses its session dials again by itself and joins its rooms again, with the same tickets. The application has to do little:
+
+```rust,no_run
+use velark_kit::{Error, Event, Node, Room, StreamKind};
+
+# async fn example(mut node: Node, mut room: Room) -> Result<(), Box<dyn std::error::Error>> {
+let mut mic = Some(room.open_stream(StreamKind::Voice).await?);
+loop {
+    match node.next().await {
+        // Calls in flight end as `Unknown`. Until `Rejoined`, the old `Room` fails.
+        Ok(Event::Disconnected { .. }) => mic = None,
+        Ok(Event::Rejoined { room: new, .. }) => {
+            room = new; // We are a new member. `room.me()` has the new id.
+            mic = Some(room.open_stream(StreamKind::Voice).await?);
+        }
+        // The state is current again. What changed was reported before this.
+        Ok(Event::Resynced { .. }) => {}
+        // The server did not let us back in.
+        Ok(Event::RejoinFailed { error, .. }) => return Err(error.into()),
+        // No more dialing: ended on purpose, or `Limits::reconnect` ran out.
+        Err(Error::Ended(reason)) => return Err(format!("over: {reason:?}").into()),
+        Err(error) => return Err(error.into()),
+        Ok(_) => {}
+    }
+}
+# }
+```
+
+* It dials again after a lost or slow session, one replaced by a newer one with the same key, and a server that stopped. It does not if either application disconnected the other, the versions differ or the protocol was broken.
+* It gives up after `Limits::reconnect`: 5 minutes by default. Zero never dials again, and there is no `Error::Ended` then.
+* Room messages that were on their way may or may not have arrived. Nothing is sent again.
+* The server sees a newcomer and decides again. If it has not noticed the loss yet, the old member is still there for a while. [The example](examples/room.rs) puts it out when the same key comes back.
+* Streams are not opened again.
+
 ## Promises
 
 These hold while the session lasts.
@@ -115,7 +153,7 @@ Defaults are in `Limits`. Fixed sizes are not configurable.
 
 * **No end-to-end encryption between members.** Traffic is encrypted between each client and the server. The server sees everything, including all voice.
 * **No direct connections** between clients. Everything goes through the server.
-* No reopening of streams after a lost connection. The client dials and joins its rooms again by itself, but the application has to open its streams anew after `Rejoined`.
+* No reopening of streams after a lost connection, see [Losing the connection](#losing-the-connection).
 * No audio or video capture, codecs or playback. Frames are bytes.
 * No browsers.
 

@@ -4,7 +4,12 @@
 //! `room join <addr> <server-key> <name>`   on each other device
 //! `room selftest`                          all of it in one process, over loopback
 //!
-//! The server prints its key when it starts. It is new with every start.
+//! The server prints its key when it starts. It is new with every start, so clients only find
+//! a restarted server if its application keeps the key, as `selftest` does.
+//!
+//! A client that loses the server says so, dials again by itself and joins the room again. It
+//! asks for its old position and goes on talking if it was. The kit does the dialing and the
+//! joining, the rest is up to the application, see `Event::Rejoined` below.
 //!
 //! In the room, a line is chat. `/move x y` (0 to 100) asks the server to move you,
 //! `/who` lists who is there, `/talk` sends 3 s of a generated tone and `/quit` leaves.
@@ -22,8 +27,8 @@ use std::{
 };
 use tokio::{sync::mpsc, task::JoinHandle, time::timeout};
 use velark_kit::{
-    CallError, Event, Identity, JoinError, Limits, MemberId, Node, PeerId, PublicKey, Room,
-    StreamId, StreamKind,
+    CallError, Error as NodeError, Event, Identity, JoinError, Limits, MemberId, Node, PeerId,
+    PublicKey, Room, StreamError, StreamId, StreamKind,
 };
 
 type Failure = Box<dyn Error + Send + Sync>;
@@ -35,6 +40,8 @@ const MOVE: u16 = 1;
 /// Refusal codes, of joins and of calls.
 const BAD_NAME: u8 = 1;
 const NAME_TAKEN: u8 = 2;
+/// The code of the kick for a member that has come back as a new one.
+const REPLACED: u8 = 3;
 const OUTSIDE: u16 = 3;
 
 /// 20 ms of 16-bit mono at 8 kHz.
@@ -78,27 +85,38 @@ fn read_place(value: &[u8]) -> Option<(i32, i32, String)> {
 
 struct Guest {
     name: String,
+    key: PublicKey,
     room: Room,
     member: MemberId,
 }
 
 /// A server that anyone may enter.
-async fn listen(addr: SocketAddr) -> Result<(Node, PublicKey), Failure> {
-    let identity = Identity::generate()?;
-    let key = identity.public();
+async fn listen(addr: SocketAddr, identity: Identity) -> Result<Node, Failure> {
     let mut limits = Limits::default();
     limits.strangers = 32;
-    let node = Node::listen(addr, identity, [], limits).await?;
-    Ok((node, key))
+    Ok(Node::listen(addr, identity, [], limits).await?)
 }
 
 async fn serve(mut node: Node, say: Say) -> Result<(), Failure> {
+    let mut keys: HashMap<PeerId, PublicKey> = HashMap::new();
     let mut guests: HashMap<PeerId, Guest> = HashMap::new();
     loop {
         match node.next().await? {
+            Event::Connected { peer, key } => {
+                keys.insert(peer, key);
+            }
+            Event::Disconnected { peer, .. } => {
+                keys.remove(&peer);
+            }
             Event::JoinRequest(ask) => {
+                // Dropping a request refuses it.
+                let Some(&key) = keys.get(&ask.peer()) else {
+                    continue;
+                };
                 let name = String::from_utf8_lossy(ask.ticket()).into_owned();
-                let taken = guests.values().any(|g| g.name == name);
+                // A client that lost its session may be back before we have noticed. It
+                // has the same key, and its name is still its own.
+                let taken = guests.values().any(|g| g.name == name && g.key != key);
                 if ask.room() != ROOM || !good_name(&name) || taken {
                     let code = if taken { NAME_TAKEN } else { BAD_NAME };
                     // It may have left already.
@@ -108,10 +126,20 @@ async fn serve(mut node: Node, say: Say) -> Result<(), Failure> {
                 let Ok((room, member)) = ask.accept().await else {
                     continue;
                 };
+                for old in guests.values().filter(|g| g.name == name) {
+                    // Gone already if the session has ended meanwhile.
+                    let _ = old.room.kick(old.member, REPLACED).await;
+                }
                 // The client may be gone again. Then `MemberLeft` follows and tidies up.
                 let _ = room.set(member.get(), &place(0, 0, &name)).await;
                 say(format!("{name} joined"));
-                guests.insert(ask.peer(), Guest { name, room, member });
+                let guest = Guest {
+                    name,
+                    key,
+                    room,
+                    member,
+                };
+                guests.insert(ask.peer(), guest);
             }
             Event::MemberLeft { peer, .. } => {
                 if let Some(guest) = peer.and_then(|p| guests.remove(&p)) {
@@ -165,6 +193,8 @@ async fn serve(mut node: Node, say: Say) -> Result<(), Failure> {
 #[derive(Default)]
 struct Heard {
     frames: u32,
+    /// The highest frame number, to tell how many there were.
+    last: u32,
     /// Arrival minus capture time, least and most, in seconds from an unknown zero.
     delay: Option<(f64, f64)>,
 }
@@ -177,6 +207,10 @@ struct Client {
     places: BTreeMap<u32, (i32, i32, String)>,
     heard: HashMap<(MemberId, StreamId), Heard>,
     talking: Option<JoinHandle<()>>,
+    /// When what we are saying ends.
+    talk_until: Instant,
+    /// The last position that the server gave us on request.
+    wanted: Option<(i32, i32)>,
 }
 
 impl Client {
@@ -188,7 +222,14 @@ impl Client {
         }
     }
 
-    fn event(&mut self, event: Event) {
+    fn who(&self) -> String {
+        let all: Vec<_> = (self.places.values())
+            .map(|(x, y, name)| format!("{name} at {x} {y}"))
+            .collect();
+        all.join(", ")
+    }
+
+    async fn event(&mut self, node: &Node, event: Event) -> Result<(), Failure> {
         match event {
             Event::Message { from, body, .. } => {
                 let text = String::from_utf8_lossy(&body);
@@ -214,6 +255,7 @@ impl Client {
                 let delay = self.started.elapsed().as_secs_f64() - frame.captured_at.as_secs_f64();
                 let heard = self.heard.entry((from, stream)).or_default();
                 heard.frames += 1;
+                heard.last = heard.last.max(frame.number);
                 let (least, most) = heard.delay.unwrap_or((delay, delay));
                 heard.delay = Some((least.min(delay), most.max(delay)));
             }
@@ -222,13 +264,53 @@ impl Client {
                 let name = self.name_of(from);
                 let spread = heard.delay.map_or(0.0, |(least, most)| most - least);
                 (self.say)(format!(
-                    "* voice of {name}: {} of {FRAMES} frames came in time, delay spread {:.0} ms",
+                    "* voice of {name}: {} of {} frames came in time, delay spread {:.0} ms",
                     heard.frames,
+                    heard.last + 1,
                     spread * 1000.0
                 ));
             }
             Event::Removed { code, .. } => (self.say)(format!("* put out, code {code}")),
+            // The kit dials again by itself. Until `Rejoined`, the old `Room` fails.
+            Event::Disconnected { reason, .. } => {
+                (self.say)(format!("* lost the server: {reason:?}"));
+                // Its stream is closed for good.
+                if let Some(talking) = self.talking.take() {
+                    talking.abort();
+                }
+            }
+            // We are in again, as a new member of what may be a new server.
+            Event::Rejoined { room, .. } => {
+                self.room = room;
+                (self.say)("* back in the room".into());
+                if let Some((x, y)) = self.wanted {
+                    self.move_to(node, x, y).await;
+                }
+                let left = self.talk_until.saturating_duration_since(Instant::now());
+                let frames = (left.as_millis() / FRAME.as_millis()) as u32;
+                if frames > 0 {
+                    self.talk(frames).await;
+                }
+            }
+            // All `State` events that tell what changed while we were away came before.
+            Event::Resynced { .. } => (self.say)(format!("* up to date again: {}", self.who())),
+            Event::RejoinFailed { error, .. } => {
+                return Err(format!("not let back in: {error}").into());
+            }
             _ => {}
+        }
+        Ok(())
+    }
+
+    async fn move_to(&mut self, node: &Node, x: i32, y: i32) {
+        let body = [x.to_be_bytes(), y.to_be_bytes()].concat();
+        match node.call(MOVE, &body, Duration::from_secs(2)).await {
+            Ok(_) => {
+                self.wanted = Some((x, y));
+                (self.say)("* moved".into());
+            }
+            Err(CallError::Refused(_)) => (self.say)("* the server refused that move".into()),
+            Err(e) => (self.say)(format!("* move: {e}")),
         }
     }
 
@@ -238,28 +320,16 @@ impl Client {
         match words.next() {
             None => {}
             Some("/quit") => return false,
-            Some("/who") => {
-                let all: Vec<_> = (self.places.values())
-                    .map(|(x, y, name)| format!("{name} at {x} {y}"))
-                    .collect();
-                (self.say)(format!("* here: {}", all.join(", ")));
-            }
+            Some("/who") => (self.say)(format!("* here: {}", self.who())),
             Some("/move") => {
                 let mut number = || words.next().and_then(|w| w.parse::<i32>().ok());
                 let (Some(x), Some(y)) = (number(), number()) else {
                     (self.say)("* use /move x y".into());
                     return true;
                 };
-                let body = [x.to_be_bytes(), y.to_be_bytes()].concat();
-                match node.call(MOVE, &body, Duration::from_secs(2)).await {
-                    Ok(_) => (self.say)("* moved".into()),
-                    Err(CallError::Refused(_)) => {
-                        (self.say)("* the server refused that move".into());
-                    }
-                    Err(e) => (self.say)(format!("* move: {e}")),
-                }
+                self.move_to(node, x, y).await;
             }
-            Some("/talk") => self.talk().await,
+            Some("/talk") => self.talk(FRAMES).await,
             Some(word) if word.starts_with('/') => {
                 (self.say)("* commands: /move x y, /who, /talk, /quit".into());
             }
@@ -273,7 +343,7 @@ impl Client {
     }
 
     /// Send the tone from a task of its own, so that we still hear the others.
-    async fn talk(&mut self) {
+    async fn talk(&mut self, frames: u32) {
         if self.talking.as_ref().is_some_and(|t| !t.is_finished()) {
             (self.say)("* you are talking already".into());
             return;
@@ -282,13 +352,14 @@ impl Client {
             Ok(stream) => stream,
             Err(e) => return (self.say)(format!("* cannot talk: {e}")),
         };
-        (self.say)("* talking for 3 s".into());
+        self.talk_until = Instant::now() + FRAME * frames;
+        (self.say)(format!("* talking for {frames} frames"));
         let say = self.say.clone();
         self.talking = Some(tokio::spawn(async move {
             let mut beat = tokio::time::interval(FRAME);
             let start = Instant::now();
             let mut dropped = 0;
-            for n in 0..FRAMES {
+            for n in 0..frames {
                 beat.tick().await;
                 let tone: Vec<u8> = (0..SAMPLES)
                     .flat_map(|i| {
@@ -297,8 +368,11 @@ impl Client {
                         (sample as i16).to_le_bytes()
                     })
                     .collect();
-                if stream.push(start.elapsed(), &tone).is_err() {
-                    dropped += 1;
+                match stream.push(start.elapsed(), &tone) {
+                    Ok(()) => {}
+                    // The session has ended. `Rejoined` opens a new stream.
+                    Err(StreamError::Closed) => return,
+                    Err(_) => dropped += 1,
                 }
             }
             say(format!("* done talking, {dropped} frames not sent"));
@@ -309,11 +383,12 @@ impl Client {
 async fn join(
     addr: SocketAddr,
     key: PublicKey,
+    identity: Identity,
     name: &str,
     mut lines: mpsc::Receiver<String>,
     say: Say,
 ) -> Result<(), Failure> {
-    let mut node = Node::connect(addr, key, Identity::generate()?, Limits::default()).await?;
+    let mut node = Node::connect(addr, key, identity, Limits::default()).await?;
     let room = match node.join(ROOM, name.as_bytes()).await {
         Ok(room) => room,
         Err(JoinError::Refused(NAME_TAKEN)) => return Err("that name is taken".into()),
@@ -328,6 +403,8 @@ async fn join(
         places: BTreeMap::new(),
         heard: HashMap::new(),
         talking: None,
+        talk_until: Instant::now(),
+        wanted: None,
     };
     loop {
         tokio::select! {
@@ -336,11 +413,14 @@ async fn join(
                 // `/quit` or the end of the input.
                 _ => break,
             },
-            event = node.next() => match event? {
-                Event::Disconnected { reason, .. } => {
-                    return Err(format!("lost the server: {reason:?}").into());
+            event = node.next() => match event {
+                Ok(event) => client.event(&node, event).await?,
+                // It does not dial again: the server ended it on purpose, or has not
+                // answered for `Limits::reconnect`.
+                Err(NodeError::Ended(reason)) => {
+                    return Err(format!("the session is over: {reason:?}").into());
                 }
-                event => client.event(event),
+                Err(e) => return Err(e.into()),
             },
         }
     }
@@ -361,14 +441,24 @@ impl Log {
         let log = self.0.clone();
         Arc::new(move |line| log.lock().unwrap_or_else(|e| e.into_inner()).push(line))
     }
-    fn find(&self, what: &str) -> Option<String> {
+    fn find(&self, what: &str, skip: usize) -> Option<String> {
         let log = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        log.iter().find(|line| line.contains(what)).cloned()
+        log.iter()
+            .filter(|line| line.contains(what))
+            .nth(skip)
+            .cloned()
+    }
+    fn clear(&self) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
     async fn wait(&self, what: &str) -> Result<String, Failure> {
+        self.wait_for(what, 0).await
+    }
+    /// The line with `what` that follows `skip` others with it.
+    async fn wait_for(&self, what: &str, skip: usize) -> Result<String, Failure> {
         let found = async {
             loop {
-                if let Some(line) = self.find(what) {
+                if let Some(line) = self.find(what, skip) {
                     return line;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -385,29 +475,48 @@ struct User {
     task: JoinHandle<Result<(), Failure>>,
 }
 impl User {
-    async fn enter(addr: SocketAddr, key: PublicKey, name: &'static str) -> Result<Self, Failure> {
+    async fn enter(
+        addr: SocketAddr,
+        key: PublicKey,
+        identity: Identity,
+        name: &'static str,
+    ) -> Result<Self, Failure> {
         let log = Log::default();
         let (lines, typed) = mpsc::channel(8);
         let say = log.say();
-        let task = tokio::spawn(async move { join(addr, key, name, typed, say).await });
+        let task = tokio::spawn(join(addr, key, identity, name, typed, say));
         log.wait("you are in the room").await?;
         Ok(Self { log, lines, task })
     }
     async fn types(&self, line: &str) -> Result<(), Failure> {
         Ok(self.lines.send(line.into()).await?)
     }
+    async fn quit(self) -> Result<(), Failure> {
+        self.types("/quit").await?;
+        self.task.await?
+    }
+}
+
+/// How many frames a listener says it got.
+fn frames_in(line: &str) -> u32 {
+    let number = line.split(": ").nth(1).and_then(|r| r.split(' ').next());
+    number.and_then(|n| n.parse().ok()).unwrap_or(0)
 }
 
 async fn selftest() -> Result<(), Failure> {
-    let (node, key) = listen("127.0.0.1:0".parse()?).await?;
+    let identity = Identity::generate()?;
+    let key = identity.public();
+    let node = listen("127.0.0.1:0".parse()?, identity.clone()).await?;
     let addr = node.local_addr();
     let server = tokio::spawn(serve(node, Log::default().say()));
 
-    let ann = User::enter(addr, key, "ann").await?;
-    let bob = User::enter(addr, key, "bob").await?;
-    let cyd = User::enter(addr, key, "cyd").await?;
+    let cyds = Identity::generate()?;
+    let ann = User::enter(addr, key, Identity::generate()?, "ann").await?;
+    let bob = User::enter(addr, key, Identity::generate()?, "bob").await?;
+    let cyd = User::enter(addr, key, cyds.clone(), "cyd").await?;
     let (_nobody, typed) = mpsc::channel(1);
-    let twin = join(addr, key, "ann", typed, Log::default().say()).await;
+    let other = Identity::generate()?;
+    let twin = join(addr, key, other, "ann", typed, Log::default().say()).await;
     if twin.is_ok() {
         return Err("two got the same name".into());
     }
@@ -438,29 +547,67 @@ async fn selftest() -> Result<(), Failure> {
     }
     println!("move: {who}");
 
+    // The server stops while ann is talking, and starts again on the same port.
     ann.types("/talk").await?;
-    for user in [&bob, &cyd] {
-        let line = user.log.wait("voice of ann").await?;
-        let frames: Option<u32> = (line.split(": ").nth(1))
-            .and_then(|rest| rest.split(' ').next())
-            .and_then(|n| n.parse().ok());
-        // A busy machine may make a few late.
-        if frames.is_none_or(|n| n < FRAMES * 4 / 5) {
-            return Err(format!("too little voice: {line}").into());
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    for user in [&ann, &bob, &cyd] {
+        user.log.clear();
+    }
+    server.abort();
+    let _ = server.await;
+    // The port is free once the old node has said its goodbyes.
+    let node = loop {
+        match listen(addr, identity.clone()).await {
+            Ok(node) => break node,
+            Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
         }
-        println!("{line}");
+    };
+    let server = tokio::spawn(serve(node, Log::default().say()));
+    for user in [&ann, &bob, &cyd] {
+        user.log.wait("lost the server").await?;
+        user.log.wait("back in the room").await?;
+        user.log.wait("up to date again").await?;
+    }
+    println!("restart: all three lost the server, came back and caught up");
+    for user in [&ann, &bob, &cyd] {
+        // The others may have come back after us, so ask until all are there.
+        let all = ["ann at 0 0", "bob at 3 4", "cyd at 0 0"];
+        for asked in 0.. {
+            user.types("/who").await?;
+            let who = user.log.wait_for("* here:", asked).await?;
+            if all.iter().all(|one| who.contains(one)) && who.matches(" at ").count() == 3 {
+                break;
+            }
+            if asked == 100 {
+                return Err(format!("wrong after the restart: {who}").into());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+    println!("state: everybody sees bob at 3 4 again");
+    for user in [&bob, &cyd] {
+        // The stream that was cut, and the one that ann opened again.
+        for part in 0..2 {
+            let line = user.log.wait_for("voice of ann", part).await?;
+            // A busy machine may make some late.
+            if frames_in(&line) < 20 {
+                return Err(format!("too little voice: {line}").into());
+            }
+            println!("{line}");
+        }
     }
 
-    cyd.types("/quit").await?;
-    cyd.task.await??;
+    // A client that is back before the server has noticed it was gone.
+    let again = User::enter(addr, key, cyds, "cyd").await?;
+    cyd.log.wait("put out").await?;
+    cyd.quit().await?;
+    again.quit().await?;
     ann.log.wait("cyd is gone").await?;
     bob.log.wait("cyd is gone").await?;
-    println!("leave: the others saw it");
+    println!("leave: a new cyd replaced the old one, and the others saw it go");
 
-    for user in [ann, bob] {
-        user.types("/quit").await?;
-        user.task.await??;
-    }
+    ann.quit().await?;
+    bob.quit().await?;
     server.abort();
     Ok(())
 }
@@ -481,7 +628,10 @@ async fn main() -> Result<(), Failure> {
     match args[..] {
         ["serve"] | ["serve", _] => {
             let addr = args.get(1).copied().unwrap_or("0.0.0.0:7000");
-            let (node, key) = listen(addr.parse()?).await?;
+            // Keep this somewhere safe to let clients find the server after a restart.
+            let identity = Identity::generate()?;
+            let key = identity.public();
+            let node = listen(addr.parse()?, identity).await?;
             println!("listening on {}", node.local_addr());
             println!("server key {}", hex(&key));
             serve(node, print).await
@@ -500,7 +650,8 @@ async fn main() -> Result<(), Failure> {
                     }
                 }
             });
-            join(addr.parse()?, key, name, lines, print).await
+            let identity = Identity::generate()?;
+            join(addr.parse()?, key, identity, name, lines, print).await
         }
         ["selftest"] => {
             let done = timeout(Duration::from_secs(9), selftest()).await;
