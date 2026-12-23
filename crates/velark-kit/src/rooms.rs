@@ -207,6 +207,7 @@ pub(crate) struct Grant {
     member: MemberId,
     /// Set if nobody will ever use this membership.
     abandoned: Arc<AtomicBool>,
+    era: u32,
 }
 type Answer = oneshot::Receiver<Result<Grant, JoinError>>;
 
@@ -232,7 +233,13 @@ impl Drop for Waiting {
         let handle = self.handle.clone();
         self.runtime.spawn(async move {
             let _ = handle
-                .with(move |parts, _, out| parts.rooms.leave(grant.room, Some(grant.member), out))
+                .with(move |parts, _, out| {
+                    // The ids of a lost session may name something else by now.
+                    if parts.rooms.stale(grant.era) {
+                        return Ok(());
+                    }
+                    parts.rooms.leave(grant.room, Some(grant.member), out)
+                })
                 .await;
         });
     }
@@ -260,7 +267,7 @@ pub(crate) async fn join(handle: &Handle, name: &str, ticket: &[u8]) -> Result<R
     let grant = answer.map_err(|_| JoinError::Closed)??;
     Ok(Room {
         id: grant.room,
-        handle: handle.clone(),
+        handle: handle.at(grant.era),
     })
 }
 
@@ -289,10 +296,15 @@ impl Room {
         &self,
         f: impl FnOnce(&mut Rooms, RoomId, &mut Out) -> Result<T, RoomError> + Send + 'static,
     ) -> Result<T, RoomError> {
-        let id = self.id;
+        let (id, era) = (self.id, self.handle.era());
         let done = self
             .handle
-            .with(move |parts, _, out| f(&mut parts.rooms, id, out))
+            .with(move |parts, _, out| {
+                if parts.rooms.stale(era) {
+                    return Err(RoomError::Gone);
+                }
+                f(&mut parts.rooms, id, out)
+            })
             .await;
         done.map_err(|_| RoomError::Closed)?
     }
@@ -316,8 +328,18 @@ impl Room {
             .await
     }
     /// Client only. A `Room` names the room, so this also ends a later membership of it.
+    /// After a lost session and before `Rejoined`, this stops the room from being joined
+    /// again.
     pub async fn leave(&self) -> Result<(), RoomError> {
-        self.run(|rooms, id, out| rooms.leave(id, None, out)).await
+        let (id, era) = (self.id, self.handle.era());
+        let done = self.handle.with(move |parts, _, out| {
+            if parts.rooms.stale(era) {
+                parts.rooms.give_up_rejoin(id, era)
+            } else {
+                parts.rooms.leave(id, None, out)
+            }
+        });
+        done.await.map_err(|_| RoomError::Closed)?
     }
     /// Server only: put a member out and tell it `code`.
     pub async fn kick(&self, member: MemberId, code: u8) -> Result<(), RoomError> {
@@ -364,7 +386,14 @@ struct Server {
 
 struct Asked {
     name: String,
-    waiter: oneshot::Sender<Result<Grant, JoinError>>,
+    ticket: Vec<u8>,
+    waiter: Waiter,
+}
+
+enum Waiter {
+    App(oneshot::Sender<Result<Grant, JoinError>>),
+    /// A room that we join again, by its key in `rejoin`.
+    Rejoin(u32),
 }
 
 struct Joined {
@@ -372,6 +401,30 @@ struct Joined {
     me: MemberId,
     others: BTreeSet<MemberId>,
     abandoned: Arc<AtomicBool>,
+    /// Kept while we are in the room, to join it again.
+    ticket: Vec<u8>,
+}
+
+/// A room that we were in when a session was lost, and are not yet in again.
+struct Rejoin {
+    name: String,
+    ticket: Vec<u8>,
+    /// The id the application knows it by, and the session that was in.
+    was: RoomId,
+    era: u32,
+    abandoned: Arc<AtomicBool>,
+}
+
+/// What `state` has to do with the values that it kept of a lost room.
+pub(crate) enum Carry {
+    /// They are the values of this room until its own have arrived.
+    Adopt {
+        room: RoomId,
+        key: u32,
+    },
+    Forget {
+        key: u32,
+    },
 }
 
 #[derive(Default)]
@@ -381,6 +434,12 @@ struct Client {
     pending: BTreeMap<u32, Asked>,
     rooms: BTreeMap<RoomId, Joined>,
     request: u32,
+    /// Sessions lost so far. A `Room` of an earlier one is stale.
+    era: u32,
+    /// At most as many as `rooms`, by a key that is never used again.
+    rejoin: BTreeMap<u32, Rejoin>,
+    last_key: u32,
+    carried: Vec<Carry>,
 }
 
 pub(crate) struct Rooms {
@@ -400,6 +459,15 @@ pub(crate) struct Rooms {
     moves: Vec<Membership>,
 }
 
+fn join_message(request: u32, name: &str, ticket: &[u8]) -> Vec<u8> {
+    let mut message = vec![JOIN];
+    message.extend(request.to_be_bytes());
+    message.push(name.len() as u8);
+    message.extend(name.as_bytes());
+    message.extend((ticket.len() as u16).to_be_bytes());
+    message.extend(ticket);
+    message
+}
 fn head(kind: u8, room: RoomId) -> Vec<u8> {
     let mut out = vec![kind];
     out.extend(room.0.to_be_bytes());
@@ -453,13 +521,87 @@ impl Rooms {
     fn room(&self, id: RoomId) -> Room {
         Room {
             id,
-            handle: self.unattached.clone(),
+            handle: self.unattached.at(self.client.era),
         }
     }
     fn only(&self, role: Role) -> Result<(), RoomError> {
         (self.role == role)
             .then_some(())
             .ok_or(RoomError::WrongRole)
+    }
+
+    // ---- client: after a lost session ----
+
+    /// Whether a `Room` of this age is of an earlier session.
+    pub fn stale(&self, era: u32) -> bool {
+        era != self.client.era
+    }
+
+    /// Remember the rooms we are in, before the session goes. Returns their keys.
+    pub fn park(&mut self) -> Vec<(RoomId, u32)> {
+        let client = &mut self.client;
+        let mut parked = vec![];
+        for (&was, joined) in &client.rooms {
+            if joined.abandoned.load(Ordering::Relaxed) {
+                continue;
+            }
+            client.last_key += 1;
+            let rejoin = Rejoin {
+                name: joined.name.clone(),
+                ticket: joined.ticket.clone(),
+                was,
+                era: client.era,
+                abandoned: joined.abandoned.clone(),
+            };
+            client.rejoin.insert(client.last_key, rejoin);
+            parked.push((was, client.last_key));
+        }
+        parked
+    }
+
+    /// Nothing will be joined again.
+    pub fn forget_rejoins(&mut self) {
+        self.client.rejoin.clear();
+        self.client.carried.clear();
+    }
+
+    pub fn take_carried(&mut self) -> Vec<Carry> {
+        std::mem::take(&mut self.client.carried)
+    }
+
+    fn give_up_rejoin(&mut self, was: RoomId, era: u32) -> Result<(), RoomError> {
+        let found = self.client.rejoin.iter();
+        let mut found = found.filter(|(_, r)| (r.was, r.era) == (was, era));
+        let key = *found.next().ok_or(RoomError::Gone)?.0;
+        self.client.rejoin.remove(&key);
+        self.client.carried.push(Carry::Forget { key });
+        Ok(())
+    }
+
+    /// Ask for the rooms of the lost session again.
+    fn rejoin(&mut self, server: PeerId, out: &mut Out) {
+        let client = &mut self.client;
+        let gone = |r: &Rejoin| r.abandoned.load(Ordering::Relaxed);
+        let dropped = client.rejoin.iter().filter(|(_, r)| gone(r));
+        let dropped: Vec<u32> = dropped.map(|(&key, _)| key).collect();
+        for key in dropped {
+            client.rejoin.remove(&key);
+            client.carried.push(Carry::Forget { key });
+        }
+        for (&key, r) in &client.rejoin {
+            client.request = client.request.wrapping_add(1);
+            send(
+                out,
+                server,
+                join_message(client.request, &r.name, &r.ticket),
+            );
+            let asked = Asked {
+                name: r.name.clone(),
+                ticket: r.ticket.clone(),
+                waiter: Waiter::Rejoin(key),
+            };
+            client.pending.insert(client.request, asked);
+        }
     }
 
     // ---- server: answers ----
@@ -730,10 +872,15 @@ impl Rooms {
             return Err(JoinError::WrongRole);
         }
         check(&name, ticket)?;
+        let rejoining = |r: &Rejoin| r.name == name && !r.abandoned.load(Ordering::Relaxed);
+        if self.client.rejoin.values().any(rejoining) {
+            return Err(JoinError::AlreadyJoined);
+        }
         let (server, _) = self.client.server.ok_or(JoinError::Disconnected)?;
         self.forget_abandoned(out);
         let client = &mut self.client;
-        let waiting = |a: &Asked| a.name == name && !a.waiter.is_closed();
+        let waiting =
+            |a: &Asked| a.name == name && matches!(&a.waiter, Waiter::App(w) if !w.is_closed());
         if client.rooms.values().any(|r| r.name == name) || client.pending.values().any(waiting) {
             return Err(JoinError::AlreadyJoined);
         }
@@ -742,17 +889,14 @@ impl Rooms {
             return Err(JoinError::Full);
         }
         client.request = client.request.wrapping_add(1);
-        let mut message = vec![JOIN];
-        message.extend(client.request.to_be_bytes());
-        message.push(name.len() as u8);
-        message.extend(name.as_bytes());
-        message.extend((ticket.len() as u16).to_be_bytes());
-        message.extend(ticket);
-        send(out, server, message);
+        send(out, server, join_message(client.request, &name, ticket));
         let (waiter, answer) = oneshot::channel();
-        client
-            .pending
-            .insert(client.request, Asked { name, waiter });
+        let asked = Asked {
+            name,
+            ticket: ticket.to_vec(),
+            waiter: Waiter::App(waiter),
+        };
+        client.pending.insert(client.request, asked);
         Ok(answer)
     }
 
@@ -905,7 +1049,17 @@ impl Rooms {
                     _ => return Err(Violation),
                 };
                 let asked = self.client.pending.remove(&request).ok_or(Violation)?;
-                let _ = asked.waiter.send(Err(error));
+                match asked.waiter {
+                    Waiter::App(waiter) => {
+                        let _ = waiter.send(Err(error));
+                    }
+                    Waiter::Rejoin(key) => {
+                        if let Some(r) = self.client.rejoin.remove(&key) {
+                            self.client.carried.push(Carry::Forget { key });
+                            out.event(Event::RejoinFailed { was: r.was, error });
+                        }
+                    }
+                }
                 Ok(())
             }
             REMOVED => {
@@ -998,22 +1152,48 @@ impl Rooms {
             return Err(Violation);
         }
         let abandoned = Arc::new(AtomicBool::new(false));
-        let grant = Grant {
-            room: id,
-            member: me,
-            abandoned: abandoned.clone(),
+        // The room as the application knew it, if this is one that we join again.
+        let mut again = None;
+        let abandoned = match asked.waiter {
+            Waiter::App(waiter) => {
+                let grant = Grant {
+                    room: id,
+                    member: me,
+                    abandoned: abandoned.clone(),
+                    era: self.client.era,
+                };
+                // Nobody waits any more, so leave again. The parts never hear of it.
+                if waiter.send(Ok(grant)).is_err() {
+                    send(out, from, about(LEAVE, id, me));
+                    return Ok(());
+                }
+                abandoned
+            }
+            Waiter::Rejoin(key) => {
+                let wanted = self.client.rejoin.remove(&key);
+                let wanted = wanted.filter(|r| !r.abandoned.load(Ordering::Relaxed));
+                let Some(r) = wanted else {
+                    self.client.carried.push(Carry::Forget { key });
+                    send(out, from, about(LEAVE, id, me));
+                    return Ok(());
+                };
+                again = Some((r.was, key));
+                r.abandoned
+            }
         };
-        // Nobody waits any more, so leave again. The parts never hear of it.
-        if asked.waiter.send(Ok(grant)).is_err() {
-            send(out, from, about(LEAVE, id, me));
-            return Ok(());
-        }
         out.moved(Membership {
             room: id,
             peer: from,
             member: me,
             inside: true,
         });
+        if let Some((was, key)) = again {
+            self.client.carried.push(Carry::Adopt { room: id, key });
+            out.event(Event::Rejoined {
+                room: self.room(id),
+                was,
+            });
+        }
         for &member in &others {
             out.event(Event::MemberJoined {
                 room: self.room(id),
@@ -1026,6 +1206,7 @@ impl Rooms {
             me,
             others,
             abandoned,
+            ticket: asked.ticket,
         };
         self.client.rooms.insert(id, joined);
         Ok(())
@@ -1033,7 +1214,7 @@ impl Rooms {
 }
 
 impl Part for Rooms {
-    fn came(&mut self, _now: Instant, peer: PeerId, agreed: &Agreed, _out: &mut Out) {
+    fn came(&mut self, _now: Instant, peer: PeerId, agreed: &Agreed, out: &mut Out) {
         match self.role {
             Role::Server => {
                 let state = Peer {
@@ -1043,7 +1224,10 @@ impl Part for Rooms {
                 };
                 self.server.peers.insert(peer, state);
             }
-            Role::Client => self.client.server = Some((peer, agreed.message)),
+            Role::Client => {
+                self.client.server = Some((peer, agreed.message));
+                self.rejoin(peer, out);
+            }
         }
     }
 
@@ -1077,8 +1261,12 @@ impl Part for Rooms {
             return;
         }
         self.client.server = None;
+        self.client.era += 1;
         for (_, asked) in std::mem::take(&mut self.client.pending) {
-            let _ = asked.waiter.send(Err(JoinError::Disconnected));
+            // A rejoin stays in `rejoin` for the next session.
+            if let Waiter::App(waiter) = asked.waiter {
+                let _ = waiter.send(Err(JoinError::Disconnected));
+            }
         }
         for (id, joined) in std::mem::take(&mut self.client.rooms) {
             out.moved(Membership {
@@ -1090,6 +1278,10 @@ impl Part for Rooms {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "reconnect_sim.rs"]
+mod reconnect_sim;
 
 #[cfg(test)]
 mod tests {
@@ -1427,6 +1619,7 @@ mod tests {
             room: RoomId(1),
             member: MemberId(1),
             abandoned: abandoned.clone(),
+            era: 0,
         };
         assert!(waiter.send(Ok(grant)).is_ok());
         drop(Waiting {

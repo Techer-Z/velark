@@ -10,6 +10,7 @@ mod hub;
 mod jitter;
 mod node;
 mod part;
+mod reconnect;
 mod rooms;
 mod state;
 mod streams;

@@ -20,6 +20,7 @@ use crate::{
     handle::Room,
     hello::Limits,
     part::{MemberId, Membership, Out, Part, PeerId, Role, RoomId, Violation},
+    rooms::Carry,
     wire::{Channel, MAX_ROOM_MESSAGE, Reader},
 };
 use std::{
@@ -100,13 +101,17 @@ impl Room {
             .with(move |parts, _, _| parts.state.remove(room, key));
         done.await.map_err(|_| StateError::Closed)?
     }
-    /// The value of `key`, on a client as far as it has arrived.
+    /// The value of `key`, on a client as far as it has arrived. `Gone` for a `Room` of a
+    /// lost session.
     pub async fn get(&self, key: u32) -> Result<Option<Vec<u8>>, StateError> {
-        let room = self.id;
-        let value = self
-            .handle
-            .with(move |parts, _, _| parts.state.get(room, key).map(<[u8]>::to_vec));
-        value.await.map_err(|_| StateError::Closed)
+        let (room, era) = (self.id, self.handle.era());
+        let value = self.handle.with(move |parts, _, _| {
+            if parts.rooms.stale(era) {
+                return Err(StateError::Gone);
+            }
+            Ok(parts.state.get(room, key).map(<[u8]>::to_vec))
+        });
+        value.await.map_err(|_| StateError::Closed)?
     }
 }
 
@@ -508,6 +513,8 @@ struct Replica {
     applied: u64,
     map: Map,
     incoming: Option<Incoming>,
+    /// Joined again after a lost session, and `Resynced` is still to be said.
+    resync: bool,
 }
 
 type Entry<'a> = (u32, u16, &'a [u8]);
@@ -536,6 +543,9 @@ struct Client {
     /// Parts of snapshots received in this session, wanted or not.
     got: u32,
     next_ask: Option<Instant>,
+    /// Values of rooms of a lost session that are to be joined again, by the key that
+    /// `rooms` gave them.
+    parked: BTreeMap<u32, Map>,
 }
 
 impl Client {
@@ -568,6 +578,7 @@ impl Client {
             applied: 0,
             map: Map::default(),
             incoming: None,
+            resync: false,
         };
         self.rooms.insert(m.room, replica);
         self.next_ask.get_or_insert(now + ASK);
@@ -696,6 +707,9 @@ fn install(caps: Caps, room: RoomId, replica: &mut Replica, incoming: Incoming, 
     }
     replica.map = new;
     replica.applied = incoming.at;
+    if std::mem::take(&mut replica.resync) {
+        out.event(Event::Resynced { room });
+    }
 }
 
 // ---- the part ----
@@ -729,6 +743,7 @@ impl State {
                 nonce: 0,
                 got: 0,
                 next_ask: None,
+                parked: BTreeMap::new(),
             }),
         })
     }
@@ -755,6 +770,50 @@ impl State {
                 Ok(())
             }
             Side::Client(_) => Err(StateError::NotServer),
+        }
+    }
+
+    /// Keep the values of a room across the end of the session.
+    pub fn park(&mut self, room: RoomId, key: u32) {
+        if let Side::Client(c) = &mut self.0
+            && let Some(replica) = c.rooms.get_mut(&room)
+        {
+            c.parked.insert(key, std::mem::take(&mut replica.map));
+        }
+    }
+
+    /// Called after the parts have heard of the new membership.
+    pub fn carry(&mut self, carry: Carry) {
+        let Side::Client(c) = &mut self.0 else {
+            return;
+        };
+        match carry {
+            Carry::Adopt { room, key } => {
+                let map = c.parked.remove(&key).unwrap_or_default();
+                if let Some(replica) = c.rooms.get_mut(&room) {
+                    // The first snapshot is compared with these, so that only what
+                    // differs is reported.
+                    replica.map = map;
+                    replica.resync = true;
+                }
+            }
+            Carry::Forget { key } => {
+                c.parked.remove(&key);
+            }
+        }
+    }
+
+    pub fn forget_parked(&mut self) {
+        if let Side::Client(c) = &mut self.0 {
+            c.parked.clear();
+        }
+    }
+
+    #[cfg(test)]
+    pub fn parked(&self) -> usize {
+        match &self.0 {
+            Side::Server(_) => 0,
+            Side::Client(c) => c.parked.len(),
         }
     }
 

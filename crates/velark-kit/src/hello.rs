@@ -47,6 +47,9 @@ pub struct Limits {
     pub state_removals: usize,
     /// How often a second a server sends changes of state, 1 to 1000.
     pub state_rate: u32,
+    /// Clients: how long to keep dialing without a usable session after one was lost.
+    /// Zero never dials again. A server does not use this.
+    pub reconnect: Duration,
 }
 impl Default for Limits {
     fn default() -> Self {
@@ -64,6 +67,7 @@ impl Default for Limits {
             state_bytes: 1 << 20,
             state_removals: 4096,
             state_rate: 20,
+            reconnect: Duration::from_secs(300),
         }
     }
 }

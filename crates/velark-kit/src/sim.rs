@@ -1,7 +1,7 @@
 //! Several hubs over a simulated network that delays, reorders, repeats and loses. The same
 //! seed gives the same losses. Time is simulated too, so minutes pass in an instant.
 use crate::{
-    event::Event,
+    event::{Event, Reason},
     hello::Limits,
     hub::{Action, Hub},
     part::Role,
@@ -13,7 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 use velark_native::{
-    Config, ConnId, Endpoint, Event as Engine, Identity, MAX_DATAGRAM, PublicKey, Sent,
+    CloseReason, Config, ConnId, Endpoint, Event as Engine, Identity, MAX_DATAGRAM, PublicKey, Sent,
 };
 
 pub struct Link {
@@ -49,6 +49,8 @@ pub struct SimNode {
     end: Endpoint,
     addr: SocketAddr,
     wake: Option<Instant>,
+    /// Set once the node will dial no more.
+    pub stopped: Option<Reason>,
 }
 
 /// Node 0 is the server and accepts all the others.
@@ -57,6 +59,8 @@ pub struct World {
     pub nodes: Vec<SimNode>,
     pub link: Link,
     key: PublicKey,
+    /// What each node was made from, to start one anew.
+    configs: Vec<Config>,
     wire: BTreeMap<(Instant, u64), (usize, SocketAddr, Vec<u8>)>,
     serial: u64,
     dice: u64,
@@ -68,25 +72,30 @@ impl World {
             .map(|_| Identity::generate().unwrap())
             .collect();
         let keys: Vec<_> = ids.iter().map(Identity::public).collect();
-        let nodes = ids.into_iter().enumerate().map(|(i, id)| {
-            let mut config = Config::new(id, channels());
-            if i == 0 {
-                config.allowed_peers.extend(&keys[1..]);
-            }
-            SimNode {
-                hub: Hub::new(
-                    if i == 0 { Role::Server } else { Role::Client },
-                    &Limits::default(),
-                ),
-                events: vec![],
-                end: Endpoint::new(now, config).unwrap(),
-                addr: ([10, 0, 0, 1], 1000 + i as u16).into(),
-                wake: None,
-            }
+        let configs: Vec<Config> = (ids.into_iter().enumerate())
+            .map(|(i, id)| {
+                let mut config = Config::new(id, channels());
+                if i == 0 {
+                    config.allowed_peers.extend(&keys[1..]);
+                }
+                config
+            })
+            .collect();
+        let nodes = configs.iter().enumerate().map(|(i, config)| SimNode {
+            hub: Hub::new(
+                if i == 0 { Role::Server } else { Role::Client },
+                &Limits::default(),
+            ),
+            events: vec![],
+            end: Endpoint::new(now, config.clone()).unwrap(),
+            addr: ([10, 0, 0, 1], 1000 + i as u16).into(),
+            wake: None,
+            stopped: None,
         });
         Self {
             now,
             nodes: nodes.collect(),
+            configs,
             link,
             key: keys[0],
             wire: BTreeMap::new(),
@@ -94,7 +103,30 @@ impl World {
             dice: seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1,
         }
     }
+    /// The sessions of a node end at once, as if its network had been gone for long. The
+    /// others are not told and find out by themselves.
+    pub fn lose(&mut self, i: usize) {
+        let now = self.now;
+        let n = &mut self.nodes[i];
+        n.end = Endpoint::new(now, self.configs[i].clone()).unwrap();
+        // A dial that was under way goes with the endpoint.
+        if n.hub.conns().is_empty() {
+            n.hub.failed(now, Reason::Lost);
+        }
+        for conn in n.hub.conns() {
+            n.hub.closed(now, conn, CloseReason::Idle);
+        }
+    }
+    /// The server dies without a word and starts again, knowing nothing.
+    pub fn restart_server(&mut self, limits: &Limits) {
+        let now = self.now;
+        let n = &mut self.nodes[0];
+        n.end = Endpoint::new(now, self.configs[0].clone()).unwrap();
+        n.hub = Hub::new(Role::Server, limits);
+    }
     pub fn dial(&mut self, client: usize) -> ConnId {
+        let seed = self.dice.wrapping_add(client as u64);
+        self.nodes[client].hub.seed(seed);
         let to = self.nodes[0].addr;
         let dialed = self.nodes[client].end.connect(self.now, to, self.key);
         dialed.unwrap()
@@ -125,6 +157,7 @@ impl World {
     /// Let a node do everything it wants to do now.
     fn serve(&mut self, i: usize) {
         let now = self.now;
+        let (server, key) = (self.nodes[0].addr, self.key);
         let mut out = [0; MAX_DATAGRAM];
         let mut leaving = vec![];
         let n = &mut self.nodes[i];
@@ -142,6 +175,12 @@ impl World {
                         }
                     }
                     Action::Close(conn, code) => n.end.close(conn, code),
+                    Action::Dial => {
+                        if n.end.connect(now, server, key).is_none() {
+                            n.hub.failed(now, Reason::Lost);
+                        }
+                    }
+                    Action::Stop(reason) => n.stopped = Some(reason),
                 }
             }
             while let Some((k, to)) = n.end.poll_transmit(now, &mut out) {
@@ -220,7 +259,7 @@ fn tell(hub: &mut Hub, now: Instant, event: Engine<'_>) {
 
 mod tests {
     use super::*;
-    use crate::{event::Reason, hello::PATIENCE, wire::Channel};
+    use crate::{hello::PATIENCE, wire::Channel};
 
     const LONG: Duration = Duration::from_secs(30);
 

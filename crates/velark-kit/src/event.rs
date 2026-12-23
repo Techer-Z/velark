@@ -4,7 +4,7 @@ use crate::{
     handle::{Handle, Room},
     jitter::Frame,
     part::{MemberId, PeerId, RoomId},
-    rooms::JoinRequest,
+    rooms::{JoinError, JoinRequest},
     streams::{StreamId, StreamKind},
 };
 use velark_native::{CloseReason, PublicKey};
@@ -40,6 +40,11 @@ pub enum Event {
     /// Client only: the server put us out of the room. The end of the session is not
     /// reported like this, `Disconnected` says it.
     Removed { room: Room, code: u8 },
+    /// Client only: we are in a room again that we were in when the session was lost, as
+    /// a new member. `was` is the id it had then. The old `Room` fails with `Gone`.
+    Rejoined { room: Room, was: RoomId },
+    /// Client only: the server did not let us back in, so the room is forgotten.
+    RejoinFailed { was: RoomId, error: JoinError },
     // ---- state ----
     /// A value of a room changed. `None` means that the key was removed.
     State {
@@ -47,6 +52,9 @@ pub enum Event {
         key: u32,
         value: Option<Vec<u8>>,
     },
+    /// Client only, after `Rejoined`: the state of the room is current again. What differs
+    /// from before the loss was reported before this.
+    Resynced { room: RoomId },
     // ---- calls ----
     /// A peer asks for something. See `Call`.
     Call(Call),
@@ -89,10 +97,11 @@ impl Event {
         // ---- rooms ----
         match self {
             Self::JoinRequest(ask) => ask.attach(handle),
-            Self::Message { room, .. }
+            Self::Rejoined { room, .. }
+            | Self::Message { room, .. }
             | Self::MemberJoined { room, .. }
             | Self::MemberLeft { room, .. }
-            | Self::Removed { room, .. } => room.handle = handle.clone(),
+            | Self::Removed { room, .. } => room.handle = handle.at(room.handle.era()),
             _ => {}
         }
         // ---- calls ----
@@ -120,11 +129,14 @@ pub enum Reason {
     Slow,
     /// A newer session of the same key took its place.
     Replaced,
+    /// The server stopped.
+    Shutdown,
 }
 /// The codes that the kit itself closes with. Those of the application are below 256.
 const VERSION: u16 = 0xff01;
 const VIOLATION: u16 = 0xff02;
 const SLOW: u16 = 0xff03;
+pub(crate) const SHUTDOWN: u16 = 0xff04;
 
 impl Reason {
     /// What to tell the peer.
@@ -133,6 +145,7 @@ impl Reason {
             Self::Version => VERSION,
             Self::Violation => VIOLATION,
             Self::Slow => SLOW,
+            Self::Shutdown => SHUTDOWN,
             Self::Remote(code) => code.into(),
             Self::Local | Self::Lost | Self::Replaced => 0,
         }
@@ -142,6 +155,7 @@ impl Reason {
             CloseReason::Local => Self::Local,
             CloseReason::Peer(VERSION) => Self::Version,
             CloseReason::Peer(SLOW) => Self::Slow,
+            CloseReason::Peer(SHUTDOWN) => Self::Shutdown,
             CloseReason::Peer(code) => u8::try_from(code).map_or(Self::Violation, Self::Remote),
             CloseReason::Idle | CloseReason::HandshakeTimeout => Self::Lost,
             CloseReason::Protocol => Self::Violation,
