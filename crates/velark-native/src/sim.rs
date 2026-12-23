@@ -667,3 +667,103 @@ fn sessions_outlive_many_key_changes_under_loss() {
         assert!(rtt < Some((60 * MS).into()), "{rtt:?}");
     }
 }
+
+/// Long runs and high rates, where numbers leave the windows that watch them.
+mod endurance {
+    use super::*;
+
+    #[test]
+    fn a_change_of_keys_does_not_look_like_loss() {
+        let mut net = Net::new(&[ChannelConfig::reliable(1)], Link::clean(20 * MS), 3);
+        // Keys change after 120 seconds.
+        for i in 0..62_500 {
+            net.send(0, 1, &numbered(i, 1000));
+            net.run_for(2 * MS);
+        }
+        assert_eq!(net.conn(0).stats().packets_lost, 0);
+    }
+
+    /// Too few packets for a long acknowledgement by their number alone.
+    #[test]
+    fn a_quiet_connection_changes_keys_without_loss() {
+        let mut net = Net::new(&[ChannelConfig::reliable(1)], Link::clean(20 * MS), 3);
+        for i in 0..24 {
+            net.send(0, 1, &numbered(i, 100));
+            net.run_for(Duration::from_secs(5) - if i == 23 { 10 * MS } else { Duration::ZERO });
+        }
+        for i in 24..44 {
+            net.send(0, 1, &numbered(i, 100));
+            net.run_for(MS);
+        }
+        net.run_for(Duration::from_secs(1));
+        assert_eq!(net.inbox[1].len(), 44);
+        let stats = net.conn(0).stats();
+        assert_eq!(
+            (stats.packets_lost, net.conn(1).stats().packets_lost),
+            (0, 0)
+        );
+        assert!(stats.packets_sent < 64, "{}", stats.packets_sent);
+    }
+
+    #[test]
+    fn repairs_arrive_however_many_messages_overtook_them() {
+        let link = Link {
+            loss: Loss::Random(2.0),
+            ..Link::clean(50 * MS)
+        };
+        let channel = ChannelConfig::unordered(1).queue_bytes(1 << 20);
+        let mut net = Net::new(&[channel], link, 3);
+        for i in 0..20_000 {
+            net.send(0, 1, &numbered(i, 20));
+            if i % 10 == 9 {
+                net.run_for(MS);
+            }
+        }
+        net.run_for(Duration::from_secs(1));
+        assert_eq!(net.inbox[1].len(), 20_000);
+    }
+
+    /// Every last fragment announces a message of its own, so each makes an older one give way.
+    #[test]
+    fn small_fragments_of_large_messages_are_cheap() {
+        const LARGEST: usize = 1024 * MAX_FRAGMENT;
+        let channel = ChannelConfig::unordered(1)
+            .max_message(LARGEST)
+            .queue_bytes(LARGEST);
+        let mut net = Net::new(&[channel], Link::clean(MS), 3);
+        let (now, mut seq) = (net.now, 0);
+        let mut took = vec![];
+        for _ in 0..20 {
+            let mut buf = [0; MAX_DATAGRAM];
+            let mut w = Writer {
+                buf: &mut buf,
+                at: 0,
+                end: MAX_DATAGRAM - 25,
+            };
+            while w.room() > 14 {
+                let shard = Shard::Data {
+                    index: 1023,
+                    count: 1024,
+                };
+                Data {
+                    mode: 1,
+                    channel: 1,
+                    seq,
+                    short: false,
+                    shard: Some(shard),
+                    more: false,
+                    payload: b"x",
+                }
+                .write(&mut w, true);
+                seq += 1;
+            }
+            let n = w.at;
+            let start = std::time::Instant::now();
+            net.conn(0).process(now, &buf[..n], |_, _| {}).unwrap();
+            took.push(start.elapsed());
+        }
+        // The middle one, since a busy machine delays some.
+        took.sort();
+        assert!(took[10] < std::time::Duration::from_millis(3), "{took:?}");
+    }
+}

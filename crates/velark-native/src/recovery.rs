@@ -323,6 +323,8 @@ pub(crate) struct Recovery {
     reordered_at: Instant,
 
     window: u64,
+    /// Growth too small for a whole byte so far, in the units of `grow`.
+    unspent: u64,
     threshold: u64,
     recovering_since: Option<Instant>,
     /// When losses were last judged. Packets sent before belong to that judgement.
@@ -389,6 +391,7 @@ impl Recovery {
             reorder: Duration::ZERO,
             reordered_at: now,
             window: INITIAL_WINDOW,
+            unspent: 0,
             threshold: u64::MAX,
             recovering_since: None,
             judged_at: None,
@@ -543,6 +546,7 @@ impl Recovery {
 
     #[inline(always)]
     pub fn on_sent(&mut self, now: Instant, pn: u64, bytes: usize, lazy: bool, segments: Segments) {
+        let free = self.tight.is_none() && self.in_flight + MTU <= INITIAL_WINDOW;
         self.in_flight += bytes as u64;
         let idle = now.saturating_duration_since(self.recent_at).as_secs_f64();
         self.recent_bytes = self.recent_bytes / (1.0 + idle / 0.01) + bytes as f64;
@@ -559,7 +563,7 @@ impl Recovery {
             segments,
         });
         self.tokens -= bytes as f64;
-        if self.tokens < 0.0 {
+        if free && self.tokens < 0.0 {
             // Sent under the initial-window allowance: forfeit credit not yet claimed.
             self.tokens = 0.0;
             self.refilled = now;
@@ -767,7 +771,9 @@ impl Recovery {
             self.window += bytes;
         } else if queue <= DELAY_TARGET || self.contended.is_some() {
             // Matches the average rate of a sender that halves and adds one packet.
-            self.window += MTU * bytes * 53 / (100 * self.window);
+            let (earned, price) = (MTU * bytes * 53 + self.unspent, 100 * self.window);
+            self.window += earned / price;
+            self.unspent = earned % price;
         }
         self.window = self.window.min(MAX_WINDOW);
     }
@@ -1348,5 +1354,46 @@ mod tests {
             send(&mut r, now, pn);
         }
         assert_eq!(r.window(), MIN_WINDOW);
+    }
+
+    #[test]
+    fn pacing_counts_large_datagrams_in_full() {
+        for tight in [false, true] {
+            for size in [BASE_DATAGRAM, 1452, 8952] {
+                let start = Instant::now();
+                let mut r = Recovery::new(start);
+                r.srtt = Some(Duration::from_millis(100));
+                (r.window, r.threshold) = (1_200_000, 1);
+                r.tight = tight.then_some(start);
+                let (allowed, mut sent, mut now) = (r.rate(), 0, start);
+                while now - start < Duration::from_secs(1) {
+                    // Enough in flight for pacing to apply, and never a full window.
+                    r.in_flight = 600_000;
+                    while r.can_send(now) {
+                        r.on_sent(now, 0, size, false, Segments::default());
+                        r.sent.clear();
+                        r.in_flight = 600_000;
+                        sent += size;
+                    }
+                    now += Duration::from_micros(100);
+                }
+                let ratio = sent as f64 / allowed;
+                assert!((0.9..1.1).contains(&ratio), "{size}, {tight}: {ratio}");
+            }
+        }
+    }
+
+    #[test]
+    fn growth_does_not_depend_on_how_many_packets_an_ack_covers() {
+        for (size, window) in [(1200, 200_000), (1200, 800_000), (100, 70_000)] {
+            let grown = |packets: u64| {
+                let mut r = Recovery::new(Instant::now());
+                (r.window, r.threshold) = (window, 1);
+                (0..8000 / packets).for_each(|_| r.grow(size * packets));
+                (r.window - window) as f64
+            };
+            let ratio = grown(1) / grown(100);
+            assert!((0.95..1.05).contains(&ratio), "{size}, {window}: {ratio}");
+        }
     }
 }

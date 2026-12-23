@@ -143,6 +143,10 @@ negotiation is involved. A receiver tries the next epoch's key when a packet
 number calls for it, and moves on only if that packet authenticates. It keeps the
 previous key for 3 seconds for reordered packets.
 
+A jump leaves the replay window behind, so packets that it overtakes are dropped
+whatever their key. Repairs replace what is reliable or repaired. The acknowledgement
+of what arrived before the jump goes out as a frame of its own.
+
 ## DATA packets
 
 | Offset | Size | Meaning |
