@@ -21,6 +21,9 @@ pub(crate) enum Channel {
 /// Largest room message with its header.
 pub(crate) const MAX_ROOM_MESSAGE: usize = 64 * 1024;
 
+/// Room messages that may be on the way to one peer. The session ends when they are more.
+pub(crate) const MESSAGES_WAITING: usize = 1 << 20;
+
 /// Both sides must use the same.
 pub(crate) fn channels() -> Vec<ChannelConfig> {
     use Channel::*;
@@ -33,7 +36,8 @@ pub(crate) fn channels() -> Vec<ChannelConfig> {
         reliable(Calls).max_message(MAX_ROOM_MESSAGE).priority(32),
         reliable(Messages)
             .max_message(MAX_ROOM_MESSAGE)
-            .priority(64),
+            .priority(64)
+            .queue_bytes(MESSAGES_WAITING),
         unordered(Voice, 150)
             .max_message(2 * KB)
             .priority(16)

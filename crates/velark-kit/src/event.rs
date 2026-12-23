@@ -73,6 +73,23 @@ pub enum Event {
     },
 }
 impl Event {
+    /// The room that it is about.
+    pub(crate) fn room(&self) -> Option<RoomId> {
+        match self {
+            Self::Message { room, .. }
+            | Self::MemberJoined { room, .. }
+            | Self::MemberLeft { room, .. }
+            | Self::Removed { room, .. } => Some(room.id),
+            Self::State { room, .. }
+            | Self::StreamOpened { room, .. }
+            | Self::Stream { room, .. }
+            | Self::StreamClosed { room, .. } => Some(*room),
+            Self::Connected { .. }
+            | Self::Disconnected { .. }
+            | Self::JoinRequest(_)
+            | Self::Call(_) => None,
+        }
+    }
     /// Bytes that it holds beside itself.
     pub(crate) fn payload(&self) -> usize {
         match self {

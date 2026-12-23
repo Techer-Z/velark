@@ -59,7 +59,6 @@ fn messages(events: &[Event]) -> usize {
 }
 
 #[tokio::test]
-#[ignore = "attack: a burst of five broadcasts ends every member's session as Slow"]
 async fn a_burst_from_the_server_app_does_not_drop_members() {
     let (mut server, mut c) = nodes(Limits::default(), &[Limits::default()]).await;
     let (room, ..) = enter(&mut server, &c[0]).await;
@@ -71,7 +70,6 @@ async fn a_burst_from_the_server_app_does_not_drop_members() {
 }
 
 #[tokio::test]
-#[ignore = "attack: one member's talk, relayed as documented, gets another disconnected"]
 async fn what_one_member_says_does_not_drop_another() {
     let l = Limits::default();
     let (mut server, mut c) = nodes(l, &[l, l]).await;
@@ -96,7 +94,6 @@ async fn what_one_member_says_does_not_drop_another() {
 }
 
 #[tokio::test]
-#[ignore = "attack: send returns Ok and then the honest client is disconnected as Slow"]
 async fn a_client_that_sends_ten_large_messages_stays() {
     let (mut server, mut c) = nodes(Limits::default(), &[Limits::default()]).await;
     let (_, room, _) = enter(&mut server, &c[0]).await;
@@ -124,7 +121,6 @@ async fn a_member_that_takes_little_does_not_silence_the_others() {
 }
 
 #[tokio::test]
-#[ignore = "attack: close() throws away what send had accepted"]
 async fn closing_delivers_what_was_sent_before() {
     let (mut server, mut c) = nodes(Limits::default(), &[Limits::default()]).await;
     let (_, room, _) = enter(&mut server, &c[0]).await;
@@ -178,7 +174,6 @@ async fn state_larger_than_the_client_allows_does_not_end_its_session() {
 }
 
 #[tokio::test]
-#[ignore = "attack: state events of an earlier membership survive leave and join"]
 async fn a_leave_and_join_does_not_bring_back_a_removed_key() {
     let l = Limits::default();
     let (mut server, mut c) = nodes(l, &[l, l]).await;

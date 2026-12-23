@@ -152,7 +152,8 @@ disconnected, and never slows down others.
 | Rooms joined | 8 |
 | Calls in flight | 64 |
 | Open streams | 8 |
-| Waiting to be sent | 1 MiB |
+| Room messages waiting to be sent | 1 MiB |
+| Events waiting for a busy server application | 4 MiB, 256 MiB for all sessions |
 
 | Per room | Default |
 | --- | ---: |
@@ -163,6 +164,12 @@ disconnected, and never slows down others.
 
 Relaying one speaker to a full room costs 255 copies, encrypted one by one. So an application
 chooses who hears whom, for example the nearest speakers, with `room.route(stream, members)`.
+
+When a client has 512 KiB on the way, `room.send` waits. A server never waits for a member, since
+that would slow down all others: whoever falls 1 MiB behind is disconnected as `Slow`. So is a
+client that makes more happen than the application of the server keeps up with. If all sessions
+together hold too much, the one with the most goes. `close` first tries for up to 3 seconds to
+deliver what was sent.
 
 ## Trust
 

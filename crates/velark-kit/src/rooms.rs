@@ -298,10 +298,22 @@ impl Room {
     }
 
     /// From a client to the application of the server. From the server to every member.
+    ///
+    /// A client waits here while much of what it sent is still on the way. A server never
+    /// waits for its members: one that falls 1 MiB behind is disconnected.
     pub async fn send(&self, body: &[u8]) -> Result<(), RoomError> {
-        let body = body.to_vec();
-        self.run(move |rooms, id, out| rooms.send(id, &body, out))
-            .await
+        loop {
+            let body = body.to_vec();
+            let sent = self.run(move |rooms, id, out| match rooms.wait_turn() {
+                Some(turn) => Ok(Some(turn)),
+                None => rooms.send(id, &body, out).map(|()| None),
+            });
+            let Some(turn) = sent.await? else {
+                return Ok(());
+            };
+            // It also ends if the node does, which the next round notices.
+            let _ = turn.await;
+        }
     }
     /// Server only: to one member, as the server.
     pub async fn send_to(&self, member: MemberId, body: &[u8]) -> Result<(), RoomError> {
@@ -315,7 +327,7 @@ impl Room {
         self.run(move |rooms, id, out| rooms.send_to_others(id, from, &body, out))
             .await
     }
-    /// Client only. A `Room` names the room, so this also ends a later membership of it.
+    /// Client only. Events of the room that still wait are dropped. A `Room` names the room, so this also ends a later membership of it.
     pub async fn leave(&self) -> Result<(), RoomError> {
         self.run(|rooms, id, out| rooms.leave(id, None, out)).await
     }
@@ -393,6 +405,9 @@ pub(crate) struct Rooms {
     message: usize,
     /// Fills events until `Event::attach` gives them the real one.
     unattached: Handle,
+    /// Client only: too much is on the way, and these want to send more.
+    congested: bool,
+    waiting: Vec<oneshot::Sender<()>>,
     server: Server,
     client: Client,
     /// What the parts were told, to check it.
@@ -443,11 +458,32 @@ impl Rooms {
             most_members: usize::from(limits.members).min(MAX_MEMBERS),
             message: limits.message.min(64_000) as usize,
             unattached: Handle::new().0,
+            congested: false,
+            waiting: vec![],
             server: Server::default(),
             client: Client::default(),
             #[cfg(test)]
             moves: Vec::new(),
         }
+    }
+
+    pub fn congested(&mut self, yes: bool) {
+        self.congested = yes;
+        if !yes {
+            for waiter in self.waiting.drain(..) {
+                let _ = waiter.send(());
+            }
+        }
+    }
+    /// Something to wait for before sending more, if it is too early for that.
+    fn wait_turn(&mut self) -> Option<oneshot::Receiver<()>> {
+        if !self.congested {
+            return None;
+        }
+        self.waiting.retain(|w| !w.is_closed());
+        let (waiter, turn) = oneshot::channel();
+        self.waiting.push(waiter);
+        Some(turn)
     }
 
     fn room(&self, id: RoomId) -> Room {
@@ -780,6 +816,7 @@ impl Rooms {
             return Err(RoomError::Gone);
         }
         self.client.rooms.remove(&id);
+        out.forget.push(id);
         send(out, server, about(LEAVE, id, member));
         out.moved(Membership {
             room: id,

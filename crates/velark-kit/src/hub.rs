@@ -4,7 +4,7 @@ use crate::{
     calls::Calls,
     event::{Event, Reason},
     hello::{Agreed, HELLO, Hello, Limits, PATIENCE, WELCOME},
-    part::{Out, Part, PeerId, Role, Violation},
+    part::{Out, Part, PeerId, Role, RoomId, Violation},
     rooms::Rooms,
     state::State,
     streams::Streams,
@@ -47,6 +47,8 @@ pub(crate) struct Hub {
     out: Out,
     /// What the application will hear, and which peer made it happen, if one did.
     events: Vec<(Option<PeerId>, Event)>,
+    /// Rooms whose earlier events the application shall not hear any more.
+    forgotten: Vec<RoomId>,
     parts: Parts,
 }
 
@@ -78,6 +80,7 @@ impl Hub {
             actions: VecDeque::new(),
             out: Out::default(),
             events: vec![],
+            forgotten: vec![],
             parts: Parts {
                 rooms: Rooms::new(role, limits),
                 state: State::new(role, limits),
@@ -208,6 +211,18 @@ impl Hub {
         self.close(conn, Reason::Slow);
     }
 
+    /// To be left out of what `take_caused` returned before.
+    pub fn take_forgotten(&mut self) -> Vec<RoomId> {
+        std::mem::take(&mut self.forgotten)
+    }
+    /// Whether the application of a client sends more than the network takes.
+    pub fn congested(&mut self, yes: bool) {
+        self.parts.rooms.congested(yes);
+    }
+    pub fn conns(&self) -> impl Iterator<Item = ConnId> {
+        self.announced.values().copied()
+    }
+
     /// The peer makes more happen than the application keeps up with.
     pub fn overrun(&mut self, peer: PeerId) {
         if let Some(&conn) = self.announced.get(&peer) {
@@ -299,6 +314,11 @@ impl Hub {
                     part.moved(now, membership, &mut self.out);
                 }
             }
+        }
+        for room in self.out.forget.drain(..) {
+            self.events.retain(|(_, e)| e.room() != Some(room));
+            self.out.events.retain(|e| e.room() != Some(room));
+            self.forgotten.push(room);
         }
         self.events
             .extend(self.out.events.drain(..).map(|e| (cause, e)));

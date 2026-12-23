@@ -6,9 +6,9 @@ use crate::{
     handle::{Command, Handle, Room},
     hello::Limits,
     hub::{Action, Hub},
-    part::{PeerId, Role},
+    part::{PeerId, Role, RoomId},
     rooms::JoinError,
-    wire::channels,
+    wire::{MESSAGES_WAITING, channels},
 };
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -26,6 +26,11 @@ use velark_native::{Config, Event as Engine, Identity, PublicKey, SendError, net
 
 /// How long to try to say goodbye.
 const FAREWELL: Duration = Duration::from_secs(1);
+/// How long to try to deliver what was sent before that.
+const FLUSH: Duration = Duration::from_secs(3);
+/// A client that has this much on the way waits before it sends more room messages. Calls
+/// and streams go on.
+const ENOUGH: usize = MESSAGES_WAITING / 2;
 /// Stream frames that wait for the application. An old frame is worth nothing, so the oldest
 /// goes first and a busy application does not fill the memory.
 const FRAMES_WAITING: usize = 256;
@@ -104,11 +109,17 @@ impl Inbox {
         let mut waiting = self.lock();
         let over = events
             .into_iter()
-            .filter_map(|(cause, event)| waiting.push(cause, event).then_some(cause)?)
+            .filter_map(|(cause, event)| waiting.push(cause, event))
             .collect();
         drop(waiting);
         self.changed.notify_one();
         over
+    }
+    fn forget(&self, rooms: Vec<RoomId>) {
+        if !rooms.is_empty() {
+            let gone = |q: &Queued| q.event.room().is_some_and(|r| rooms.contains(&r));
+            self.lock().retain(|q| !gone(q));
+        }
     }
     fn end(&self, error: Error) {
         self.lock().ended = Some(error);
@@ -134,9 +145,9 @@ impl Waiting {
         }
     }
 
-    /// Returns true if the peer that caused this has filled its share. The event is kept
-    /// even then, so nothing is lost without the end of the session saying so.
-    fn push(&mut self, cause: Option<PeerId>, event: Event) -> bool {
+    /// Returns a peer that has to go because it filled its share, or because it holds the
+    /// most when all together is too much. What it sent goes with it.
+    fn push(&mut self, cause: Option<PeerId>, event: Event) -> Option<PeerId> {
         match event {
             // A client always hears that it lost the server.
             Event::Connected { peer, .. } if self.role == Role::Server => {
@@ -146,7 +157,7 @@ impl Waiting {
             // keeps reconnecting could fill the memory while the application is busy.
             Event::Disconnected { peer, .. } if self.unseen.contains(&peer) => {
                 self.retain(|q| q.cause != Some(peer));
-                return false;
+                return None;
             }
             Event::Stream { .. } if self.frames >= FRAMES_WAITING => {
                 let frame = |q: &Queued| matches!(q.event, Event::Stream { .. });
@@ -168,9 +179,7 @@ impl Waiting {
             bytes,
             event,
         });
-        if !self.over(cause) {
-            return false;
-        }
+        self.over(cause)?;
         // Calls that the application will no longer get do not count against anyone. This
         // looks at everything, so not each time.
         let now = Instant::now();
@@ -178,11 +187,18 @@ impl Waiting {
             self.pruned = Some(now);
             self.retain(|q| !matches!(&q.event, Event::Call(call) if call.expired()));
         }
-        self.over(cause)
+        let peer = self.over(cause)?;
+        // Who comes and goes is still told. That is little, and the rest of the
+        // application's picture depends on it.
+        self.retain(|q| q.cause != Some(peer) || q.event.payload() == 0);
+        Some(peer)
     }
-    fn over(&self, cause: Option<PeerId>) -> bool {
-        let share = cause.and_then(|p| self.by_peer.get(&p));
-        self.bytes > MOST_WAITING || share.is_some_and(|&b| b > self.most_by_peer)
+    fn over(&self, cause: Option<PeerId>) -> Option<PeerId> {
+        if self.bytes > MOST_WAITING {
+            let most = self.by_peer.iter().max_by_key(|(_, bytes)| **bytes);
+            return most.map(|(&peer, _)| peer);
+        }
+        cause.filter(|p| self.by_peer.get(p).is_some_and(|&b| b > self.most_by_peer))
     }
 
     fn pop(&mut self) -> Option<Event> {
@@ -240,7 +256,7 @@ impl Node {
         let mut config = config(identity, &limits);
         config.allowed_peers.extend(allowed);
         let socket = AsyncSocket::listen(local, config).await?;
-        let driver = Driver::new(socket, Hub::new(Role::Server, &limits));
+        let driver = Driver::new(Role::Server, socket, Hub::new(Role::Server, &limits));
         Ok(Self::run(driver, Inbox::new(Role::Server))?)
     }
 
@@ -275,7 +291,7 @@ impl Node {
         let config = config(identity, limits);
         let (socket, conn) = AsyncSocket::connect(any, server, key, config).await?;
         hub.connected(Instant::now(), conn, key);
-        let mut driver = Driver::new(socket, hub);
+        let mut driver = Driver::new(Role::Client, socket, hub);
         loop {
             driver.turn(None).await?;
             if let Some(reason) = driver.last_end {
@@ -409,14 +425,16 @@ struct Outside {
 }
 
 struct Driver {
+    role: Role,
     socket: AsyncSocket,
     hub: Hub,
     /// Why a session ended most recently.
     last_end: Option<Reason>,
 }
 impl Driver {
-    fn new(socket: AsyncSocket, hub: Hub) -> Self {
+    fn new(role: Role, socket: AsyncSocket, hub: Hub) -> Self {
         Self {
+            role,
             socket,
             hub,
             last_end: None,
@@ -431,10 +449,18 @@ impl Driver {
                 Err(e) => return inbox.end(e.into()),
             }
         }
-        // The application has let go of the node.
+        // The application has let go of the node. What it sent before still counts.
+        let _ = timeout(FLUSH, async {
+            while self.queued() > 0 && self.turn(None).await.is_ok() {
+                self.hub.take_caused();
+            }
+        })
+        .await;
         self.hub.disconnect_all();
         let _ = timeout(FAREWELL, async {
-            while self.hub.sessions() > 0 && self.turn(None).await.is_ok() {}
+            while self.hub.sessions() > 0 && self.turn(None).await.is_ok() {
+                self.hub.take_caused();
+            }
         })
         .await;
         inbox.end(Error::Closed);
@@ -453,6 +479,7 @@ impl Driver {
             socket,
             hub,
             last_end,
+            ..
         } = self;
         let command = async {
             match outside {
@@ -499,9 +526,17 @@ impl Driver {
     /// Hand over what happened. A peer that caused more than the application keeps up with
     /// has to go.
     fn deliver(&mut self, inbox: &Inbox) {
+        inbox.forget(self.hub.take_forgotten());
         for peer in inbox.push(self.hub.take_caused()) {
             self.hub.overrun(peer);
         }
+    }
+
+    /// Bytes on the way to the peer that has most of them.
+    fn queued(&mut self) -> usize {
+        let endpoint = self.socket.endpoint();
+        let queued = |conn| endpoint.stats(conn).map_or(0, |s| s.queued_bytes);
+        self.hub.conns().map(queued).max().unwrap_or(0) as usize
     }
 
     async fn act(&mut self) -> io::Result<()> {
@@ -519,6 +554,10 @@ impl Driver {
                 }
                 Action::Close(conn, code) => self.socket.close(conn, code).await?,
             }
+        }
+        if self.role == Role::Client {
+            let much = self.queued() > ENOUGH;
+            self.hub.congested(much);
         }
         Ok(())
     }
@@ -617,9 +656,10 @@ mod tests {
         let (mut server, client, _) = pair().await;
         let handle = client.handle.clone();
         assert_eq!(handle.ask(|hub| hub.sessions()).await.unwrap(), 1);
+        // Not told of a client that is gone before this.
+        soon(server.next()).await.unwrap();
         soon(client.close()).await;
         assert!(matches!(handle.ask(|_| ()).await, Err(Error::Closed)));
-        let _ = soon(server.next()).await;
         let handle = server.handle.clone();
         drop(server);
         soon(async { while handle.ask(|_| ()).await.is_ok() {} }).await;
@@ -740,24 +780,24 @@ mod tests {
         loop {
             let (cause, event) = message(1, 60_000);
             pushed += 1;
-            if waiting.push(cause, event) {
+            if waiting.push(cause, event).is_some() {
                 break;
             }
         }
         assert_eq!(pushed, MOST_BY_PEER / 60_000 + 1);
         let (cause, event) = message(2, 60_000);
-        assert!(!waiting.push(cause, event));
+        assert_eq!(waiting.push(cause, event), None);
         // Small events are not free.
         let small = (0..1_000_000).position(|_| {
             let (cause, event) = message(3, 0);
-            waiting.push(cause, event)
+            waiting.push(cause, event).is_some()
         });
         assert!(small.is_some());
         check(&waiting);
         // Once the application has caught up, there is room again.
         while waiting.pop().is_some() {}
         let (cause, event) = message(1, 60_000);
-        assert!(!waiting.push(cause, event));
+        assert_eq!(waiting.push(cause, event), None);
         check(&waiting);
     }
 
@@ -801,18 +841,21 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "attack: the global cap disconnects whoever speaks next, not who filled it"]
     fn a_quiet_client_is_not_disconnected_for_what_others_queued() {
         let mut waiting = waiting();
-        // Peers that each stay below their own share.
-        for peer in 0..(MOST_WAITING / MOST_BY_PEER) as u64 + 1 {
+        let mut gone = vec![];
+        // Peers that each stay below their own share, but together hold far too much.
+        for peer in 0..3 * (MOST_WAITING / MOST_BY_PEER) as u64 {
             for _ in 0..MOST_BY_PEER / 60_200 {
                 let (cause, event) = message(peer, 60_000);
-                waiting.push(cause, event);
+                gone.extend(waiting.push(cause, event));
+                assert!(waiting.bytes <= MOST_WAITING);
             }
         }
+        assert!(!gone.is_empty());
         let (cause, event) = message(1_000, 1);
-        assert!(!waiting.push(cause, event), "one byte, and it has to go");
+        assert_ne!(waiting.push(cause, event), cause);
+        check(&waiting);
     }
 
     #[tokio::test]
