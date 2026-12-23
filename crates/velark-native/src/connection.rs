@@ -62,7 +62,7 @@ pub enum SendError {
     NotConnected,
     UnknownChannel,
     TooLarge,
-    /// The reliable queue is full. Retry after acknowledgements arrive.
+    /// The channel or session queue is full. Retry after space becomes available.
     Full,
 }
 impl std::fmt::Display for SendError {
@@ -71,7 +71,7 @@ impl std::fmt::Display for SendError {
             Self::NotConnected => "session is not established",
             Self::UnknownChannel => "channel is not configured",
             Self::TooLarge => "message exceeds the channel limit",
-            Self::Full => "reliable queue is full",
+            Self::Full => "send queue is full",
         })
     }
 }
@@ -100,12 +100,15 @@ pub struct Stats {
     pub smoothed_rtt: Option<std::time::Duration>,
     pub congestion_window: u64,
     pub bytes_in_flight: u64,
+    /// Payload bytes still held for transmission or repair across all channels.
+    pub queued_bytes: usize,
     /// Times the peer proved a new address.
     pub migrations: u64,
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct Tuning {
+    pub session_queue_bytes: usize,
     pub idle: Duration,
     pub keepalive: Option<Duration>,
     /// Largest datagram to try, once `Connection::allow_large` says so.
@@ -367,6 +370,7 @@ impl Connection {
             smoothed_rtt: self.recovery.rtt().map(Into::into),
             congestion_window: self.recovery.window(),
             bytes_in_flight: self.recovery.in_flight(),
+            queued_bytes: self.channels.iter().map(Channel::retained).sum(),
             ..self.stats
         }
     }
@@ -433,7 +437,7 @@ impl Connection {
         let i = self.lookup[channel as usize];
         let c = self
             .channels
-            .get_mut(i as usize)
+            .get(i as usize)
             .ok_or(SendError::UnknownChannel)?;
         if payload.len() > c.cfg.max_message {
             return Err(SendError::TooLarge);
@@ -442,6 +446,26 @@ impl Connection {
             && payload.len() <= MAX_FRAGMENT
             && c.idle()
             && self.recovery.can_send(now);
+        // Only a direct, unprotected datagram leaves no payload behind. Do the
+        // check before assigning a sequence number or emitting anything. Reuse
+        // the channels' own accounting so ACKs and expiry release space once.
+        let budget = self.tuning.session_queue_bytes;
+        if budget != usize::MAX && (!direct || c.cfg.repair || c.cfg.mode == Mode::Reliable) {
+            let mut available = budget;
+            for other in &self.channels {
+                if other.cfg.id != channel || c.cfg.mode == Mode::Reliable {
+                    available = available.saturating_sub(other.retained());
+                }
+            }
+            if payload.len() > available {
+                return Err(SendError::Full);
+            }
+            if c.cfg.mode != Mode::Reliable {
+                let limit = available.min(c.cfg.queue_bytes);
+                self.channels[i as usize].outbox.limit(limit);
+            }
+        }
+        let c = &mut self.channels[i as usize];
         if !direct {
             if !c.enqueue(now, payload) {
                 return Err(SendError::Full);

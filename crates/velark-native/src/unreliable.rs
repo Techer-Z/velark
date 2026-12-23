@@ -129,6 +129,15 @@ impl Outbox {
         }
     }
 
+    pub fn retained(&self) -> usize {
+        self.bytes
+    }
+
+    /// Recomputed before each admission when the session has a shared budget.
+    pub fn limit(&mut self, bytes: usize) {
+        self.max_bytes = bytes;
+    }
+
     /// Plan for changed path conditions.
     pub fn adapt(&mut self, path: &Path) {
         self.path = *path;
