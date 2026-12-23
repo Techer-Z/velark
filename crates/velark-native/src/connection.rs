@@ -251,31 +251,39 @@ impl Pulse {
 /// A stale bit costs one visit. Clear it only when the channel reports no
 /// sendable frame. A full packet leaves the rest queued in priority order.
 #[derive(Clone, Copy, Default)]
-struct Backlog([u64; MAX_CHANNELS.div_ceil(64)]);
+struct Backlog {
+    slots: [u64; MAX_CHANNELS.div_ceil(64)],
+    /// One bit per nonempty word. Check the common empty case in one load.
+    active: u8,
+}
 
 impl Backlog {
     fn mark(&mut self, i: usize) {
-        self.0[i / 64] |= 1 << (i % 64);
+        self.slots[i / 64] |= 1 << (i % 64);
+        self.active |= 1 << (i / 64);
     }
 
     fn clear(&mut self, i: usize) {
-        self.0[i / 64] &= !(1 << (i % 64));
+        let word = &mut self.slots[i / 64];
+        *word &= !(1 << (i % 64));
+        if *word == 0 {
+            self.active &= !(1 << (i / 64));
+        }
     }
 
     fn any(&self) -> bool {
-        self.0 != [0; MAX_CHANNELS.div_ceil(64)]
+        self.active != 0
     }
 
-    fn slots(self) -> impl Iterator<Item = usize> {
-        self.0.into_iter().enumerate().flat_map(|(word, mut bits)| {
-            std::iter::from_fn(move || {
-                if bits == 0 {
-                    return None;
-                }
-                let bit = bits.trailing_zeros() as usize;
-                bits &= bits - 1;
-                Some(word * 64 + bit)
-            })
+    fn slots(mut self) -> impl Iterator<Item = usize> {
+        std::iter::from_fn(move || {
+            if !self.any() {
+                return None;
+            }
+            let word = self.active.trailing_zeros() as usize;
+            let i = word * 64 + self.slots[word].trailing_zeros() as usize;
+            self.clear(i);
+            Some(i)
         })
     }
 }

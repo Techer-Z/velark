@@ -29,7 +29,7 @@ const DIAL_LIFETIME: u32 = 20;
 const MAX_COOKIES: u8 = 8;
 const MAX_IDLE: time::Duration = time::Duration::from_secs(60);
 /// One summary deadline per block of session slots.
-const TIMER_BLOCK: usize = 64;
+const TIMER_BLOCK: usize = 32;
 
 /// Opaque session handle, valid until its [`Event::Closed`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
