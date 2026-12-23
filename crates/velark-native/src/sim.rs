@@ -713,9 +713,11 @@ mod endurance {
         let mut net = Net::new(&[ChannelConfig::reliable(1)], Link::clean(20 * MS), 3);
         // Keys change after 120 seconds.
         for i in 0..62_500 {
-            net.send(0, 1, &numbered(i, 1000));
+            assert!(net.send(0, 1, &numbered(i, 1000)));
             net.run_for(2 * MS);
         }
+        net.run_for(Duration::from_secs(1));
+        assert_eq!(net.inbox[1].len(), 62_500);
         assert_eq!(net.conn(0).stats().packets_lost, 0);
     }
 

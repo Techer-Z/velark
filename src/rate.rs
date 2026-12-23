@@ -66,9 +66,11 @@ struct Seen {
     baseline: Baseline,
     rtt: Duration,
     at: Instant,
-    /// Start of the interval over which loss and use are counted.
+    /// Start of the interval over which use is counted.
     window: Path,
     window_at: Instant,
+    /// Start of the interval over which loss is counted. A slow stream needs longer.
+    loss_from: Path,
     loss: f64,
     used: f64,
 }
@@ -84,6 +86,7 @@ impl Seen {
             at: now,
             window: path,
             window_at: now,
+            loss_from: path,
             loss: 0.0,
             used: 0.0,
         }
@@ -103,16 +106,17 @@ impl Seen {
         if sent < MIN_PACKETS && age < SECOND {
             return false;
         }
-        let lost = path.lost_packets - self.window.lost_packets;
-        self.loss = if sent < MIN_PACKETS {
-            0.0
-        } else {
-            (lost as f64 / sent as f64).min(1.0)
-        };
         let bytes = path.udp_sent_bytes - self.window.udp_sent_bytes;
         self.used = bytes as f64 / age.as_secs_f64();
         self.window = path;
         self.window_at = now;
+        let sent = path.sent_packets - self.loss_from.sent_packets;
+        if sent < MIN_PACKETS {
+            return false;
+        }
+        let lost = path.lost_packets - self.loss_from.lost_packets;
+        self.loss = (lost as f64 / sent as f64).min(1.0);
+        self.loss_from = path;
         true
     }
 }
