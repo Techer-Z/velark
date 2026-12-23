@@ -38,7 +38,7 @@ fn real_client(
         attack(server, now);
         e.on_timeout(now, |_| {});
         while let Some((n, _)) = e.poll_transmit(now, &mut out) {
-            if let Some(r) = feed(server, now, me, &out[..n].to_vec()) {
+            if let Some(r) = feed(server, now, me, &out[..n]) {
                 if r[0] == 3 {
                     return true;
                 }
@@ -98,12 +98,10 @@ fn one_recorded_init_cannot_fill_the_half_open_table() {
                 break;
             }
             let from = SocketAddr::from(([198, 51, 100, 1], port));
-            if let Some(r) = feed(s, at, from, &rec) {
-                if r[0] == 2 {
-                    let mut again = rec.clone();
-                    again[16..52].copy_from_slice(&r[13..49]);
-                    feed(s, at, from, &again);
-                }
+            if let Some(r) = feed(s, at, from, &rec).filter(|r| r[0] == 2) {
+                let mut again = rec.clone();
+                again[16..52].copy_from_slice(&r[13..49]);
+                feed(s, at, from, &again);
             }
         }
     });
