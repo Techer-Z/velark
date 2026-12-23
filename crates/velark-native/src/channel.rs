@@ -681,6 +681,74 @@ mod tests {
     }
 
     #[test]
+    fn retransmits_the_oldest_loss_after_late_acks_and_new_losses() {
+        let now = Instant::now();
+        let capacity = crate::recovery::Recovery::new(now).capacity();
+        let mut c = Channel::new(ChannelConfig::reliable(1));
+        c.base = u64::from(u32::MAX) - 3;
+        for _ in 0..9 {
+            c.direct(now, b"data");
+        }
+        let number = |i: u32| (u32::MAX - 3).wrapping_add(i);
+        let next = |c: &mut Channel| {
+            c.next_frame(now, &capacity, false, |_| true)
+                .unwrap()
+                .unwrap()
+                .number
+        };
+        for i in [8, 5, 6] {
+            assert!(c.lost(number(i), 0));
+        }
+        // A full packet must leave its first unsent repair at the front.
+        assert!(matches!(
+            c.next_frame(now, &capacity, false, |_| false),
+            Some(None)
+        ));
+        assert_eq!(next(&mut c), number(5));
+        assert!(c.lost(number(2), 0));
+        assert_eq!(next(&mut c), number(2));
+        // A late ACK removes the next repair and moves the base beyond it.
+        for i in 0..7 {
+            c.acked(number(i), 0);
+        }
+        assert_eq!(next(&mut c), number(8));
+        assert!(!c.waiting_to_send());
+        assert!(c.lost(number(7), 0));
+        assert_eq!(next(&mut c), number(7));
+        assert!(!c.waiting_to_send());
+    }
+
+    /// cargo test --release -p velark-native --lib bench_retransmit -- --ignored --nocapture
+    #[test]
+    #[ignore = "benchmark"]
+    fn bench_retransmit() {
+        let now = Instant::now();
+        let capacity = crate::recovery::Recovery::new(now).capacity();
+        for (window, stride) in [(128, 128), (128, 16), (512, 16), (512, 1)] {
+            let mut c = Channel::new(ChannelConfig::reliable(1).window(window));
+            for _ in 0..window {
+                c.direct(now, &[0; 64]);
+            }
+            let count = 512_000;
+            let start = std::time::Instant::now();
+            for _ in 0..count / (window / stride) {
+                for i in (stride - 1..window).step_by(stride) {
+                    assert!(c.lost(i as u32, 0));
+                }
+                for i in (stride - 1..window).step_by(stride) {
+                    let written = c.next_frame(now, &capacity, false, |d| {
+                        std::hint::black_box(d);
+                        true
+                    });
+                    assert_eq!(written.unwrap().unwrap().number, i as u32);
+                }
+            }
+            let ns = start.elapsed().as_nanos() as f64 / count as f64;
+            println!("window {window}, lose every {stride}: {ns:.1} ns/repair");
+        }
+    }
+
+    #[test]
     fn segments_fill_datagrams() {
         let mut c = Channel::new(ChannelConfig::reliable(1));
         for (datagram, segment) in [
