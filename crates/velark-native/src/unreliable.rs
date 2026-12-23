@@ -803,6 +803,71 @@ mod tests {
         assert_eq!((o.kept.len(), o.bytes, o.base), (0, 0, 1));
     }
 
+    fn started_latest(repair: bool) -> (Outbox, Instant) {
+        let now = Instant::now();
+        let mut o = Outbox::new(&ChannelConfig::latest(1).repair(repair));
+        o.enqueue(now, &[7; MAX_FRAGMENT + 1]);
+        let sent = o.next_frame(now, &capacity(), false, |_| true);
+        assert!(matches!(
+            sent,
+            Some(Some(Written {
+                number: 0,
+                unit: 0,
+                ..
+            }))
+        ));
+        (o, now)
+    }
+
+    #[test]
+    fn latest_finishes_a_started_message_and_only_the_newest_replacement() {
+        for repair in [false, true] {
+            let (mut o, now) = started_latest(repair);
+            for n in 1..MAX_KEPT as u32 {
+                o.enqueue(now, &n.to_be_bytes());
+            }
+            assert_eq!(o.kept.len(), MAX_KEPT);
+            assert_eq!(o.bytes, MAX_FRAGMENT + 1 + 4);
+            assert_eq!(o.dropped, MAX_KEPT as u64 - 2);
+            let sent = drain(&mut o, now, false);
+            let newest = MAX_KEPT as u32 - 1;
+            assert_eq!(sent.len(), 2);
+            assert_eq!(
+                (sent[0].0, sent[0].3.unit, &sent[0].2[..]),
+                (0, 1, &[7][..])
+            );
+            assert_eq!(
+                (sent[1].0, &sent[1].2[..]),
+                (newest, &newest.to_be_bytes()[..])
+            );
+            o.acked(newest, 0);
+            assert!(o.kept.is_empty());
+            assert_eq!(o.next_number(), MAX_KEPT as u32);
+        }
+    }
+
+    /// Enqueue updates while an earlier message is between fragments.
+    #[test]
+    #[ignore = "benchmark"]
+    fn latest_replacement_cost() {
+        use std::hint::black_box;
+        for burst in [8, 64, 256, 1024, MAX_KEPT - 1] {
+            let rounds = 100_000 / burst;
+            let mut elapsed = std::time::Duration::ZERO;
+            for _ in 0..rounds {
+                let (mut o, now) = started_latest(true);
+                let start = std::time::Instant::now();
+                for _ in 0..burst {
+                    o.enqueue(now, black_box(&[1; 64]));
+                }
+                elapsed += start.elapsed();
+                black_box(o);
+            }
+            let ns = elapsed.as_nanos() as f64 / (rounds * burst) as f64;
+            println!("{burst} updates: {ns:.1} ns/update");
+        }
+    }
+
     #[test]
     fn a_silent_peer_cannot_make_the_sender_hoard() {
         for cfg in [ChannelConfig::unordered(1), ChannelConfig::latest(1)] {
