@@ -75,6 +75,74 @@ fn every_mode_keeps_its_promise_on_a_terrible_link() {
 }
 
 #[test]
+fn sparse_channels_resume_across_windows_and_loss_in_priority_order() {
+    // Channel ids deliberately run in the opposite direction to priority.
+    let channels: Vec<_> = (0..255u8)
+        .rev()
+        .map(|rank| ChannelConfig::reliable(255 - rank).window(4).priority(rank))
+        .collect();
+    let mut net = Net::new(&channels, Link::clean(2 * MS), 44);
+    let ids = [255, 192, 191, 128, 127, 64, 63, 1];
+    let now = net.now;
+    for id in ids.into_iter().rev() {
+        net.conn(0).queue(now, id, &numbered(0, 32));
+    }
+    net.flush(0);
+    net.run_for(20 * MS);
+    assert_eq!(
+        net.inbox[1].iter().map(|m| m.channel).collect::<Vec<_>>(),
+        ids
+    );
+    net.link.loss = Loss::Random(15.0);
+    net.link.jitter = 4 * MS;
+    for n in 1..=12 {
+        for id in ids {
+            assert!(net.send(0, id, &numbered(n, 4000)));
+        }
+    }
+    net.run_for(Duration::from_secs(15));
+    for id in ids {
+        let received: Vec<_> = net.inbox[1]
+            .iter()
+            .filter(|m| m.channel == id)
+            .map(|m| m.number)
+            .collect();
+        assert_eq!(received, Vec::from_iter(0..=12), "channel {id}");
+    }
+}
+
+/// One active bulk channel behind idle channels, including the receive and ACK path.
+/// Report wall time per complete 16 KiB message on a simulated link.
+#[test]
+#[ignore = "benchmark"]
+fn sparse_channel_cost() {
+    for count in [1, 7, 64, 255] {
+        let mut channels: Vec<_> = (1..count).map(ChannelConfig::unordered).collect();
+        channels.push(ChannelConfig::reliable(0).priority(255));
+        let mut net = Net::new(&channels, Link::clean(MS), 9);
+        let payload = numbered(42, 16 * 1024);
+        let mut samples = [0; 9];
+        const MESSAGES: usize = 512;
+        for sample in &mut samples {
+            let start = std::time::Instant::now();
+            for _ in 0..MESSAGES {
+                assert!(net.send(0, 0, &payload));
+                net.run_for(5 * MS);
+            }
+            net.run_for(100 * MS);
+            *sample = start.elapsed().as_nanos() / MESSAGES as u128;
+            assert_eq!(net.inbox[1].len(), MESSAGES);
+            net.inbox[1].clear();
+        }
+        samples.sort_unstable();
+        println!(
+            "{count} channels, {} ns/message, {} packets",
+            samples[4], net.packets[0]
+        );
+    }
+}
+
+#[test]
 fn simulations_are_reproducible() {
     let run = || {
         let link = Link {
