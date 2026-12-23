@@ -12,6 +12,7 @@ carry more, see [Datagram size](#datagram-size).
 `Noise_IK_25519_ChaChaPoly_BLAKE2s`, run by the `snow` crate. The client must
 know the server's X25519 key in advance. The server only admits client keys on
 its allowlist. Private keys, trust and revocation are the application's job.
+It can also admit a limited number of [strangers](#strangers).
 
 ```text
 client                                             server
@@ -31,6 +32,24 @@ INIT  (cookie = 0)            ------------------>  no state, no public-key work
       <------------------------------------------  COOKIE
 INIT  (cookie)                ------------------>  verify cookie, then as above
 ```
+
+### Strangers
+
+A public server cannot know all keys in advance. With `Config::max_strangers` above 0 it
+also completes the handshake with keys that are not on its allowlist. Nothing changes on
+the wire. The key is still proved, so the application can recognise a returning client,
+but it says nothing about who that is. The limits differ from those for known clients:
+
+* At most `max_strangers` sessions, and `max_strangers_per_host` from one IPv4 address or
+  IPv6 /64 network. A session that has not proved its address does not count for the
+  latter, so forged requests cannot use up the share of somebody else.
+* At most half of `max_half_open`, so that unfinished handshakes of strangers leave room
+  for known clients.
+* An early message is not delivered with the handshake. The client repeats it, and it
+  arrives after the client has proved its key.
+
+Everybody behind one shared address, as with some mobile providers, shares its limit.
+`Endpoint::allow` turns a stranger into a known client without a new handshake.
 
 ### When a server asks for a cookie
 

@@ -23,6 +23,9 @@ pub struct Limits {
     pub sessions: usize,
     /// Sessions at the same time with one key.
     pub sessions_per_key: usize,
+    /// How many of the sessions may have keys that the server does not know. The
+    /// application tells them from others by the key in `Event::Connected`. 0 admits none.
+    pub strangers: usize,
     /// Largest room message in bytes, at most 64,000.
     pub message: u32,
     /// Calls that one peer may have in flight.
@@ -33,6 +36,7 @@ impl Default for Limits {
         Self {
             sessions: 1024,
             sessions_per_key: 4,
+            strangers: 0,
             message: 64_000,
             calls: 64,
         }

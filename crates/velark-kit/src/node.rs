@@ -235,6 +235,7 @@ fn config(identity: Identity, limits: &Limits) -> Config {
     let mut config = Config::new(identity, channels());
     config.max_sessions = limits.sessions;
     config.max_sessions_per_peer = limits.sessions_per_key;
+    config.max_strangers = limits.strangers;
     config
 }
 
@@ -400,6 +401,27 @@ mod tests {
         server.disconnect(peer, 1).await.unwrap();
         soon(client.close()).await;
         soon(server.close()).await;
+    }
+
+    #[tokio::test]
+    async fn strangers_enter_only_where_they_may() {
+        for strangers in [0, 1] {
+            let (s, c) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+            let (server_key, client_key) = (s.public(), c.public());
+            let limits = Limits {
+                strangers,
+                ..Limits::default()
+            };
+            let local = "127.0.0.1:0".parse().unwrap();
+            let mut server = Node::listen(local, s, [], limits).await.unwrap();
+            let client = Node::connect(server.local_addr(), server_key, c, limits);
+            let result = soon(client).await;
+            assert_eq!(result.is_ok(), strangers == 1);
+            if result.is_ok() {
+                let event = soon(server.next()).await.unwrap();
+                assert!(matches!(event, Event::Connected { key, .. } if key == client_key));
+            }
+        }
     }
 
     #[tokio::test]
