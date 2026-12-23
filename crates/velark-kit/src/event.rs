@@ -1,5 +1,5 @@
 //! What the application gets to see.
-use crate::{handle::Handle, part::PeerId};
+use crate::{calls::Call, handle::Handle, part::PeerId};
 use velark_native::{CloseReason, PublicKey};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -12,13 +12,18 @@ pub enum Event {
     // ---- rooms ----
     // ---- state ----
     // ---- calls ----
+    /// A peer asks for something. See `Call`.
+    Call(Call),
     // ---- streams ----
 }
 impl Event {
     /// Parts know no handles. Give one to the events that the application can answer.
-    pub(crate) fn attach(&mut self, _handle: &Handle) {
+    pub(crate) fn attach(&mut self, handle: &Handle) {
         // ---- rooms ----
         // ---- calls ----
+        if let Self::Call(call) = self {
+            call.attach(handle);
+        }
     }
 }
 
