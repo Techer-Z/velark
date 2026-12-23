@@ -1,9 +1,12 @@
 //! Voice and video frames that arrive in time or not at all, see "Streams" in
 //! `docs/framework.md`.
 //!
-//! A client opens and closes streams on the control channel and sends frames on the voice
-//! or video channel. The server relays them, stamping the member id of the sender. Channels
-//! do not wait for each other, so a frame may come before the open of its stream.
+//! A client opens and closes streams on the messages channel and sends frames on the voice
+//! or video channel. The server relays them, stamping the member id of the sender.
+//!
+//! Opens and closes share the channel of joins and leaves, both ways, so none of them
+//! overtakes the membership that it belongs to. Channels do not wait for each other, so a
+//! frame may still come before the open of its stream, or long before its close.
 use crate::{
     event::Event,
     handle::{Handle, Room},
@@ -203,18 +206,23 @@ impl Room {
     /// Start talking or showing in this room. Clients only.
     pub async fn open_stream(&self, kind: StreamKind) -> Result<Stream, StreamError> {
         let room = self.id;
+        let handle = self.handle.clone();
+        // Made in the task of the node: if this call is given up, the stream is dropped
+        // unread, which closes it.
         let opened = self
             .handle
-            .with(move |parts, now, out| parts.streams.open(now, room, kind, out))
+            .with(move |parts, now, out| {
+                let (id, over) = parts.streams.open(now, room, kind, out)?;
+                Ok(Stream {
+                    id,
+                    kind,
+                    over,
+                    next: AtomicU32::new(0),
+                    handle,
+                })
+            })
             .await;
-        let (id, over) = opened.map_err(|_| StreamError::Closed)??;
-        Ok(Stream {
-            id,
-            kind,
-            over,
-            next: AtomicU32::new(0),
-            handle: self.handle.clone(),
-        })
+        opened.map_err(|_| StreamError::Closed)?
     }
     /// Choose who hears all streams of a member, also those it opens later. Servers only.
     /// Forgotten when the member leaves.
@@ -410,7 +418,7 @@ impl Streams {
         message.extend(room.0.to_be_bytes());
         message.extend(id.to_be_bytes());
         message.push(kind.byte());
-        out.send(server, Channel::Control, message);
+        out.send(server, Channel::Messages, message);
         Ok((StreamId(id), over))
     }
 
@@ -467,7 +475,7 @@ impl Streams {
                 let mut message = vec![CLOSE];
                 message.extend(l.room.0.to_be_bytes());
                 message.extend(id.to_be_bytes());
-                out.send(server, Channel::Control, message);
+                out.send(server, Channel::Messages, message);
             }
             !over
         });
@@ -597,7 +605,7 @@ impl Streams {
         }
         for (&(_, other), m) in members_of(&self.members, room) {
             if other != member {
-                out.send(m.peer, Channel::Control, opened(room, member, id, kind));
+                out.send(m.peer, Channel::Messages, opened(room, member, id, kind));
             }
         }
         out.event(Event::StreamOpened {
@@ -663,7 +671,7 @@ impl Streams {
                 message.extend(room.0.to_be_bytes());
                 message.extend(member.0.to_be_bytes());
                 message.extend(id.to_be_bytes());
-                out.send(m.peer, Channel::Control, message);
+                out.send(m.peer, Channel::Messages, message);
             }
         }
         out.event(Event::StreamClosed {
@@ -772,7 +780,7 @@ impl Streams {
             };
             for (&id, s) in &speaker.sources {
                 if s.room == room && !s.muted {
-                    out.send(peer, Channel::Control, opened(room, other, id, s.kind));
+                    out.send(peer, Channel::Messages, opened(room, other, id, s.kind));
                 }
             }
         }
@@ -1879,24 +1887,29 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "attack: a close that overtakes the join answer leaves a stream that never ends"]
-    fn a_close_that_overtakes_the_join_answer_is_not_forgotten() {
-        let mut client = Alone::client();
-        client.enter(PEER, 10, false);
-        client.events();
-        // Control may overtake Messages: the close arrives before we know we are in.
-        client.hear(&gone(1)).unwrap();
-        client.enter(PeerId(1), 1, true);
-        // A video frame sent before the close arrives late.
-        client.hear(&relayed(HEARD_VIDEO, 1, 0)).unwrap();
-        client.tick(Duration::from_secs(10));
-        let events = client.events();
-        let opened = events
-            .iter()
-            .any(|e| matches!(e, Event::StreamOpened { .. }));
-        let closed = events
-            .iter()
-            .any(|e| matches!(e, Event::StreamClosed { .. }));
-        assert_eq!(opened, closed, "{events:?}");
+    fn what_tells_of_streams_travels_in_order_with_the_join_answer() {
+        let on_messages = |a: &mut Alone| {
+            let sends = std::mem::take(&mut a.out.sends);
+            assert!(!sends.is_empty());
+            sends.iter().all(|s| s.1 == Channel::Messages)
+        };
+        let mut a = Alone::server();
+        a.hear(&open(1, 0)).unwrap();
+        assert!(on_messages(&mut a), "OPENED");
+        a.enter(PeerId(3), 30, true);
+        assert!(on_messages(&mut a), "OPENED for a newcomer");
+        a.hear(&close(1)).unwrap();
+        a.tick(LINGER);
+        assert!(on_messages(&mut a), "CLOSED");
+        // And the other way: a leave and rejoin must not be overtaken by an older open.
+        let mut c = Alone::client();
+        let opened = c.part.open(c.now, ROOM, StreamKind::Voice, &mut c.out);
+        assert!(on_messages(&mut c), "OPEN");
+        c.part.close(
+            opened.unwrap().0,
+            &c.part.local[&1].over.clone(),
+            &mut c.out,
+        );
+        assert!(on_messages(&mut c), "CLOSE");
     }
 }

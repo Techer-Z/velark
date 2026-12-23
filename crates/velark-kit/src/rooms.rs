@@ -2000,7 +2000,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "attack: a newcomer is never told of a stream when OPENED overtakes ACCEPTED"]
     fn a_newcomer_on_a_bad_link_hears_of_the_streams() {
         for seed in 1..60 {
             let mut w = world(seed, 2, Link::good());

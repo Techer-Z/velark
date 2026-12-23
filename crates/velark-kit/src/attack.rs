@@ -136,7 +136,6 @@ async fn closing_delivers_what_was_sent_before() {
 }
 
 #[tokio::test]
-#[ignore = "attack: a cancelled open_stream leaves a stream that never ends"]
 async fn cancelled_opens_leave_no_stream_behind() {
     let (mut server, c) = nodes(Limits::default(), &[Limits::default()]).await;
     let (_, room, _) = enter(&mut server, &c[0]).await;
