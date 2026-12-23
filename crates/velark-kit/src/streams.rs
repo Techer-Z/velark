@@ -1041,6 +1041,7 @@ mod tests {
     use super::*;
     use crate::{
         Identity, Node,
+        jitter::MAX_DELAY,
         sim::{Link, World},
     };
     use velark_native::PublicKey;
@@ -1146,6 +1147,34 @@ mod tests {
         }
     }
 
+    /// The limit that the buffer keeps: a frame plays at most 150 ms after it arrived, and
+    /// at most 150 ms after the fastest path that the buffer knows of could have brought it.
+    /// That is the fastest of the last 256 arrivals within 6 s, which can be well above the
+    /// ideal path, so the delay against the ideal path has no tighter bound.
+    fn check_the_limit(call: &mut Call, sent: &[Instant]) {
+        let log = call.with(2, |s, _, _| {
+            s.incoming.values().next().unwrap().voice.log.clone()
+        });
+        let transit = |&(n, at): &(u32, Instant)| at - sent[n as usize];
+        for (number, played) in call.frames(2) {
+            let arrived = log.iter().filter(|a| a.1 <= played).count();
+            let own = log.iter().find(|a| a.0 == number).unwrap();
+            assert!(
+                played - own.1 <= MAX_DELAY + MS,
+                "frame {number} held too long"
+            );
+            let newest = log[arrived - 1].1;
+            let known = log[..arrived].iter().rev().take(256);
+            let known = known.take_while(|a| newest - a.1 < Duration::from_secs(6));
+            let fastest = known.map(transit).min().unwrap();
+            let took = played - sent[number as usize];
+            assert!(
+                took <= fastest + MAX_DELAY + MS,
+                "frame {number}: {took:?}, fastest {fastest:?}"
+            );
+        }
+    }
+
     /// Talk for so many frames, 20 ms apart. Returns the percent that played and how long
     /// the slowest and the median one took.
     fn talk(seed: u64, link: Link, frames: u32) -> (f64, Duration, Duration) {
@@ -1158,6 +1187,7 @@ mod tests {
             call.run(20 * MS);
         }
         call.run(Duration::from_secs(1));
+        check_the_limit(&mut call, &sent);
         let played = call.frames(2);
         assert!(played.windows(2).all(|w| w[1].0 > w[0].0), "out of order");
         let mut took: Vec<_> = played
@@ -1174,24 +1204,15 @@ mod tests {
 
     #[test]
     fn voice_plays_in_order_and_in_time_on_a_bad_link() {
-        for seed in 1..6 {
-            for loss in [10, 20] {
-                let (percent, worst, median) = talk(seed, Link::bad(loss), 500);
-                println!(
-                    "seed {seed} loss {loss}: {percent}% played, median {median:?}, worst {worst:?}"
-                );
-                // Both legs lose.
-                let arrive = ((100 - loss) * (100 - loss)) as f64 / 100.0;
-                assert!(percent > arrive - 6.0, "seed {seed}: {percent}");
-                // The jitter of the first leg counts against the fastest path too.
-                assert!(
-                    worst <= PATH + MAX_DELAY_AND_SLACK,
-                    "seed {seed}: {worst:?}"
-                );
-            }
+        for seed in 1..=30 {
+            let loss = if seed % 2 == 0 { 10 } else { 20 };
+            // `talk` checks the order and the limit.
+            let (percent, ..) = talk(seed, Link::bad(loss), 300);
+            // Both legs lose.
+            let arrive = ((100 - loss) * (100 - loss)) as f64 / 100.0;
+            assert!(percent > arrive - 6.0, "seed {seed}: {percent}");
         }
     }
-    const MAX_DELAY_AND_SLACK: Duration = Duration::from_millis(160);
 
     #[test]
     fn a_clean_link_adds_little_delay() {
@@ -1752,20 +1773,6 @@ mod tests {
         async fn soon<T>(f: impl Future<Output = T>) -> T {
             timeout(Duration::from_secs(10), f).await.expect("stuck")
         }
-        async fn joins(server: &Node, client: &Node, there: PeerId, here: PeerId, id: u32) {
-            for (node, peer) in [(server, there), (client, here)] {
-                let m = Membership {
-                    room: ROOM,
-                    peer,
-                    member: MemberId(id),
-                    inside: true,
-                };
-                node.handle()
-                    .with(move |_, _, out| out.moved(m))
-                    .await
-                    .unwrap();
-            }
-        }
         let limits = Limits::default();
         let identity = Identity::generate().unwrap();
         let key: PublicKey = identity.public();
@@ -1773,58 +1780,74 @@ mod tests {
         let keys: Vec<_> = ids.iter().map(Identity::public).collect();
         let local = "127.0.0.1:0".parse().unwrap();
         let mut server = Node::listen(local, identity, keys, limits).await.unwrap();
-        let mut clients = vec![];
-        for (i, id) in ids.into_iter().enumerate() {
-            let mut client = soon(Node::connect(server.local_addr(), key, id, limits))
+        let (mut clients, mut rooms, mut members) = (vec![], vec![], vec![]);
+        let mut server_room = None;
+        for id in ids {
+            let client = soon(Node::connect(server.local_addr(), key, id, limits))
                 .await
                 .unwrap();
-            let Event::Connected { peer: there, .. } = soon(server.next()).await.unwrap() else {
-                panic!("not connected");
+            let asked = async {
+                loop {
+                    if let Event::JoinRequest(ask) = server.next().await.unwrap() {
+                        break ask.accept().await.unwrap();
+                    }
+                }
             };
-            let Event::Connected { peer: here, .. } = soon(client.next()).await.unwrap() else {
-                panic!("not connected");
-            };
-            joins(&server, &client, there, here, i as u32 + 1).await;
+            let (joined, accepted) =
+                soon(async { tokio::join!(client.join("call", b""), asked) }).await;
+            loop {
+                if let Event::MemberJoined { member, .. } = soon(server.next()).await.unwrap() {
+                    members.push(member);
+                    break;
+                }
+            }
+            server_room = Some(accepted);
+            rooms.push(joined.unwrap());
             clients.push(client);
         }
-        let room = Room {
-            id: ROOM,
-            handle: clients[0].handle(),
-        };
-        let mic = soon(room.open_stream(StreamKind::Voice)).await.unwrap();
-        let routed = Room {
-            id: ROOM,
-            handle: server.handle(),
-        };
-        soon(routed.route(MemberId(1), Route::Only(vec![MemberId(2)])))
+        let mic = soon(rooms[0].open_stream(StreamKind::Voice)).await.unwrap();
+        let routed: Room = server_room.unwrap();
+        soon(routed.route(members[0], Route::Only(vec![members[1]])))
             .await
             .unwrap();
         mic.push(MS, b"hello").unwrap();
         // Nothing else happens now, so the playout alarm alone has to deliver it.
         let frame = loop {
             let event = timeout(Duration::from_millis(500), clients[1].next()).await;
-            match event.expect("late").unwrap() {
-                Event::Stream { frame, .. } => break frame,
-                Event::StreamOpened { .. } => {}
-                other => panic!("{other:?}"),
+            if let Event::Stream { frame, .. } = event.expect("late").unwrap() {
+                break frame;
             }
         };
         assert_eq!((frame.number, &frame.data[..]), (0, &b"hello"[..]));
-        // The largest frames of both kinds pass the channels.
-        let screen = soon(room.open_stream(StreamKind::Video)).await.unwrap();
+        // The largest frames of both kinds pass the channels. A frame may be given up on a
+        // busy machine, so it is pushed until one arrives.
+        let screen = soon(rooms[0].open_stream(StreamKind::Video)).await.unwrap();
         for (stream, size) in [(&mic, MAX_VOICE), (&screen, MAX_VIDEO)] {
-            stream.push(MS, &vec![1; size]).unwrap();
-            loop {
-                if let Event::Stream { frame, .. } = soon(clients[1].next()).await.unwrap() {
-                    assert_eq!(frame.data.len(), size);
-                    break;
+            soon(async {
+                loop {
+                    stream.push(MS, &vec![1; size]).unwrap();
+                    let wait = Duration::from_millis(500);
+                    let big = async {
+                        loop {
+                            let event = clients[1].next().await.unwrap();
+                            if matches!(&event, Event::Stream { frame, .. } if frame.data.len() == size)
+                            {
+                                break;
+                            }
+                        }
+                    };
+                    if timeout(wait, big).await.is_ok() {
+                        break;
+                    }
                 }
-            }
+            })
+            .await;
         }
         // A link that has gone quiet: the frame is handed to the part directly, so that no
         // datagram wakes the node and the playout alarm has to do it all.
         tokio::time::sleep(Duration::from_millis(300)).await;
-        let injected = relayed(HEARD_VOICE, 700, 0);
+        let mut injected = relayed(HEARD_VOICE, 700, 0);
+        injected[1..3].copy_from_slice(&rooms[1].id().0.to_be_bytes());
         clients[1]
             .handle()
             .with(move |p, now, out| {

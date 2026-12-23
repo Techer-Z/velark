@@ -88,6 +88,9 @@ pub(crate) struct Jitter {
     bytes: usize,
     /// The number of the frame that played last.
     played: Option<u32>,
+    /// When which frame came, to check the limit from outside.
+    #[cfg(test)]
+    pub log: Vec<(u32, Instant)>,
 }
 impl Jitter {
     pub fn push(&mut self, now: Instant, frame: Frame) {
@@ -95,6 +98,8 @@ impl Jitter {
         let first = self.anchor.is_none();
         let (start, base) = *self.anchor.get_or_insert((now, micros));
         let arrived = since(start, now);
+        #[cfg(test)]
+        self.log.push((frame.number, now));
         let captured = micros.wrapping_sub(base) as i64;
         if first {
             self.delay = START_DELAY;
