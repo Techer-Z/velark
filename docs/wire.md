@@ -18,7 +18,7 @@ Authenticate the connection and validate application permissions before acting o
 
 Use unordered delivery on a dedicated channel. Encode a 32-bit frame number, 32-bit capture timestamp, 16-bit zero-based part index and 16-bit total count, all big endian. Append 1 through 1088 bytes of encoded media. All parts in a frame share the same number, timestamp and count. Agree on codec, sample rate and timestamp origin out of band.
 
-The latest-frame reassembler accepts at most 256 parts, or 278528 bytes of payload per channel. Reconstruction temporarily needs a second buffer of the same size. Budget for all active channels and peers. A newer frame supersedes an incomplete older one. Use this for independently decodable frames. Inter-frame codecs need application handling for missing references.
+The latest-frame reassembler accepts at most 256 parts, or 278528 bytes of payload per channel. Reconstruction temporarily needs a second buffer of the same size. Budget for all active channels and peers. By default a newer frame supersedes an incomplete older one, so one packet reordered across a frame boundary costs a frame. `Reassembler::with_pending` keeps up to 8 incomplete frames instead, each with its own deadline and its own share of memory. Frames still come out in order, and completing one drops all older ones. Use this for independently decodable frames. Inter-frame codecs need application handling for missing references.
 
 Run expire regularly during silence. The local timer begins with the first part. It does not measure time in transit. The sample clock counts frames per channel, so 480 stereo frames at 48 kHz advance it by 480 ticks. Use a separate playout buffer for audio that needs several pending frames.
 ## Reliable control streams
