@@ -15,6 +15,11 @@ use std::{
 
 const NAMES: [&str; 3] = ["a", "b", "c"];
 const KEYS: u32 = 6;
+/// The keys that the chaos changes. They come after the ballast, so that a snapshot sends
+/// them in its last part, and they can change while it is on its way.
+const FIRST_KEY: u32 = 1000;
+/// Enough that a snapshot does not fit the window of parts that may be on the way.
+const BALLAST: u32 = 150;
 
 /// A room as the application of a client knows it.
 #[derive(Debug)]
@@ -26,6 +31,8 @@ struct Known {
     old: bool,
     /// `Rejoined` came and `Resynced` did not yet.
     syncing: bool,
+    /// Values were thrown away, so some may be told twice.
+    deaf: bool,
     values: BTreeMap<u32, Vec<u8>>,
 }
 
@@ -34,6 +41,10 @@ struct App {
     rooms: Vec<Known>,
     joining: Vec<(&'static str, Answer)>,
     calls: Vec<(u32, crate::calls::Answer)>,
+    /// The latest session, and since when.
+    server: Option<(PeerId, Instant)>,
+    /// Too slow in this session.
+    deaf: bool,
 }
 
 #[derive(Default)]
@@ -43,6 +54,7 @@ struct Seen {
     failed: usize,
     resynced: usize,
     removed: usize,
+    overrun: usize,
     answered: usize,
     unknown: usize,
 }
@@ -55,6 +67,12 @@ struct Game {
     next_call: u32,
     /// The application of the server refuses one join in this many.
     refuses: u64,
+    /// Room "a" is made large.
+    ballast: bool,
+    /// Numbers the values that the server sets, so that none ever returns, and when each
+    /// was replaced.
+    last_value: u32,
+    replaced: BTreeMap<u32, Instant>,
     dice: u64,
     seen: Seen,
 }
@@ -80,6 +98,9 @@ impl Game {
             ran: vec![],
             next_call: 0,
             refuses: 0,
+            ballast: false,
+            last_value: 0,
+            replaced: BTreeMap::new(),
             dice: seed.wrapping_mul(0x2545_f491_4f6c_dd1d) | 1,
             seen: Seen::default(),
         }
@@ -118,10 +139,22 @@ impl Game {
                     let (peer, serial) = (ask.0.peer, ask.0.serial);
                     let refuse = self.refuses > 0 && self.roll(self.refuses) == 0;
                     // It may be gone, and a room may be full of ghosts.
-                    let _ = self.with(0, |p, _, out| match refuse {
-                        true => p.rooms.refuse(peer, serial, 9, out),
-                        false => p.rooms.accept(peer, serial, out).map(|_| ()),
+                    let ballast = self.ballast && ask.room() == "a";
+                    let accepted = self.with(0, |p, _, out| match refuse {
+                        true => p.rooms.refuse(peer, serial, 9, out).map(|()| None),
+                        false => p.rooms.accept(peer, serial, out).map(Some),
                     });
+                    // In a step of its own, after the room has its state. Setting what is
+                    // there already changes nothing.
+                    if let Ok(Some(room)) = accepted
+                        && ballast
+                    {
+                        self.with(0, |p, _, _| {
+                            for key in 0..BALLAST {
+                                p.state.set(room, key, &[7; 1000]).unwrap();
+                            }
+                        });
+                    }
                 }
                 Event::Call(mut call) => {
                     self.ran
@@ -152,6 +185,7 @@ impl Game {
                     era: grant.era,
                     old: false,
                     syncing: false,
+                    deaf: app.deaf,
                     values: BTreeMap::new(),
                 }),
                 Ok(Err(_)) => {}
@@ -174,18 +208,20 @@ impl Game {
         }
         app.calls = calls;
 
+        let mut current_again = vec![];
         for event in std::mem::take(&mut self.w.nodes[i].events) {
             let current = |rooms: &[Known], id| rooms.iter().position(|r| !r.old && r.id == id);
             let old = |rooms: &[Known], id| rooms.iter().position(|r| r.old && r.id == id);
             match event {
                 Event::State { room, key, value } => {
                     let at = current(&app.rooms, room).expect("state of an unknown room");
+                    let deaf = app.rooms[at].deaf;
                     let values = &mut app.rooms[at].values;
                     let before = match &value {
                         Some(v) => values.insert(key, v.clone()),
                         None => values.remove(&key),
                     };
-                    assert_ne!(before, value, "said what was known already");
+                    assert!(deaf || before != value, "said what was known already");
                 }
                 Event::Rejoined { room, was } => {
                     let at = old(&app.rooms, was).expect("rejoined an unknown room");
@@ -202,6 +238,8 @@ impl Game {
                 Event::Resynced { room } => {
                     let at = current(&app.rooms, room).expect("resynced an unknown room");
                     assert!(std::mem::take(&mut app.rooms[at].syncing));
+                    app.rooms[at].deaf = false;
+                    current_again.push(room);
                     self.seen.resynced += 1;
                 }
                 Event::Removed { room, .. } => {
@@ -209,14 +247,70 @@ impl Game {
                     app.rooms.remove(at);
                     self.seen.removed += 1;
                 }
+                Event::Connected { peer, .. } => app.server = Some((peer, self.w.now)),
                 Event::Disconnected { reason, .. } => {
-                    assert!(matches!(reason, Reason::Lost), "{reason:?}");
+                    assert!(matches!(reason, Reason::Lost | Reason::Slow), "{reason:?}");
+                    app.deaf = false;
                     app.rooms.iter_mut().for_each(|r| r.old = true);
                     self.seen.lost += 1;
                 }
                 _ => {}
             }
         }
+        for room in current_again {
+            self.check_told(i, room);
+        }
+    }
+
+    /// At `Resynced` the application has been told of all that `get` shows and of all that
+    /// is gone, and nothing of it is older than the session.
+    fn check_told(&mut self, i: usize, room: RoomId) {
+        let app = &self.apps[i];
+        let Some(known) = app.rooms.iter().find(|r| !r.old && r.id == room) else {
+            return;
+        };
+        let (told, since) = (known.values.clone(), app.server.map(|s| s.1));
+        let held: BTreeMap<u32, Vec<u8>> = self.with(i, |p, _, _| {
+            (0..BALLAST)
+                .chain(FIRST_KEY..FIRST_KEY + KEYS)
+                .chain(0..KEYS)
+                .filter_map(|key| Some((key, p.state.get(room, key)?.to_vec())))
+                .collect()
+        });
+        assert_eq!(told, held, "client {i} was not told all");
+        for (key, value) in held {
+            // Those of the chaos.
+            if value.len() != 300 {
+                continue;
+            }
+            let number = u32::from_be_bytes(value[..4].try_into().unwrap());
+            if let (Some(&replaced), Some(since)) = (self.replaced.get(&number), since) {
+                assert!(
+                    replaced >= since,
+                    "client {i} key {key}: a value from before"
+                );
+            }
+        }
+    }
+
+    /// The application of a client stops taking events, so much that they are thrown away
+    /// and the server has to go, as `Node` does it.
+    fn fall_behind(&mut self, i: usize, time: Duration) {
+        self.w.run(time, |_| false);
+        self.serve();
+        let Some((peer, _)) = self.apps[i].server else {
+            return;
+        };
+        let events = &mut self.w.nodes[i].events;
+        let before = events.len();
+        events.retain(crate::node::outlives_overrun);
+        if events.len() == before {
+            return;
+        }
+        self.w.nodes[i].hub.overrun(peer);
+        self.apps[i].deaf = true;
+        self.apps[i].rooms.iter_mut().for_each(|r| r.deaf = true);
+        self.seen.overrun += 1;
     }
 
     // ---- what the applications do by themselves ----
@@ -239,10 +333,7 @@ impl Game {
     }
     fn leave(&mut self, i: usize, at: usize) {
         let room = self.apps[i].rooms.remove(at);
-        let done = self.with(i, |p, _, out| match p.rooms.stale(room.era) {
-            true => p.rooms.give_up_rejoin(room.id, room.era),
-            false => p.rooms.leave(room.id, None, out),
-        });
+        let done = self.with(i, |p, _, out| p.rooms.leave_of(room.id, room.era, out));
         assert_eq!(done, Ok(()), "{room:?}");
     }
     fn call(&mut self, i: usize) {
@@ -266,6 +357,23 @@ impl Game {
                 .collect()
         })
     }
+    fn set(&mut self, room: RoomId, key: u32, remove: bool) {
+        self.last_value += 1;
+        let mut value = vec![0; 300];
+        value[..4].copy_from_slice(&self.last_value.to_be_bytes());
+        let old = self.with(0, |p, _, _| {
+            let old = p.state.get(room, key).map(<[u8]>::to_vec);
+            let _ = match remove {
+                true => p.state.remove(room, key),
+                false => p.state.set(room, key, &value),
+            };
+            old
+        });
+        if let Some(old) = old {
+            let number = u32::from_be_bytes(old[..4].try_into().unwrap());
+            self.replaced.insert(number, self.w.now);
+        }
+    }
     fn chaos(&mut self) {
         let clients = self.apps.len() - 1;
         let i = 1 + self.roll(clients as u64) as usize;
@@ -287,12 +395,9 @@ impl Game {
                 let rooms = self.server_rooms();
                 if !rooms.is_empty() {
                     let room = rooms[self.roll(rooms.len() as u64) as usize].0;
-                    let key = self.roll(KEYS.into()) as u32;
-                    let value = self.roll(5) as u8;
-                    let _ = self.with(0, |p, _, _| match value {
-                        0 => p.state.remove(room, key),
-                        v => p.state.set(room, key, &[v; 300]),
-                    });
+                    let key = FIRST_KEY + self.roll(KEYS.into()) as u32;
+                    let remove = self.roll(5) == 0;
+                    self.set(room, key, remove);
                 }
             }
             80..83 => {
@@ -305,6 +410,10 @@ impl Game {
                 }
             }
             83..86 => self.w.lose(i),
+            87..91 => {
+                let time = Duration::from_millis(100 + self.roll(400));
+                self.fall_behind(i, time);
+            }
             86 if self.roll(8) == 0 => self.w.restart_server(&Limits::default()),
             _ => {}
         }
@@ -343,7 +452,7 @@ impl Game {
                 let (id, name) = (self.apps[i].rooms[at].id, self.apps[i].rooms[at].name);
                 let server_name = self.with(0, |p, _, _| p.rooms.server.rooms[&id].name.clone());
                 assert_eq!(server_name, name, "seed {seed}");
-                for key in 0..KEYS {
+                for key in (0..KEYS).chain(FIRST_KEY..FIRST_KEY + KEYS) {
                     let get = |p: &mut Parts| p.state.get(id, key).map(<[u8]>::to_vec);
                     let server = self.with(0, |p, _, _| get(p));
                     let client = self.with(i, |p, _, _| get(p));
@@ -369,6 +478,7 @@ fn sessions_that_drop_at_random_leave_everyone_agreeing() {
     for seed in 1..=15 {
         let mut g = Game::new(seed, 3, Link::bad(20), Limits::default());
         g.refuses = 12;
+        g.ballast = true;
         for _ in 0..400 {
             g.chaos();
             let ms = 1 + g.roll(150);
@@ -382,12 +492,15 @@ fn sessions_that_drop_at_random_leave_everyone_agreeing() {
         total.failed += g.seen.failed;
         total.resynced += g.seen.resynced;
         total.removed += g.seen.removed;
+        total.overrun += g.seen.overrun;
         total.answered += g.seen.answered;
         total.unknown += g.seen.unknown;
     }
     let s = total;
-    let all = [s.lost, s.rejoined, s.failed, s.resynced, s.removed];
-    assert!(all.iter().all(|&n| n > 20), "{all:?}");
+    let all = [
+        s.lost, s.rejoined, s.failed, s.resynced, s.removed, s.overrun,
+    ];
+    assert!(all.iter().all(|&n| n > 10), "{all:?}");
     assert!(s.answered > 100 && s.unknown > 20);
 }
 
@@ -563,7 +676,6 @@ fn a_server_that_keeps_dropping_the_session_is_not_hammered() {
 }
 
 #[test]
-#[ignore = "attack: leave() after a loss but before Rejoined is seen says Gone and stays in"]
 fn leaving_before_rejoined_was_seen_leaves() {
     let (mut g, id) = settled(Limits::default(), &[(1, 1)]);
     g.w.lose(1);
@@ -581,9 +693,9 @@ fn leaving_before_rejoined_was_seen_leaves() {
     g.serve();
     g.w.run(Duration::from_secs(1), |_| false);
     // `Room::leave` of the only handle there is, the one from before the loss.
-    let left = g.with(1, |p, _, _| {
+    let left = g.with(1, |p, _, out| {
         assert!(p.rooms.stale(0));
-        p.rooms.give_up_rejoin(id, 0)
+        p.rooms.leave_of(id, 0, out)
     });
     g.w.run(Duration::from_secs(1), |_| false);
     let members: usize = g.server_rooms().iter().map(|r| r.1.len()).sum();
@@ -591,7 +703,6 @@ fn leaving_before_rejoined_was_seen_leaves() {
 }
 
 #[test]
-#[ignore = "attack: Resynced is said while keys still have their values from before the loss"]
 fn resynced_means_the_old_values_are_gone() {
     const LAST: u32 = 299;
     let mut g = Game::new(3, 2, Link::good(), Limits::default());

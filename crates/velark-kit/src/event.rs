@@ -114,6 +114,9 @@ impl Event {
     }
     /// Parts know no handles. Give one to the events that the application can answer.
     pub(crate) fn attach(&mut self, handle: &Handle) {
+        if let Self::Rejoined { room, .. } = self {
+            room.handle.take_notice();
+        }
         // ---- rooms ----
         match self {
             Self::JoinRequest(ask) => ask.attach(handle),

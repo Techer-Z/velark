@@ -475,6 +475,8 @@ impl Server {
 struct Map {
     values: BTreeMap<u32, Vec<u8>>,
     bytes: usize,
+    /// Reports of these values were thrown away before the application saw them.
+    unheard: bool,
 }
 impl Map {
     /// Returns true if this changed something.
@@ -515,6 +517,9 @@ struct Replica {
     incoming: Option<Incoming>,
     /// Joined again after a lost session, and `Resynced` is still to be said.
     resync: bool,
+    /// While `resync`, after the first snapshot: keys whose value is still the one from
+    /// before the loss although the server has another by now.
+    stale: Option<BTreeSet<u32>>,
 }
 
 type Entry<'a> = (u32, u16, &'a [u8]);
@@ -579,6 +584,7 @@ impl Client {
             map: Map::default(),
             incoming: None,
             resync: false,
+            stale: None,
         };
         self.rooms.insert(m.room, replica);
         self.next_ask.get_or_insert(now + ASK);
@@ -600,6 +606,9 @@ impl Client {
         };
         if replica.applied != 0 && base <= replica.applied && upto > replica.applied {
             for (key, length, value) in changes {
+                if let Some(stale) = &mut replica.stale {
+                    stale.remove(&key);
+                }
                 let value = (length != REMOVED).then_some(value);
                 if replica.map.put(key, value) {
                     let value = value.map(<[u8]>::to_vec);
@@ -620,6 +629,7 @@ impl Client {
                 }
             }
             replica.applied = upto;
+            say_resynced(room, replica, out);
         }
         self.ack(room, out);
         Ok(())
@@ -689,6 +699,14 @@ impl Client {
 /// Put a whole snapshot in the place of what we have, and tell what is different.
 fn install(caps: Caps, room: RoomId, replica: &mut Replica, incoming: Incoming, out: &mut Out) {
     let mut new = incoming.map;
+    if replica.resync {
+        // A later snapshot keeps some of what an earlier one already replaced.
+        let mut stale = incoming.kept.clone();
+        if let Some(before) = &replica.stale {
+            stale.retain(|key| before.contains(key));
+        }
+        replica.stale = Some(stale);
+    }
     for key in incoming.kept {
         if let Some(value) = replica.map.values.get(&key)
             && new.values.len() < caps.keys
@@ -703,14 +721,21 @@ fn install(caps: Caps, room: RoomId, replica: &mut Replica, incoming: Incoming, 
         out.event(Event::State { room, key, value });
     }
     for (&key, value) in &new.values {
-        if old.get(&key) != Some(value) {
+        if replica.map.unheard || old.get(&key) != Some(value) {
             let value = Some(value.clone());
             out.event(Event::State { room, key, value });
         }
     }
     replica.map = new;
     replica.applied = incoming.at;
-    if std::mem::take(&mut replica.resync) {
+    say_resynced(room, replica, out);
+}
+
+/// Once nothing from before the loss is in the way.
+fn say_resynced(room: RoomId, replica: &mut Replica, out: &mut Out) {
+    if replica.resync && replica.stale.as_ref().is_some_and(BTreeSet::is_empty) {
+        replica.resync = false;
+        replica.stale = None;
         out.event(Event::Resynced { room });
     }
 }
@@ -785,6 +810,17 @@ impl State {
         }
     }
 
+    /// The application is too slow, and values that it has not seen are thrown away. What
+    /// is removed is still told. So the next snapshot reports every value, which is simpler
+    /// than remembering which were lost, and no more than a join reports.
+    pub fn lose_track(&mut self) {
+        if let Side::Client(c) = &mut self.0 {
+            let maps = c.rooms.values_mut().map(|r| &mut r.map);
+            maps.chain(c.parked.values_mut())
+                .for_each(|map| map.unheard = true);
+        }
+    }
+
     /// Called after the parts have heard of the new membership.
     pub fn carry(&mut self, carry: Carry) {
         let Side::Client(c) = &mut self.0 else {
@@ -798,6 +834,7 @@ impl State {
                     // differs is reported.
                     replica.map = map;
                     replica.resync = true;
+                    replica.stale = None;
                 }
             }
             Carry::Forget { key } => {

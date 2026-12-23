@@ -93,6 +93,8 @@ struct Waiting {
     /// How many `Disconnected` wait. A client does not dial while there is one, so what
     /// waits cannot grow with every session that comes and goes.
     losses: usize,
+    /// The peer whose waiting events were last thrown away.
+    deaf_to: Option<PeerId>,
     /// Clients whose `Connected` still waits.
     unseen: HashSet<PeerId>,
     /// When we last looked for calls whose time ran out.
@@ -154,6 +156,7 @@ impl Waiting {
             },
             frames: 0,
             losses: 0,
+            deaf_to: None,
             unseen: HashSet::new(),
             pruned: None,
         }
@@ -163,6 +166,8 @@ impl Waiting {
     /// most when all together is too much. What it sent goes with it.
     fn push(&mut self, cause: Option<PeerId>, event: Event) -> Option<PeerId> {
         match event {
+            // Not everything of this session has been told, so it is not current.
+            Event::Resynced { .. } if cause.is_some() && cause == self.deaf_to => return None,
             // A client always hears that it lost the server.
             Event::Connected { peer, .. } if self.role == Role::Server => {
                 self.unseen.insert(peer);
@@ -205,7 +210,8 @@ impl Waiting {
         let peer = self.over(cause)?;
         // Who comes and goes is still told. That is little, and the rest of the
         // application's picture depends on it.
-        self.retain(|q| q.cause != Some(peer) || q.event.payload() == 0);
+        self.deaf_to = Some(peer);
+        self.retain(|q| q.cause != Some(peer) || outlives_overrun(&q.event));
         Some(peer)
     }
     fn over(&self, cause: Option<PeerId>) -> Option<PeerId> {
@@ -250,6 +256,12 @@ impl Waiting {
             _ => {}
         }
     }
+}
+
+/// What is kept of a peer that has to go. `State::lose_track` counts on removals being
+/// among it.
+pub(crate) fn outlives_overrun(event: &Event) -> bool {
+    event.payload() == 0 && !matches!(event, Event::Resynced { .. })
 }
 
 /// A server or a client. Dropping it ends its sessions.
@@ -629,6 +641,11 @@ impl Driver {
         if let Some(command) = asked {
             command(&mut self.hub);
         }
+        // Before anything is waited for, so that what the application just left is not
+        // handed to it.
+        if let Some(inbox) = inbox {
+            self.deliver(inbox);
+        }
         self.act().await?;
         Ok(true)
     }
@@ -904,6 +921,22 @@ mod tests {
     }
 
     #[test]
+    fn resynced_is_not_said_once_values_were_thrown_away() {
+        let mut waiting = Waiting::new(Role::Client);
+        waiting.most_by_peer = 1000;
+        let (cause, event) = message(1, 2000);
+        assert_eq!(waiting.push(cause, event), cause);
+        // It may follow in the same batch.
+        let room = crate::part::RoomId(1);
+        assert_eq!(waiting.push(cause, Event::Resynced { room }), None);
+        assert!(waiting.events.is_empty());
+        // The next session is another matter.
+        waiting.push(Some(PeerId(2)), Event::Resynced { room });
+        assert_eq!(waiting.events.len(), 1);
+        check(&waiting);
+    }
+
+    #[test]
     fn a_peer_fills_its_own_share_and_no_other() {
         let mut waiting = waiting();
         let mut pushed = 0;
@@ -1144,7 +1177,6 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[ignore = "attack: state dropped by a client that was too slow is never told after Resynced"]
     async fn a_busy_client_hears_of_every_key_by_the_time_it_is_resynced() {
         let ids: Vec<_> = (0..3).map(|_| Identity::generate().unwrap()).collect();
         let [s, c, d] = <[Identity; 3]>::try_from(ids).ok().unwrap();

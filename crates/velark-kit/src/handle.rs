@@ -4,7 +4,13 @@ use crate::{
     node::Error,
     part::{Out, RoomId},
 };
-use std::time::Instant;
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Instant,
+};
 use tokio::sync::{mpsc, oneshot};
 
 /// Requests of the application that may wait for the task.
@@ -18,11 +24,21 @@ pub(crate) struct Handle {
     sender: mpsc::Sender<Command>,
     /// The session of a client that a `Room` with this handle belongs to.
     era: u32,
+    /// Set when the application takes the event that carries this handle.
+    taken: Option<Arc<AtomicBool>>,
 }
 impl Handle {
     pub fn new() -> (Self, mpsc::Receiver<Command>) {
         let (sender, receiver) = mpsc::channel(COMMANDS);
-        (Self { sender, era: 0 }, receiver)
+        let taken = None;
+        (
+            Self {
+                sender,
+                era: 0,
+                taken,
+            },
+            receiver,
+        )
     }
     pub fn era(&self) -> u32 {
         self.era
@@ -31,6 +47,18 @@ impl Handle {
         Self {
             sender: self.sender.clone(),
             era,
+            taken: None,
+        }
+    }
+    pub fn watched(&self, taken: Arc<AtomicBool>) -> Self {
+        Self {
+            taken: Some(taken),
+            ..self.clone()
+        }
+    }
+    pub fn take_notice(&self) {
+        if let Some(taken) = &self.taken {
+            taken.store(true, Ordering::Relaxed);
         }
     }
     /// Run `f` with the parts and return what it returns. It must not block.

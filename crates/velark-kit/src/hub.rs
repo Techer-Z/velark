@@ -286,6 +286,7 @@ impl Hub {
 
     /// The peer makes more happen than the application keeps up with.
     pub fn overrun(&mut self, peer: PeerId) {
+        self.parts.state.lose_track();
         if let Some(&conn) = self.announced.get(&peer) {
             self.close(conn, Reason::Slow);
         }

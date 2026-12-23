@@ -347,13 +347,9 @@ impl Room {
     /// this stops the room from being joined again.
     pub async fn leave(&self) -> Result<(), RoomError> {
         let (id, era) = (self.id, self.handle.era());
-        let done = self.handle.with(move |parts, _, out| {
-            if parts.rooms.stale(era) {
-                parts.rooms.give_up_rejoin(id, era)
-            } else {
-                parts.rooms.leave(id, None, out)
-            }
-        });
+        let done = self
+            .handle
+            .with(move |parts, _, out| parts.rooms.leave_of(id, era, out));
         done.await.map_err(|_| RoomError::Closed)?
     }
     /// Server only: put a member out and tell it `code`.
@@ -430,6 +426,19 @@ struct Rejoin {
     abandoned: Arc<AtomicBool>,
 }
 
+/// A room that was joined again, for as long as the application may not know it. Its old
+/// `Room` is then the only one it has to leave with.
+struct Unseen {
+    was: RoomId,
+    era: u32,
+    /// The membership now, and the session that it is in.
+    room: RoomId,
+    member: MemberId,
+    now: u32,
+    /// Set once the application has taken `Rejoined`.
+    taken: Arc<AtomicBool>,
+}
+
 /// What `state` has to do with the values that it kept of a lost room.
 pub(crate) enum Carry {
     /// They are the values of this room until its own have arrived.
@@ -455,6 +464,9 @@ struct Client {
     rejoin: BTreeMap<u32, Rejoin>,
     last_key: u32,
     carried: Vec<Carry>,
+    /// Those not taken are of one session, since a client does not dial while the
+    /// application is behind. So no more than `rooms`.
+    unseen: Vec<Unseen>,
 }
 
 pub(crate) struct Rooms {
@@ -604,11 +616,35 @@ impl Rooms {
     /// Nothing will be joined again.
     pub fn forget_rejoins(&mut self) {
         self.client.rejoin.clear();
+        self.client.unseen.clear();
         self.client.carried.clear();
     }
 
     pub fn take_carried(&mut self) -> Vec<Carry> {
         std::mem::take(&mut self.client.carried)
+    }
+
+    /// Leave with a `Room` of any age. One of a lost session still works while the
+    /// application cannot have a newer one.
+    fn leave_of(&mut self, id: RoomId, era: u32, out: &mut Out) -> Result<(), RoomError> {
+        if !self.stale(era) {
+            return self.leave(id, None, out);
+        }
+        if self.give_up_rejoin(id, era).is_ok() {
+            return Ok(());
+        }
+        let unseen = &self.client.unseen;
+        let at = unseen
+            .iter()
+            .position(|u| (u.was, u.era) == (id, era) && !u.taken.load(Ordering::Relaxed));
+        let u = self.client.unseen.remove(at.ok_or(RoomError::Gone)?);
+        if !self.stale(u.now) {
+            return self.leave(u.room, Some(u.member), out);
+        }
+        // Lost once more in the meantime.
+        self.leave_of(u.room, u.now, out)?;
+        out.forget.push(u.room);
+        Ok(())
     }
 
     fn give_up_rejoin(&mut self, was: RoomId, era: u32) -> Result<(), RoomError> {
@@ -1226,7 +1262,7 @@ impl Rooms {
                     send(out, from, about(LEAVE, id, me));
                     return Ok(());
                 };
-                again = Some((r.was, key));
+                again = Some((r.was, r.era, key));
                 r.abandoned
             }
         };
@@ -1236,12 +1272,22 @@ impl Rooms {
             member: me,
             inside: true,
         });
-        if let Some((was, key)) = again {
+        if let Some((was, era, key)) = again {
             self.client.carried.push(Carry::Adopt { room: id, key });
-            out.event(Event::Rejoined {
-                room: self.room(id),
+            let taken = Arc::new(AtomicBool::new(false));
+            let mut room = self.room(id);
+            room.handle = room.handle.watched(taken.clone());
+            let unseen = &mut self.client.unseen;
+            unseen.retain(|u| !u.taken.load(Ordering::Relaxed));
+            unseen.push(Unseen {
                 was,
+                era,
+                room: id,
+                member: me,
+                now: self.client.era,
+                taken,
             });
+            out.event(Event::Rejoined { room, was });
         }
         for &member in &others {
             out.event(Event::MemberJoined {
