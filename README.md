@@ -27,6 +27,8 @@ cargo test --locked
 cargo run --locked --release --example realtime
 cargo run --locked --release --example latency
 cargo run --locked --release --example reconnect
+cargo run --locked --release --example replay
+cargo run --locked --release --example mixed
 ```
 
 The [real-time example](examples/realtime.rs) sends position snapshots, synthetic mono audio, two-way video payloads and desktop controls. Its final exercise queues audio, video and a cursor update together. The cursor goes first. The example never captures media or injects OS input.
@@ -50,6 +52,8 @@ Each direction supports 256 datagram channels. The six-byte Velark header leaves
 5. Use `recovery` to replace lost connections. See the [reconnect guide](docs/recovery.md).
 
 Read the [channel guide](docs/profiles.md), [wire specification](docs/wire.md), [measurement notes](docs/metrics.md) and [security model](SECURITY.md). Build the API reference with `cargo doc --locked --no-deps`.
+
+The [mixed workload](docs/mixed.md) shows what happens to voice and controls when video asks for more than the budget. The [impairment replay](docs/metrics.md#repeatable-impairment-replay) reproduces fixed losses and delays.
 
 ## Performance and remaining work
 
