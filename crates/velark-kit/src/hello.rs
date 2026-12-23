@@ -27,6 +27,10 @@ pub struct Limits {
     pub message: u32,
     /// Calls that one peer may have in flight.
     pub calls: u16,
+    /// Rooms that one session may be in, and joins that it may have in flight.
+    pub rooms: u16,
+    /// Members of one room, at most 1024.
+    pub members: u16,
 }
 impl Default for Limits {
     fn default() -> Self {
@@ -35,6 +39,8 @@ impl Default for Limits {
             sessions_per_key: 4,
             message: 64_000,
             calls: 64,
+            rooms: 8,
+            members: 256,
         }
     }
 }

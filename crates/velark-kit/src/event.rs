@@ -1,5 +1,9 @@
 //! What the application gets to see.
-use crate::{handle::Handle, part::PeerId};
+use crate::{
+    handle::{Handle, Room},
+    part::{MemberId, PeerId},
+    rooms::JoinRequest,
+};
 use velark_native::{CloseReason, PublicKey};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -10,14 +14,45 @@ pub enum Event {
     /// The last event about this peer.
     Disconnected { peer: PeerId, reason: Reason },
     // ---- rooms ----
+    /// Server only: someone wants to join a room.
+    JoinRequest(JoinRequest),
+    /// On a client, `MemberId::SERVER` marks what the server says itself.
+    Message {
+        room: Room,
+        from: MemberId,
+        body: Vec<u8>,
+    },
+    /// Also reported on a client for those who were there when it joined. `peer` is only
+    /// known on the server.
+    MemberJoined {
+        room: Room,
+        member: MemberId,
+        peer: Option<PeerId>,
+    },
+    MemberLeft {
+        room: Room,
+        member: MemberId,
+        peer: Option<PeerId>,
+    },
+    /// Client only: the server put us out of the room. The end of the session is not
+    /// reported like this, `Disconnected` says it.
+    Removed { room: Room, code: u8 },
     // ---- state ----
     // ---- calls ----
     // ---- streams ----
 }
 impl Event {
     /// Parts know no handles. Give one to the events that the application can answer.
-    pub(crate) fn attach(&mut self, _handle: &Handle) {
+    pub(crate) fn attach(&mut self, handle: &Handle) {
         // ---- rooms ----
+        match self {
+            Self::JoinRequest(ask) => ask.attach(handle),
+            Self::Message { room, .. }
+            | Self::MemberJoined { room, .. }
+            | Self::MemberLeft { room, .. }
+            | Self::Removed { room, .. } => room.handle = handle.clone(),
+            _ => {}
+        }
         // ---- calls ----
     }
 }
