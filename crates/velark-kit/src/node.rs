@@ -799,4 +799,44 @@ mod tests {
         let held = server.inbox.lock().bytes;
         assert!(held < MOST_BY_PEER + (1 << 20), "{held}");
     }
+
+    #[test]
+    #[ignore = "attack: the global cap disconnects whoever speaks next, not who filled it"]
+    fn a_quiet_client_is_not_disconnected_for_what_others_queued() {
+        let mut waiting = waiting();
+        // Peers that each stay below their own share.
+        for peer in 0..(MOST_WAITING / MOST_BY_PEER) as u64 + 1 {
+            for _ in 0..MOST_BY_PEER / 60_200 {
+                let (cause, event) = message(peer, 60_000);
+                waiting.push(cause, event);
+            }
+        }
+        let (cause, event) = message(1_000, 1);
+        assert!(!waiting.push(cause, event), "one byte, and it has to go");
+    }
+
+    #[tokio::test]
+    #[ignore = "attack: a peer's claimed message limit is believed, and a large send kills the node"]
+    async fn a_peer_cannot_claim_a_limit_above_the_channel() {
+        let (s, c) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+        let (key, limits) = (s.public(), Limits::default());
+        let local = "127.0.0.1:0".parse().unwrap();
+        let mut server = Node::listen(local, s, [c.public()], limits).await.unwrap();
+        let mut hub = Hub::new(Role::Client, &limits);
+        hub.boast(u32::MAX);
+        let addr = server.local_addr();
+        let client = soon(Node::dial(addr, key, c, &limits, hub)).await.unwrap();
+        let (room, _mine) = tokio::join!(
+            async {
+                loop {
+                    if let Event::JoinRequest(ask) = soon(server.next()).await.unwrap() {
+                        return ask.accept().await.unwrap();
+                    }
+                }
+            },
+            soon(client.join("a", b""))
+        );
+        let sent = room.send(&[0; 70_000]).await;
+        assert_eq!(sent, Err(crate::RoomError::TooLarge));
+    }
 }

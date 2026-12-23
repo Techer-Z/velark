@@ -935,6 +935,13 @@ impl Part for Streams {
 }
 
 #[cfg(test)]
+impl Streams {
+    pub(crate) fn test_open(&mut self, now: Instant, room: RoomId, out: &mut Out) {
+        self.open(now, room, StreamKind::Video, out).unwrap();
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::{
@@ -1638,5 +1645,27 @@ mod tests {
                 break;
             }
         }
+    }
+
+    #[test]
+    #[ignore = "attack: a close that overtakes the join answer leaves a stream that never ends"]
+    fn a_close_that_overtakes_the_join_answer_is_not_forgotten() {
+        let mut client = Alone::client();
+        client.enter(PEER, 10, false);
+        client.events();
+        // Control may overtake Messages: the close arrives before we know we are in.
+        client.hear(&gone(1)).unwrap();
+        client.enter(PeerId(1), 1, true);
+        // A video frame sent before the close arrives late.
+        client.hear(&relayed(HEARD_VIDEO, 1, 0)).unwrap();
+        client.tick(Duration::from_secs(10));
+        let events = client.events();
+        let opened = events
+            .iter()
+            .any(|e| matches!(e, Event::StreamOpened { .. }));
+        let closed = events
+            .iter()
+            .any(|e| matches!(e, Event::StreamClosed { .. }));
+        assert_eq!(opened, closed, "{events:?}");
     }
 }
