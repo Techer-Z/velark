@@ -107,9 +107,22 @@ fn loss_stops_growth_before_it_cuts() {
 #[test]
 fn a_few_packets_do_not_count_as_loss() {
     let mut f = Feed::new(20_000);
-    for _ in 0..30 {
+    for _ in 0..19 {
         assert_ne!(f.step(40, 1, 1), Lowered);
     }
+    // Twenty are enough, however long they took.
+    assert_eq!(f.step(40, 1, 1), Lowered);
+}
+
+/// Ten packets a second never make up a full count within one second.
+#[test]
+fn loss_of_a_slow_stream_counts_too() {
+    let mut f = Feed::new(15_000);
+    for i in 0..100 {
+        let change = f.step(40, 1, u64::from(i % 3 == 2));
+        assert!(i < 20 || change != Raised, "step {i}");
+    }
+    assert_eq!(f.rate(), LIMITS.floor);
 }
 
 #[test]

@@ -37,7 +37,8 @@ impl Drop for FineTimer {
 }
 
 /// Wait until `socket` has something to read, for at most this long in whole milliseconds,
-/// but at least one. Returns at once on other systems.
+/// but at least one. Returns at once on other systems. `Ok` does not say that there is
+/// something: the time may have run out, so expect `WouldBlock` from the read.
 ///
 /// Use it with a nonblocking socket in place of a read timeout. On Windows a receive that
 /// times out just as a datagram arrives can lose it, or fail with `WSA_IO_PENDING`.
