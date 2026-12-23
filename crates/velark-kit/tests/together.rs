@@ -94,7 +94,6 @@ async fn application(
     host: Arc<Mutex<Host>>,
     mut stalls: mpsc::Receiver<Duration>,
 ) {
-    let mut keys = HashMap::new();
     loop {
         let event = tokio::select! {
             biased;
@@ -105,12 +104,9 @@ async fn application(
             event = node.next() => event.unwrap(),
         };
         match event {
-            Event::Connected { peer, key } => {
-                keys.insert(peer, key);
-            }
             Event::Disconnected { reason, .. } => lock(&host).ended.push(reason),
             Event::JoinRequest(ask) => {
-                if known.contains(&keys[&ask.peer()]) {
+                if known.contains(&ask.key()) {
                     if let Ok((room, _)) = ask.accept().await {
                         lock(&host).rooms.insert(ask.room().into(), room);
                     }

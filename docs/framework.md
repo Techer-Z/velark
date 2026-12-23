@@ -17,7 +17,7 @@ calls and streams. It does not know players, cameras or windows.
 let mut node = Node::listen("0.0.0.0:7000".parse()?, identity, allowed, Limits::default()).await?;
 loop {
     match node.next().await? {
-        Event::JoinRequest(ask) if may_enter(ask.peer(), ask.room()) => {
+        Event::JoinRequest(ask) if may_enter(ask.key(), ask.room()) => {
             let (room, member) = ask.accept().await?;
             room.set(member.get(), b"here").await?;
         }
@@ -192,14 +192,15 @@ The engine already survives a change of network and short outages. If a session 
 
 1. Calls without an answer finish with `Unknown`, and streams close. Nothing is sent again:
    calls and sends fail at once while there is no session.
-2. A client reports `Disconnected` and dials again, after about 250 ms at first, then twice as
+2. A client reports `Disconnected`, with `reconnecting` set, and dials again, after about 250 ms at first, then twice as
    long each time up to 15 s, with jitter. Only a session that lasted 30 s starts the delays
    over. It does not dial before the application has taken the `Disconnected`, so what waits
    for a busy application stays bounded.
 3. It dials again after a lost or slow session and after a server that stopped. It does not
    if the application on either side disconnected, the versions differ or the protocol was
-   broken. It gives up after `Limits::reconnect` (5 minutes; zero never dials). In both cases
-   `Node::next` then fails with `Error::Ended`. A refused key looks like a server that does
+   broken. Then `reconnecting` is false, as it always is on a server. It gives up after
+   `Limits::reconnect` (5 minutes; zero never dials). Unless that is zero, `Node::next`
+   fails with `Error::Ended` once it dials no more. A refused key looks like a server that does
    not answer, so it ends by giving up.
 4. It joins its rooms again with the same tickets, as a new member, and the application on
    the server decides again. `Rejoined` names the new `Room` and the old id, before anything

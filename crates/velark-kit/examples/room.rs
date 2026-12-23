@@ -1,11 +1,13 @@
 //! Chat, move and talk in one room, from two devices.
 //!
-//! `room serve [addr]`                      on one device, by default 0.0.0.0:7000
+//! `room serve [addr] [key-file]`           on one device, by default 0.0.0.0:7000
 //! `room join <addr> <server-key> <name>`   on each other device
 //! `room selftest`                          all of it in one process, over loopback
 //!
-//! The server prints its key when it starts. It is new with every start, so clients only find
-//! a restarted server if its application keeps the key, as `selftest` does.
+//! The server prints its key when it starts. Without a key file the key is new with every
+//! start, so clients do not find the server again after a restart. With one, the key is made
+//! and stored there on the first start and read from it afterwards. Whoever has that file can
+//! pose as the server.
 //!
 //! A client that loses the server says so, dials again by itself and joins the room again. It
 //! asks for its old position and goes on talking if it was. The kit does the dialing and the
@@ -21,7 +23,10 @@
 use std::{
     collections::{BTreeMap, HashMap},
     error::Error,
+    fs::{File, OpenOptions},
+    io::{self, Read, Write},
     net::SocketAddr,
+    path::Path,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -83,6 +88,37 @@ fn read_place(value: &[u8]) -> Option<(i32, i32, String)> {
 
 // ---- server ----
 
+/// The identity whose private key is in `path`. Makes one and stores it there if there is no
+/// such file, and never writes over one.
+fn stored_identity(path: &Path) -> Result<Identity, Failure> {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return new_identity(path),
+        Err(e) => return Err(format!("cannot read {}: {e}", path.display()).into()),
+    };
+    let mut bytes = Vec::new();
+    // One more than a key, to tell a longer file from a key.
+    file.take(33).read_to_end(&mut bytes)?;
+    let private = <[u8; 32]>::try_from(bytes)
+        .map_err(|_| format!("{} is not a key file: it must be 32 bytes", path.display()))?;
+    Ok(Identity::from_private(private))
+}
+
+fn new_identity(path: &Path) -> Result<Identity, Failure> {
+    let identity = Identity::generate()?;
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    // Elsewhere the file has the permissions of its folder.
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let written = options.open(path).and_then(|mut file| {
+        file.write_all(identity.private())?;
+        file.sync_all()
+    });
+    written.map_err(|e| format!("cannot store the key in {}: {e}", path.display()))?;
+    Ok(identity)
+}
+
 struct Guest {
     name: String,
     key: PublicKey,
@@ -98,21 +134,11 @@ async fn listen(addr: SocketAddr, identity: Identity) -> Result<Node, Failure> {
 }
 
 async fn serve(mut node: Node, say: Say) -> Result<(), Failure> {
-    let mut keys: HashMap<PeerId, PublicKey> = HashMap::new();
     let mut guests: HashMap<PeerId, Guest> = HashMap::new();
     loop {
         match node.next().await? {
-            Event::Connected { peer, key } => {
-                keys.insert(peer, key);
-            }
-            Event::Disconnected { peer, .. } => {
-                keys.remove(&peer);
-            }
             Event::JoinRequest(ask) => {
-                // Dropping a request refuses it.
-                let Some(&key) = keys.get(&ask.peer()) else {
-                    continue;
-                };
+                let key = ask.key();
                 let name = String::from_utf8_lossy(ask.ticket()).into_owned();
                 // A client that lost its session may be back before we have noticed. It
                 // has the same key, and its name is still its own.
@@ -272,8 +298,13 @@ impl Client {
             }
             Event::Removed { code, .. } => (self.say)(format!("* put out, code {code}")),
             // The kit dials again by itself. Until `Rejoined`, the old `Room` fails.
-            Event::Disconnected { reason, .. } => {
-                (self.say)(format!("* lost the server: {reason:?}"));
+            Event::Disconnected {
+                reason,
+                reconnecting,
+                ..
+            } => {
+                let next = if reconnecting { ", dialing again" } else { "" };
+                (self.say)(format!("* lost the server: {reason:?}{next}"));
                 // Its stream is closed for good.
                 if let Some(talking) = self.talking.take() {
                     talking.abort();
@@ -613,12 +644,15 @@ async fn selftest() -> Result<(), Failure> {
 }
 
 const HELP: &str = "\
-room serve [addr]                      (default 0.0.0.0:7000)
+room serve [addr] [key-file]           (default 0.0.0.0:7000)
 room join <addr> <server-key> <name>
 room selftest
 In the room a line is chat. /move x y (0 to 100), /who, /talk, /quit.
 /talk sends 3 s of a generated tone. No audio device is used: listeners only print how
-many frames came in time and how much their delay varied.";
+many frames came in time and how much their delay varied.
+With a key file the server keeps its key, so clients find it again after a restart. It is
+made on the first start. Whoever has that file can pose as the server: keep it secret. On
+Unix only you can read it, elsewhere it has the permissions of its folder.";
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Failure> {
@@ -626,10 +660,12 @@ async fn main() -> Result<(), Failure> {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let print: Say = Arc::new(|line| println!("{line}"));
     match args[..] {
-        ["serve"] | ["serve", _] => {
+        ["serve"] | ["serve", _] | ["serve", _, _] => {
             let addr = args.get(1).copied().unwrap_or("0.0.0.0:7000");
-            // Keep this somewhere safe to let clients find the server after a restart.
-            let identity = Identity::generate()?;
+            let identity = match args.get(2) {
+                Some(path) => stored_identity(Path::new(path))?,
+                None => Identity::generate()?,
+            };
             let key = identity.public();
             let node = listen(addr.parse()?, identity).await?;
             println!("listening on {}", node.local_addr());

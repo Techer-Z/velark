@@ -761,14 +761,16 @@ mod tests {
             soon(client.next()).await.unwrap(),
             Event::Disconnected {
                 peer: host,
-                reason: Reason::Remote(42)
+                reason: Reason::Remote(42),
+                reconnecting: false,
             }
         );
         assert_eq!(
             soon(server.next()).await.unwrap(),
             Event::Disconnected {
                 peer,
-                reason: Reason::Local
+                reason: Reason::Local,
+                reconnecting: false,
             }
         );
         // A peer that is gone stays gone.
@@ -914,12 +916,26 @@ mod tests {
             let (cause, event) = message(i, 1000);
             waiting.push(cause, event);
             let reason = Reason::Lost;
-            waiting.push(Some(peer), Event::Disconnected { peer, reason });
+            waiting.push(
+                Some(peer),
+                Event::Disconnected {
+                    peer,
+                    reason,
+                    reconnecting: false,
+                },
+            );
         }
         check(&waiting);
         assert!(waiting.events.is_empty() && waiting.unseen.is_empty());
         let (peer, reason) = (PeerId(1), Reason::Lost);
-        waiting.push(Some(peer), Event::Disconnected { peer, reason });
+        waiting.push(
+            Some(peer),
+            Event::Disconnected {
+                peer,
+                reason,
+                reconnecting: false,
+            },
+        );
         assert_eq!(waiting.events.len(), 1);
         // One that was seen keeps what it said.
         let peer = PeerId(2);
@@ -927,7 +943,14 @@ mod tests {
         while waiting.pop().is_some() {}
         let (cause, event) = message(2, 10);
         waiting.push(cause, event);
-        waiting.push(Some(peer), Event::Disconnected { peer, reason });
+        waiting.push(
+            Some(peer),
+            Event::Disconnected {
+                peer,
+                reason,
+                reconnecting: false,
+            },
+        );
         assert_eq!(waiting.events.len(), 2);
         while waiting.pop().is_some() {}
         check(&waiting);

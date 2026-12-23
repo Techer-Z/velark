@@ -42,11 +42,11 @@ The [real-time example](examples/realtime.rs) sends position snapshots, syntheti
 
 ```sh
 cargo run --locked -p velark-kit --example room -- selftest               # all of it on one machine
-cargo run --locked -p velark-kit --example room -- serve                  # prints the server key
+cargo run --locked -p velark-kit --example room -- serve 0.0.0.0:7000 room.key  # prints the server key
 cargo run --locked -p velark-kit --example room -- join <addr> <key> ann  # on each other device
 ```
 
-In the room, a line is chat. `/move x y` moves you, `/who` lists who is there, `/talk` sends a generated tone and `/quit` leaves. No audio device is used. The [kit's README](crates/velark-kit/README.md) has a short example in code and the limits.
+In the room, a line is chat. `/move x y` moves you, `/who` lists who is there, `/talk` sends a generated tone and `/quit` leaves. No audio device is used. The server keeps its key in `room.key`: whoever has that file can pose as it. The [kit's README](crates/velark-kit/README.md) has a short example in code and the limits.
 
 ## Choose delivery per channel
 

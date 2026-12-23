@@ -15,6 +15,7 @@
 //! * `REMOVED` room (2), own member (4), code (1)
 //! * `JOINED`, `LEFT` room (2), member (4)
 //! * `SAID` room (2), sender (4), body
+
 use crate::{
     event::Event,
     handle::{Back, Handle, Room},
@@ -31,6 +32,7 @@ use std::{
     time::Instant,
 };
 use tokio::{runtime, sync::oneshot};
+use velark_native::PublicKey;
 
 const JOIN: u8 = 0x10;
 const LEAVE: u8 = 0x11;
@@ -127,6 +129,7 @@ pub struct JoinRequest(Arc<Ask>);
 #[derive(Debug)]
 struct Ask {
     peer: PeerId,
+    key: PublicKey,
     /// Ours, not the id of the client, so that an old request cannot answer a new one.
     serial: u64,
     name: String,
@@ -144,6 +147,10 @@ impl Eq for JoinRequest {}
 impl JoinRequest {
     pub fn peer(&self) -> PeerId {
         self.0.peer
+    }
+    /// The public key of the client that asks. It has proved that it owns it.
+    pub fn key(&self) -> PublicKey {
+        self.0.key
     }
     /// The name of the room.
     pub fn room(&self) -> &str {
@@ -391,6 +398,8 @@ struct Pending {
 struct Peer {
     /// It accepts less than we may send, so it cannot be in a room.
     too_small: bool,
+    /// The key that it proved to own.
+    key: PublicKey,
     /// Join requests that the application has not answered, by our serial.
     pending: BTreeMap<u64, Pending>,
     rooms: BTreeMap<RoomId, MemberId>,
@@ -1174,8 +1183,10 @@ impl Rooms {
             name: name.to_owned(),
         };
         state.pending.insert(serial, pending);
+        let key = state.key;
         out.event(Event::JoinRequest(JoinRequest(Arc::new(Ask {
             peer: from,
+            key,
             serial,
             name: name.to_owned(),
             ticket: ticket.to_vec(),
@@ -1184,6 +1195,13 @@ impl Rooms {
             answered: AtomicBool::new(false),
         }))));
         Ok(())
+    }
+
+    /// Who a client is, for its join requests.
+    pub fn identify(&mut self, peer: PeerId, key: PublicKey) {
+        if let Some(state) = self.server.peers.get_mut(&peer) {
+            state.key = key;
+        }
     }
 
     // ---- what arrives at a client ----
@@ -1396,6 +1414,8 @@ impl Part for Rooms {
                     too_small: (agreed.message as usize) < self.message
                         || agreed.state_keys < self.state.0
                         || agreed.state_bytes < self.state.1,
+                    // `identify` follows at once, before anything of the peer is read.
+                    key: [0; 32],
                     pending: BTreeMap::new(),
                     rooms: BTreeMap::new(),
                 };

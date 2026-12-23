@@ -7,14 +7,14 @@ It is experimental. It has had no security audit and no test on a real network. 
 ## Try it
 
 ```sh
-cargo run -p velark-kit --example room -- serve                  # prints the server key
+cargo run -p velark-kit --example room -- serve 0.0.0.0:7000 room.key  # prints the server key
 cargo run -p velark-kit --example room -- join <addr> <key> ann  # on each other device
 cargo run -p velark-kit --example room -- selftest               # all of it on one machine
 ```
 
 [The example](examples/room.rs) has chat, a position in shared state, a call, voice and reconnecting. The voice is a generated tone. No audio device is used. `selftest` includes a server that stops and starts again.
 
-The server of the example makes a new key with every start, so a client does not find it again after you restart it. Your server has to keep its key: store `Identity::private` and restore it with `Identity::from_private`.
+With a key file, `room.key` above, the server makes a key on the first start, stores it there and uses it again, so clients find it after a restart. Whoever has that file can pose as the server. Without one the key is new with every start. Your server has to keep its key too: store `Identity::private` and restore it with `Identity::from_private`.
 
 ## A short example
 
@@ -71,7 +71,7 @@ loop {
 
 For voice, a client calls `room.open_stream(StreamKind::Voice)` and then `push` for every frame. The others get `Event::Stream`.
 
-Every event about a room carries a `Room`, which you can act on at once. `room.members()` says who is in it. `MemberId::get` and `MemberId::from` turn an id into a number and back, to use as a state key or in a message. `join` and `call` return futures that do not borrow the node, so `next` can run beside them.
+Every event about a room carries a `Room`, which you can act on at once. `room.members()` says who is in it. On a server, `JoinRequest::key` is the public key of the client that asks. `MemberId::get` and `MemberId::from` turn an id into a number and back, to use as a state key or in a message. `join` and `call` return futures that do not borrow the node, so `next` can run beside them.
 
 A `Room` stops working when what it named has ended: on a server the room, on a client the session. It then fails with `Gone`, or `Closed` for streams.
 
@@ -106,7 +106,8 @@ loop {
 ```
 
 * It dials again after a lost or slow session, one replaced by a newer one with the same key, and a server that stopped. It does not if either application disconnected the other, the versions differ or the protocol was broken.
-* It gives up after `Limits::reconnect`: 5 minutes by default. Zero never dials again, and there is no `Error::Ended` then.
+* `Disconnected` says which it is: `reconnecting` is true on a client that is going to dial again. It may still give up later.
+* It gives up after `Limits::reconnect`: 5 minutes by default. Zero never dials again: `reconnecting` is false and there is no `Error::Ended`.
 * Room messages that were on their way may or may not have arrived. Nothing is sent again.
 * The server sees a newcomer and decides again. If it has not noticed the loss yet, the old member is still there for a while. [The example](examples/room.rs) puts it out when the same key comes back.
 * Streams are not opened again.

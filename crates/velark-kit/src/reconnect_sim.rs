@@ -6,6 +6,7 @@ use crate::{
     event::Reason,
     hub::{Hub, Parts},
     sim::{Link, World},
+    wire::Channel,
 };
 use std::{
     pin::pin,
@@ -743,4 +744,51 @@ fn resynced_means_the_old_values_are_gone() {
         }
     }
     panic!("never resynced");
+}
+
+#[test]
+fn a_lost_session_says_whether_the_client_will_dial_again() {
+    fn check(end: fn(&mut Game), reconnect: u64, reason: Reason, again: bool) {
+        let limits = Limits {
+            reconnect: Duration::from_secs(reconnect),
+            ..Limits::default()
+        };
+        let (mut g, _) = settled(limits, &[]);
+        g.w.nodes[0].events.clear();
+        g.w.nodes[1].events.clear();
+        end(&mut g);
+        g.w.run(Duration::from_secs(60), |_| false);
+        let said = |node: usize| {
+            (g.w.nodes[node].events.iter()).find_map(|e| match e {
+                Event::Disconnected {
+                    reason,
+                    reconnecting,
+                    ..
+                } => Some((*reason, *reconnecting)),
+                _ => None,
+            })
+        };
+        assert_eq!(said(1), Some((reason, again)));
+        assert!(said(0).is_none_or(|(_, again)| !again));
+        // And it does what it said.
+        let back = (g.w.nodes[1].events.iter()).any(|e| matches!(e, Event::Connected { .. }));
+        assert_eq!(back, again, "{reason:?}");
+    }
+    fn first(g: &mut Game) -> PeerId {
+        g.with(0, |p, _, _| *p.rooms.server.peers.keys().next().unwrap())
+    }
+    let lose: fn(&mut Game) = |g| g.w.lose(1);
+    check(lose, 300, Reason::Lost, true);
+    check(lose, 0, Reason::Lost, false);
+    let kick: fn(&mut Game) = |g| {
+        let peer = first(g);
+        g.w.nodes[0].hub.disconnect(peer, 5);
+    };
+    check(kick, 300, Reason::Remote(5), false);
+    let nonsense: fn(&mut Game) = |g| g.w.nodes[1].hub.inject(Channel::Control, &[2]);
+    check(nonsense, 300, Reason::Violation, false);
+    let stop: fn(&mut Game) = |g| g.w.nodes[0].hub.disconnect_all();
+    check(stop, 300, Reason::Shutdown, true);
+    let leave: fn(&mut Game) = |g| g.w.nodes[1].hub.disconnect_all();
+    check(leave, 300, Reason::Local, false);
 }
