@@ -394,6 +394,8 @@ fn agreed() -> Agreed {
         features: 0,
         message: 1000,
         calls: 4,
+        state_keys: 0,
+        state_bytes: 0,
     }
 }
 fn id_bytes(id: u32) -> Vec<u8> {
@@ -570,6 +572,8 @@ fn a_silent_caller_cannot_make_us_hold_megabytes() {
         features: 0,
         message: 64_000,
         calls: 64,
+        state_keys: 0,
+        state_bytes: 0,
     };
     calls.came(now, peer, &agreed, &mut out);
     let (mut sent, mut queued) = (0, 0);

@@ -859,7 +859,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "attack: a peer's claimed message limit is believed, and a large send kills the node"]
     async fn a_peer_cannot_claim_a_limit_above_the_channel() {
         let (s, c) = (Identity::generate().unwrap(), Identity::generate().unwrap());
         let (key, limits) = (s.public(), Limits::default());
