@@ -80,9 +80,9 @@ declares these for every session. Applications do not use the engine's channels 
 
 | Id | Mode | Priority | Carries |
 | ---: | --- | ---: | --- |
-| 0 | reliable | 0 | Hello, join, leave, errors |
+| 0 | reliable | 0 | Hello |
 | 1 | reliable | 32 | Calls and answers |
-| 2 | reliable | 64 | Room messages |
+| 2 | reliable | 64 | Joins, leaves, room messages, opening and closing of streams |
 | 3 | unordered, 150 ms | 16 | Voice frames |
 | 4 | unordered, 200 ms | 48 | State updates and their acknowledgements |
 | 5 | unordered, 250 ms | 96 | Video frames |
@@ -100,7 +100,8 @@ ids that do not belong to the sender are violations, and end the session. Applic
 bytes. A `serde` feature adds typed helpers on top and does not change the format.
 
 **Hello**, first message on channel 0 in both directions: kit version (2), feature bits (4),
-largest room message accepted (4), most calls in flight accepted (2). Peers use the lower
+largest room message accepted (4), most calls in flight accepted (2), keys (4) and bytes (4) of
+state that one room may hold. Peers use the lower
 version and the features both have. Without a common version the session closes with a code
 that says so. Fields that a later version adds at the end are ignored.
 
@@ -108,7 +109,9 @@ that says so. Fields that a later version adds at the end are ignored.
 because channels do not wait for each other: a call could overtake a hello that got lost.
 This costs no extra round trip, since the welcome comes back together with the other hello.
 
-**Rooms.** A join holds a request id, a name of up to 64 bytes and a ticket of up to 1024
+**Rooms.** A server refuses a join of a peer that accepts smaller messages or less state than
+the server is set to use. Limits are compared then and never again: afterwards the server's own
+limits count, for every member alike. A join holds a request id, a name of up to 64 bytes and a ticket of up to 1024
 bytes, which only the application understands. The answer assigns a room id (2) and a
 member id (4). A room id names the room while it exists, a member id is never used twice in a
 room. Room messages carry the room id, and
@@ -127,9 +130,40 @@ milliseconds (4), and up to 60,000 bytes. An answer holds the id, a status and a
 server drops requests whose time ran out before they started, and says so. A cancelled call
 may still have run.
 
-**Streams.** A frame holds a stream id (2), a frame number (4), a capture time in
-microseconds (8) and one encoded unit. Receivers play voice through a jitter buffer that
-never waits longer than its limit.
+**Streams.** Only clients open them. The client gives each a stream id (2), from 1 upwards, not
+used again in the session. A kind (1) is 0 for voice and 1 for video.
+
+| Kind byte | Message | Channel | Layout after the kind byte |
+| ---: | --- | ---: | --- |
+| `0x40` | open | 2 | room (2), stream (2), kind (1) |
+| `0x41` | close | 2 | room (2), stream (2) |
+| `0x42` | voice frame | 3 | room (2), stream (2), number (4), capture time (8), data |
+| `0x43` | video frame | 5 | room (2), stream (2), number (4), capture time (8), data |
+| `0x48` | opened, from the server | 2 | room (2), member (4), stream (2), kind (1) |
+| `0x49` | closed, from the server | 2 | room (2), member (4), stream (2) |
+| `0x4a` | voice frame, from the server | 3 | room (2), member (4), stream (2), number (4), capture time (8), data |
+| `0x4b` | video frame, from the server | 5 | room (2), member (4), stream (2), number (4), capture time (8), data |
+
+The first four go from client to server. The server stamps the member id of the sender. Each
+kind is valid on its channel only. The capture time is in microseconds of the sender's clock,
+from an arbitrary start, so only differences mean anything. The frame number wraps around.
+
+Opening and closing share the channel of joins and leaves, so neither overtakes the membership
+it belongs to. Frames do not: one may arrive before its open, which creates the stream, or
+after its close. Frames for a room that the receiver is not in are ignored.
+
+* **Linger.** After a close, server and receiver each take late frames for 250 ms, then none.
+* **Frame size.** Voice data up to 2027 bytes, video data up to 256 KiB less 21 bytes.
+* **Ration.** Of each client the server relays 1000 frames a second (1000 at once) and 8 MB of
+  relayed messages a second (4 MB at once), over all its streams. The rest is dropped.
+* **Opens.** A client opens 16 at once and then one a second. The server announces 48 at once
+  and then two a second, and what is beyond that stays mute. It also ignores a stream beyond
+  its own limit of open ones. Neither is a violation.
+* **Keeping.** A client keeps 128 streams of others (`Limits::incoming_streams`) and drops the
+  one silent for longest to make room. A voice stream holds at most 64 frames and 64 KiB.
+* **Playout.** The jitter buffer covers 95 in a hundred recent frames. A frame plays at most
+  150 ms after it arrived, and at most 150 ms after the fastest recent path could have brought
+  it. Video is not delayed, and a frame older than one shown is dropped.
 
 ## Losing the connection
 
@@ -172,7 +206,8 @@ disconnected, and never slows down others.
 | Rooms joined | 8 |
 | Calls in flight | 64 |
 | Open streams | 8 |
-| Waiting to be sent | 1 MiB |
+| Room messages waiting to be sent | 1 MiB |
+| Events waiting for a busy server application | 4 MiB, 256 MiB for all sessions |
 
 | Per room | Default |
 | --- | ---: |
@@ -182,7 +217,13 @@ disconnected, and never slows down others.
 | Remembered removals | 4096 |
 
 Relaying one speaker to a full room costs 255 copies, encrypted one by one. So an application
-chooses who hears whom, for example the nearest speakers, with `room.route(stream, members)`.
+chooses who hears whom, for example the nearest speakers, with `room.route(member, route)`.
+
+When a client has 512 KiB on the way, `room.send` waits. A server never waits for a member, since
+that would slow down all others: whoever falls 1 MiB behind is disconnected as `Slow`. So is a
+client that makes more happen than the application of the server keeps up with. If all sessions
+together hold too much, the one with the most goes. `close` first tries for up to 3 seconds to
+deliver what was sent.
 
 ## Trust
 
@@ -197,7 +238,7 @@ chooses who hears whom, for example the nearest speakers, with `room.route(strea
 1. **Clients unknown in advance.** `Config::allowed_peers` is fixed at the start, so a public
    server is impossible. It needs `Endpoint::allow` at run time, and an opt-in mode that
    admits any key into a small, separately limited pool until the application decides.
-2. **A queue limit across channels**, so that bulk data cannot use up a session's memory.
+2. **A queue limit across channels** exists as `Config::session_queue_bytes`, off by default.
 3. **Relaying without copies** would help large rooms. Optional.
 
 ## Building it

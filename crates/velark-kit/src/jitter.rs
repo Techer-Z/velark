@@ -24,16 +24,28 @@ pub(crate) const MAX_DELAY: Duration = Duration::from_millis(150);
 pub(crate) const MIN_DELAY: Duration = Duration::from_millis(10);
 /// Before anything is known about the link.
 const START_DELAY: i64 = 20_000;
-/// Room above the worst jitter seen.
+/// Room above the jitter that is covered.
 const MARGIN: i64 = 5_000;
 /// The delay falls by one part in this of the time that passed: 10 ms each second.
 const SHRINK: i64 = 100;
-/// Transit times are remembered in slots of a second, this many. Short enough that clock
-/// drift moves little within it, long enough that the delay does not sag between spikes.
-const SLOTS: i64 = 6;
-const SLOT: i64 = 1_000_000;
-/// More than this above the fastest path means the clock of the sender jumped.
-const JUMP: i64 = 10_000_000;
+/// The delay covers the jitter of this many in a thousand recent frames. The rest are
+/// dropped, rather than have everyone wait for them. Measured at 10 % loss and 40 ms of
+/// jitter on each of two legs: waiting for the worst frame plays 99.2 % and adds 107 ms
+/// (median), this plays 98.9 % and adds 76 ms. Lower saves little more and costs frames on
+/// links where nothing is repaired.
+const COVERED: usize = 950;
+/// Transit times that are remembered: at most so many, and none older. Long enough that the
+/// delay does not sag between spikes, short enough that clock drift moves little within it.
+const SAMPLES: usize = 256;
+const AGE: i64 = 6_000_000;
+/// The newest of them are also judged on their own, so that jitter which has just begun is
+/// covered after a few late frames and not only once it is a share of all that is remembered.
+const RECENT: usize = 64;
+/// Frames that stay beyond the limit for this long are not stragglers. The path or the clock
+/// of the sender has changed, and what was measured before is forgotten.
+const PROVEN: i64 = 300_000;
+/// And at least this many, so that two odd frames far apart do not count.
+const PROOF: u32 = 5;
 /// Bounds of what waits, so that a flood cannot fill the memory.
 pub(crate) const MAX_FRAMES: usize = 64;
 pub(crate) const MAX_BYTES: usize = 64 * 1024;
@@ -52,8 +64,10 @@ struct Held {
     arrived: i64,
 }
 
-struct Slot {
-    second: i64,
+/// Frames in a row that were too late to play.
+struct Jump {
+    since: i64,
+    count: u32,
     least: i64,
     most: i64,
 }
@@ -62,7 +76,11 @@ struct Slot {
 pub(crate) struct Jitter {
     /// Arrival and capture time of the first frame. All microseconds count from these.
     anchor: Option<(Instant, u64)>,
-    slots: VecDeque<Slot>,
+    /// Arrival and transit time of recent frames.
+    samples: VecDeque<(i64, i64)>,
+    /// The smallest transit time among them.
+    least: i64,
+    jump: Option<Jump>,
     delay: i64,
     updated: i64,
     /// In order of their numbers.
@@ -70,6 +88,9 @@ pub(crate) struct Jitter {
     bytes: usize,
     /// The number of the frame that played last.
     played: Option<u32>,
+    /// When which frame came, to check the limit from outside.
+    #[cfg(test)]
+    pub log: Vec<(u32, Instant)>,
 }
 impl Jitter {
     pub fn push(&mut self, now: Instant, frame: Frame) {
@@ -77,6 +98,8 @@ impl Jitter {
         let first = self.anchor.is_none();
         let (start, base) = *self.anchor.get_or_insert((now, micros));
         let arrived = since(start, now);
+        #[cfg(test)]
+        self.log.push((frame.number, now));
         let captured = micros.wrapping_sub(base) as i64;
         if first {
             self.delay = START_DELAY;
@@ -107,43 +130,76 @@ impl Jitter {
 
     /// Learn from the transit time of one frame.
     fn measure(&mut self, arrived: i64, transit: i64) {
-        let second = arrived / SLOT;
-        self.slots.retain(|s| s.second > second - SLOTS);
-        if self
-            .least()
-            .is_some_and(|l| transit.saturating_sub(l) > JUMP)
+        while (self.samples.front())
+            .is_some_and(|&(at, _)| at <= arrived - AGE || self.samples.len() >= SAMPLES)
         {
-            self.slots.clear();
+            self.samples.pop_front();
         }
-        let least = self.least().map_or(transit, |l| l.min(transit));
-        // A straggler beyond the limit is lost anyway and must not hold back the others.
-        let most = if transit.saturating_sub(least) <= MAX {
-            transit
-        } else {
-            least
-        };
-        match self.slots.back_mut() {
-            Some(s) if s.second == second => {
-                s.least = s.least.min(transit);
-                s.most = s.most.max(most);
-            }
-            _ => self.slots.push_back(Slot {
-                second,
-                least: transit,
-                most,
-            }),
-        }
-        let worst = self.slots.iter().map(|s| s.most).max().unwrap_or(least);
-        let target = (worst.saturating_sub(least).saturating_add(MARGIN))
-            .clamp(MIN_DELAY.as_micros() as i64, MAX);
+        self.samples.push_back((arrived, transit));
+        self.notice_a_jump(arrived, transit);
+        let transits = self.samples.iter().map(|s| s.1);
+        self.least = transits.clone().min().unwrap_or(transit);
+
+        let recent = self.samples.len().saturating_sub(RECENT);
+        let covered = self.covered(0).max(self.covered(recent));
+        let target = (covered + MARGIN).clamp(MIN_DELAY.as_micros() as i64, MAX);
         // Up at once, down slowly.
-        let fallen = (arrived - self.updated).clamp(0, SLOT) / SHRINK;
+        let fallen = (arrived - self.updated).clamp(0, 1_000_000) / SHRINK;
         self.delay = target.max(self.delay - fallen);
         self.updated = arrived;
     }
 
-    fn least(&self) -> Option<i64> {
-        self.slots.iter().map(|s| s.least).min()
+    /// The jitter that covers enough of the samples from `skip` on. With only a few of
+    /// them this is the worst.
+    fn covered(&self, skip: usize) -> i64 {
+        let mut excess = [0; SAMPLES];
+        let mut n = 0;
+        for &(_, transit) in self.samples.iter().skip(skip) {
+            let late = transit.saturating_sub(self.least);
+            // What is beyond the limit is lost anyway and must not hold back the others.
+            if late <= MAX {
+                excess[n] = late;
+                n += 1;
+            }
+        }
+        if n == 0 {
+            return 0;
+        }
+        let rank = (n * COVERED).div_ceil(1000).saturating_sub(1);
+        *excess[..n].select_nth_unstable(rank).1
+    }
+
+    /// Forget the past if frames keep coming too late, and at a steady transit time. A burst
+    /// after a stall also comes late, but all at once, and its transit times spread.
+    fn notice_a_jump(&mut self, arrived: i64, transit: i64) {
+        let least = self.samples.iter().map(|s| s.1).min().unwrap_or(transit);
+        if transit.saturating_sub(least) <= MAX {
+            self.jump = None;
+            return;
+        }
+        let new = Jump {
+            since: arrived,
+            count: 0,
+            least: transit,
+            most: transit,
+        };
+        let jump = self.jump.get_or_insert(new);
+        jump.least = jump.least.min(transit);
+        jump.most = jump.most.max(transit);
+        if jump.most.saturating_sub(jump.least) > MAX {
+            *jump = Jump {
+                since: arrived,
+                count: 0,
+                least: transit,
+                most: transit,
+            };
+        }
+        jump.count += 1;
+        if arrived - jump.since >= PROVEN && jump.count >= PROOF {
+            let since = jump.since;
+            self.samples.retain(|s| s.0 >= since);
+            self.jump = None;
+        }
     }
 
     /// When the frame should play, in microseconds since the start. Never more than the
@@ -153,8 +209,7 @@ impl Jitter {
         planned.min(h.arrived.saturating_add(MAX)).max(0)
     }
     fn planned(&self, h: &Held, delay: i64) -> i64 {
-        let least = self.least().unwrap_or(0);
-        h.captured.saturating_add(least).saturating_add(delay)
+        h.captured.saturating_add(self.least).saturating_add(delay)
     }
 
     fn take(&mut self) -> Option<Held> {
@@ -184,10 +239,6 @@ impl Jitter {
         let (start, _) = self.anchor?;
         let due = self.due(self.held.front()?);
         Some(start + Duration::from_micros(due as u64))
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.held.is_empty()
     }
 }
 
@@ -247,27 +298,31 @@ mod tests {
         let sent: std::collections::HashMap<_, _> =
             trips.iter().map(|t| (t.number, t.sent)).collect();
         let mut next = 0;
+        // Time does not run back, even if the buffer asks for a moment that has passed.
+        let mut now = start;
         loop {
             let arrival = trips.get(next).map(|t| at(t.arrives));
             let wake = jitter.wake();
             match (arrival, wake) {
                 (Some(a), w) if w.is_none_or(|w| a < w) => {
                     let t = trips[next];
-                    jitter.push(a, frame(t.number, t.captured));
+                    now = now.max(a);
+                    jitter.push(now, frame(t.number, t.captured));
                     next += 1;
                 }
                 (_, Some(w)) => {
-                    while let Some(f) = jitter.pop(w) {
+                    now = now.max(w);
+                    while let Some(f) = jitter.pop(now) {
                         assert_eq!(f.data, f.number.to_be_bytes());
-                        let us = w.duration_since(start).as_micros() as u64;
+                        let us = now.duration_since(start).as_micros() as u64;
                         run.played.push((f.number, sent[&f.number], us));
                     }
-                    assert!(jitter.wake().is_none_or(|next| next > w), "would spin");
+                    assert!(jitter.wake().is_none_or(|next| next > now), "would spin");
                 }
                 _ => break,
             }
             run.most_held = run.most_held.max(jitter.held.len());
-            assert_eq!(jitter.wake().is_some(), !jitter.is_empty());
+            assert_eq!(jitter.wake().is_some(), !jitter.held.is_empty());
         }
         run
     }
@@ -363,28 +418,64 @@ mod tests {
         }
     }
 
-    #[test]
-    fn the_delay_grows_at_once_and_shrinks_slowly() {
+    /// Frames 20 ms apart, each as late as `late` says. Returns the delay after each.
+    fn delays(frames: u64, late: impl Fn(u64) -> u64) -> Vec<i64> {
         let start = Instant::now();
         let mut jitter = Jitter::default();
-        let mut push = |i: u64, late: u64| {
-            let at = start + Duration::from_micros(i * 20 * MS + late);
-            jitter.push(at, frame(i as u32, i * 20 * MS));
-            while jitter.pop(at).is_some() {}
-            jitter.delay
-        };
-        for i in 0..500 {
-            push(i, 0);
+        (0..frames)
+            .map(|i| {
+                let at = start + Duration::from_micros(i * 20 * MS + late(i));
+                jitter.push(at, frame(i as u32, i * 20 * MS));
+                while jitter.pop(at).is_some() {}
+                jitter.delay
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_delay_falls_slowly_once_the_link_is_calm_again() {
+        let all = delays(900, |i| if (500..510).contains(&i) { 60 * MS } else { 0 });
+        assert_eq!(all[499], MIN_DELAY.as_micros() as i64);
+        assert_eq!(all[509], 65 * MS as i64);
+        // 3 s later it is still on its way down.
+        let later = all[659];
+        assert!((40 * MS as i64..55 * MS as i64).contains(&later), "{later}");
+    }
+
+    #[test]
+    fn a_rare_straggler_delays_nobody_but_repeated_jitter_does_at_once() {
+        let rare = delays(1000, |i| if i % 200 == 150 { 90 * MS } else { 0 });
+        assert!(rare[300..].iter().all(|&d| d <= 25 * MS as i64), "{rare:?}");
+        // From frame 500 on, one in ten is late: covered within a second.
+        let often = delays(600, |i| if i >= 500 && i % 10 == 0 { 60 * MS } else { 0 });
+        assert_eq!(often[550], 65 * MS as i64);
+    }
+
+    #[test]
+    fn a_lasting_delay_jump_is_silent_for_well_under_a_second() {
+        let mut trips = Path::clean().trips(1, 1000);
+        for t in &mut trips[500..] {
+            t.arrives += 400 * MS;
         }
-        assert_eq!(push(500, 0), 10 * MS as i64);
-        assert_eq!(push(501, 60 * MS), 65 * MS as i64);
-        // Still held for the whole window, then 10 ms each second.
-        assert_eq!(push(750, 0), 65 * MS as i64);
-        let mut last = 0;
-        for i in 751..1000 {
-            last = push(i, 0);
+        let run = play(trips);
+        in_order(&run);
+        let back = run.played.iter().find(|p| p.0 >= 500).unwrap();
+        assert!(back.0 < 525, "back at {}", back.0);
+        assert_eq!(run.played.last().unwrap().0, 999);
+        assert!(run.played.len() >= 970, "{}", run.played.len());
+    }
+
+    #[test]
+    fn a_burst_after_a_stall_does_not_play_late() {
+        let mut trips = Path::clean().trips(1, 500);
+        // Everything sent during 600 ms arrives in one burst.
+        for (i, t) in trips[200..230].iter_mut().enumerate() {
+            t.arrives = 230 * 20 * MS + 40 * MS + i as u64 * 2 * MS;
         }
-        assert!((20 * MS as i64..30 * MS as i64).contains(&last), "{last}");
+        let run = play(trips);
+        let limit = 40 * MS + MAX_DELAY.as_micros() as u64;
+        assert!(latest(&run, 0) <= limit, "{}", latest(&run, 0));
+        assert!(run.played.len() >= 470);
     }
 
     #[test]
@@ -444,7 +535,7 @@ mod tests {
         let mut jitter = Jitter::default();
         jitter.push(start, frame(1, 0));
         assert_eq!(jitter.pop(start + Duration::from_secs(1)), None);
-        assert!(jitter.is_empty());
+        assert!(jitter.held.is_empty());
     }
 
     /// Anything a hostile sender may claim: no panic, order kept, memory and waiting bounded.

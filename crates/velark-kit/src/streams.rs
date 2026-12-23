@@ -1,9 +1,12 @@
 //! Voice and video frames that arrive in time or not at all, see "Streams" in
 //! `docs/framework.md`.
 //!
-//! A client opens and closes streams on the control channel and sends frames on the voice
-//! or video channel. The server relays them, stamping the member id of the sender. Channels
-//! do not wait for each other, so a frame may come before the open of its stream.
+//! A client opens and closes streams on the messages channel and sends frames on the voice
+//! or video channel. The server relays them, stamping the member id of the sender.
+//!
+//! Opens and closes share the channel of joins and leaves, both ways, so none of them
+//! overtakes the membership that it belongs to. Channels do not wait for each other, so a
+//! frame may still come before the open of its stream, or long before its close.
 use crate::{
     event::Event,
     handle::{Handle, Room},
@@ -49,6 +52,21 @@ const CLIENT_OPENS: Ration = Ration {
 const SERVER_OPENS: Ration = Ration {
     burst: 48,
     every: Duration::from_millis(500),
+};
+/// Channels do not wait for each other, so the last frames can arrive after the close. A
+/// closed stream takes them for this long: longer than either channel keeps trying.
+const LINGER: Duration = Duration::from_millis(250);
+/// What the server relays of one client, over all its streams, because every frame costs a
+/// copy for each listener. Frames beyond it are dropped. 1000 frames a second, which is ten
+/// voices at 100 each, and as many at once after an outage.
+const FRAMES: Ration = Ration {
+    burst: 1000,
+    every: Duration::from_millis(1),
+};
+/// Bytes of relayed messages: 8 MB a second (64 Mbit/s), and 4 MB at once.
+const BYTES: Ration = Ration {
+    burst: 4_000_000,
+    every: Duration::from_nanos(125),
 };
 /// Closed streams that a client remembers, so that late frames do not revive them.
 const REMEMBERED: usize = 256;
@@ -188,18 +206,23 @@ impl Room {
     /// Start talking or showing in this room. Clients only.
     pub async fn open_stream(&self, kind: StreamKind) -> Result<Stream, StreamError> {
         let room = self.id;
+        let handle = self.handle.clone();
+        // Made in the task of the node: if this call is given up, the stream is dropped
+        // unread, which closes it.
         let opened = self
             .handle
-            .with(move |parts, now, out| parts.streams.open(now, room, kind, out))
+            .with(move |parts, now, out| {
+                let (id, over) = parts.streams.open(now, room, kind, out)?;
+                Ok(Stream {
+                    id,
+                    kind,
+                    over,
+                    next: AtomicU32::new(0),
+                    handle,
+                })
+            })
             .await;
-        let (id, over) = opened.map_err(|_| StreamError::Closed)??;
-        Ok(Stream {
-            id,
-            kind,
-            over,
-            next: AtomicU32::new(0),
-            handle: self.handle.clone(),
-        })
+        opened.map_err(|_| StreamError::Closed)?
     }
     /// Choose who hears all streams of a member, also those it opens later. Servers only.
     /// Forgotten when the member leaves.
@@ -231,12 +254,14 @@ struct Ration {
 impl Ration {
     /// `spent` is the time until which the past has used up the ration.
     fn take(&self, spent: &mut Option<Instant>, now: Instant) -> bool {
-        let from = spent.map_or(now, |s| s.max(now));
-        if from - now > self.every * (self.burst - 1) {
-            return false;
-        }
-        *spent = Some(from + self.every);
-        true
+        let after = self.after(*spent, now, 1);
+        *spent = after.or(*spent);
+        after.is_some()
+    }
+    /// What `spent` becomes with so many more, if the ration has room for them.
+    fn after(&self, spent: Option<Instant>, now: Instant, units: u32) -> Option<Instant> {
+        let to = spent.map_or(now, |s| s.max(now)) + self.every * units;
+        (to - now <= self.every * self.burst).then_some(to)
     }
 }
 
@@ -264,6 +289,13 @@ struct Source {
     heard_by: Option<Listeners>,
     /// Opened too often. Nobody hears of it.
     muted: bool,
+    /// Closed, and relayed until then.
+    closing: Option<Instant>,
+}
+impl Source {
+    fn over(&self, now: Instant) -> bool {
+        self.closing.is_some_and(|end| end <= now)
+    }
 }
 
 #[derive(Default)]
@@ -273,6 +305,24 @@ struct Speaker {
     /// id without a source belongs to a closed stream.
     opened: u16,
     spent: Option<Instant>,
+    frames: Option<Instant>,
+    bytes: Option<Instant>,
+}
+impl Speaker {
+    fn live(&self) -> impl Iterator<Item = (&u16, &Source)> {
+        self.sources.iter().filter(|(_, s)| s.closing.is_none())
+    }
+    /// Take one frame of so many bytes off both rations, or neither.
+    fn afford(&mut self, now: Instant, size: usize) -> bool {
+        let size = u32::try_from(size).unwrap_or(u32::MAX);
+        let frames = FRAMES.after(self.frames, now, 1);
+        let bytes = BYTES.after(self.bytes, now, size);
+        let (Some(frames), Some(bytes)) = (frames, bytes) else {
+            return false;
+        };
+        (self.frames, self.bytes) = (Some(frames), Some(bytes));
+        true
+    }
 }
 
 // ---- client ----
@@ -292,8 +342,8 @@ struct Incoming {
     /// The number of the newest video frame.
     newest: Option<u32>,
     heard: Instant,
-    /// Closed by the sender, and only playing out what arrived.
-    closing: bool,
+    /// Closed by the sender: takes late frames until then, and plays out what arrived.
+    closing: Option<Instant>,
 }
 
 pub(crate) struct Streams {
@@ -307,6 +357,8 @@ pub(crate) struct Streams {
     members: BTreeMap<(RoomId, MemberId), Member>,
     seats: BTreeMap<(PeerId, RoomId), MemberId>,
     speakers: BTreeMap<PeerId, Speaker>,
+    /// Closed streams by when they end.
+    lingering: BTreeSet<(Instant, PeerId, u16)>,
 
     // Client.
     rooms: BTreeMap<RoomId, PeerId>,
@@ -325,6 +377,7 @@ impl Streams {
             members: BTreeMap::new(),
             seats: BTreeMap::new(),
             speakers: BTreeMap::new(),
+            lingering: BTreeSet::new(),
             rooms: BTreeMap::new(),
             local: BTreeMap::new(),
             last_id: 0,
@@ -365,7 +418,7 @@ impl Streams {
         message.extend(room.0.to_be_bytes());
         message.extend(id.to_be_bytes());
         message.push(kind.byte());
-        out.send(server, Channel::Control, message);
+        out.send(server, Channel::Messages, message);
         Ok((StreamId(id), over))
     }
 
@@ -422,7 +475,7 @@ impl Streams {
                 let mut message = vec![CLOSE];
                 message.extend(l.room.0.to_be_bytes());
                 message.extend(id.to_be_bytes());
-                out.send(server, Channel::Control, message);
+                out.send(server, Channel::Messages, message);
             }
             !over
         });
@@ -477,11 +530,7 @@ impl Streams {
                 if id > speaker.opened {
                     return Err(Violation);
                 }
-                if speaker.sources.get(&id).is_some_and(|s| s.room == room)
-                    && let Some(source) = speaker.sources.remove(&id)
-                {
-                    self.ended(id, &source, out);
-                }
+                self.close_later(now, peer, room, id, out);
                 Ok(())
             }
             VOICE | VIDEO => {
@@ -519,8 +568,8 @@ impl Streams {
             return same.then_some(()).ok_or(Violation);
         }
         // Too many is refused and not punished: the other side may allow more than we do.
-        let open = speaker.sources.range(..=id).count();
-        if open < self.most && speaker.sources.len() < 2 * self.most {
+        let open = speaker.live().filter(|&(&other, _)| other <= id).count();
+        if open < self.most && speaker.live().count() < 2 * self.most {
             self.add(now, peer, room, id, kind, out);
         }
         Ok(())
@@ -548,6 +597,7 @@ impl Streams {
             kind,
             heard_by: None,
             muted,
+            closing: None,
         };
         speaker.sources.insert(id, source);
         if muted {
@@ -555,7 +605,7 @@ impl Streams {
         }
         for (&(_, other), m) in members_of(&self.members, room) {
             if other != member {
-                out.send(m.peer, Channel::Control, opened(room, member, id, kind));
+                out.send(m.peer, Channel::Messages, opened(room, member, id, kind));
             }
         }
         out.event(Event::StreamOpened {
@@ -564,6 +614,50 @@ impl Streams {
             stream: StreamId(id),
             kind,
         });
+    }
+
+    fn close_later(&mut self, now: Instant, peer: PeerId, room: RoomId, id: u16, out: &mut Out) {
+        let Some(speaker) = self.speakers.get_mut(&peer) else {
+            return;
+        };
+        let source = speaker.sources.get_mut(&id);
+        let Some(source) = source.filter(|s| s.room == room && s.closing.is_none()) else {
+            return;
+        };
+        let end = now + LINGER;
+        source.closing = Some(end);
+        self.lingering.insert((end, peer, id));
+        // Only so many may linger. The one that has longest ends now.
+        let closing = (speaker.sources.iter()).filter_map(|(&id, s)| Some((s.closing?, id)));
+        if closing.clone().count() > self.most
+            && let Some((end, id)) = closing.min()
+        {
+            self.lingering.remove(&(end, peer, id));
+            self.remove(peer, id, out);
+        }
+    }
+
+    fn remove(&mut self, peer: PeerId, id: u16, out: &mut Out) {
+        let speaker = self.speakers.get_mut(&peer);
+        if let Some(source) = speaker.and_then(|s| s.sources.remove(&id)) {
+            self.ended(id, &source, out);
+        }
+    }
+
+    /// End the streams that have lingered long enough. Returns when the next one has.
+    fn expire(&mut self, now: Instant, out: &mut Out) -> Option<Instant> {
+        while let Some(&(end, peer, id)) = self.lingering.first() {
+            if end > now {
+                return Some(end);
+            }
+            self.lingering.pop_first();
+            // It may be gone already, with its member.
+            let speaker = self.speakers.get(&peer);
+            if speaker.is_some_and(|s| s.sources.get(&id).is_some_and(|s| s.closing == Some(end))) {
+                self.remove(peer, id, out);
+            }
+        }
+        None
     }
 
     fn ended(&self, id: u16, source: &Source, out: &mut Out) {
@@ -577,7 +671,7 @@ impl Streams {
                 message.extend(room.0.to_be_bytes());
                 message.extend(member.0.to_be_bytes());
                 message.extend(id.to_be_bytes());
-                out.send(m.peer, Channel::Control, message);
+                out.send(m.peer, Channel::Messages, message);
             }
         }
         out.event(Event::StreamClosed {
@@ -603,21 +697,30 @@ impl Streams {
         if !speaker.sources.contains_key(&id) {
             // It may have overtaken its open. Only so many can be ahead.
             let ahead = id > speaker.opened
-                && speaker.sources.len() < 2 * self.most
+                && speaker.live().count() < 2 * self.most
                 && speaker.sources.range(speaker.opened + 1..).count() < self.most;
             if ahead {
                 self.add(now, peer, room, id, kind, out);
             }
         }
-        let Some(source) = self.speakers.get(&peer).and_then(|s| s.sources.get(&id)) else {
+        let Some(speaker) = self.speakers.get_mut(&peer) else {
+            return Ok(());
+        };
+        let Some(source) = speaker.sources.get(&id) else {
             return Ok(());
         };
         if source.kind != kind {
             return Err(Violation);
         }
-        if source.room != room || source.muted {
+        if source.room != room || source.muted || source.over(now) {
             return Ok(());
         }
+        if !speaker.afford(now, HEADER + data.len()) {
+            return Ok(());
+        }
+        let Some(source) = speaker.sources.get(&id) else {
+            return Ok(());
+        };
         let member = source.member;
         let Some(sender) = self.members.get(&(room, member)) else {
             return Ok(());
@@ -677,7 +780,7 @@ impl Streams {
             };
             for (&id, s) in &speaker.sources {
                 if s.room == room && !s.muted {
-                    out.send(peer, Channel::Control, opened(room, other, id, s.kind));
+                    out.send(peer, Channel::Messages, opened(room, other, id, s.kind));
                 }
             }
         }
@@ -712,7 +815,7 @@ impl Streams {
                     return Err(Violation);
                 }
                 if inside {
-                    self.finish(key, out);
+                    self.finish(now, key);
                 }
             }
             HEARD_VOICE | HEARD_VIDEO => {
@@ -736,6 +839,9 @@ impl Streams {
                     captured_at: Duration::from_micros(micros),
                     data: r.0.to_vec(),
                 };
+                if stream.closing.is_some_and(|end| end <= now) {
+                    return Ok(());
+                }
                 if media == StreamKind::Voice {
                     stream.voice.push(now, frame);
                 } else if stream.newest.is_none_or(|n| newer(number, n)) {
@@ -773,7 +879,7 @@ impl Streams {
                 voice: Jitter::default(),
                 newest: None,
                 heard: now,
-                closing: false,
+                closing: None,
             };
             self.incoming.insert(key, new);
             let (room, from, stream) = key;
@@ -789,14 +895,11 @@ impl Streams {
         Some(stream)
     }
 
-    /// The sender closed a stream. What waits still plays.
-    fn finish(&mut self, key: Key, out: &mut Out) {
+    /// The sender closed a stream. Late frames are still welcome for a moment.
+    fn finish(&mut self, now: Instant, key: Key) {
         match self.incoming.get_mut(&key) {
-            Some(s) if !s.voice.is_empty() => s.closing = true,
-            Some(_) => {
-                self.incoming.remove(&key);
-                out.event(closed(key));
-                self.remember(key);
+            Some(s) => {
+                s.closing.get_or_insert(now + LINGER);
             }
             None => self.remember(key),
         }
@@ -836,14 +939,18 @@ impl Streams {
             while let Some(frame) = stream.voice.pop(now) {
                 out.event(heard(key, StreamKind::Voice, frame));
             }
-            match stream.voice.wake() {
-                Some(at) => next = Some(next.map_or(at, |n| n.min(at))),
-                None if stream.closing => done.push(key),
-                None => {}
+            let mut wake = stream.voice.wake();
+            match stream.closing {
+                Some(end) if end > now => wake = Some(wake.map_or(end, |w| w.min(end))),
+                Some(_) if wake.is_none() => done.push(key),
+                _ => {}
             }
+            next = [next, wake].into_iter().flatten().min();
         }
         for key in done {
-            self.finish(key, out);
+            self.incoming.remove(&key);
+            out.event(closed(key));
+            self.remember(key);
         }
         next
     }
@@ -906,7 +1013,10 @@ impl Part for Streams {
     }
     fn tick(&mut self, now: Instant, out: &mut Out) -> Option<Instant> {
         self.sweep(out);
-        self.play(now, out)
+        match self.role {
+            Role::Server => self.expire(now, out),
+            Role::Client => self.play(now, out),
+        }
     }
     fn gone(&mut self, _now: Instant, peer: PeerId, out: &mut Out) {
         match self.role {
@@ -935,10 +1045,18 @@ impl Part for Streams {
 }
 
 #[cfg(test)]
+impl Streams {
+    pub(crate) fn test_open(&mut self, now: Instant, room: RoomId, out: &mut Out) {
+        self.open(now, room, StreamKind::Video, out).unwrap();
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::{
         Identity, Node,
+        jitter::MAX_DELAY,
         sim::{Link, World},
     };
     use velark_native::PublicKey;
@@ -1044,6 +1162,34 @@ mod tests {
         }
     }
 
+    /// The limit that the buffer keeps: a frame plays at most 150 ms after it arrived, and
+    /// at most 150 ms after the fastest path that the buffer knows of could have brought it.
+    /// That is the fastest of the last 256 arrivals within 6 s, which can be well above the
+    /// ideal path, so the delay against the ideal path has no tighter bound.
+    fn check_the_limit(call: &mut Call, sent: &[Instant]) {
+        let log = call.with(2, |s, _, _| {
+            s.incoming.values().next().unwrap().voice.log.clone()
+        });
+        let transit = |&(n, at): &(u32, Instant)| at - sent[n as usize];
+        for (number, played) in call.frames(2) {
+            let arrived = log.iter().filter(|a| a.1 <= played).count();
+            let own = log.iter().find(|a| a.0 == number).unwrap();
+            assert!(
+                played - own.1 <= MAX_DELAY + MS,
+                "frame {number} held too long"
+            );
+            let newest = log[arrived - 1].1;
+            let known = log[..arrived].iter().rev().take(256);
+            let known = known.take_while(|a| newest - a.1 < Duration::from_secs(6));
+            let fastest = known.map(transit).min().unwrap();
+            let took = played - sent[number as usize];
+            assert!(
+                took <= fastest + MAX_DELAY + MS,
+                "frame {number}: {took:?}, fastest {fastest:?}"
+            );
+        }
+    }
+
     /// Talk for so many frames, 20 ms apart. Returns the percent that played and how long
     /// the slowest and the median one took.
     fn talk(seed: u64, link: Link, frames: u32) -> (f64, Duration, Duration) {
@@ -1056,6 +1202,7 @@ mod tests {
             call.run(20 * MS);
         }
         call.run(Duration::from_secs(1));
+        check_the_limit(&mut call, &sent);
         let played = call.frames(2);
         assert!(played.windows(2).all(|w| w[1].0 > w[0].0), "out of order");
         let mut took: Vec<_> = played
@@ -1072,24 +1219,15 @@ mod tests {
 
     #[test]
     fn voice_plays_in_order_and_in_time_on_a_bad_link() {
-        for seed in 1..6 {
-            for loss in [10, 20] {
-                let (percent, worst, median) = talk(seed, Link::bad(loss), 500);
-                println!(
-                    "seed {seed} loss {loss}: {percent}% played, median {median:?}, worst {worst:?}"
-                );
-                // Both legs lose.
-                let arrive = ((100 - loss) * (100 - loss)) as f64 / 100.0;
-                assert!(percent > arrive - 6.0, "seed {seed}: {percent}");
-                // The jitter of the first leg counts against the fastest path too.
-                assert!(
-                    worst <= PATH + MAX_DELAY_AND_SLACK,
-                    "seed {seed}: {worst:?}"
-                );
-            }
+        for seed in 1..=30 {
+            let loss = if seed % 2 == 0 { 10 } else { 20 };
+            // `talk` checks the order and the limit.
+            let (percent, ..) = talk(seed, Link::bad(loss), 300);
+            // Both legs lose.
+            let arrive = ((100 - loss) * (100 - loss)) as f64 / 100.0;
+            assert!(percent > arrive - 6.0, "seed {seed}: {percent}");
         }
     }
-    const MAX_DELAY_AND_SLACK: Duration = Duration::from_millis(160);
 
     #[test]
     fn a_clean_link_adds_little_delay() {
@@ -1145,7 +1283,7 @@ mod tests {
         call.run(200 * MS);
         assert_eq!(call.count(3, opened), 1);
         call.moved(1, false);
-        call.run(200 * MS);
+        call.run(500 * MS);
         assert_eq!([0, 2, 3].map(|i| call.count(i, closed)), [1, 1, 1]);
         assert!(stream.1.load(Relaxed), "the handle knows");
         call.push(1, &stream, 0, Duration::ZERO);
@@ -1361,6 +1499,7 @@ mod tests {
         a.hear(&open(1, 0)).unwrap();
         assert_eq!((a.sent(), a.events().len()), (0, 1));
         a.hear(&close(1)).unwrap();
+        a.tick(LINGER);
         assert_eq!(a.sent(), 1);
         a.hear(&voice(1)).unwrap();
         assert_eq!(a.sent(), 0);
@@ -1372,10 +1511,9 @@ mod tests {
         c.hear(&gone(1)).unwrap();
         assert!(c.events().is_empty(), "still to play");
         c.tick(20 * MS);
-        assert!(matches!(
-            c.events()[..],
-            [Event::Stream { .. }, Event::StreamClosed { .. }]
-        ));
+        assert!(matches!(c.events()[..], [Event::Stream { .. }]));
+        c.tick(LINGER);
+        assert!(matches!(c.events()[..], [Event::StreamClosed { .. }]));
         c.hear(&relayed(HEARD_VOICE, 1, 1)).unwrap();
         c.hear(&announced(1, 0)).unwrap();
         assert_eq!((c.tick(MS), c.events().len()), (None, 0));
@@ -1473,6 +1611,7 @@ mod tests {
             a.hear(&open(id, 0)).unwrap();
             a.hear(&close(id)).unwrap();
         }
+        a.tick(LINGER);
         assert_eq!(a.sent(), 2 * 48);
         a.now += Duration::from_secs(1);
         a.hear(&open(1001, 0)).unwrap();
@@ -1504,6 +1643,111 @@ mod tests {
     fn a_route_names_only_so_many() {
         let names = (0..5000).map(MemberId).collect();
         assert_eq!(listeners(Route::Only(names)).unwrap().len(), MAX_LISTENERS);
+    }
+
+    #[test]
+    fn the_end_of_a_sentence_survives_a_close_that_overtakes_it() {
+        let (mut sent, mut got) = (0, 0);
+        for seed in 1..6 {
+            let mut call = Call::new(seed, 2, Link::bad(20));
+            for spurt in 0..12 {
+                let stream = call.open(1, StreamKind::Voice);
+                for i in 0..5 {
+                    call.push(1, &stream, i, (spurt * 100 + i) * 20 * MS);
+                    call.run(20 * MS);
+                }
+                // The last frame and the close leave together.
+                call.push(1, &stream, 5, (spurt * 100 + 5) * 20 * MS);
+                call.with(1, |s, _, out| s.close(stream.0, &stream.1, out));
+                call.run(Duration::from_secs(2));
+                sent += 1;
+                got += call.frames(2).iter().filter(|f| f.0 == 5).count();
+                call.heard[2].clear();
+            }
+        }
+        println!("last frames: {got} of {sent}");
+        assert!(got * 100 >= sent * 90, "{got} of {sent}");
+    }
+
+    #[test]
+    fn a_closed_stream_lingers_only_so_long() {
+        let mut a = Alone::server();
+        a.hear(&open(1, 0)).unwrap();
+        a.sent();
+        a.events();
+        a.hear(&close(1)).unwrap();
+        assert_eq!((a.sent(), a.events().len()), (0, 0), "not over yet");
+        a.hear(&voice(1)).unwrap();
+        assert_eq!(a.sent(), 1, "still relayed");
+        let wake = a.tick(Duration::ZERO).unwrap();
+        assert_eq!(wake - a.now, LINGER);
+        assert_eq!(a.tick(LINGER), None);
+        assert_eq!((a.sent(), a.events().len()), (1, 1));
+        a.hear(&voice(1)).unwrap();
+        assert_eq!(a.sent(), 0);
+
+        let mut c = Alone::client();
+        c.hear(&relayed(HEARD_VIDEO, 1, 0)).unwrap();
+        c.hear(&gone(1)).unwrap();
+        c.events();
+        c.hear(&relayed(HEARD_VIDEO, 1, 1)).unwrap();
+        assert_eq!(c.events().len(), 1, "still shown");
+        assert_eq!(c.tick(LINGER), None);
+        assert!(matches!(c.events()[..], [Event::StreamClosed { .. }]));
+        c.hear(&relayed(HEARD_VIDEO, 1, 2)).unwrap();
+        assert!(c.events().is_empty());
+    }
+
+    #[test]
+    fn closing_in_a_loop_does_not_pile_up_lingering_streams() {
+        let mut a = Alone::server();
+        for id in 1..=1000 {
+            a.hear(&open(id, 0)).unwrap();
+            a.hear(&close(id)).unwrap();
+            assert!(a.part.speakers[&PEER].sources.len() <= 16);
+        }
+        // A new stream is not refused because closed ones are still about.
+        a.now += Duration::from_secs(10);
+        a.sent();
+        a.hear(&open(1001, 0)).unwrap();
+        assert!(a.sent() >= 1);
+    }
+
+    #[test]
+    fn a_flood_is_cut_to_the_ration_and_honest_use_is_not() {
+        let mut a = Alone::server();
+        let relayed = |a: &mut Alone, frames: u32, id: u16, data: usize, kind: u8| {
+            a.sent();
+            for n in 0..frames {
+                a.hear(&frame(kind, ROOM.0, id, n, data)).unwrap();
+            }
+            a.sent()
+        };
+        a.hear(&open(1, 0)).unwrap();
+        a.hear(&open(2, 0)).unwrap();
+        a.hear(&open(3, 1)).unwrap();
+        // Two streams share one ration.
+        let both = relayed(&mut a, 800, 1, 1, VOICE) + relayed(&mut a, 800, 2, 1, VOICE);
+        assert_eq!(both, FRAMES.burst as usize);
+        a.now += 100 * MS;
+        assert_eq!(relayed(&mut a, 800, 1, 1, VOICE), 100);
+        a.now += Duration::from_secs(10);
+        // Large frames run into the bytes first: 4 MB hold 19 of them.
+        let bytes = relayed(&mut a, 100, 3, 200_000, VIDEO);
+        assert_eq!(bytes, BYTES.burst as usize / (HEADER + 200_000));
+        a.now += Duration::from_secs(10);
+        // Ten seconds of four voices at 100 frames a second and 60 pictures at 48 Mbit/s.
+        let mut through = 0;
+        for tick in 0..1000u32 {
+            a.now += 10 * MS;
+            for _ in 0..4 {
+                through += relayed(&mut a, 1, 1, 200, VOICE);
+            }
+            if tick % 5 < 3 {
+                through += relayed(&mut a, 1, 3, 100_000, VIDEO);
+            }
+        }
+        assert_eq!(through, 4600);
     }
 
     // ---- the handle ----
@@ -1544,20 +1788,6 @@ mod tests {
         async fn soon<T>(f: impl Future<Output = T>) -> T {
             timeout(Duration::from_secs(10), f).await.expect("stuck")
         }
-        async fn joins(server: &Node, client: &Node, there: PeerId, here: PeerId, id: u32) {
-            for (node, peer) in [(server, there), (client, here)] {
-                let m = Membership {
-                    room: ROOM,
-                    peer,
-                    member: MemberId(id),
-                    inside: true,
-                };
-                node.handle()
-                    .with(move |_, _, out| out.moved(m))
-                    .await
-                    .unwrap();
-            }
-        }
         let limits = Limits::default();
         let identity = Identity::generate().unwrap();
         let key: PublicKey = identity.public();
@@ -1565,58 +1795,74 @@ mod tests {
         let keys: Vec<_> = ids.iter().map(Identity::public).collect();
         let local = "127.0.0.1:0".parse().unwrap();
         let mut server = Node::listen(local, identity, keys, limits).await.unwrap();
-        let mut clients = vec![];
-        for (i, id) in ids.into_iter().enumerate() {
-            let mut client = soon(Node::connect(server.local_addr(), key, id, limits))
+        let (mut clients, mut rooms, mut members) = (vec![], vec![], vec![]);
+        let mut server_room = None;
+        for id in ids {
+            let client = soon(Node::connect(server.local_addr(), key, id, limits))
                 .await
                 .unwrap();
-            let Event::Connected { peer: there, .. } = soon(server.next()).await.unwrap() else {
-                panic!("not connected");
+            let asked = async {
+                loop {
+                    if let Event::JoinRequest(ask) = server.next().await.unwrap() {
+                        break ask.accept().await.unwrap();
+                    }
+                }
             };
-            let Event::Connected { peer: here, .. } = soon(client.next()).await.unwrap() else {
-                panic!("not connected");
-            };
-            joins(&server, &client, there, here, i as u32 + 1).await;
+            let (joined, accepted) =
+                soon(async { tokio::join!(client.join("call", b""), asked) }).await;
+            loop {
+                if let Event::MemberJoined { member, .. } = soon(server.next()).await.unwrap() {
+                    members.push(member);
+                    break;
+                }
+            }
+            server_room = Some(accepted);
+            rooms.push(joined.unwrap());
             clients.push(client);
         }
-        let room = Room {
-            id: ROOM,
-            handle: clients[0].handle(),
-        };
-        let mic = soon(room.open_stream(StreamKind::Voice)).await.unwrap();
-        let routed = Room {
-            id: ROOM,
-            handle: server.handle(),
-        };
-        soon(routed.route(MemberId(1), Route::Only(vec![MemberId(2)])))
+        let mic = soon(rooms[0].open_stream(StreamKind::Voice)).await.unwrap();
+        let routed: Room = server_room.unwrap();
+        soon(routed.route(members[0], Route::Only(vec![members[1]])))
             .await
             .unwrap();
         mic.push(MS, b"hello").unwrap();
         // Nothing else happens now, so the playout alarm alone has to deliver it.
         let frame = loop {
             let event = timeout(Duration::from_millis(500), clients[1].next()).await;
-            match event.expect("late").unwrap() {
-                Event::Stream { frame, .. } => break frame,
-                Event::StreamOpened { .. } => {}
-                other => panic!("{other:?}"),
+            if let Event::Stream { frame, .. } = event.expect("late").unwrap() {
+                break frame;
             }
         };
         assert_eq!((frame.number, &frame.data[..]), (0, &b"hello"[..]));
-        // The largest frames of both kinds pass the channels.
-        let screen = soon(room.open_stream(StreamKind::Video)).await.unwrap();
+        // The largest frames of both kinds pass the channels. A frame may be given up on a
+        // busy machine, so it is pushed until one arrives.
+        let screen = soon(rooms[0].open_stream(StreamKind::Video)).await.unwrap();
         for (stream, size) in [(&mic, MAX_VOICE), (&screen, MAX_VIDEO)] {
-            stream.push(MS, &vec![1; size]).unwrap();
-            loop {
-                if let Event::Stream { frame, .. } = soon(clients[1].next()).await.unwrap() {
-                    assert_eq!(frame.data.len(), size);
-                    break;
+            soon(async {
+                loop {
+                    stream.push(MS, &vec![1; size]).unwrap();
+                    let wait = Duration::from_millis(500);
+                    let big = async {
+                        loop {
+                            let event = clients[1].next().await.unwrap();
+                            if matches!(&event, Event::Stream { frame, .. } if frame.data.len() == size)
+                            {
+                                break;
+                            }
+                        }
+                    };
+                    if timeout(wait, big).await.is_ok() {
+                        break;
+                    }
                 }
-            }
+            })
+            .await;
         }
         // A link that has gone quiet: the frame is handed to the part directly, so that no
         // datagram wakes the node and the playout alarm has to do it all.
         tokio::time::sleep(Duration::from_millis(300)).await;
-        let injected = relayed(HEARD_VOICE, 700, 0);
+        let mut injected = relayed(HEARD_VOICE, 700, 0);
+        injected[1..3].copy_from_slice(&rooms[1].id().0.to_be_bytes());
         clients[1]
             .handle()
             .with(move |p, now, out| {
@@ -1638,5 +1884,32 @@ mod tests {
                 break;
             }
         }
+    }
+
+    #[test]
+    fn what_tells_of_streams_travels_in_order_with_the_join_answer() {
+        let on_messages = |a: &mut Alone| {
+            let sends = std::mem::take(&mut a.out.sends);
+            assert!(!sends.is_empty());
+            sends.iter().all(|s| s.1 == Channel::Messages)
+        };
+        let mut a = Alone::server();
+        a.hear(&open(1, 0)).unwrap();
+        assert!(on_messages(&mut a), "OPENED");
+        a.enter(PeerId(3), 30, true);
+        assert!(on_messages(&mut a), "OPENED for a newcomer");
+        a.hear(&close(1)).unwrap();
+        a.tick(LINGER);
+        assert!(on_messages(&mut a), "CLOSED");
+        // And the other way: a leave and rejoin must not be overtaken by an older open.
+        let mut c = Alone::client();
+        let opened = c.part.open(c.now, ROOM, StreamKind::Voice, &mut c.out);
+        assert!(on_messages(&mut c), "OPEN");
+        c.part.close(
+            opened.unwrap().0,
+            &c.part.local[&1].over.clone(),
+            &mut c.out,
+        );
+        assert!(on_messages(&mut c), "CLOSE");
     }
 }

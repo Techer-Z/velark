@@ -18,7 +18,7 @@
 use crate::{
     event::Event,
     handle::{Back, Handle, Room},
-    hello::{Agreed, Limits},
+    hello::{Agreed, Limits, wire},
     part::{MemberId, Membership, Out, Part, PeerId, Role, RoomId, Violation},
     wire::{Channel, Reader},
 };
@@ -46,6 +46,7 @@ const SAID: u8 = 0x19;
 const BY_APPLICATION: u8 = 0;
 const NO_PLACE: u8 = 1;
 const DROPPED: u8 = 2;
+const TOO_SMALL: u8 = 3;
 
 /// Largest name of a room, in bytes.
 const MAX_NAME: usize = 64;
@@ -75,6 +76,8 @@ pub enum JoinError {
     BadName,
     /// The ticket is longer than 1024 bytes.
     TicketTooLarge,
+    /// We accept smaller messages or less state than the server is set to use, see `Limits`.
+    LimitsTooSmall,
     /// The session has ended.
     Disconnected,
     /// Only clients join.
@@ -310,10 +313,22 @@ impl Room {
     }
 
     /// From a client to the application of the server. From the server to every member.
+    ///
+    /// A client waits here while much of what it sent is still on the way. A server never
+    /// waits for its members: one that falls 1 MiB behind is disconnected.
     pub async fn send(&self, body: &[u8]) -> Result<(), RoomError> {
-        let body = body.to_vec();
-        self.run(move |rooms, id, out| rooms.send(id, &body, out))
-            .await
+        loop {
+            let body = body.to_vec();
+            let sent = self.run(move |rooms, id, out| match rooms.wait_turn() {
+                Some(turn) => Ok(Some(turn)),
+                None => rooms.send(id, &body, out).map(|()| None),
+            });
+            let Some(turn) = sent.await? else {
+                return Ok(());
+            };
+            // It also ends if the node does, which the next round notices.
+            let _ = turn.await;
+        }
     }
     /// Server only: to one member, as the server.
     pub async fn send_to(&self, member: MemberId, body: &[u8]) -> Result<(), RoomError> {
@@ -327,9 +342,9 @@ impl Room {
         self.run(move |rooms, id, out| rooms.send_to_others(id, from, &body, out))
             .await
     }
-    /// Client only. A `Room` names the room, so this also ends a later membership of it.
-    /// After a lost session and before `Rejoined`, this stops the room from being joined
-    /// again.
+    /// Client only. Events of the room that still wait are dropped. A `Room` names the room,
+    /// so this also ends a later membership of it. After a lost session and before `Rejoined`,
+    /// this stops the room from being joined again.
     pub async fn leave(&self) -> Result<(), RoomError> {
         let (id, era) = (self.id, self.handle.era());
         let done = self.handle.with(move |parts, _, out| {
@@ -361,8 +376,8 @@ struct Pending {
 }
 
 struct Peer {
-    /// Largest message that it accepts.
-    message: u32,
+    /// It accepts less than we may send, so it cannot be in a room.
+    too_small: bool,
     /// Join requests that the application has not answered, by our serial.
     pending: BTreeMap<u64, Pending>,
     rooms: BTreeMap<RoomId, MemberId>,
@@ -450,8 +465,13 @@ pub(crate) struct Rooms {
     most_members: usize,
     /// Largest message that we accept.
     message: usize,
+    /// Keys and bytes of state that we hold, as the hello says them.
+    state: (u32, u32),
     /// Fills events until `Event::attach` gives them the real one.
     unattached: Handle,
+    /// Client only: too much is on the way, and these want to send more.
+    congested: bool,
+    waiting: Vec<oneshot::Sender<()>>,
     server: Server,
     client: Client,
     /// What the parts were told, to check it.
@@ -510,12 +530,34 @@ impl Rooms {
             most_rooms: limits.rooms.into(),
             most_members: usize::from(limits.members).min(MAX_MEMBERS),
             message: limits.message.min(64_000) as usize,
+            state: (wire(limits.state_keys), wire(limits.state_bytes)),
             unattached: Handle::new().0,
+            congested: false,
+            waiting: vec![],
             server: Server::default(),
             client: Client::default(),
             #[cfg(test)]
             moves: Vec::new(),
         }
+    }
+
+    pub fn congested(&mut self, yes: bool) {
+        self.congested = yes;
+        if !yes {
+            for waiter in self.waiting.drain(..) {
+                let _ = waiter.send(());
+            }
+        }
+    }
+    /// Something to wait for before sending more, if it is too early for that.
+    fn wait_turn(&mut self) -> Option<oneshot::Receiver<()>> {
+        if !self.congested {
+            return None;
+        }
+        self.waiting.retain(|w| !w.is_closed());
+        let (waiter, turn) = oneshot::channel();
+        self.waiting.push(waiter);
+        Some(turn)
     }
 
     fn room(&self, id: RoomId) -> Room {
@@ -807,8 +849,8 @@ impl Rooms {
             .filter(|(m, _)| wanted(**m))
             .map(|(_, &p)| p)
             .collect();
-        let limit = |p: &PeerId| self.server.peers.get(p).map_or(0, |p| p.message as usize);
-        if to.iter().any(|p| body.len() > limit(p)) {
+        // Every member takes what we do, or it was not let in.
+        if body.len() > self.message {
             return Err(RoomError::TooLarge);
         }
         for peer in to {
@@ -924,6 +966,7 @@ impl Rooms {
             return Err(RoomError::Gone);
         }
         self.client.rooms.remove(&id);
+        out.forget.push(id);
         send(out, server, about(LEAVE, id, member));
         out.moved(Membership {
             room: id,
@@ -1002,6 +1045,11 @@ impl Rooms {
         if state.pending.values().any(|p| p.request == request) {
             return Err(Violation);
         }
+        // Limits are compared here and never again. The application does not hear of it.
+        if state.too_small {
+            send(out, from, refused(request, TOO_SMALL, 0));
+            return Ok(());
+        }
         // The limit of the peer may be larger than ours, so this is no violation.
         if state.pending.len() >= self.most_rooms {
             send(out, from, refused(request, NO_PLACE, 0));
@@ -1046,6 +1094,7 @@ impl Rooms {
                     BY_APPLICATION => JoinError::Refused(code),
                     NO_PLACE => JoinError::Full,
                     DROPPED => JoinError::Dropped,
+                    TOO_SMALL => JoinError::LimitsTooSmall,
                     _ => return Err(Violation),
                 };
                 let asked = self.client.pending.remove(&request).ok_or(Violation)?;
@@ -1218,7 +1267,9 @@ impl Part for Rooms {
         match self.role {
             Role::Server => {
                 let state = Peer {
-                    message: agreed.message,
+                    too_small: (agreed.message as usize) < self.message
+                        || agreed.state_keys < self.state.0
+                        || agreed.state_bytes < self.state.1,
                     pending: BTreeMap::new(),
                     rooms: BTreeMap::new(),
                 };
@@ -1830,16 +1881,11 @@ mod tests {
 
     #[test]
     fn names_tickets_and_messages_have_limits() {
-        let small = Limits {
+        let server = Limits {
             message: 100,
             ..Limits::default()
         };
-        let mut w = world_with(
-            1,
-            Link::good(),
-            Limits::default(),
-            &[small, Limits::default()],
-        );
+        let mut w = world_with(1, Link::good(), server, &[Limits::default(); 2]);
         let join = |w: &mut World, name: &str, ticket: usize| {
             with(w, 1, |r, out| r.join(name.into(), &vec![0; ticket], out)).err()
         };
@@ -1854,24 +1900,52 @@ mod tests {
         (0..3).for_each(|i| {
             events(&mut w, i);
         });
-        // To the client that takes little. Nothing goes to anyone.
-        let result = with(&mut w, 0, |r, out| r.send(room, &[0; 101], out));
-        assert_eq!(result, Err(RoomError::TooLarge));
-        let result = with(&mut w, 0, |r, out| r.send_to(room, a, &[0; 101], out));
-        assert_eq!(result, Err(RoomError::TooLarge));
+        // The server's own limit counts for everyone, in both directions.
+        for length in [101, 64_001] {
+            let body = vec![0; length];
+            let results = [
+                with(&mut w, 0, |r, out| r.send(room, &body, out)),
+                with(&mut w, 0, |r, out| r.send_to(room, a, &body, out)),
+                with(&mut w, 0, |r, out| r.send_to_others(room, a, &body, out)),
+                with(&mut w, 1, |r, out| r.send(room, &body, out)),
+            ];
+            assert_eq!(results, [Err(RoomError::TooLarge); 4]);
+        }
         with(&mut w, 0, |r, out| {
-            r.send_to_others(room, a, &[0; 101], out)
+            r.send_to_others(room, a, &[0; 100], out)
         })
         .unwrap();
-        // To the server, which takes the most.
-        with(&mut w, 1, |r, out| r.send(room, &[0; 64_000], out)).unwrap();
-        let result = with(&mut w, 1, |r, out| r.send(room, &[0; 64_001], out));
-        assert_eq!(result, Err(RoomError::TooLarge));
+        with(&mut w, 1, |r, out| r.send(room, &[0; 100], out)).unwrap();
         settle(&mut w);
         assert!(alive(&w));
         assert!(messages(&events(&mut w, 1)).is_empty());
         assert_eq!(messages(&events(&mut w, 2)).len(), 1);
         assert_eq!(messages(&events(&mut w, 0)).len(), 1);
+    }
+
+    #[test]
+    fn a_client_that_takes_less_than_the_server_uses_is_kept_out_of_rooms() {
+        let server = Limits {
+            message: 100,
+            state_keys: 10,
+            state_bytes: 1000,
+            ..Limits::default()
+        };
+        let mut less = [server; 4];
+        less[0].message = 99;
+        less[1].state_keys = 9;
+        less[2].state_bytes = 999;
+        let mut w = world_with(1, Link::good(), server, &less);
+        for client in 1..=3 {
+            let mut answer = ask(&mut w, client, "r");
+            settle(&mut w);
+            let answer = answer.try_recv().unwrap();
+            assert_eq!(answer.err(), Some(JoinError::LimitsTooSmall), "{client}");
+        }
+        assert!(requests(&mut w).is_empty(), "the application was asked");
+        // Just as much is enough.
+        enter(&mut w, 4, "r");
+        assert!(alive(&w));
     }
 
     #[test]
@@ -1936,6 +2010,8 @@ mod tests {
             features: 0,
             message: 64_000,
             calls: 1,
+            state_keys: u32::MAX,
+            state_bytes: u32::MAX,
         };
         rooms.came(Instant::now(), PeerId(1), &agreed, &mut Out::default());
         rooms
@@ -2049,7 +2125,7 @@ mod tests {
             &[ACCEPTED, 0, 0, 0, 2, 0, 6, 0, 0, 0, 0, 0, 0],
             &[ACCEPTED, 0, 0, 0, 2, 0, 6, 0, 0, 0, 2, 0, 1, 0, 0, 0, 2],
             &[ACCEPTED, 0, 0, 0, 2, 0, 6, 0, 0, 0, 2, 0xff, 0xff],
-            &[REFUSED, 0, 0, 0, 2, 3, 0],
+            &[REFUSED, 0, 0, 0, 2, 4, 0],
             &[REFUSED, 0, 0, 0, 9, 0, 0],
             &[JOINED, 0, 5, 0, 0, 0, 1],
             &[LEFT, 0, 5, 0, 0, 0, 9],
@@ -2190,5 +2266,43 @@ mod tests {
         );
         soon(client.close()).await;
         soon(server.close()).await;
+    }
+
+    #[test]
+    fn a_newcomer_on_a_bad_link_hears_of_the_streams() {
+        for seed in 1..60 {
+            let mut w = world(seed, 2, Link::good());
+            let (room, _) = enter(&mut w, 1, "a");
+            let now = w.now;
+            w.nodes[1]
+                .hub
+                .with(now, |p, now, out| p.streams.test_open(now, room, out));
+            settle(&mut w);
+            w.link = Link::bad(30);
+            let _answer = ask(&mut w, 2, "a");
+            let request = next_requests(&mut w, 1).remove(0);
+            accept(&mut w, &request).unwrap();
+            w.run(LONG, |_| false);
+            assert!(alive(&w));
+            let told = events(&mut w, 2)
+                .iter()
+                .any(|e| matches!(e, Event::StreamOpened { .. }));
+            assert_eq!(view(&mut w, 2).len(), 1, "seed {seed}: not let in");
+            assert!(told, "seed {seed}: in the room, never told of the stream");
+        }
+    }
+
+    #[test]
+    #[ignore = "attack: an old Room handle reaches another room once the ids went round"]
+    fn an_old_room_handle_does_not_reach_a_new_room() {
+        let mut w = world(3, 2, Link::good());
+        let (old, _) = enter(&mut w, 1, "a");
+        with(&mut w, 1, |r, out| r.leave(old, None, out)).unwrap();
+        settle(&mut w);
+        // As after 65535 more rooms.
+        with(&mut w, 0, |r, _| r.server.last_room = old.0.wrapping_sub(1));
+        enter(&mut w, 2, "secret");
+        let sent = with(&mut w, 0, |r, out| r.send(old, b"meant for a", out));
+        assert_eq!(sent, Err(RoomError::Gone));
     }
 }

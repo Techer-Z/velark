@@ -110,10 +110,10 @@ impl World {
         let n = &mut self.nodes[i];
         n.end = Endpoint::new(now, self.configs[i].clone()).unwrap();
         // A dial that was under way goes with the endpoint.
-        if n.hub.conns().is_empty() {
+        if n.hub.all_conns().is_empty() {
             n.hub.failed(now, Reason::Lost);
         }
-        for conn in n.hub.conns() {
+        for conn in n.hub.all_conns() {
             n.hub.closed(now, conn, CloseReason::Idle);
         }
     }

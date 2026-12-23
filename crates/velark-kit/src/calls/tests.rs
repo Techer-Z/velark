@@ -394,6 +394,8 @@ fn agreed() -> Agreed {
         features: 0,
         message: 1000,
         calls: 4,
+        state_keys: 0,
+        state_bytes: 0,
     }
 }
 fn id_bytes(id: u32) -> Vec<u8> {
@@ -558,4 +560,38 @@ async fn real_nodes_tell_of_dropped_stale_and_lost_calls() {
     server.close().await;
     assert_eq!(soon(fresh).await.unwrap(), Err(CallError::Unknown));
     assert_eq!(call.answer(b"").await, Err(AnswerError::Gone));
+}
+
+#[test]
+#[ignore = "attack: a peer that never says SEEN makes us hold 3.8 MB for 700 bytes"]
+fn a_silent_caller_cannot_make_us_hold_megabytes() {
+    let mut calls = Calls::new(Role::Server, &Limits::default());
+    let (peer, now, mut out) = (PeerId(1), Instant::now(), Out::default());
+    let agreed = Agreed {
+        version: 1,
+        features: 0,
+        message: 64_000,
+        calls: 64,
+        state_keys: 0,
+        state_bytes: 0,
+    };
+    calls.came(now, peer, &agreed, &mut out);
+    let (mut sent, mut queued) = (0, 0);
+    // Two go out before the window closes; after that the limit of 64 are held.
+    for id in 0u32..66 {
+        let mut body = id.to_be_bytes().to_vec();
+        body.extend(1u16.to_be_bytes());
+        body.extend(10_000u32.to_be_bytes());
+        sent += 1 + body.len();
+        if calls.receive(now, peer, REQUEST, &body, &mut out).is_err() {
+            break;
+        }
+        let Some(Event::Call(call)) = out.events.pop() else {
+            panic!("no call")
+        };
+        let message = response(id, ANSWERED, &[0; MAX_CALL_BODY]);
+        calls.finish(&call, message, &mut out).unwrap();
+        queued = calls.peers[&peer].held.iter().map(Vec::len).sum();
+    }
+    assert!(queued <= 1 << 20, "{sent} bytes sent hold {queued}");
 }

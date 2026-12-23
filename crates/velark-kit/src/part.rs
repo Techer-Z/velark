@@ -45,6 +45,8 @@ pub(crate) struct Out {
     pub sends: Vec<(PeerId, Channel, Vec<u8>)>,
     pub events: Vec<Event>,
     pub moves: Vec<Membership>,
+    /// Rooms that the application has left and wants to hear nothing more of.
+    pub forget: Vec<RoomId>,
 }
 #[allow(dead_code)] // The parts will use it.
 impl Out {
