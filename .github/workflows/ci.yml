@@ -74,4 +74,4 @@ jobs:
           tools="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
           echo "CC_aarch64_linux_android=$tools/aarch64-linux-android26-clang" >> "$GITHUB_ENV"
           echo "AR_aarch64_linux_android=$tools/llvm-ar" >> "$GITHUB_ENV"
-      - run: cargo +stable build --locked -p velark -p velark-native --lib --target ${{ matrix.target }}
+      - run: cargo +stable build --locked -p velark -p velark-native -p velark-kit --lib --target ${{ matrix.target }}

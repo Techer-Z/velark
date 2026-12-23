@@ -1,6 +1,7 @@
 # Framework design
 
-**Nothing described here exists yet.** This is the plan for `velark-kit`, a crate on top of
+**Only step 0 of this exists**, the skeleton in [`crates/velark-kit`](../crates/velark-kit/README.md).
+This is the plan for that crate on top of
 `velark-native`. It fixes the names, promises and boundaries, so that several people can
 build its parts at the same time and have them fit.
 
@@ -13,7 +14,7 @@ calls and streams. It does not know players, cameras or windows.
 
 ```rust,ignore
 // Server
-let mut node = Node::listen("0.0.0.0:7000".parse()?, identity, Limits::default()).await?;
+let mut node = Node::listen("0.0.0.0:7000".parse()?, identity, allowed, Limits::default()).await?;
 node.on_call(BUY, |ctx, request| shop.buy(ctx.peer(), request));
 loop {
     match node.next().await? {
@@ -100,7 +101,11 @@ bytes. A `serde` feature adds typed helpers on top and does not change the forma
 **Hello**, first message on channel 0 in both directions: kit version (2), feature bits (4),
 largest room message accepted (4), most calls in flight accepted (2). Peers use the lower
 version and the features both have. Without a common version the session closes with a code
-that says so. No other message is processed before the hello.
+that says so. Fields that a later version adds at the end are ignored.
+
+**Welcome** answers a hello and is empty. A peer sends nothing else before the welcome,
+because channels do not wait for each other: a call could overtake a hello that got lost.
+This costs no extra round trip, since the welcome comes back together with the other hello.
 
 **Rooms.** A join holds a request id, a name of up to 64 bytes and a ticket of up to 1024
 bytes, which only the application understands. The answer assigns a room id (2) and a
@@ -179,7 +184,7 @@ Step 0 comes first and alone. After it, A to D touch separate files and can run 
 
 | Step | Files | Done when |
 | --- | --- | --- |
-| 0. Skeleton | `lib.rs`, `node.rs`, `part.rs`, `wire.rs`, `hello.rs`, `sim.rs` | Two nodes say hello over real sockets and in simulation, and refuse a wrong version |
+| 0. Skeleton | `lib.rs`, `node.rs`, `hub.rs`, `part.rs`, `wire.rs`, `hello.rs`, `sim.rs` | Done. Two nodes say hello over real sockets and in simulation, and refuse a wrong version |
 | A. Rooms | `rooms.rs` | Join, refuse, leave, relay. A forged member id ends the session |
 | B. State | `state.rs` | 100 members converge at 20 % loss. A late joiner gets a snapshot |
 | C. Calls | `calls.rs` | At most once under loss, repeats and reconnects. Deadlines and `Unknown` work |
