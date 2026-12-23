@@ -561,3 +561,72 @@ fn a_server_that_keeps_dropping_the_session_is_not_hammered() {
     // Ten minutes at about 15 s apart.
     assert!((30..60).contains(&sessions), "{sessions}");
 }
+
+#[test]
+#[ignore = "attack: leave() after a loss but before Rejoined is seen says Gone and stays in"]
+fn leaving_before_rejoined_was_seen_leaves() {
+    let (mut g, id) = settled(Limits::default(), &[(1, 1)]);
+    g.w.lose(1);
+    g.w.lose(0);
+    // The application has taken the `Disconnected`, and nothing after it.
+    events_of(&mut g, Duration::from_secs(5), |e| {
+        matches!(e, Event::Disconnected { .. })
+    });
+    assert!(g.w.run(Duration::from_secs(30), |w| {
+        w.nodes[0]
+            .events
+            .iter()
+            .any(|e| matches!(e, Event::JoinRequest(_)))
+    }));
+    g.serve();
+    g.w.run(Duration::from_secs(1), |_| false);
+    // `Room::leave` of the only handle there is, the one from before the loss.
+    let left = g.with(1, |p, _, _| {
+        assert!(p.rooms.stale(0));
+        p.rooms.give_up_rejoin(id, 0)
+    });
+    g.w.run(Duration::from_secs(1), |_| false);
+    let members: usize = g.server_rooms().iter().map(|r| r.1.len()).sum();
+    assert_eq!((left, members), (Ok(()), 0));
+}
+
+#[test]
+#[ignore = "attack: Resynced is said while keys still have their values from before the loss"]
+fn resynced_means_the_old_values_are_gone() {
+    const LAST: u32 = 299;
+    let mut g = Game::new(3, 2, Link::good(), Limits::default());
+    g.join(1, "a");
+    g.join(2, "a");
+    g.run(Duration::from_secs(1));
+    let id = g.apps[1].rooms[0].id;
+    for key in 0..=LAST {
+        g.with(0, |p, _, _| p.state.set(id, key, &[1; 1000]))
+            .unwrap();
+    }
+    g.run(Duration::from_secs(3));
+    assert_eq!(g.apps[1].rooms[0].values.len(), 300);
+    g.w.lose(1);
+    // Changed while the client is away.
+    g.with(0, |p, _, _| p.state.set(id, LAST, &[2; 1000]))
+        .unwrap();
+    let mut round = 2u8;
+    for _ in 0..3000 {
+        g.w.run(Duration::from_millis(10), |_| false);
+        g.serve();
+        // And goes on changing, as a position would.
+        round = round % 200 + 3;
+        g.with(0, |p, _, _| p.state.set(id, LAST, &[round; 1000]))
+            .unwrap();
+        let events = std::mem::take(&mut g.w.nodes[1].events);
+        if events.iter().any(|e| matches!(e, Event::Resynced { .. })) {
+            let held = g.with(1, |p, _, _| p.state.get(id, LAST).map(|v| v[0]));
+            assert_ne!(
+                held,
+                Some(1),
+                "resynced, with the value from before the loss"
+            );
+            return;
+        }
+    }
+    panic!("never resynced");
+}

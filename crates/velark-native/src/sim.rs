@@ -911,3 +911,20 @@ mod endurance {
         assert!(took[10] < std::time::Duration::from_millis(3), "{took:?}");
     }
 }
+
+#[test]
+#[ignore = "attack: a round trip above LONGEST_RTT is never learned, and the session lives on"]
+fn a_round_trip_of_over_five_seconds_still_delivers() {
+    let mut net = Net::new(&[ChannelConfig::reliable(1)], Link::clean(20 * MS), 5);
+    for i in 0..50 {
+        net.send(0, 1, &numbered(i, 100));
+        net.run_for(20 * MS);
+    }
+    // 5.2 s there and back.
+    net.link.delay = 2600 * MS;
+    net.send(0, 1, &numbered(9999, 100));
+    net.send(0, 1, &numbered(10_000, 60_000));
+    net.run_for(Duration::from_secs(300));
+    let arrived = net.inbox[1].iter().any(|m| m.number == 10_000);
+    assert!(arrived, "{:?}", net.conn(0).stats());
+}

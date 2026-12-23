@@ -1142,4 +1142,70 @@ mod tests {
         let sent = room.send(&[0; 70_000]).await;
         assert_eq!(sent, Err(crate::RoomError::TooLarge));
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "attack: state dropped by a client that was too slow is never told after Resynced"]
+    async fn a_busy_client_hears_of_every_key_by_the_time_it_is_resynced() {
+        let ids: Vec<_> = (0..3).map(|_| Identity::generate().unwrap()).collect();
+        let [s, c, d] = <[Identity; 3]>::try_from(ids).ok().unwrap();
+        let (key, limits) = (s.public(), Limits::default());
+        let local = (Ipv4Addr::LOCALHOST, 0).into();
+        let allowed = [c.public(), d.public()];
+        let mut server = soon(Node::listen(local, s, allowed, limits)).await.unwrap();
+        let at = server.local_addr();
+        let mut client = soon(Node::connect(at, key, c, limits)).await.unwrap();
+        let other = soon(Node::connect(at, key, d, limits)).await.unwrap();
+        let (mine, set) = tokio::join!(soon(client.join("a", b"")), let_in(&mut server));
+        let mine = mine.unwrap();
+        // Somebody else keeps the room alive.
+        let (_theirs, _) = tokio::join!(soon(other.join("a", b"")), let_in(&mut server));
+        let me = mine.me().await.unwrap();
+        while timeout(Duration::from_millis(300), client.next())
+            .await
+            .is_ok()
+        {}
+
+        set.set(1, b"new").await.unwrap();
+        soon(async {
+            while mine.get(1).await.unwrap().is_none() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        // The application of the client is busy, and more arrives than may wait. The limit
+        // is lowered from 256 MiB so that the test is quick; nothing else is changed.
+        client.inbox.lock().most_by_peer = 100_000;
+        for _ in 0..3 {
+            let _ = set.send_to(me, &[0; 60_000]).await;
+        }
+        let lost = |e: &Event| matches!(e, Event::Disconnected { .. });
+        until(&mut server, lost).await;
+
+        let (mut told, mut arrived, mut reason) = (None, 0, None);
+        let mut back = None;
+        soon(async {
+            loop {
+                tokio::select! {
+                    event = client.next() => match event.unwrap() {
+                        Event::State { key: 1, value, .. } => told = value,
+                        Event::Message { .. } => arrived += 1,
+                        Event::Disconnected { reason: why, .. } => reason = Some(why),
+                        Event::Rejoined { room, .. } => back = Some(room),
+                        Event::Resynced { .. } => break,
+                        _ => {}
+                    },
+                    event = server.next() => {
+                        if let Event::JoinRequest(ask) = event.unwrap() {
+                            ask.accept().await.unwrap();
+                        }
+                    }
+                }
+            }
+        })
+        .await;
+        assert_eq!((reason, arrived), (Some(Reason::Slow), 0));
+        let held = back.unwrap().get(1).await.unwrap();
+        assert_eq!(held.as_deref(), Some(&b"new"[..]));
+        assert_eq!(told, held, "the value is there and was never reported");
+    }
 }
