@@ -143,8 +143,19 @@ impl Core {
     }
     /// When silence will have lasted long enough to try another socket.
     fn rebind_at(&mut self) -> Instant {
-        let since = self.session.and_then(|id| self.endpoint.unanswered_at(id));
+        // A server that has sent no data may still wait for our first packet, and takes it
+        // from the address of the handshake only.
+        let heard = |id: &ConnId| {
+            let stats = self.endpoint.stats(*id);
+            stats.is_some_and(|s| s.packets_received > 0)
+        };
+        let since = self.session.filter(heard);
+        let since = since.and_then(|id| self.endpoint.unanswered_at(id));
         since.map_or(Instant::FAR, |t| self.rebind.due(t))
+    }
+    /// Where to rebind unasked. The old socket still holds its port.
+    fn elsewhere(&self) -> SocketAddr {
+        SocketAddr::new(self.local.ip(), 0)
     }
     fn rebound(&mut self) -> Instant {
         let now = time::Instant::now();
@@ -274,13 +285,14 @@ impl Socket {
         socket.connect(remote)?;
         socket.set_nonblocking(self.busy)?;
         self.socket = socket;
+        self.core.local = local;
         self.timeout = 0;
         let now = self.core.rebound();
         self.flush(now);
         Ok(())
     }
     /// Rebind by itself once the server has been silent for this long while
-    /// owing a reply, then with backoff. `None` disables it. Clients that
+    /// owing a reply, then with backoff. It keeps the local IP and takes any port. `None` disables it. Clients that
     /// bind port 0 start with one second, others with `None`.
     pub fn set_auto_rebind(&mut self, after: Option<time::Duration>) {
         self.core.set_auto_rebind(after);
@@ -290,7 +302,7 @@ impl Socket {
     fn attend(&mut self, now: Instant, sink: impl FnMut(Event<'_>)) {
         if self.core.timers(now, sink) {
             // Without any network this fails, and the next try comes later.
-            let _ = self.rebind(self.core.local);
+            let _ = self.rebind(self.core.elsewhere());
         }
         self.flush(now);
     }
@@ -403,6 +415,15 @@ fn is_quiet(e: &io::Error) -> bool {
     const WSAEMSGSIZE: i32 = 10040;
     const WSAENETRESET: i32 = 10052;
     if cfg!(windows) && matches!(e.raw_os_error(), Some(WSAEMSGSIZE | WSAENETRESET)) {
+        return true;
+    }
+    // Linux hands ICMP errors to connected sockets. EACCES, ENONET, EPROTO, EMSGSIZE,
+    // ENOPROTOOPT and EHOSTDOWN have no portable kind of their own. EMSGSIZE is the answer
+    // of a router to a probe for larger datagrams.
+    const ICMP: [i32; 6] = [13, 64, 71, 90, 92, 112];
+    if cfg!(any(target_os = "linux", target_os = "android"))
+        && e.raw_os_error().is_some_and(|code| ICMP.contains(&code))
+    {
         return true;
     }
     matches!(
@@ -518,12 +539,13 @@ mod with_tokio {
             // Its options belong to one socket. A datagram it still held counts as lost.
             self.batch.restart(&socket);
             self.socket = socket;
+            self.core.local = local;
             let now = self.core.rebound();
             self.flush(now).await;
             Ok(())
         }
         /// Rebind by itself once the server has been silent for this long while
-        /// owing a reply, then with backoff. `None` disables it. Clients that
+        /// owing a reply, then with backoff. It keeps the local IP and takes any port. `None` disables it. Clients that
         /// bind port 0 start with one second, others with `None`.
         pub fn set_auto_rebind(&mut self, after: Option<time::Duration>) {
             self.core.set_auto_rebind(after);
@@ -539,7 +561,7 @@ mod with_tokio {
             async move {
                 if silent {
                     // Without any network this fails, and the next try comes later.
-                    let _ = self.rebind(self.core.local).await;
+                    let _ = self.rebind(self.core.elsewhere()).await;
                 }
                 self.flush(now).await;
             }
