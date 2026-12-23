@@ -220,6 +220,7 @@ impl Node {
 
 fn config(identity: Identity, limits: &Limits) -> Config {
     let mut config = Config::new(identity, channels());
+    config.session_queue_bytes = 1 << 20;
     config.max_sessions = limits.sessions;
     config.max_sessions_per_peer = limits.sessions_per_key;
     config
@@ -315,7 +316,7 @@ impl Driver {
                     };
                     let inner = e.get_ref().and_then(|e| e.downcast_ref::<SendError>());
                     match inner.copied() {
-                        Some(error) => self.hub.refused(conn, error),
+                        Some(error) => self.hub.refused(conn, channel, error),
                         None => return Err(e),
                     }
                 }

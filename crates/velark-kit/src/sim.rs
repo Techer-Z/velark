@@ -69,6 +69,7 @@ impl World {
         let keys: Vec<_> = ids.iter().map(Identity::public).collect();
         let nodes = ids.into_iter().enumerate().map(|(i, id)| {
             let mut config = Config::new(id, channels());
+            config.session_queue_bytes = 1 << 20;
             if i == 0 {
                 config.allowed_peers.extend(&keys[1..]);
             }
@@ -134,7 +135,7 @@ impl World {
                         match n.end.send(now, conn, channel as u8, &message, &mut out) {
                             Ok((Sent::Datagram(k), to)) => leaving.push((to, out[..k].to_vec())),
                             Ok(_) => {}
-                            Err(e) => n.hub.refused(conn, e),
+                            Err(e) => n.hub.refused(conn, channel, e),
                         }
                     }
                     Action::Close(conn, code) => n.end.close(conn, code),
@@ -346,5 +347,23 @@ mod tests {
             (Some(Reason::Lost), Some(Reason::Lost))
         );
         assert!(w.nodes.iter().all(|n| n.hub.sessions() == 0));
+    }
+
+    #[test]
+    fn a_full_media_queue_keeps_the_session_alive() {
+        let mut w = World::new(1, 1, Link::good());
+        let conn = w.dial(1);
+        assert!(w.run(LONG, met));
+        for channel in [Channel::Voice, Channel::State, Channel::Video] {
+            w.nodes[1]
+                .hub
+                .refused(conn, channel, velark_native::SendError::Full);
+        }
+        assert!(!w.run(Duration::from_millis(200), |w| ended(w, 1).is_some()));
+        w.nodes[1]
+            .hub
+            .refused(conn, Channel::Bulk, velark_native::SendError::Full);
+        assert!(w.run(LONG, |w| ended(w, 1).is_some()));
+        assert_eq!(ended(&w, 1), Some(Reason::Slow));
     }
 }
