@@ -27,6 +27,15 @@ pub struct Limits {
     pub message: u32,
     /// Calls that one peer may have in flight.
     pub calls: u16,
+    /// Keys that one room may hold.
+    pub state_keys: usize,
+    /// Bytes of values that one room may hold.
+    pub state_bytes: usize,
+    /// Removals that one room remembers. A member that fell behind the oldest one gets
+    /// the whole state again.
+    pub state_removals: usize,
+    /// How often a second a server sends changes of state, 1 to 1000.
+    pub state_rate: u32,
 }
 impl Default for Limits {
     fn default() -> Self {
@@ -35,6 +44,10 @@ impl Default for Limits {
             sessions_per_key: 4,
             message: 64_000,
             calls: 64,
+            state_keys: 4096,
+            state_bytes: 1 << 20,
+            state_removals: 4096,
+            state_rate: 20,
         }
     }
 }

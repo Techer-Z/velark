@@ -1,5 +1,8 @@
 //! What the application gets to see.
-use crate::{handle::Handle, part::PeerId};
+use crate::{
+    handle::Handle,
+    part::{PeerId, RoomId},
+};
 use velark_native::{CloseReason, PublicKey};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -11,6 +14,12 @@ pub enum Event {
     Disconnected { peer: PeerId, reason: Reason },
     // ---- rooms ----
     // ---- state ----
+    /// A value of a room changed. `None` means that the key was removed.
+    State {
+        room: RoomId,
+        key: u32,
+        value: Option<Vec<u8>>,
+    },
     // ---- calls ----
     // ---- streams ----
 }

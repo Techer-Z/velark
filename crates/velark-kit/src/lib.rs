@@ -22,4 +22,5 @@ pub use handle::Room;
 pub use hello::Limits;
 pub use node::{Error, Node};
 pub use part::{MemberId, PeerId, RoomId};
+pub use state::StateError;
 pub use velark_native::{Identity, PublicKey};
