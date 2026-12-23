@@ -1,15 +1,17 @@
 //! Runs the hub over a socket. One task owns both, and handles talk to it through a bounded
 //! queue, so a slow application cannot stall the network.
 use crate::{
+    calls::{self, CallError},
     event::{Event, Reason},
-    handle::{Command, Handle},
+    handle::{Command, Handle, Room},
     hello::Limits,
     hub::{Action, Hub},
     part::{PeerId, Role},
+    rooms::JoinError,
     wire::channels,
 };
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, HashSet, VecDeque},
     io,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
@@ -27,6 +29,12 @@ const FAREWELL: Duration = Duration::from_secs(1);
 /// Stream frames that wait for the application. An old frame is worth nothing, so the oldest
 /// goes first and a busy application does not fill the memory.
 const FRAMES_WAITING: usize = 256;
+/// Bytes that may wait for the application in all, and on a server those that one client
+/// made happen. Whoever adds to more than that is disconnected as `Reason::Slow`.
+const MOST_WAITING: usize = 256 << 20;
+const MOST_BY_PEER: usize = 4 << 20;
+/// How often to look through all that waits for calls whose time ran out.
+const PRUNE_EVERY: Duration = Duration::from_millis(100);
 
 #[derive(Debug)]
 #[non_exhaustive]
@@ -54,31 +62,53 @@ impl From<io::Error> for Error {
     }
 }
 
-/// What the task tells the application.
-#[derive(Default)]
+/// What waits for the application.
 struct Inbox {
     state: Mutex<Waiting>,
     changed: Notify,
 }
-#[derive(Default)]
 struct Waiting {
-    events: VecDeque<Event>,
+    role: Role,
+    events: VecDeque<Queued>,
     ended: Option<Error>,
+    /// Bytes of all events, and of those that one peer made happen.
+    bytes: usize,
+    by_peer: HashMap<PeerId, usize>,
+    most_by_peer: usize,
+    frames: usize,
+    /// Clients whose `Connected` still waits.
+    unseen: HashSet<PeerId>,
+    /// When we last looked for calls whose time ran out.
+    pruned: Option<Instant>,
+}
+struct Queued {
+    cause: Option<PeerId>,
+    bytes: usize,
+    event: Event,
 }
 impl Inbox {
+    fn new(role: Role) -> Self {
+        Self {
+            state: Mutex::new(Waiting::new(role)),
+            changed: Notify::new(),
+        }
+    }
     fn lock(&self) -> MutexGuard<'_, Waiting> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
-    fn push(&self, events: Vec<Event>) {
+    /// Returns the peers that made too much happen.
+    fn push(&self, events: Vec<(Option<PeerId>, Event)>) -> Vec<PeerId> {
         if events.is_empty() {
-            return;
+            return vec![];
         }
         let mut waiting = self.lock();
-        for event in events {
-            waiting.push(event);
-        }
+        let over = events
+            .into_iter()
+            .filter_map(|(cause, event)| waiting.push(cause, event).then_some(cause)?)
+            .collect();
         drop(waiting);
         self.changed.notify_one();
+        over
     }
     fn end(&self, error: Error) {
         self.lock().ended = Some(error);
@@ -86,23 +116,107 @@ impl Inbox {
     }
 }
 impl Waiting {
-    /// A peer that came and went unseen leaves nothing behind. Otherwise one that keeps
-    /// reconnecting could fill the memory while the application is busy.
-    fn push(&mut self, event: Event) {
-        if let Event::Disconnected { peer, .. } = event {
-            let unseen = |e: &Event| matches!(e, Event::Connected { peer: p, .. } if *p == peer);
-            if let Some(i) = self.events.iter().position(unseen) {
-                self.events.remove(i);
-                return;
+    fn new(role: Role) -> Self {
+        Self {
+            role,
+            events: VecDeque::new(),
+            ended: None,
+            bytes: 0,
+            by_peer: HashMap::new(),
+            most_by_peer: match role {
+                Role::Server => MOST_BY_PEER,
+                // There is only the server, and it may send whole rooms of state at once.
+                Role::Client => MOST_WAITING,
+            },
+            frames: 0,
+            unseen: HashSet::new(),
+            pruned: None,
+        }
+    }
+
+    /// Returns true if the peer that caused this has filled its share. The event is kept
+    /// even then, so nothing is lost without the end of the session saying so.
+    fn push(&mut self, cause: Option<PeerId>, event: Event) -> bool {
+        match event {
+            // A client always hears that it lost the server.
+            Event::Connected { peer, .. } if self.role == Role::Server => {
+                self.unseen.insert(peer);
+            }
+            // A client that came and went unseen leaves nothing behind. Otherwise one that
+            // keeps reconnecting could fill the memory while the application is busy.
+            Event::Disconnected { peer, .. } if self.unseen.contains(&peer) => {
+                self.retain(|q| q.cause != Some(peer));
+                return false;
+            }
+            Event::Stream { .. } if self.frames >= FRAMES_WAITING => {
+                let frame = |q: &Queued| matches!(q.event, Event::Stream { .. });
+                let oldest = self.events.iter().position(frame);
+                if let Some(old) = oldest.and_then(|i| self.events.remove(i)) {
+                    self.forget(&old);
+                }
+            }
+            _ => {}
+        }
+        let bytes = size_of::<Queued>() + event.payload();
+        self.bytes += bytes;
+        if let Some(peer) = cause {
+            *self.by_peer.entry(peer).or_default() += bytes;
+        }
+        self.frames += usize::from(matches!(event, Event::Stream { .. }));
+        self.events.push_back(Queued {
+            cause,
+            bytes,
+            event,
+        });
+        if !self.over(cause) {
+            return false;
+        }
+        // Calls that the application will no longer get do not count against anyone. This
+        // looks at everything, so not each time.
+        let now = Instant::now();
+        if self.pruned.is_none_or(|at| now - at >= PRUNE_EVERY) {
+            self.pruned = Some(now);
+            self.retain(|q| !matches!(&q.event, Event::Call(call) if call.expired()));
+        }
+        self.over(cause)
+    }
+    fn over(&self, cause: Option<PeerId>) -> bool {
+        let share = cause.and_then(|p| self.by_peer.get(&p));
+        self.bytes > MOST_WAITING || share.is_some_and(|&b| b > self.most_by_peer)
+    }
+
+    fn pop(&mut self) -> Option<Event> {
+        let queued = self.events.pop_front()?;
+        self.forget(&queued);
+        Some(queued.event)
+    }
+    fn retain(&mut self, keep: impl Fn(&Queued) -> bool) {
+        for queued in std::mem::take(&mut self.events) {
+            if keep(&queued) {
+                self.events.push_back(queued);
+            } else {
+                self.forget(&queued);
             }
         }
-        if matches!(event, Event::Stream { .. }) && self.events.len() >= FRAMES_WAITING {
-            let frame = |e: &Event| matches!(e, Event::Stream { .. });
-            if let Some(i) = self.events.iter().position(frame) {
-                self.events.remove(i);
+    }
+    /// Count an event no more.
+    fn forget(&mut self, queued: &Queued) {
+        self.bytes -= queued.bytes;
+        if let Some(peer) = queued.cause
+            && let Some(share) = self.by_peer.get_mut(&peer)
+        {
+            *share -= queued.bytes;
+            if *share == 0 {
+                self.by_peer.remove(&peer);
             }
         }
-        self.events.push_back(event);
+        match queued.event {
+            Event::Connected { peer, .. } => {
+                self.unseen.remove(&peer);
+            }
+            Event::Stream { .. } => self.frames -= 1,
+            _ => {}
+        }
     }
 }
 
@@ -126,10 +240,8 @@ impl Node {
         let mut config = config(identity, &limits);
         config.allowed_peers.extend(allowed);
         let socket = AsyncSocket::listen(local, config).await?;
-        Ok(Self::run(Driver::new(
-            socket,
-            Hub::new(Role::Server, &limits),
-        ))?)
+        let driver = Driver::new(socket, Hub::new(Role::Server, &limits));
+        Ok(Self::run(driver, Inbox::new(Role::Server))?)
     }
 
     /// Dial the owner of `key` at `server`. Returns once both sides can use the session, so
@@ -169,22 +281,23 @@ impl Node {
             if let Some(reason) = driver.last_end {
                 return Err(Error::Refused(reason));
             }
-            let events = driver.hub.take_events();
+            let events = driver.hub.take_caused();
             if !events.is_empty() {
-                let node = Self::run(driver)?;
-                node.inbox.push(events);
-                return Ok(node);
+                // Before the task starts, so that these stay the first.
+                let inbox = Inbox::new(Role::Client);
+                inbox.push(events);
+                return Ok(Self::run(driver, inbox)?);
             }
         }
     }
-    fn run(driver: Driver) -> io::Result<Self> {
+    fn run(driver: Driver, inbox: Inbox) -> io::Result<Self> {
         let local = driver.socket.local_addr()?;
         let (handle, requests) = Handle::new();
         let (alive, gone) = oneshot::channel();
         let outside = Outside {
             commands: requests,
             gone,
-            inbox: Arc::new(Inbox::default()),
+            inbox: Arc::new(inbox),
         };
         let inbox = outside.inbox.clone();
         let task = tokio::spawn(driver.run(outside, inbox.clone()));
@@ -212,7 +325,11 @@ impl Node {
         loop {
             {
                 let mut waiting = self.inbox.lock();
-                if let Some(mut event) = waiting.events.pop_front() {
+                if let Some(mut event) = waiting.pop() {
+                    // A call whose time ran out is never handed over.
+                    if matches!(&event, Event::Call(call) if !call.take(Instant::now())) {
+                        continue;
+                    }
                     event.attach(&self.handle);
                     return Ok(event);
                 }
@@ -231,9 +348,38 @@ impl Node {
         }
     }
 
+    /// Client only: ask to join the room of this name. Returns once the application of the
+    /// server has decided. Cancelling it leaves nothing behind.
+    pub async fn join(&self, name: &str, ticket: &[u8]) -> Result<Room, JoinError> {
+        crate::rooms::join(&self.handle, name, ticket).await
+    }
+
     /// End the session with a peer and tell it `code`. Does nothing if the peer has left.
     pub async fn disconnect(&self, peer: PeerId, code: u8) -> Result<(), Error> {
         self.handle.ask(move |hub| hub.disconnect(peer, code)).await
+    }
+
+    /// Ask the server to do something, and wait at most `within`. Only for a client. The
+    /// future does not borrow the node, so `next` can run at the same time. Cancelling it
+    /// does not cancel the call, which counts until the server is done with it.
+    pub fn call(
+        &self,
+        method: u16,
+        body: &[u8],
+        within: Duration,
+    ) -> impl Future<Output = Result<Vec<u8>, CallError>> + Send + 'static + use<> {
+        calls::call(self.handle.clone(), None, method, body, within)
+    }
+
+    /// The same, to a peer that is named. This is how a server calls a client.
+    pub fn call_peer(
+        &self,
+        peer: PeerId,
+        method: u16,
+        body: &[u8],
+        within: Duration,
+    ) -> impl Future<Output = Result<Vec<u8>, CallError>> + Send + 'static + use<> {
+        calls::call(self.handle.clone(), Some(peer), method, body, within)
     }
 
     /// End all sessions, tell the peers, and stop. Every `Room` of this node stops working.
@@ -250,6 +396,7 @@ fn config(identity: Identity, limits: &Limits) -> Config {
     let mut config = Config::new(identity, channels());
     config.max_sessions = limits.sessions;
     config.max_sessions_per_peer = limits.sessions_per_key;
+    config.max_strangers = limits.strangers;
     config
 }
 
@@ -279,7 +426,7 @@ impl Driver {
     async fn run(mut self, mut outside: Outside, inbox: Arc<Inbox>) {
         loop {
             match self.turn(Some(&mut outside)).await {
-                Ok(true) => inbox.push(self.hub.take_events()),
+                Ok(true) => self.deliver(&inbox),
                 Ok(false) => break,
                 Err(e) => return inbox.end(e.into()),
             }
@@ -300,7 +447,7 @@ impl Driver {
         self.act().await?;
         // What became due in `tick` must not wait for the next thing to happen.
         if let Some(o) = &outside {
-            o.inbox.push(self.hub.take_events());
+            self.deliver(&o.inbox);
         }
         let Self {
             socket,
@@ -347,6 +494,14 @@ impl Driver {
         }
         self.act().await?;
         Ok(true)
+    }
+
+    /// Hand over what happened. A peer that caused more than the application keeps up with
+    /// has to go.
+    fn deliver(&mut self, inbox: &Inbox) {
+        for peer in inbox.push(self.hub.take_caused()) {
+            self.hub.overrun(peer);
+        }
     }
 
     async fn act(&mut self) -> io::Result<()> {
@@ -423,6 +578,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn strangers_enter_only_where_they_may() {
+        for strangers in [0, 1] {
+            let (s, c) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+            let (server_key, client_key) = (s.public(), c.public());
+            let limits = Limits {
+                strangers,
+                ..Limits::default()
+            };
+            let local = "127.0.0.1:0".parse().unwrap();
+            let mut server = Node::listen(local, s, [], limits).await.unwrap();
+            let client = Node::connect(server.local_addr(), server_key, c, limits);
+            let result = soon(client).await;
+            assert_eq!(result.is_ok(), strangers == 1);
+            if result.is_ok() {
+                let event = soon(server.next()).await.unwrap();
+                assert!(matches!(event, Event::Connected { key, .. } if key == client_key));
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn dropping_a_node_says_goodbye() {
         let (mut server, client, _) = pair().await;
         assert!(matches!(
@@ -475,9 +651,35 @@ mod tests {
         }
     }
 
+    fn waiting() -> Waiting {
+        Waiting::new(Role::Server)
+    }
+    fn message(peer: u64, bytes: usize) -> (Option<PeerId>, Event) {
+        let left = Event::State {
+            room: crate::part::RoomId(1),
+            key: 0,
+            value: Some(vec![0; bytes]),
+        };
+        (Some(PeerId(peer)), left)
+    }
+    /// The counters say what is really there.
+    #[track_caller]
+    fn check(w: &Waiting) {
+        let sum = |f: &dyn Fn(&&Queued) -> bool| -> usize {
+            w.events.iter().filter(|q| f(q)).map(|q| q.bytes).sum()
+        };
+        assert_eq!(w.bytes, sum(&|_| true));
+        for (&peer, &share) in &w.by_peer {
+            assert_eq!(share, sum(&|q| q.cause == Some(peer)));
+            assert!(share > 0);
+        }
+        let frame = |q: &&Queued| matches!(q.event, Event::Stream { .. });
+        assert_eq!(w.frames, w.events.iter().filter(frame).count());
+    }
+
     #[test]
     fn old_frames_make_way_for_new_ones() {
-        let mut waiting = Waiting::default();
+        let mut waiting = waiting();
         let frame = |number| Event::Stream {
             room: crate::part::RoomId(1),
             from: crate::part::MemberId(1),
@@ -489,25 +691,112 @@ mod tests {
                 data: vec![],
             },
         };
-        for i in 0..10_000 {
-            waiting.push(frame(i));
+        // Other events do not take the place of frames.
+        for _ in 0..1000 {
+            let (cause, event) = message(1, 1);
+            waiting.push(cause, event);
         }
-        assert_eq!(waiting.events.len(), FRAMES_WAITING);
-        assert_eq!(waiting.events.back(), Some(&frame(9999)));
+        for i in 0..10_000 {
+            waiting.push(None, frame(i));
+        }
+        check(&waiting);
+        assert_eq!(waiting.events.len(), 1000 + FRAMES_WAITING);
+        assert_eq!(waiting.events.back().map(|q| &q.event), Some(&frame(9999)));
     }
 
     #[test]
     fn peers_that_come_and_go_unseen_take_no_memory() {
-        let mut waiting = Waiting::default();
+        let mut waiting = waiting();
         for i in 0..1000 {
             let peer = PeerId(i);
-            waiting.push(Event::Connected { peer, key: [0; 32] });
+            waiting.push(Some(peer), Event::Connected { peer, key: [0; 32] });
+            let (cause, event) = message(i, 1000);
+            waiting.push(cause, event);
             let reason = Reason::Lost;
-            waiting.push(Event::Disconnected { peer, reason });
+            waiting.push(Some(peer), Event::Disconnected { peer, reason });
         }
-        assert!(waiting.events.is_empty());
+        check(&waiting);
+        assert!(waiting.events.is_empty() && waiting.unseen.is_empty());
         let (peer, reason) = (PeerId(1), Reason::Lost);
-        waiting.push(Event::Disconnected { peer, reason });
+        waiting.push(Some(peer), Event::Disconnected { peer, reason });
         assert_eq!(waiting.events.len(), 1);
+        // One that was seen keeps what it said.
+        let peer = PeerId(2);
+        waiting.push(Some(peer), Event::Connected { peer, key: [0; 32] });
+        while waiting.pop().is_some() {}
+        let (cause, event) = message(2, 10);
+        waiting.push(cause, event);
+        waiting.push(Some(peer), Event::Disconnected { peer, reason });
+        assert_eq!(waiting.events.len(), 2);
+        while waiting.pop().is_some() {}
+        check(&waiting);
+        assert!(waiting.by_peer.is_empty());
+    }
+
+    #[test]
+    fn a_peer_fills_its_own_share_and_no_other() {
+        let mut waiting = waiting();
+        let mut pushed = 0;
+        loop {
+            let (cause, event) = message(1, 60_000);
+            pushed += 1;
+            if waiting.push(cause, event) {
+                break;
+            }
+        }
+        assert_eq!(pushed, MOST_BY_PEER / 60_000 + 1);
+        let (cause, event) = message(2, 60_000);
+        assert!(!waiting.push(cause, event));
+        // Small events are not free.
+        let small = (0..1_000_000).position(|_| {
+            let (cause, event) = message(3, 0);
+            waiting.push(cause, event)
+        });
+        assert!(small.is_some());
+        check(&waiting);
+        // Once the application has caught up, there is room again.
+        while waiting.pop().is_some() {}
+        let (cause, event) = message(1, 60_000);
+        assert!(!waiting.push(cause, event));
+        check(&waiting);
+    }
+
+    #[tokio::test]
+    async fn a_client_that_floods_a_busy_application_has_to_go() {
+        let (server_key, client_key) =
+            (Identity::generate().unwrap(), Identity::generate().unwrap());
+        let to = server_key.public();
+        let local = (Ipv4Addr::LOCALHOST, 0).into();
+        let keys = [client_key.public()];
+        let listening = Node::listen(local, server_key, keys, Limits::default());
+        let mut server = soon(listening).await.unwrap();
+        let connecting = Node::connect(server.local_addr(), to, client_key, Limits::default());
+        let mut client = soon(connecting).await.unwrap();
+        let (room, ()) = tokio::join!(soon(client.join("a", b"")), async {
+            loop {
+                if let Event::JoinRequest(ask) = soon(server.next()).await.unwrap() {
+                    ask.accept().await.unwrap();
+                    return;
+                }
+            }
+        });
+        let room = room.unwrap();
+        // The server does not ask for events any more.
+        soon(async {
+            while room.send(&[7; 60_000]).await.is_ok() {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await;
+        let reason = soon(async {
+            loop {
+                if let Event::Disconnected { reason, .. } = client.next().await.unwrap() {
+                    return reason;
+                }
+            }
+        });
+        assert_eq!(reason.await, Reason::Slow);
+        let held = server.inbox.lock().bytes;
+        assert!(held < MOST_BY_PEER + (1 << 20), "{held}");
     }
 }

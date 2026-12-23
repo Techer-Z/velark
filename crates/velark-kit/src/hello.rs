@@ -23,24 +23,47 @@ pub struct Limits {
     pub sessions: usize,
     /// Sessions at the same time with one key.
     pub sessions_per_key: usize,
+    /// How many of the sessions may have keys that the server does not know. The
+    /// application tells them from others by the key in `Event::Connected`. 0 admits none.
+    pub strangers: usize,
     /// Largest room message in bytes, at most 64,000.
     pub message: u32,
     /// Calls that one peer may have in flight.
     pub calls: u16,
+    /// Rooms that one session may be in, and joins that it may have in flight.
+    pub rooms: u16,
+    /// Members of one room, at most 1024.
+    pub members: u16,
     /// Streams that one client may have open.
     pub streams: u16,
     /// Streams of others that a client keeps, at least 1. Each can hold 64 KiB of voice.
     pub incoming_streams: u16,
+    /// Keys that one room may hold.
+    pub state_keys: usize,
+    /// Bytes of values that one room may hold.
+    pub state_bytes: usize,
+    /// Removals that one room remembers. A member that fell behind the oldest one gets
+    /// the whole state again.
+    pub state_removals: usize,
+    /// How often a second a server sends changes of state, 1 to 1000.
+    pub state_rate: u32,
 }
 impl Default for Limits {
     fn default() -> Self {
         Self {
             sessions: 1024,
             sessions_per_key: 4,
+            strangers: 0,
             message: 64_000,
             calls: 64,
+            rooms: 8,
+            members: 256,
             streams: 8,
             incoming_streams: 128,
+            state_keys: 4096,
+            state_bytes: 1 << 20,
+            state_removals: 4096,
+            state_rate: 20,
         }
     }
 }

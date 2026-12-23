@@ -1,8 +1,10 @@
 //! What the application gets to see.
 use crate::{
-    handle::Handle,
+    calls::Call,
+    handle::{Handle, Room},
     jitter::Frame,
     part::{MemberId, PeerId, RoomId},
+    rooms::JoinRequest,
     streams::{StreamId, StreamKind},
 };
 use velark_native::{CloseReason, PublicKey};
@@ -15,8 +17,39 @@ pub enum Event {
     /// The last event about this peer.
     Disconnected { peer: PeerId, reason: Reason },
     // ---- rooms ----
+    /// Server only: someone wants to join a room.
+    JoinRequest(JoinRequest),
+    /// On a client, `MemberId::SERVER` marks what the server says itself.
+    Message {
+        room: Room,
+        from: MemberId,
+        body: Vec<u8>,
+    },
+    /// Also reported on a client for those who were there when it joined. `peer` is only
+    /// known on the server.
+    MemberJoined {
+        room: Room,
+        member: MemberId,
+        peer: Option<PeerId>,
+    },
+    MemberLeft {
+        room: Room,
+        member: MemberId,
+        peer: Option<PeerId>,
+    },
+    /// Client only: the server put us out of the room. The end of the session is not
+    /// reported like this, `Disconnected` says it.
+    Removed { room: Room, code: u8 },
     // ---- state ----
+    /// A value of a room changed. `None` means that the key was removed.
+    State {
+        room: RoomId,
+        key: u32,
+        value: Option<Vec<u8>>,
+    },
     // ---- calls ----
+    /// A peer asks for something. See `Call`.
+    Call(Call),
     // ---- streams ----
     /// A member started a stream. Always comes before its first frame.
     StreamOpened {
@@ -40,10 +73,32 @@ pub enum Event {
     },
 }
 impl Event {
+    /// Bytes that it holds beside itself.
+    pub(crate) fn payload(&self) -> usize {
+        match self {
+            Self::JoinRequest(ask) => 256 + ask.room().len() + ask.ticket().len(),
+            Self::Message { body, .. } => body.len(),
+            Self::State { value, .. } => value.as_ref().map_or(0, Vec::len),
+            Self::Call(call) => 128 + call.body().len(),
+            Self::Stream { frame, .. } => frame.data.len(),
+            _ => 0,
+        }
+    }
     /// Parts know no handles. Give one to the events that the application can answer.
-    pub(crate) fn attach(&mut self, _handle: &Handle) {
+    pub(crate) fn attach(&mut self, handle: &Handle) {
         // ---- rooms ----
+        match self {
+            Self::JoinRequest(ask) => ask.attach(handle),
+            Self::Message { room, .. }
+            | Self::MemberJoined { room, .. }
+            | Self::MemberLeft { room, .. }
+            | Self::Removed { room, .. } => room.handle = handle.clone(),
+            _ => {}
+        }
         // ---- calls ----
+        if let Self::Call(call) = self {
+            call.attach(handle);
+        }
     }
 }
 
