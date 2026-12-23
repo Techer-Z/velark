@@ -41,6 +41,12 @@ pub enum Event {
     /// reported like this, `Disconnected` says it.
     Removed { room: Room, code: u8 },
     // ---- state ----
+    /// A value of a room changed. `None` means that the key was removed.
+    State {
+        room: RoomId,
+        key: u32,
+        value: Option<Vec<u8>>,
+    },
     // ---- calls ----
     /// A peer asks for something. See `Call`.
     Call(Call),
