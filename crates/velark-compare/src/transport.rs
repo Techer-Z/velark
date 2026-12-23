@@ -1,5 +1,5 @@
 //! One client and one server per transport, each on a thread of its own.
-use crate::load::{DEADLINE, Kind, Log, Schedule};
+use crate::load::{Kind, Log, Schedule};
 use rusty_enet as enet;
 use std::{
     future::Future,
@@ -73,6 +73,8 @@ pub struct Job {
     pub length: Duration,
     /// Time for the last repairs.
     pub drain: Duration,
+    /// Where a transport can drop late voice by itself, it does so after this.
+    pub voice_lifetime: Duration,
 }
 
 /// Starts the server, then the client. Returns the server's address at once.
@@ -91,7 +93,13 @@ pub fn start(
         Transport::Native => {
             let (me, server) = (Identity::generate()?, Identity::generate()?);
             let (allowed, key) = (me.public(), server.public());
-            spawn_server(native_server(server, allowed, tell, log));
+            spawn_server(native_server(
+                server,
+                allowed,
+                tell,
+                job.voice_lifetime,
+                log,
+            ));
             thread::spawn(move || run(native_client(me, key, job)))
         }
         Transport::QuinnDatagrams | Transport::QuinnStreams => {
@@ -149,11 +157,11 @@ async fn udp_client(copies: usize, job: Job) -> Result<(), Error> {
     Ok(())
 }
 
-fn channels() -> Vec<ChannelConfig> {
+fn channels(voice_lifetime: Duration) -> Vec<ChannelConfig> {
     vec![
         ChannelConfig::unordered(Kind::Voice as u8)
             .priority(0)
-            .max_age(DEADLINE),
+            .max_age(voice_lifetime),
         ChannelConfig::reliable(Kind::Event as u8).priority(1),
     ]
 }
@@ -161,9 +169,11 @@ async fn native_server(
     me: Identity,
     client: velark_native::PublicKey,
     tell: mpsc::Sender<SocketAddr>,
+    lifetime: Duration,
     log: Arc<Log>,
 ) -> Result<(), Error> {
-    let mut socket = AsyncSocket::listen(any(), Config::new(me, channels()).allow(client)).await?;
+    let config = Config::new(me, channels(lifetime)).allow(client);
+    let mut socket = AsyncSocket::listen(any(), config).await?;
     tell.send(socket.local_addr()?)?;
     loop {
         socket
@@ -180,7 +190,7 @@ async fn native_client(
     server: velark_native::PublicKey,
     job: Job,
 ) -> Result<(), Error> {
-    let config = Config::new(me, channels());
+    let config = Config::new(me, channels(job.voice_lifetime));
     let (mut socket, id) = AsyncSocket::connect(any(), job.to.recv()?, server, config).await?;
     (job.connected)();
     let mut plan = Schedule::new(job.length);
