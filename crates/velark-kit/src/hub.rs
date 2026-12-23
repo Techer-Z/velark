@@ -207,6 +207,7 @@ impl Hub {
         for part in self.parts.all() {
             part.came(now, peer, &agreed, &mut self.out);
         }
+        self.parts.rooms.identify(peer, key);
     }
 
     /// The engine has ended a session. Returns the reason, which the application only hears
@@ -222,20 +223,23 @@ impl Hub {
         };
         let reason = s.closing.unwrap_or(engine);
         if self.announced.remove(&s.peer).is_some() {
-            match self.redial.as_mut().map(|r| r.down(now, reason)) {
-                Some(true) => {
-                    for (room, key) in self.parts.rooms.park() {
-                        self.parts.state.park(room, key);
-                    }
+            let reconnecting = self.redial.as_mut().is_some_and(|r| r.down(now, reason));
+            if reconnecting {
+                for (room, key) in self.parts.rooms.park() {
+                    self.parts.state.park(room, key);
                 }
-                Some(false) => self.stop(reason),
-                None => {}
+            } else {
+                self.stop(reason);
             }
             for part in self.parts.all() {
                 part.gone(now, s.peer, &mut self.out);
             }
             let peer = s.peer;
-            self.out.event(Event::Disconnected { peer, reason });
+            self.out.event(Event::Disconnected {
+                peer,
+                reason,
+                reconnecting,
+            });
         } else {
             self.failed(now, reason);
         }

@@ -15,7 +15,15 @@ pub enum Event {
     /// A peer proved that it owns `key` and speaks a version that we understand.
     Connected { peer: PeerId, key: PublicKey },
     /// The last event about this peer.
-    Disconnected { peer: PeerId, reason: Reason },
+    Disconnected {
+        peer: PeerId,
+        reason: Reason,
+        /// True on a client that is going to dial the server again, which it does after an
+        /// accident unless `Limits::reconnect` is zero. It may still give up later, and
+        /// `next` then returns `Error::Ended`. False means that no new session will come.
+        /// Always false on a server.
+        reconnecting: bool,
+    },
     // ---- rooms ----
     /// Server only: someone wants to join a room.
     JoinRequest(JoinRequest),
