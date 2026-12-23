@@ -73,6 +73,17 @@ pub enum Event {
     },
 }
 impl Event {
+    /// Bytes that it holds beside itself.
+    pub(crate) fn payload(&self) -> usize {
+        match self {
+            Self::JoinRequest(ask) => 256 + ask.room().len() + ask.ticket().len(),
+            Self::Message { body, .. } => body.len(),
+            Self::State { value, .. } => value.as_ref().map_or(0, Vec::len),
+            Self::Call(call) => 128 + call.body().len(),
+            Self::Stream { frame, .. } => frame.data.len(),
+            _ => 0,
+        }
+    }
     /// Parts know no handles. Give one to the events that the application can answer.
     pub(crate) fn attach(&mut self, handle: &Handle) {
         // ---- rooms ----

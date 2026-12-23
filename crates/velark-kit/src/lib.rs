@@ -26,6 +26,6 @@ pub use jitter::Frame;
 pub use node::{Error, Node};
 pub use part::{MemberId, PeerId, RoomId};
 pub use rooms::{JoinError, JoinRequest, RoomError};
-pub use streams::{Route, Stream, StreamError, StreamId, StreamKind};
 pub use state::StateError;
+pub use streams::{Route, Stream, StreamError, StreamId, StreamKind};
 pub use velark_native::{Identity, PublicKey};

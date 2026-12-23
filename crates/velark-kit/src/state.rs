@@ -58,6 +58,8 @@ const _: () = assert!(PART <= MAX_ROOM_MESSAGE);
 pub enum StateError {
     /// Only the server writes.
     NotServer,
+    /// Nobody is in the room any more, and its state is gone.
+    Gone,
     /// The value is longer than 1024 bytes.
     TooLarge,
     /// The room has as many keys as it may.
@@ -71,6 +73,7 @@ impl std::fmt::Display for StateError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::NotServer => "only the server changes state",
+            Self::Gone => "the room is gone",
             Self::TooLarge => "the value is too long",
             Self::TooManyKeys => "the room has too many keys",
             Self::Full => "the room has too much state",
@@ -311,20 +314,19 @@ impl Server {
         if value.len() > MAX_VALUE {
             return Err(StateError::TooLarge);
         }
-        let table = self.rooms.get(&room);
-        let old = table.and_then(|t| t.slots.get(&key)?.value.as_deref());
+        // Made by the first member. One made here could outlive the room for good.
+        let table = self.rooms.get_mut(&room).ok_or(StateError::Gone)?;
+        let old = table.slots.get(&key).and_then(|s| s.value.as_deref());
         if old == Some(value) {
             return Ok(());
         }
-        let (keys, bytes) = table.map_or((0, 0), |t| (t.keys(), t.bytes));
-        if old.is_none() && keys >= self.caps.keys {
+        if old.is_none() && table.keys() >= self.caps.keys {
             return Err(StateError::TooManyKeys);
         }
-        if bytes - old.map_or(0, <[u8]>::len) + value.len() > self.caps.bytes {
+        if table.bytes - old.map_or(0, <[u8]>::len) + value.len() > self.caps.bytes {
             return Err(StateError::Full);
         }
         self.version += 1;
-        let table = self.rooms.entry(room).or_default();
         table.put(key, Some(value.to_vec()), self.version);
         Ok(())
     }
@@ -738,6 +740,14 @@ impl State {
         }
     }
 
+    /// As if somebody were in the room already.
+    #[cfg(test)]
+    fn open(&mut self, room: RoomId) {
+        if let Side::Server(s) = &mut self.0 {
+            s.rooms.entry(room).or_default();
+        }
+    }
+
     pub fn remove(&mut self, room: RoomId, key: u32) -> Result<(), StateError> {
         match &mut self.0 {
             Side::Server(s) => {
@@ -904,8 +914,11 @@ mod tests {
         fn set(&mut self, key: u32, value: &[u8]) {
             let now = self.w.now;
             let hub = &mut self.w.nodes[0].hub;
-            hub.with(now, |p, _, _| p.state.set(ROOM, key, value))
-                .unwrap();
+            hub.with(now, |p, _, _| {
+                p.state.open(ROOM);
+                p.state.set(ROOM, key, value)
+            })
+            .unwrap();
         }
         fn remove(&mut self, key: u32) {
             let now = self.w.now;
@@ -1210,6 +1223,7 @@ mod tests {
             panic!("the parts never fall silent");
         }
         fn set(&mut self, key: u32, value: &[u8]) {
+            self.server.open(ROOM);
             self.server.set(ROOM, key, value).unwrap();
         }
     }
@@ -1347,6 +1361,7 @@ mod tests {
         };
         let mut p = Pair::new(limits);
         let server = &mut p.server;
+        server.open(ROOM);
         assert_eq!(server.set(ROOM, 0, &[0; 1025]), Err(StateError::TooLarge));
         server.set(ROOM, 0, &[0; 1024]).unwrap();
         server.set(ROOM, 1, &[0; 900]).unwrap();
@@ -1501,6 +1516,9 @@ mod tests {
             panic!("not the server");
         };
         assert!(s.rooms.is_empty() && s.flights.is_empty());
+        // Nor can an old handle bring it back, for a later room with this id to find.
+        assert_eq!(p.server.set(ROOM, 1, b"a"), Err(StateError::Gone));
+        assert_eq!(p.server.get(ROOM, 1), None);
     }
 
     #[tokio::test]
@@ -1508,6 +1526,7 @@ mod tests {
         let (handle, mut commands) = Handle::new();
         tokio::spawn(async move {
             let mut hub = Hub::new(Role::Server, &Limits::default());
+            hub.with(Instant::now(), |p, _, _| p.state.open(ROOM));
             while let Some(command) = commands.recv().await {
                 command(&mut hub);
             }
