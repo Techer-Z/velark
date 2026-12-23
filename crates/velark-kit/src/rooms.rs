@@ -361,15 +361,18 @@ impl Room {
         self.run(move |rooms, id, out| rooms.send_to_others(id, from, &body, out))
             .await
     }
-    /// Client only. Events of the room that still wait are dropped. A `Room` names the room,
-    /// so this also ends a later membership of it. After a lost session and before `Rejoined`,
-    /// this stops the room from being joined again.
+    /// Client only. Events of the room that still wait are dropped. After a lost session and
+    /// before `Rejoined`, this stops the room from being joined again.
     pub async fn leave(&self) -> Result<(), RoomError> {
         let (id, era) = (self.id, self.handle.era());
         let done = self
             .handle
             .with(move |parts, _, out| parts.rooms.leave_of(id, era, out));
-        done.await.map_err(|_| RoomError::Closed)?
+        let left = done.await.map_err(|_| RoomError::Closed)?;
+        // The task drops the waiting events after it has answered, and before it answers
+        // anything else. If it has stopped meanwhile, there is nothing to wait for.
+        let _ = self.handle.with(|_, _, _| ()).await;
+        left
     }
     /// Server only: put a member out and tell it `code`.
     pub async fn kick(&self, member: MemberId, code: u8) -> Result<(), RoomError> {

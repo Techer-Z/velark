@@ -83,7 +83,6 @@ pub(crate) struct Out {
     /// Rooms that the application has left and wants to hear nothing more of.
     pub forget: Vec<RoomId>,
 }
-#[allow(dead_code)] // The parts will use it.
 impl Out {
     /// Send a message that begins with its kind. If a reliable one finds the queue of the
     /// peer full, the session ends with `Reason::Slow`.

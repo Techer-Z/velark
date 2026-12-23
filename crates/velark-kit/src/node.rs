@@ -1391,7 +1391,8 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[ignore = "attack: leave() answers before the waiting events of the room are dropped"]
+    // The lock is held on purpose, and nothing here waits for it.
+    #[allow(clippy::await_holding_lock)]
     async fn events_of_a_left_room_are_gone_when_leave_returns() {
         let (mut server, client, _) = pair().await;
         let (room, served) = tokio::join!(soon(client.join("a", b"")), let_in(&mut server));
