@@ -177,7 +177,7 @@ chooses who hears whom, for example the nearest speakers, with `room.route(strea
 1. **Clients unknown in advance.** `Config::allowed_peers` is fixed at the start, so a public
    server is impossible. It needs `Endpoint::allow` at run time, and an opt-in mode that
    admits any key into a small, separately limited pool until the application decides.
-2. **A queue limit across channels**, so that bulk data cannot use up a session's memory.
+2. **A queue limit across channels** exists as `Config::session_queue_bytes`, off by default.
 3. **Relaying without copies** would help large rooms. Optional.
 
 ## Building it

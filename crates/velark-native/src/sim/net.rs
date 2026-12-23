@@ -135,6 +135,7 @@ impl Net {
                 idle: Duration::from_secs(15),
                 keepalive: None,
                 max_datagram: 1452,
+                queue_bytes: None,
             };
             End::Conn(Box::new(Connection::new(
                 now, &keys, channels, tuning, seed,
