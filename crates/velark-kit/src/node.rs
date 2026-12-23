@@ -1,6 +1,7 @@
 //! Runs the hub over a socket. One task owns both, and handles talk to it through a bounded
 //! queue, so a slow application cannot stall the network.
 use crate::{
+    calls::{self, CallError},
     event::{Event, Reason},
     handle::{Command, Handle, Room},
     hello::Limits,
@@ -93,6 +94,11 @@ impl Waiting {
                 self.events.remove(i);
                 return;
             }
+        }
+        // Calls that the application may no longer get would otherwise pile up.
+        if matches!(event, Event::Call(_)) {
+            self.events
+                .retain(|e| !matches!(e, Event::Call(call) if call.expired()));
         }
         self.events.push_back(event);
     }
@@ -199,6 +205,10 @@ impl Node {
             {
                 let mut waiting = self.inbox.lock();
                 if let Some(mut event) = waiting.events.pop_front() {
+                    // A call whose time ran out is never handed over.
+                    if matches!(&event, Event::Call(call) if !call.take(Instant::now())) {
+                        continue;
+                    }
                     event.attach(&self.handle);
                     return Ok(event);
                 }
@@ -226,6 +236,29 @@ impl Node {
     /// End the session with a peer and tell it `code`. Does nothing if the peer has left.
     pub async fn disconnect(&self, peer: PeerId, code: u8) -> Result<(), Error> {
         self.handle.ask(move |hub| hub.disconnect(peer, code)).await
+    }
+
+    /// Ask the server to do something, and wait at most `within`. Only for a client. The
+    /// future does not borrow the node, so `next` can run at the same time. Cancelling it
+    /// does not cancel the call, which counts until the server is done with it.
+    pub fn call(
+        &self,
+        method: u16,
+        body: &[u8],
+        within: Duration,
+    ) -> impl Future<Output = Result<Vec<u8>, CallError>> + Send + 'static + use<> {
+        calls::call(self.handle.clone(), None, method, body, within)
+    }
+
+    /// The same, to a peer that is named. This is how a server calls a client.
+    pub fn call_peer(
+        &self,
+        peer: PeerId,
+        method: u16,
+        body: &[u8],
+        within: Duration,
+    ) -> impl Future<Output = Result<Vec<u8>, CallError>> + Send + 'static + use<> {
+        calls::call(self.handle.clone(), Some(peer), method, body, within)
     }
 
     /// End all sessions, tell the peers, and stop. Every `Room` of this node stops working.

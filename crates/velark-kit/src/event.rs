@@ -1,8 +1,11 @@
 //! What the application gets to see.
 use crate::{
+    calls::Call,
     handle::{Handle, Room},
-    part::{MemberId, PeerId},
+    jitter::Frame,
+    part::{MemberId, PeerId, RoomId},
     rooms::JoinRequest,
+    streams::{StreamId, StreamKind},
 };
 use velark_native::{CloseReason, PublicKey};
 
@@ -39,6 +42,8 @@ pub enum Event {
     Removed { room: Room, code: u8 },
     // ---- state ----
     // ---- calls ----
+    /// A peer asks for something. See `Call`.
+    Call(Call),
     // ---- streams ----
 }
 impl Event {
@@ -54,6 +59,9 @@ impl Event {
             _ => {}
         }
         // ---- calls ----
+        if let Self::Call(call) = self {
+            call.attach(handle);
+        }
     }
 }
 
