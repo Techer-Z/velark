@@ -465,6 +465,7 @@ fn config(identity: Identity, limits: &Limits) -> Config {
     config.max_sessions = limits.sessions;
     config.max_sessions_per_peer = limits.sessions_per_key;
     config.max_strangers = limits.strangers;
+    config.max_strangers_per_host = limits.strangers_per_address;
     // Outside this the engine refuses to start, or sessions would end between two probes.
     let idle = limits.idle_timeout.clamp(LEAST_IDLE, MOST_IDLE);
     config.idle_timeout = idle;
@@ -777,6 +778,28 @@ mod tests {
         server.disconnect(peer, 1).await.unwrap();
         soon(client.close()).await;
         soon(server.close()).await;
+    }
+
+    #[tokio::test]
+    async fn one_address_gets_only_its_share_of_the_strangers() {
+        let key = Identity::generate().unwrap();
+        let server_key = key.public();
+        let limits = Limits {
+            strangers: 20,
+            strangers_per_address: 10,
+            ..Limits::default()
+        };
+        let local = "127.0.0.1:0".parse().unwrap();
+        let server = Node::listen(local, key, [], limits).await.unwrap();
+        let mut inside = vec![];
+        for _ in 0..10 {
+            let id = Identity::generate().unwrap();
+            let dial = Node::connect(server.local_addr(), server_key, id, limits);
+            inside.push(soon(dial).await.unwrap());
+        }
+        let id = Identity::generate().unwrap();
+        let eleventh = Node::connect(server.local_addr(), server_key, id, limits);
+        assert!(soon(eleventh).await.is_err());
     }
 
     #[tokio::test]

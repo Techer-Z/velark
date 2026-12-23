@@ -26,6 +26,10 @@ pub struct Limits {
     /// How many of the sessions may have keys that the server does not know. The
     /// application tells them from others by the key in `Event::Connected`. 0 admits none.
     pub strangers: usize,
+    /// How many of those may come from one address, or one IPv6 /64. Everybody behind one
+    /// home, school or office router counts together. A higher number lets one host take
+    /// more of `strangers`.
+    pub strangers_per_address: usize,
     /// Largest room message in bytes, at most 64,000.
     pub message: u32,
     /// Calls that one peer may have in flight.
@@ -59,6 +63,7 @@ impl Default for Limits {
             sessions: 1024,
             sessions_per_key: 4,
             strangers: 0,
+            strangers_per_address: 8,
             message: 64_000,
             calls: 64,
             rooms: 8,

@@ -7,8 +7,7 @@
 //! talks (80 bytes, 50 times a second) and makes a call a second. The server sets 20 keys
 //! in every room 20 times a second. Without arguments the sizes are 8, 64, 256 and 512.
 //!
-//! The server is told the clients' keys. As strangers only 8 would get in from one
-//! address, a limit of the engine that `Limits` does not offer to change.
+//! The server is told the clients' keys, so no limit on strangers applies.
 //!
 //! Loopback has no loss, delay, reordering or bandwidth limit of its own. What is measured
 //! here is processing, not how the protocol copes with a network.

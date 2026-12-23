@@ -130,6 +130,8 @@ struct Guest {
 async fn listen(addr: SocketAddr, identity: Identity) -> Result<Node, Failure> {
     let mut limits = Limits::default();
     limits.strangers = 32;
+    // Everybody may sit behind the same router.
+    limits.strangers_per_address = 32;
     Ok(Node::listen(addr, identity, [], limits).await?)
 }
 
