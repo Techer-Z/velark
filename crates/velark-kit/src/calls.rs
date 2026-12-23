@@ -4,6 +4,10 @@
 //! against the limit of the callee on both sides, even if the caller has stopped waiting,
 //! so a correct caller can never exceed the limit and no cancel message is needed.
 //!
+//! What one peer can make us hold is bounded. A request goes to the application only once
+//! there is room to hold its answer. Until then it waits here, unseen, so that it can
+//! still be told "not run" with certainty.
+//!
 //! The engine queues only so much on one channel and ends the session beyond that, so each
 //! side keeps its own count of the bytes that the other has not yet said it has seen.
 use crate::{
@@ -51,7 +55,16 @@ const MARGIN: Duration = Duration::from_millis(250);
 /// Longer than any sensible wait, and short enough to add to any `Instant`.
 const FOREVER: Duration = Duration::from_secs(24 * 60 * 60);
 
+/// Answers to one peer that may wait for the window, counting a full one for every call
+/// that the application has and has not answered. So 13 calls of a peer run at once.
+const HOLD_ANSWERS: usize = 768 * 1024;
+/// Bodies of requests of one peer that may wait for that room. Beyond it they are not run.
+const HOLD_REQUESTS: usize = 256 * 1024;
+/// The largest answer as it is sent.
+const LARGEST_ANSWER: usize = MAX_CALL_BODY + 6;
+
 const _: () = assert!(WINDOW - SEEN_EVERY > MAX_CALL_BODY + 11);
+const _: () = assert!(HOLD_ANSWERS + HOLD_REQUESTS <= 1 << 20);
 
 /// Why a call has no answer. Only `Unknown` leaves open whether it ran.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -197,7 +210,7 @@ impl Call {
     async fn finish(self, message: Vec<u8>) -> Result<(), AnswerError> {
         let handle = self.back.0.clone().ok_or(AnswerError::Gone)?;
         // The call goes along, so that cancelling this future cannot drop it first.
-        let sent = handle.with(move |parts, _, out| parts.calls.finish(&self, message, out));
+        let sent = handle.with(move |parts, now, out| parts.calls.finish(&self, now, message, out));
         sent.await.unwrap_or(Err(AnswerError::Gone))
     }
     pub(crate) fn attach(&mut self, handle: &Handle) {
@@ -249,6 +262,14 @@ struct Pending {
     reply: oneshot::Sender<Result<Vec<u8>, CallError>>,
 }
 
+/// A request that the application has not been shown.
+struct Queued {
+    id: u32,
+    method: u16,
+    body: Vec<u8>,
+    deadline: Instant,
+}
+
 #[derive(Default)]
 struct Peer {
     /// Calls that the peer accepts at once.
@@ -258,10 +279,14 @@ struct Peer {
     pending: BTreeMap<u32, Option<Pending>>,
     /// The lowest id that the peer may use next.
     next_in: u64,
+    /// Requests that wait for room to hold their answers, oldest first.
+    queued: VecDeque<Queued>,
+    queued_bytes: usize,
     /// Calls of the peer that wait for our application.
     open: BTreeMap<u32, (Instant, Arc<Fate>)>,
     /// Responses that wait for room. They count against the limit until they leave.
     held: VecDeque<Vec<u8>>,
+    held_bytes: usize,
     /// Bytes that we sent and the peer has not yet seen.
     unseen: usize,
     /// Bytes that we saw and have not yet told the peer.
@@ -278,13 +303,46 @@ impl Peer {
     fn flush(&mut self, to: PeerId, out: &mut Out) {
         while self.held.front().is_some_and(|m| self.fits(m)) {
             if let Some(message) = self.held.pop_front() {
+                self.held_bytes -= message.len();
                 self.send(to, message, out);
             }
         }
     }
     fn respond(&mut self, to: PeerId, message: Vec<u8>, out: &mut Out) {
+        self.held_bytes += message.len();
         self.held.push_back(message);
         self.flush(to, out);
+    }
+    /// Show the application as many requests as there is room to answer.
+    fn admit(&mut self, from: PeerId, now: Instant, out: &mut Out, wake: &mut Option<Instant>) {
+        while let Some(next) = self.queued.front() {
+            let late = next.deadline <= now;
+            let taken = (self.open.len() + 1) * LARGEST_ANSWER + self.held_bytes;
+            if !late && taken > HOLD_ANSWERS {
+                break;
+            }
+            let Some(q) = self.queued.pop_front() else {
+                break;
+            };
+            self.queued_bytes -= q.body.len();
+            if late {
+                self.respond(from, response(q.id, NOT_RUN, &[]), out);
+                continue;
+            }
+            let fate = Arc::new(Fate(AtomicU8::new(WAITING)));
+            self.open.insert(q.id, (q.deadline, fate.clone()));
+            let request = Arc::new(Request {
+                peer: from,
+                id: q.id,
+                method: q.method,
+                body: q.body,
+                deadline: q.deadline,
+                fate,
+            });
+            let back = Back::default();
+            out.event(Event::Call(Call { request, back }));
+            earlier(wake, q.deadline.min(now + POLL));
+        }
     }
     fn saw(&mut self, to: PeerId, bytes: usize, out: &mut Out) {
         self.owed += bytes.max(LEAST);
@@ -386,6 +444,7 @@ impl Calls {
     pub fn finish(
         &mut self,
         call: &Call,
+        now: Instant,
         message: Vec<u8>,
         out: &mut Out,
     ) -> Result<(), AnswerError> {
@@ -393,6 +452,7 @@ impl Calls {
         let p = self.peers.get_mut(&to).ok_or(AnswerError::Gone)?;
         p.open.remove(&id).ok_or(AnswerError::Gone)?;
         p.respond(to, message, out);
+        p.admit(to, now, out, &mut self.wake);
         Ok(())
     }
 
@@ -411,25 +471,27 @@ impl Calls {
         let ms = r.u32().ok_or(Violation)?;
         // Ids only rise, so a repeat is caught without remembering them all.
         let fresh = u64::from(id) >= p.next_in;
-        if !fresh || r.0.len() > MAX_CALL_BODY || p.open.len() + p.held.len() >= limit {
+        let counted = p.queued.len() + p.open.len() + p.held.len();
+        if !fresh || r.0.len() > MAX_CALL_BODY || counted >= limit {
             return Err(Violation);
         }
         p.next_in = u64::from(id) + 1;
         p.saw(from, body.len() + 1, out);
+        if p.queued_bytes + r.0.len() > HOLD_REQUESTS {
+            p.respond(from, response(id, NOT_RUN, &[]), out);
+            return Ok(());
+        }
         let deadline = now + Duration::from_millis(ms.into()).min(FOREVER);
-        let fate = Arc::new(Fate(AtomicU8::new(WAITING)));
-        p.open.insert(id, (deadline, fate.clone()));
-        let request = Arc::new(Request {
-            peer: from,
+        p.queued_bytes += r.0.len();
+        p.queued.push_back(Queued {
             id,
             method,
             body: r.0.to_vec(),
             deadline,
-            fate,
         });
-        let back = Back::default();
-        out.event(Event::Call(Call { request, back }));
-        earlier(&mut self.wake, deadline.min(now + POLL));
+        p.admit(from, now, out, &mut self.wake);
+        // If it has to wait, it is still told in time that it was not run.
+        earlier(&mut self.wake, deadline);
         Ok(())
     }
 
@@ -450,11 +512,18 @@ impl Calls {
         Ok(())
     }
 
-    fn seen(&mut self, from: PeerId, body: &[u8], out: &mut Out) -> Result<(), Violation> {
+    fn seen(
+        &mut self,
+        now: Instant,
+        from: PeerId,
+        body: &[u8],
+        out: &mut Out,
+    ) -> Result<(), Violation> {
         let p = self.peers.get_mut(&from).ok_or(Violation)?;
         let bytes = u32::from_be_bytes(body.try_into().map_err(|_| Violation)?) as usize;
         p.unseen = p.unseen.checked_sub(bytes).ok_or(Violation)?;
         p.flush(from, out);
+        p.admit(from, now, out, &mut self.wake);
         Ok(())
     }
 
@@ -493,9 +562,20 @@ impl Calls {
                 }
                 false
             });
+            p.queued.retain(|q| {
+                let late = q.deadline <= now;
+                if late {
+                    p.queued_bytes -= q.body.len();
+                    over.push(response(q.id, NOT_RUN, &[]));
+                } else {
+                    earlier(&mut wake, q.deadline);
+                }
+                !late
+            });
             for message in over {
                 p.respond(id_of_peer, message, out);
             }
+            p.admit(id_of_peer, now, out, &mut wake);
         }
         wake
     }
@@ -519,7 +599,7 @@ impl Part for Calls {
         match kind {
             REQUEST => self.request(now, from, body, out),
             RESPONSE => self.response(from, body, out),
-            SEEN => self.seen(from, body, out),
+            SEEN => self.seen(now, from, body, out),
             _ => Err(Violation),
         }
     }

@@ -39,10 +39,12 @@ fn start(w: &mut World, body: &[u8], within: Duration) -> Result<Answer, CallErr
         parts.calls.start(now, None, 7, body, now + within, out)
     })
 }
-/// The calls that reached the application of a node.
+/// The calls that reached the application of a node. Other events stay.
 fn arrived(w: &mut World, node: usize) -> Vec<Call> {
-    let events = std::mem::take(&mut w.nodes[node].events);
-    let calls = events.into_iter().filter_map(|e| match e {
+    let calls = w.nodes[node]
+        .events
+        .extract_if(.., |e| matches!(e, Event::Call(_)));
+    let calls = calls.filter_map(|e| match e {
         Event::Call(call) => Some(call),
         _ => None,
     });
@@ -52,7 +54,9 @@ fn reply(w: &mut World, call: &Call, status: u8, body: &[u8]) -> Result<(), Answ
     let now = w.now;
     let message = response(call.request.id, status, body);
     let hub = &mut w.nodes[0].hub;
-    hub.with(now, |parts, _, out| parts.calls.finish(call, message, out))
+    hub.with(now, |parts, now, out| {
+        parts.calls.finish(call, now, message, out)
+    })
 }
 fn outcome(answer: &mut Answer) -> Option<Result<Vec<u8>, CallError>> {
     answer.try_recv().ok()
@@ -332,14 +336,15 @@ fn large_bodies_in_both_directions_never_overflow_the_engine() {
                 Err(e) => panic!("{e:?}"),
             }
         }
-        pass(&mut w, Duration::from_secs(2));
-        // All answers at once, far more than the engine would queue.
-        for call in arrived(&mut w, 0) {
-            assert!(call.take(w.now));
-            reply(&mut w, &call, ANSWERED, &big).unwrap();
-        }
+        // Every call is answered as soon as it is shown, which is far more at once than
+        // the engine would queue.
         let mut answered = 0;
-        w.run(Duration::from_secs(300), |_| {
+        for _ in 0..60_000 {
+            pass(&mut w, STEP);
+            for call in arrived(&mut w, 0) {
+                assert!(call.take(w.now));
+                reply(&mut w, &call, ANSWERED, &big).unwrap();
+            }
             waiting.retain_mut(|a| match outcome(a) {
                 Some(r) => {
                     assert_eq!(r.map(|b| b.len()), Ok(MAX_CALL_BODY));
@@ -348,8 +353,10 @@ fn large_bodies_in_both_directions_never_overflow_the_engine() {
                 }
                 None => true,
             });
-            waiting.is_empty()
-        });
+            if waiting.is_empty() {
+                break;
+            }
+        }
         assert_eq!(answered, 64, "seed {seed}");
         assert!(!disconnected(&w, 0) && !disconnected(&w, 1));
         // Requests are refused here rather than overflow the engine there.
@@ -381,7 +388,7 @@ fn a_peer_that_never_says_what_it_saw_cannot_make_us_hold_more_than_the_limit() 
             panic!("no call");
         };
         let big = response(id, ANSWERED, &[0; MAX_CALL_BODY]);
-        calls.finish(&call, big, &mut out).unwrap();
+        calls.finish(&call, now, big, &mut out).unwrap();
     }
     // Two answers left within the window, then four are held.
     assert_eq!(refused_at, Some(6));
@@ -561,33 +568,123 @@ async fn real_nodes_tell_of_dropped_stale_and_lost_calls() {
 }
 
 #[test]
-#[ignore = "attack: a peer that never says SEEN makes us hold 3.8 MB for 700 bytes"]
 fn a_silent_caller_cannot_make_us_hold_megabytes() {
-    let mut calls = Calls::new(Role::Server, &Limits::default());
-    let (peer, now, mut out) = (PeerId(1), Instant::now(), Out::default());
-    let agreed = Agreed {
-        version: 1,
-        features: 0,
-        message: 64_000,
-        calls: 64,
-    };
-    calls.came(now, peer, &agreed, &mut out);
-    let (mut sent, mut queued) = (0, 0);
-    // Two go out before the window closes; after that the limit of 64 are held.
-    for id in 0u32..66 {
-        let mut body = id.to_be_bytes().to_vec();
-        body.extend(1u16.to_be_bytes());
-        body.extend(10_000u32.to_be_bytes());
-        sent += 1 + body.len();
-        if calls.receive(now, peer, REQUEST, &body, &mut out).is_err() {
-            break;
-        }
-        let Some(Event::Call(call)) = out.events.pop() else {
-            panic!("no call")
+    for size in [0, 1000, MAX_CALL_BODY] {
+        let mut calls = Calls::new(Role::Server, &Limits::default());
+        let (peer, now, mut out) = (PeerId(1), Instant::now(), Out::default());
+        let agreed = Agreed {
+            calls: 64,
+            ..agreed()
         };
-        let message = response(id, ANSWERED, &[0; MAX_CALL_BODY]);
-        calls.finish(&call, message, &mut out).unwrap();
-        queued = calls.peers[&peer].held.iter().map(Vec::len).sum();
+        calls.came(now, peer, &agreed, &mut out);
+        for id in 0u32..200 {
+            let mut body = id_bytes(id);
+            body.extend([0, 1, 0, 0, 0xff, 0xff]);
+            body.resize(10 + size, 0);
+            if calls.receive(now, peer, REQUEST, &body, &mut out).is_err() {
+                break;
+            }
+            for event in std::mem::take(&mut out.events) {
+                if let Event::Call(call) = event {
+                    let message = response(call.request.id, ANSWERED, &[0; MAX_CALL_BODY]);
+                    calls.finish(&call, now, message, &mut out).unwrap();
+                }
+            }
+            let p = &calls.peers[&peer];
+            let held: usize = p.held.iter().map(Vec::len).sum();
+            let queued: usize = p.queued.iter().map(|q| q.body.len()).sum();
+            assert_eq!((held, queued), (p.held_bytes, p.queued_bytes));
+            assert!(held + queued <= 1 << 20, "{held} and {queued}");
+        }
     }
-    assert!(queued <= 1 << 20, "{sent} bytes sent hold {queued}");
+}
+
+#[test]
+fn calls_run_thirteen_at_once_and_the_rest_wait_or_are_not_run() {
+    let mut w = good();
+    let mut answers: Vec<_> = (0..20)
+        .map(|i| {
+            let within = if i < 15 { LONG } else { Duration::from_secs(1) };
+            start(&mut w, &[i], within).unwrap()
+        })
+        .collect();
+    pass(&mut w, Duration::from_millis(100));
+    let mut shown = arrived(&mut w, 0);
+    assert_eq!(shown.len(), 13);
+    assert!(shown.iter().all(|c| c.take(w.now)));
+    // Those that wait too long are told that they were not run, and are never shown.
+    pass(&mut w, Duration::from_secs(1));
+    for answer in &mut answers[15..] {
+        assert_eq!(outcome(answer), Some(Err(CallError::NotRun)));
+    }
+    assert!(arrived(&mut w, 0).is_empty());
+    // Room that comes free goes to the oldest that waits.
+    reply(&mut w, &shown.remove(0), ANSWERED, b"").unwrap();
+    pass(&mut w, Duration::from_millis(100));
+    let next = arrived(&mut w, 0);
+    assert_eq!(next.len(), 1);
+    assert_eq!(next[0].body(), [13]);
+}
+
+#[test]
+fn requests_that_cannot_wait_here_are_not_run() {
+    let mut w = good();
+    let big = vec![0; MAX_CALL_BODY];
+    let mut answers = vec![];
+    let mut shown = 0;
+    let mut held = vec![];
+    for _ in 0..24 {
+        answers.push(start(&mut w, &big, LONG).unwrap());
+        pass(&mut w, Duration::from_millis(100));
+        for call in arrived(&mut w, 0) {
+            assert!(call.take(w.now));
+            shown += 1;
+            held.push(call);
+        }
+    }
+    // 13 are with the application and 4 wait. The other 7 are refused unseen.
+    let refused = answers
+        .iter_mut()
+        .filter_map(outcome)
+        .filter(|r| *r == Err(CallError::NotRun))
+        .count();
+    assert_eq!((shown, refused), (13, 7));
+    assert!(!disconnected(&w, 0));
+}
+
+#[test]
+fn both_sides_can_fill_the_channel_on_a_lossy_link() {
+    let mut shown = 0;
+    for seed in 1..10 {
+        let mut w = world(seed, Link::good(), Limits::default());
+        w.link = Link::bad(20);
+        let now = w.now;
+        let client = w.nodes[0].hub.with(now, |p, _, _| {
+            *p.calls.peers.keys().next().expect("a client")
+        });
+        let big = vec![3; MAX_CALL_BODY];
+        for _ in 0..1000 {
+            for (node, to) in [(0, Some(client)), (1, None)] {
+                let now = w.now;
+                let _ = w.nodes[node].hub.with(now, |p, now, out| {
+                    p.calls.start(now, to, 1, &big, now + LONG, out)
+                });
+            }
+            pass(&mut w, STEP);
+            for node in 0..2 {
+                for call in arrived(&mut w, node) {
+                    shown += 1;
+                    if call.take(w.now) {
+                        let now = w.now;
+                        let message = response(call.request.id, ANSWERED, &big);
+                        let _ = w.nodes[node]
+                            .hub
+                            .with(now, |p, now, out| p.calls.finish(&call, now, message, out));
+                    }
+                }
+            }
+            assert!(!disconnected(&w, 0) && !disconnected(&w, 1), "seed {seed}");
+        }
+    }
+    assert!(shown > 40, "{shown}");
 }
