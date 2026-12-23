@@ -111,7 +111,7 @@ async fn application(
             Event::Disconnected { reason, .. } => lock(&host).ended.push(reason),
             Event::JoinRequest(ask) => {
                 if known.contains(&keys[&ask.peer()]) {
-                    if let Ok(room) = ask.accept().await {
+                    if let Ok((room, _)) = ask.accept().await {
                         lock(&host).rooms.insert(ask.room().into(), room);
                     }
                 } else {
@@ -205,12 +205,14 @@ impl Client {
                         seen.messages.push((room.id(), from, body));
                     }
                     Event::State { room, key, value } => match value {
-                        Some(value) => drop(seen.state.insert((room, key), value)),
-                        None => drop(seen.state.remove(&(room, key))),
+                        Some(value) => drop(seen.state.insert((room.id(), key), value)),
+                        None => drop(seen.state.remove(&(room.id(), key))),
                     },
                     Event::Stream {
                         room, from, frame, ..
-                    } => seen.frames.push((room, from, frame.number, Instant::now())),
+                    } => seen
+                        .frames
+                        .push((room.id(), from, frame.number, Instant::now())),
                     Event::StreamClosed { .. } => seen.streams_closed += 1,
                     Event::MemberJoined { room, member, .. } => {
                         seen.joined.push((room.id(), member));
@@ -446,9 +448,8 @@ async fn a_client_that_vanishes_is_noticed_and_the_rest_go_on() {
 #[tokio::test]
 async fn voice_runs_on_beside_a_large_state_and_long_messages() {
     const KEYS: u32 = 700;
-    // Few enough to fit the 256 KiB that the engine queues for one member even if none
-    // of it is acknowledged. More can end a session, see the ignored test below.
-    const LONG: usize = 4;
+    // Under 1 MiB in all, so that no member is given up even if it acknowledges none.
+    const LONG: usize = 12;
     let ids = friends::<3>();
     let server = Server::start(&ids).await;
     let ann = Client::connect(&server, &ids[0]).await;
@@ -467,7 +468,7 @@ async fn voice_runs_on_beside_a_large_state_and_long_messages() {
     let long = async {
         for _ in 0..LONG {
             room.send(&[5; 60_000]).await.unwrap();
-            tokio::time::sleep(Duration::from_millis(300)).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
     };
     let late = async {

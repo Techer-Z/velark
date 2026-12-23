@@ -14,6 +14,39 @@ pub struct RoomId(pub(crate) u16);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct MemberId(pub(crate) u32);
 
+// Ids may be made from numbers, so that an application can put them in its own messages.
+// Nothing trusts one: every use looks it up, and no `Room` can be made from a `RoomId`.
+impl RoomId {
+    pub fn get(self) -> u16 {
+        self.0
+    }
+}
+impl From<u16> for RoomId {
+    fn from(id: u16) -> Self {
+        Self(id)
+    }
+}
+impl From<RoomId> for u16 {
+    fn from(id: RoomId) -> Self {
+        id.0
+    }
+}
+impl MemberId {
+    pub fn get(self) -> u32 {
+        self.0
+    }
+}
+impl From<u32> for MemberId {
+    fn from(id: u32) -> Self {
+        Self(id)
+    }
+}
+impl From<MemberId> for u32 {
+    fn from(id: MemberId) -> Self {
+        id.0
+    }
+}
+
 /// The server owns all rooms and decides. A client has one peer, which is the server.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Role {
@@ -35,6 +68,8 @@ pub(crate) struct Membership {
     pub room: RoomId,
     pub peer: PeerId,
     pub member: MemberId,
+    /// Tells rooms of one id apart, see `Rooms::stale`.
+    pub era: u32,
     /// False if it left.
     pub inside: bool,
 }

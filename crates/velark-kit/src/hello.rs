@@ -50,6 +50,8 @@ pub struct Limits {
     /// Clients: how long to keep dialing without a usable session after one was lost.
     /// Zero never dials again. A server does not use this.
     pub reconnect: Duration,
+    /// How long a session lasts without a word from the peer, held to 1 to 60 seconds.
+    pub idle_timeout: Duration,
 }
 impl Default for Limits {
     fn default() -> Self {
@@ -68,6 +70,7 @@ impl Default for Limits {
             state_removals: 4096,
             state_rate: 20,
             reconnect: Duration::from_secs(300),
+            idle_timeout: Duration::from_secs(15),
         }
     }
 }

@@ -101,3 +101,14 @@ impl std::fmt::Debug for Room {
         f.debug_tuple("Room").field(&self.id.0).finish()
     }
 }
+
+#[cfg(test)]
+impl Room {
+    /// What compares equal to any room of this id.
+    pub(crate) fn test(id: u16) -> Self {
+        Self {
+            id: RoomId(id),
+            handle: Handle::new().0,
+        }
+    }
+}

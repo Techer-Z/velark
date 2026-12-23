@@ -37,7 +37,7 @@ tokio::spawn(async move {
         // Errors here mean that somebody has left, so they are ignored.
         match event {
             Event::JoinRequest(ask) if ask.ticket() == b"secret" => {
-                if let Ok(room) = ask.accept().await {
+                if let Ok((room, _member)) = ask.accept().await {
                     let _ = room.set(1, b"open").await; // shared state
                 }
             }
@@ -68,6 +68,10 @@ loop {
 ```
 
 For voice, a client calls `room.open_stream(StreamKind::Voice)` and then `push` for every frame. The others get `Event::Stream`.
+
+Every event about a room carries a `Room`, which you can act on at once. `room.members()` says who is in it. `MemberId::get` and `MemberId::from` turn an id into a number and back, to use as a state key or in a message. `join` and `call` return futures that do not borrow the node, so `next` can run beside them.
+
+A `Room` stops working when what it named has ended: on a server the room, on a client the session. It then fails with `Gone`, or `Closed` for streams.
 
 ## Promises
 
@@ -105,7 +109,7 @@ Defaults are in `Limits`. Fixed sizes are not configurable.
 
 * **`send` returns before delivery.** On a client it waits while a lot is on its way. On a server it never waits, since one slow member would hold up all others: a member that falls 1 MiB behind is disconnected with `Reason::Slow`.
 * An application that stops calling `next` does not stall voice or other sessions. A client that keeps sending to it is cut off.
-* A peer that disappears without a word is noticed after 15 seconds.
+* A peer that disappears without a word is noticed after `Limits::idle_timeout`: 15 seconds by default, held to 1 to 60.
 
 ## What it does not do
 

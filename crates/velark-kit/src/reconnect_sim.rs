@@ -179,6 +179,7 @@ impl Game {
             let old = |rooms: &[Known], id| rooms.iter().position(|r| r.old && r.id == id);
             match event {
                 Event::State { room, key, value } => {
+                    let room = room.id();
                     let at = current(&app.rooms, room).expect("state of an unknown room");
                     let values = &mut app.rooms[at].values;
                     let before = match &value {
@@ -200,6 +201,7 @@ impl Game {
                     self.seen.failed += 1;
                 }
                 Event::Resynced { room } => {
+                    let room = room.id();
                     let at = current(&app.rooms, room).expect("resynced an unknown room");
                     assert!(std::mem::take(&mut app.rooms[at].syncing));
                     self.seen.resynced += 1;
@@ -239,7 +241,7 @@ impl Game {
     }
     fn leave(&mut self, i: usize, at: usize) {
         let room = self.apps[i].rooms.remove(at);
-        let done = self.with(i, |p, _, out| match p.rooms.stale(room.era) {
+        let done = self.with(i, |p, _, out| match p.rooms.stale(room.id, room.era) {
             true => p.rooms.give_up_rejoin(room.id, room.era),
             false => p.rooms.leave(room.id, None, out),
         });
@@ -435,7 +437,7 @@ fn a_minute_without_a_network_ends_in_resynced_with_only_the_differences() {
     assert_eq!(g.ran.len(), 1, "nothing is sent again");
     let now = g.apps[1].rooms.iter().find(|r| r.name == "a").unwrap();
     assert!(now.values.is_empty(), "a new room has none of the old keys");
-    assert!(g.with(1, |p, _, _| p.rooms.stale(0)));
+    assert!(g.with(1, |p, _, _| p.rooms.stale(RoomId(1), 0)));
     g.check(3);
 }
 
