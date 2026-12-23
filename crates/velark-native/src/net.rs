@@ -634,8 +634,17 @@ mod with_tokio {
         /// the kernel. Use it in `tokio::select!` with application work.
         pub async fn recv(&mut self, mut sink: impl FnMut(Event<'_>)) -> io::Result<()> {
             let now = self.core.start();
+            let mut told = false;
             if !self.core.at_rest(now) {
-                self.attend(now, &mut sink).await;
+                let sink = |e: Event<'_>| {
+                    told = true;
+                    sink(e);
+                };
+                self.attend(now, sink).await;
+            }
+            if told {
+                // The caller may be waiting for just this, and nothing else may ever come.
+                return Ok(());
             }
             let at = self.core.deadline();
             let mut now = None;

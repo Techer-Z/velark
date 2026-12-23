@@ -23,4 +23,4 @@ name = "replay"
 test = true
 
 [workspace]
-members = ["crates/velark-compare", "crates/velark-native", "crates/velark-timer"]
+members = ["crates/velark-compare", "crates/velark-kit", "crates/velark-native", "crates/velark-timer"]
