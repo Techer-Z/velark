@@ -1366,4 +1366,36 @@ mod tests {
         assert_eq!(held.as_deref(), Some(&b"new"[..]));
         assert_eq!(told, held, "the value is there and was never reported");
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "attack: leave() answers before the waiting events of the room are dropped"]
+    async fn events_of_a_left_room_are_gone_when_leave_returns() {
+        let (mut server, client, _) = pair().await;
+        let (room, served) = tokio::join!(soon(client.join("a", b"")), let_in(&mut server));
+        let room = room.unwrap();
+        served.send(b"hello").await.unwrap();
+        let waits = || {
+            client
+                .inbox
+                .lock()
+                .events
+                .iter()
+                .any(|q| q.event.room().is_some())
+        };
+        while !waits() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // Holding the inbox stands for a driver that is slow to get to it. `next` on
+        // another thread may take it first just as well.
+        let inbox = client.inbox.lock();
+        if let Ok(left) = timeout(Duration::from_secs(1), room.leave()).await {
+            left.unwrap();
+            let still = inbox.events.iter().filter(|q| q.event.room().is_some());
+            assert_eq!(
+                still.count(),
+                0,
+                "leave returned and the events are still there"
+            );
+        }
+    }
 }
