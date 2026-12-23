@@ -24,6 +24,9 @@ use velark_native::{Config, Event as Engine, Identity, PublicKey, SendError, net
 
 /// How long to try to say goodbye.
 const FAREWELL: Duration = Duration::from_secs(1);
+/// Stream frames that wait for the application. An old frame is worth nothing, so the oldest
+/// goes first and a busy application does not fill the memory.
+const FRAMES_WAITING: usize = 256;
 
 #[derive(Debug)]
 #[non_exhaustive]
@@ -91,6 +94,12 @@ impl Waiting {
             if let Some(i) = self.events.iter().position(unseen) {
                 self.events.remove(i);
                 return;
+            }
+        }
+        if matches!(event, Event::Stream { .. }) && self.events.len() >= FRAMES_WAITING {
+            let frame = |e: &Event| matches!(e, Event::Stream { .. });
+            if let Some(i) = self.events.iter().position(frame) {
+                self.events.remove(i);
             }
         }
         self.events.push_back(event);
@@ -175,8 +184,9 @@ impl Node {
         let outside = Outside {
             commands: requests,
             gone,
+            inbox: Arc::new(Inbox::default()),
         };
-        let inbox = Arc::new(Inbox::default());
+        let inbox = outside.inbox.clone();
         let task = tokio::spawn(driver.run(outside, inbox.clone()));
         Ok(Self {
             handle,
@@ -185,6 +195,11 @@ impl Node {
             task,
             local,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn handle(&self) -> Handle {
+        self.handle.clone()
     }
 
     pub fn local_addr(&self) -> SocketAddr {
@@ -243,6 +258,7 @@ struct Outside {
     commands: mpsc::Receiver<Command>,
     /// Ends when the node is dropped.
     gone: oneshot::Receiver<()>,
+    inbox: Arc<Inbox>,
 }
 
 struct Driver {
@@ -282,6 +298,10 @@ impl Driver {
     async fn turn(&mut self, outside: Option<&mut Outside>) -> io::Result<bool> {
         let wake = self.hub.tick(Instant::now());
         self.act().await?;
+        // What became due in `tick` must not wait for the next thing to happen.
+        if let Some(o) = &outside {
+            o.inbox.push(self.hub.take_events());
+        }
         let Self {
             socket,
             hub,
@@ -453,6 +473,27 @@ mod tests {
                 assert!(matches!(soon(node.next()).await, Err(Error::Closed)));
             }
         }
+    }
+
+    #[test]
+    fn old_frames_make_way_for_new_ones() {
+        let mut waiting = Waiting::default();
+        let frame = |number| Event::Stream {
+            room: crate::part::RoomId(1),
+            from: crate::part::MemberId(1),
+            stream: crate::streams::StreamId(1),
+            kind: crate::streams::StreamKind::Voice,
+            frame: crate::jitter::Frame {
+                number,
+                captured_at: Duration::ZERO,
+                data: vec![],
+            },
+        };
+        for i in 0..10_000 {
+            waiting.push(frame(i));
+        }
+        assert_eq!(waiting.events.len(), FRAMES_WAITING);
+        assert_eq!(waiting.events.back(), Some(&frame(9999)));
     }
 
     #[test]

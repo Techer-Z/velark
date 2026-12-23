@@ -27,6 +27,10 @@ pub struct Limits {
     pub message: u32,
     /// Calls that one peer may have in flight.
     pub calls: u16,
+    /// Streams that one client may have open.
+    pub streams: u16,
+    /// Streams of others that a client keeps, at least 1. Each can hold 64 KiB of voice.
+    pub incoming_streams: u16,
 }
 impl Default for Limits {
     fn default() -> Self {
@@ -35,6 +39,8 @@ impl Default for Limits {
             sessions_per_key: 4,
             message: 64_000,
             calls: 64,
+            streams: 8,
+            incoming_streams: 128,
         }
     }
 }
