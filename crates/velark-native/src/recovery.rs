@@ -37,7 +37,8 @@ pub(crate) const LAZY_ACK_DELAY: Duration = Duration::from_millis(50);
 /// Only a late acknowledgement can tell, so lost packets are then remembered for longer.
 /// Doing so earlier would delay what they teach about loss.
 const DOUBT: u32 = 5;
-const LONGEST_RTT: Duration = Duration::from_secs(5);
+/// This long, since by default a session that hears nothing for so long ends anyway.
+const LONGEST_RTT: Duration = Duration::from_secs(15);
 /// A timer that runs this late means that the application did not let us listen. What waited
 /// in the socket meanwhile would make the round trip look longer than it is.
 const STALL: Duration = Duration::from_millis(250);

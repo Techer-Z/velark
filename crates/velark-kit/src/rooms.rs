@@ -163,15 +163,16 @@ impl JoinRequest {
 
     /// Let the peer in. Creates the room if it is the first. `Gone` if the request was
     /// answered before, or the peer has left or has asked again and got in.
-    pub async fn accept(&self) -> Result<Room, RoomError> {
+    pub async fn accept(&self) -> Result<(Room, MemberId), RoomError> {
         let handle = self.0.back.0.clone().ok_or(RoomError::Closed)?;
         let (peer, serial) = (self.0.peer, self.0.serial);
-        let id = handle
+        let accepted = handle
             .with(move |parts, _, out| parts.rooms.accept(peer, serial, out))
             .await;
         self.0.answered.store(true, Ordering::Relaxed);
-        let id = id.map_err(|_| RoomError::Closed)??;
-        Ok(Room { id, handle })
+        let (mut room, member) = accepted.map_err(|_| RoomError::Closed)??;
+        room.handle = handle.at(room.handle.era());
+        Ok((room, member))
     }
 
     /// Keep the peer out and tell it `code`.
@@ -238,7 +239,7 @@ impl Drop for Waiting {
             let _ = handle
                 .with(move |parts, _, out| {
                     // The ids of a lost session may name something else by now.
-                    if parts.rooms.stale(grant.era) {
+                    if parts.rooms.stale(grant.room, grant.era) {
                         return Ok(());
                     }
                     parts.rooms.leave(grant.room, Some(grant.member), out)
@@ -248,10 +249,21 @@ impl Drop for Waiting {
     }
 }
 
-pub(crate) async fn join(handle: &Handle, name: &str, ticket: &[u8]) -> Result<Room, JoinError> {
+/// Nothing is sent until the future is first polled.
+pub(crate) fn join(
+    handle: Handle,
+    name: &str,
+    ticket: &[u8],
+) -> impl Future<Output = Result<Room, JoinError>> + Send + 'static + use<> {
     // Checked here too, so that nothing huge is copied.
-    check(name, ticket)?;
-    let (name, ticket) = (name.to_owned(), ticket.to_vec());
+    let wanted = check(name, ticket).map(|()| (name.to_owned(), ticket.to_vec()));
+    async move {
+        let (name, ticket) = wanted?;
+        enter(handle, name, ticket).await
+    }
+}
+
+async fn enter(handle: Handle, name: String, ticket: Vec<u8>) -> Result<Room, JoinError> {
     let (back, runtime) = (handle.clone(), runtime::Handle::current());
     let mut waiting = handle
         .with(move |parts, _, out| {
@@ -303,7 +315,7 @@ impl Room {
         let done = self
             .handle
             .with(move |parts, _, out| {
-                if parts.rooms.stale(era) {
+                if parts.rooms.stale(id, era) {
                     return Err(RoomError::Gone);
                 }
                 f(&mut parts.rooms, id, out)
@@ -357,6 +369,11 @@ impl Room {
         self.run(move |rooms, id, out| rooms.kick(id, member, code, out))
             .await
     }
+    /// Who is in the room, in order, ourselves included. On a client this can be ahead of
+    /// the `MemberJoined` and `MemberLeft` that still wait.
+    pub async fn members(&self) -> Result<Vec<MemberId>, RoomError> {
+        self.run(|rooms, id, _| rooms.members(id)).await
+    }
     /// Client only: the id that the server gave us.
     pub async fn me(&self) -> Result<MemberId, RoomError> {
         self.run(|rooms, id, _| rooms.me(id)).await
@@ -381,6 +398,8 @@ struct Peer {
 
 struct ServerRoom {
     name: String,
+    /// Which room of its id this is.
+    generation: u32,
     /// Never goes down, so no member id is used twice.
     next_member: u32,
     members: BTreeMap<MemberId, PeerId>,
@@ -392,6 +411,8 @@ struct Server {
     rooms: BTreeMap<RoomId, ServerRoom>,
     names: BTreeMap<String, RoomId>,
     last_room: u16,
+    /// Rooms made so far.
+    generations: u32,
     serial: u64,
 }
 
@@ -414,13 +435,15 @@ struct Joined {
     abandoned: Arc<AtomicBool>,
     /// Kept while we are in the room, to join it again.
     ticket: Vec<u8>,
+    /// Which membership this is, of all that we had. A `Room` carries it.
+    generation: u32,
 }
 
 /// A room that we were in when a session was lost, and are not yet in again.
 struct Rejoin {
     name: String,
     ticket: Vec<u8>,
-    /// The id the application knows it by, and the session that was in.
+    /// The id and generation that the application knows it by.
     was: RoomId,
     era: u32,
     abandoned: Arc<AtomicBool>,
@@ -431,9 +454,8 @@ struct Rejoin {
 struct Unseen {
     was: RoomId,
     era: u32,
-    /// The membership now, and the session that it is in.
+    /// The membership now.
     room: RoomId,
-    member: MemberId,
     now: u32,
     /// Set once the application has taken `Rejoined`.
     taken: Arc<AtomicBool>,
@@ -458,8 +480,8 @@ struct Client {
     pending: BTreeMap<u32, Asked>,
     rooms: BTreeMap<RoomId, Joined>,
     request: u32,
-    /// Sessions lost so far. A `Room` of an earlier one is stale.
-    era: u32,
+    /// Memberships so far, in all sessions.
+    generations: u32,
     /// At most as many as `rooms`, by a key that is never used again.
     rejoin: BTreeMap<u32, Rejoin>,
     last_key: u32,
@@ -553,6 +575,19 @@ impl Rooms {
         }
     }
 
+    /// A room of the server with nobody in it, for tests of other parts. Its generation
+    /// is 0.
+    #[cfg(test)]
+    pub fn test_room(&mut self, id: RoomId) {
+        let room = ServerRoom {
+            name: String::new(),
+            generation: 0,
+            next_member: 1,
+            members: BTreeMap::new(),
+        };
+        self.server.rooms.insert(id, room);
+    }
+
     pub fn congested(&mut self, yes: bool) {
         self.congested = yes;
         if !yes {
@@ -575,7 +610,14 @@ impl Rooms {
     fn room(&self, id: RoomId) -> Room {
         Room {
             id,
-            handle: self.unattached.at(self.client.era),
+            handle: self.unattached.at(self.era(id)),
+        }
+    }
+    /// What a `Room` of this id gets now.
+    fn era(&self, id: RoomId) -> u32 {
+        match self.role {
+            Role::Server => self.server.rooms.get(&id).map_or(0, |r| r.generation),
+            Role::Client => self.client.rooms.get(&id).map_or(0, |r| r.generation),
         }
     }
     fn only(&self, role: Role) -> Result<(), RoomError> {
@@ -584,11 +626,34 @@ impl Rooms {
             .ok_or(RoomError::WrongRole)
     }
 
+    // ---- either side ----
+
+    fn members(&self, id: RoomId) -> Result<Vec<MemberId>, RoomError> {
+        if self.role == Role::Server {
+            let room = self.server.rooms.get(&id).ok_or(RoomError::Gone)?;
+            return Ok(room.members.keys().copied().collect());
+        }
+        let room = self.client.rooms.get(&id).ok_or(RoomError::Gone)?;
+        let mut all = room.others.clone();
+        all.insert(room.me);
+        Ok(all.into_iter().collect())
+    }
+
     // ---- client: after a lost session ----
 
-    /// Whether a `Room` of this age is of an earlier session.
-    pub fn stale(&self, era: u32) -> bool {
-        era != self.client.era
+    /// Whether a `Room` no longer names what it did. On a server the room of that id has
+    /// ended, on a client the membership that it was made for.
+    pub fn stale(&self, room: RoomId, era: u32) -> bool {
+        match self.role {
+            Role::Server => {
+                let room = self.server.rooms.get(&room);
+                room.is_none_or(|r| r.generation != era)
+            }
+            Role::Client => {
+                let joined = self.client.rooms.get(&room);
+                joined.is_none_or(|j| j.generation != era)
+            }
+        }
     }
 
     /// Remember the rooms we are in, before the session goes. Returns their keys.
@@ -604,7 +669,7 @@ impl Rooms {
                 name: joined.name.clone(),
                 ticket: joined.ticket.clone(),
                 was,
-                era: client.era,
+                era: joined.generation,
                 abandoned: joined.abandoned.clone(),
             };
             client.rejoin.insert(client.last_key, rejoin);
@@ -627,7 +692,7 @@ impl Rooms {
     /// Leave with a `Room` of any age. One of a lost session still works while the
     /// application cannot have a newer one.
     fn leave_of(&mut self, id: RoomId, era: u32, out: &mut Out) -> Result<(), RoomError> {
-        if !self.stale(era) {
+        if !self.stale(id, era) {
             return self.leave(id, None, out);
         }
         if self.give_up_rejoin(id, era).is_ok() {
@@ -638,8 +703,8 @@ impl Rooms {
             .iter()
             .position(|u| (u.was, u.era) == (id, era) && !u.taken.load(Ordering::Relaxed));
         let u = self.client.unseen.remove(at.ok_or(RoomError::Gone)?);
-        if !self.stale(u.now) {
-            return self.leave(u.room, Some(u.member), out);
+        if !self.stale(u.room, u.now) {
+            return self.leave(u.room, None, out);
         }
         // Lost once more in the meantime.
         self.leave_of(u.room, u.now, out)?;
@@ -706,7 +771,12 @@ impl Rooms {
         }
     }
 
-    fn accept(&mut self, peer: PeerId, serial: u64, out: &mut Out) -> Result<RoomId, RoomError> {
+    fn accept(
+        &mut self,
+        peer: PeerId,
+        serial: u64,
+        out: &mut Out,
+    ) -> Result<(Room, MemberId), RoomError> {
         let asked = self.take_request(peer, serial).ok_or(RoomError::Gone)?;
         // A client asks again only after it gave up on what it asked before.
         self.drop_older(peer, serial, &asked.name, out);
@@ -730,8 +800,8 @@ impl Rooms {
             send(out, peer, refused(asked.request, NO_PLACE, 0));
             return Err(RoomError::Full);
         };
-        self.enter(id, peer, asked.request, out)?;
-        Ok(id)
+        let member = self.enter(id, peer, asked.request, out)?;
+        Ok((self.room(id), member))
     }
 
     fn drop_older(&mut self, peer: PeerId, serial: u64, name: &str, out: &mut Out) {
@@ -765,8 +835,10 @@ impl Rooms {
             }
         }
         server.last_room = id;
+        server.generations = server.generations.wrapping_add(1);
         let room = ServerRoom {
             name: name.to_owned(),
+            generation: server.generations,
             next_member: 1,
             members: BTreeMap::new(),
         };
@@ -781,7 +853,7 @@ impl Rooms {
         peer: PeerId,
         request: u32,
         out: &mut Out,
-    ) -> Result<(), RoomError> {
+    ) -> Result<MemberId, RoomError> {
         let handle = self.room(id);
         let room = self.server.rooms.get_mut(&id).ok_or(RoomError::Gone)?;
         let state = self.server.peers.get_mut(&peer).ok_or(RoomError::Gone)?;
@@ -806,6 +878,7 @@ impl Rooms {
             room: id,
             peer,
             member,
+            era: room.generation,
             inside: true,
         });
         out.event(Event::MemberJoined {
@@ -813,7 +886,7 @@ impl Rooms {
             member,
             peer: Some(peer),
         });
-        Ok(())
+        Ok(member)
     }
 
     /// Take a member out. `code` is told to it if the server put it out.
@@ -840,6 +913,7 @@ impl Rooms {
             room: id,
             peer,
             member,
+            era: room.generation,
             inside: false,
         });
         out.event(Event::MemberLeft {
@@ -997,7 +1071,8 @@ impl Rooms {
     ) -> Result<(), RoomError> {
         self.only(Role::Client)?;
         let (server, _) = self.client.server.ok_or(RoomError::Gone)?;
-        let member = self.client.rooms.get(&id).ok_or(RoomError::Gone)?.me;
+        let joined = self.client.rooms.get(&id).ok_or(RoomError::Gone)?;
+        let (member, era) = (joined.me, joined.generation);
         if only.is_some_and(|m| m != member) {
             return Err(RoomError::Gone);
         }
@@ -1008,6 +1083,7 @@ impl Rooms {
             room: id,
             peer: server,
             member,
+            era,
             inside: false,
         });
         Ok(())
@@ -1153,17 +1229,18 @@ impl Rooms {
                 end(&r)?;
                 // We may have left while this was on its way.
                 if self.client.rooms.get(&id).is_some_and(|j| j.me == member) {
+                    // Made while the membership is still there to name.
+                    let room = self.room(id);
+                    let era = room.handle.era();
                     self.client.rooms.remove(&id);
                     out.moved(Membership {
                         room: id,
                         peer: from,
                         member,
+                        era,
                         inside: false,
                     });
-                    out.event(Event::Removed {
-                        room: self.room(id),
-                        code,
-                    });
+                    out.event(Event::Removed { room, code });
                 }
                 Ok(())
             }
@@ -1237,6 +1314,8 @@ impl Rooms {
             return Err(Violation);
         }
         let abandoned = Arc::new(AtomicBool::new(false));
+        self.client.generations = self.client.generations.wrapping_add(1);
+        let generation = self.client.generations;
         // The room as the application knew it, if this is one that we join again.
         let mut again = None;
         let abandoned = match asked.waiter {
@@ -1245,7 +1324,7 @@ impl Rooms {
                     room: id,
                     member: me,
                     abandoned: abandoned.clone(),
-                    era: self.client.era,
+                    era: generation,
                 };
                 // Nobody waits any more, so leave again. The parts never hear of it.
                 if waiter.send(Ok(grant)).is_err() {
@@ -1266,10 +1345,20 @@ impl Rooms {
                 r.abandoned
             }
         };
+        let joined = Joined {
+            name: asked.name,
+            me,
+            others: others.clone(),
+            abandoned,
+            ticket: asked.ticket,
+            generation,
+        };
+        self.client.rooms.insert(id, joined);
         out.moved(Membership {
             room: id,
             peer: from,
             member: me,
+            era: generation,
             inside: true,
         });
         if let Some((was, era, key)) = again {
@@ -1283,8 +1372,7 @@ impl Rooms {
                 was,
                 era,
                 room: id,
-                member: me,
-                now: self.client.era,
+                now: generation,
                 taken,
             });
             out.event(Event::Rejoined { room, was });
@@ -1296,14 +1384,6 @@ impl Rooms {
                 peer: None,
             });
         }
-        let joined = Joined {
-            name: asked.name,
-            me,
-            others,
-            abandoned,
-            ticket: asked.ticket,
-        };
-        self.client.rooms.insert(id, joined);
         Ok(())
     }
 }
@@ -1358,7 +1438,6 @@ impl Part for Rooms {
             return;
         }
         self.client.server = None;
-        self.client.era += 1;
         for (_, asked) in std::mem::take(&mut self.client.pending) {
             // A rejoin stays in `rejoin` for the next session.
             if let Waiter::App(waiter) = asked.waiter {
@@ -1370,6 +1449,7 @@ impl Part for Rooms {
                 room: id,
                 peer,
                 member: joined.me,
+                era: joined.generation,
                 inside: false,
             });
         }
@@ -1383,6 +1463,7 @@ mod reconnect_sim;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{StateError, StreamError, StreamId, StreamKind, streams::Route};
     use crate::{
         hub::Hub,
         node::Node,
@@ -1460,7 +1541,7 @@ mod tests {
     }
     fn accept(w: &mut World, ask: &JoinRequest) -> Result<RoomId, RoomError> {
         let (peer, serial) = (ask.0.peer, ask.0.serial);
-        with(w, 0, |r, out| r.accept(peer, serial, out))
+        with(w, 0, |r, out| r.accept(peer, serial, out)).map(|(room, _)| room.id())
     }
     /// Join and be let in.
     fn enter(w: &mut World, client: usize, name: &str) -> (RoomId, MemberId) {
@@ -2245,8 +2326,8 @@ mod tests {
         let (room, served) = soon(async {
             tokio::join!(client.join("lobby", b"t"), async {
                 let ask = next_join(&mut server).await;
-                let served = ask.accept().await.unwrap();
-                assert_eq!(ask.accept().await, Err(RoomError::Gone));
+                let served = ask.accept().await.unwrap().0;
+                assert_eq!(ask.accept().await.err(), Some(RoomError::Gone));
                 served
             })
         })
@@ -2288,7 +2369,7 @@ mod tests {
         // Cancelled before the answer.
         let cancel = tokio::time::timeout(Duration::from_millis(50), client.join("y", b""));
         assert!(cancel.await.is_err());
-        let late = next_join(&mut server).await.accept().await.unwrap();
+        let late = next_join(&mut server).await.accept().await.unwrap().0;
         soon(async {
             while late.send(b"").await != Err(RoomError::Gone) {
                 tokio::time::sleep(Duration::from_millis(5)).await;
@@ -2338,17 +2419,122 @@ mod tests {
         }
     }
 
-    #[test]
-    #[ignore = "attack: an old Room handle reaches another room once the ids went round"]
-    fn an_old_room_handle_does_not_reach_a_new_room() {
-        let mut w = world(3, 2, Link::good());
-        let (old, _) = enter(&mut w, 1, "a");
-        with(&mut w, 1, |r, out| r.leave(old, None, out)).unwrap();
-        settle(&mut w);
+    /// A `Room` of room "a" after it has ended and "secret" has been given its id, with a
+    /// server that is real except for how fast its ids go round.
+    async fn stale_room() -> (Node, [Node; 2], Room, Room) {
+        let key = Identity::generate().unwrap();
+        let ids = [(); 2].map(|()| Identity::generate().unwrap());
+        let keys = ids.each_ref().map(Identity::public);
+        let local = "127.0.0.1:0".parse().unwrap();
+        let (to, limits) = (key.public(), Limits::default());
+        let mut server = soon(Node::listen(local, key, keys, limits)).await.unwrap();
+        let addr = server.local_addr();
+        let [a, b] = ids.map(|id| soon(Node::connect(addr, to, id, limits)));
+        let clients = [a.await.unwrap(), b.await.unwrap()];
+        let (mine, old) = tokio::join!(soon(clients[0].join("a", b"")), async {
+            next_join(&mut server).await.accept().await.unwrap().0
+        });
+        mine.unwrap().leave().await.unwrap();
+        soon(async { while !matches!(server.next().await.unwrap(), Event::MemberLeft { .. }) {} })
+            .await;
         // As after 65535 more rooms.
-        with(&mut w, 0, |r, _| r.server.last_room = old.0.wrapping_sub(1));
-        enter(&mut w, 2, "secret");
-        let sent = with(&mut w, 0, |r, out| r.send(old, b"meant for a", out));
-        assert_eq!(sent, Err(RoomError::Gone));
+        let last = old.id().0.wrapping_sub(1);
+        let handle = server.handle();
+        let turned = handle.with(move |p, _, _| p.rooms.server.last_room = last);
+        turned.await.unwrap();
+        let (theirs, new) = tokio::join!(soon(clients[1].join("secret", b"")), async {
+            next_join(&mut server).await.accept().await.unwrap().0
+        });
+        theirs.unwrap();
+        assert_eq!(old.id(), new.id(), "the id was not used again");
+        (server, clients, old, new)
+    }
+
+    #[tokio::test]
+    async fn an_old_room_handle_does_not_reach_a_new_room() {
+        let (_server, _clients, old, new) = stale_room().await;
+        assert_eq!(old.send(b"meant for a").await, Err(RoomError::Gone));
+        let member = MemberId(1);
+        assert_eq!(old.send_to(member, b"x").await, Err(RoomError::Gone));
+        assert_eq!(old.send_to_others(member, b"x").await, Err(RoomError::Gone));
+        assert_eq!(old.kick(member, 1).await, Err(RoomError::Gone));
+        assert_eq!(old.members().await, Err(RoomError::Gone));
+        assert_eq!(old.me().await, Err(RoomError::Gone));
+        assert_eq!(old.leave().await, Err(RoomError::Gone));
+        // The new room is untouched and works.
+        assert_eq!(new.members().await, Ok(vec![member]));
+        new.send(b"meant for secret").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_old_room_handle_does_not_touch_the_state_of_a_new_room() {
+        let (_server, _clients, old, new) = stale_room().await;
+        new.set(1, b"theirs").await.unwrap();
+        assert_eq!(old.set(1, b"mine").await, Err(StateError::Gone));
+        assert_eq!(old.remove(1).await, Err(StateError::Gone));
+        assert_eq!(old.get(1).await, Err(StateError::Gone));
+        assert_eq!(new.get(1).await, Ok(Some(b"theirs".to_vec())));
+    }
+
+    #[tokio::test]
+    async fn an_old_room_handle_does_not_route_the_voices_of_a_new_room() {
+        let (_server, _clients, old, new) = stale_room().await;
+        let (member, nobody) = (MemberId(1), Route::Only(vec![]));
+        let routed = old.route(member, nobody.clone()).await;
+        assert_eq!(routed, Err(StreamError::Closed));
+        let routed = old.route_stream(member, StreamId(1), nobody.clone()).await;
+        assert_eq!(routed, Err(StreamError::Closed));
+        let opened = old.open_stream(StreamKind::Voice).await;
+        assert_eq!(opened.err(), Some(StreamError::Closed));
+        new.route(member, nobody).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_old_room_handle_of_a_client_does_not_reach_a_new_room() {
+        let (s, c) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+        let (to, keys, limits) = (s.public(), [c.public()], Limits::default());
+        let local = "127.0.0.1:0".parse().unwrap();
+        let mut server = soon(Node::listen(local, s, keys, limits)).await.unwrap();
+        let at = server.local_addr();
+        let client = soon(Node::connect(at, to, c, limits)).await.unwrap();
+        let (old, _) = tokio::join!(soon(client.join("a", b"")), async {
+            next_join(&mut server).await.accept().await.unwrap()
+        });
+        let old = old.unwrap();
+        old.leave().await.unwrap();
+        soon(async { while !matches!(server.next().await.unwrap(), Event::MemberLeft { .. }) {} })
+            .await;
+        // As after 65535 more rooms.
+        let last = old.id().0.wrapping_sub(1);
+        let turned = server.handle();
+        let turned = turned.with(move |p, _, _| p.rooms.server.last_room = last);
+        turned.await.unwrap();
+        let (new, _) = tokio::join!(soon(client.join("secret", b"")), async {
+            next_join(&mut server).await.accept().await.unwrap()
+        });
+        let new = new.unwrap();
+        assert_eq!(old.id(), new.id(), "the id was not used again");
+
+        let member = MemberId(1);
+        assert_eq!(old.send(b"meant for a").await, Err(RoomError::Gone));
+        assert_eq!(old.send_to(member, b"x").await, Err(RoomError::Gone));
+        assert_eq!(old.send_to_others(member, b"x").await, Err(RoomError::Gone));
+        assert_eq!(old.kick(member, 1).await, Err(RoomError::Gone));
+        assert_eq!(old.members().await, Err(RoomError::Gone));
+        assert_eq!(old.me().await, Err(RoomError::Gone));
+        assert_eq!(old.set(1, b"mine").await, Err(StateError::Gone));
+        assert_eq!(old.remove(1).await, Err(StateError::Gone));
+        assert_eq!(old.get(1).await, Err(StateError::Gone));
+        let nobody = Route::Only(vec![]);
+        let routed = old.route(member, nobody.clone()).await;
+        assert_eq!(routed, Err(StreamError::Closed));
+        let routed = old.route_stream(member, StreamId(1), nobody).await;
+        assert_eq!(routed, Err(StreamError::Closed));
+        let opened = old.open_stream(StreamKind::Voice).await;
+        assert_eq!(opened.err(), Some(StreamError::Closed));
+        assert_eq!(old.leave().await, Err(RoomError::Gone));
+        // The new room is untouched and works.
+        assert!(new.me().await.is_ok());
+        new.send(b"meant for secret").await.unwrap();
     }
 }

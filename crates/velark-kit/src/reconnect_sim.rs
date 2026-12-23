@@ -146,12 +146,12 @@ impl Game {
                     });
                     // In a step of its own, after the room has its state. Setting what is
                     // there already changes nothing.
-                    if let Ok(Some(room)) = accepted
+                    if let Ok(Some((room, _))) = accepted
                         && ballast
                     {
                         self.with(0, |p, _, _| {
                             for key in 0..BALLAST {
-                                p.state.set(room, key, &[7; 1000]).unwrap();
+                                p.state.set(room.id(), key, &[7; 1000]).unwrap();
                             }
                         });
                     }
@@ -214,6 +214,7 @@ impl Game {
             let old = |rooms: &[Known], id| rooms.iter().position(|r| r.old && r.id == id);
             match event {
                 Event::State { room, key, value } => {
+                    let room = room.id();
                     let at = current(&app.rooms, room).expect("state of an unknown room");
                     let deaf = app.rooms[at].deaf;
                     let values = &mut app.rooms[at].values;
@@ -236,6 +237,7 @@ impl Game {
                     self.seen.failed += 1;
                 }
                 Event::Resynced { room } => {
+                    let room = room.id();
                     let at = current(&app.rooms, room).expect("resynced an unknown room");
                     assert!(std::mem::take(&mut app.rooms[at].syncing));
                     app.rooms[at].deaf = false;
@@ -548,7 +550,7 @@ fn a_minute_without_a_network_ends_in_resynced_with_only_the_differences() {
     assert_eq!(g.ran.len(), 1, "nothing is sent again");
     let now = g.apps[1].rooms.iter().find(|r| r.name == "a").unwrap();
     assert!(now.values.is_empty(), "a new room has none of the old keys");
-    assert!(g.with(1, |p, _, _| p.rooms.stale(0)));
+    assert!(g.with(1, |p, _, _| p.rooms.stale(RoomId(1), 0)));
     g.check(3);
 }
 
@@ -678,6 +680,7 @@ fn a_server_that_keeps_dropping_the_session_is_not_hammered() {
 #[test]
 fn leaving_before_rejoined_was_seen_leaves() {
     let (mut g, id) = settled(Limits::default(), &[(1, 1)]);
+    let era = g.apps[1].rooms[0].era;
     g.w.lose(1);
     g.w.lose(0);
     // The application has taken the `Disconnected`, and nothing after it.
@@ -694,8 +697,8 @@ fn leaving_before_rejoined_was_seen_leaves() {
     g.w.run(Duration::from_secs(1), |_| false);
     // `Room::leave` of the only handle there is, the one from before the loss.
     let left = g.with(1, |p, _, out| {
-        assert!(p.rooms.stale(0));
-        p.rooms.leave_of(id, 0, out)
+        assert!(p.rooms.stale(id, era));
+        p.rooms.leave_of(id, era, out)
     });
     g.w.run(Duration::from_secs(1), |_| false);
     let members: usize = g.server_rooms().iter().map(|r| r.1.len()).sum();

@@ -36,9 +36,6 @@ const MOVE: u16 = 1;
 const BAD_NAME: u8 = 1;
 const NAME_TAKEN: u8 = 2;
 const OUTSIDE: u16 = 3;
-/// First byte of what the server sends to members.
-const CHAT: u8 = b'C';
-const VOICE_OF: u8 = b'V';
 
 /// 20 ms of 16-bit mono at 8 kHz.
 const SAMPLES: usize = 160;
@@ -64,11 +61,12 @@ fn good_name(name: &str) -> bool {
     !name.is_empty() && name.len() <= 32 && !name.chars().any(|c| c.is_control() || c == ' ')
 }
 
-/// A position and a name, as the server keeps them in the state of the room.
+/// A position and a name.
 fn place(x: i32, y: i32, name: &str) -> Vec<u8> {
     [&x.to_be_bytes()[..], &y.to_be_bytes(), name.as_bytes()].concat()
 }
 
+// The state of the room holds one place for every member, under its member id.
 fn read_place(value: &[u8]) -> Option<(i32, i32, String)> {
     let (x, rest) = value.split_first_chunk()?;
     let (y, name) = rest.split_first_chunk()?;
@@ -81,10 +79,7 @@ fn read_place(value: &[u8]) -> Option<(i32, i32, String)> {
 struct Guest {
     name: String,
     room: Room,
-    /// Known once `MemberJoined` has said it.
-    member: Option<MemberId>,
-    /// Our key for this guest in the state of the room.
-    seat: u32,
+    member: MemberId,
 }
 
 /// A server that anyone may enter.
@@ -99,7 +94,6 @@ async fn listen(addr: SocketAddr) -> Result<(Node, PublicKey), Failure> {
 
 async fn serve(mut node: Node, say: Say) -> Result<(), Failure> {
     let mut guests: HashMap<PeerId, Guest> = HashMap::new();
-    let mut seats = 0;
     loop {
         match node.next().await? {
             Event::JoinRequest(ask) => {
@@ -111,42 +105,30 @@ async fn serve(mut node: Node, say: Say) -> Result<(), Failure> {
                     let _ = ask.refuse(code).await;
                     continue;
                 }
-                let Ok(room) = ask.accept().await else {
+                let Ok((room, member)) = ask.accept().await else {
                     continue;
                 };
-                seats += 1;
                 // The client may be gone again. Then `MemberLeft` follows and tidies up.
-                let _ = room.set(seats, &place(0, 0, &name)).await;
+                let _ = room.set(member.get(), &place(0, 0, &name)).await;
                 say(format!("{name} joined"));
-                let guest = Guest {
-                    name,
-                    room,
-                    member: None,
-                    seat: seats,
-                };
-                guests.insert(ask.peer(), guest);
-            }
-            Event::MemberJoined { member, peer, .. } => {
-                if let Some(guest) = peer.and_then(|p| guests.get_mut(&p)) {
-                    guest.member = Some(member);
-                }
+                guests.insert(ask.peer(), Guest { name, room, member });
             }
             Event::MemberLeft { peer, .. } => {
                 if let Some(guest) = peer.and_then(|p| guests.remove(&p)) {
                     // The state goes with the last member.
-                    let _ = guest.room.remove(guest.seat).await;
+                    let _ = guest.room.remove(guest.member.get()).await;
                     say(format!("{} left", guest.name));
                 }
             }
             Event::Message { room, from, body } => {
-                let Some(guest) = guests.values().find(|g| g.member == Some(from)) else {
-                    continue;
-                };
-                let text = String::from_utf8_lossy(&body);
-                say(format!("{}: {text}", guest.name));
-                let mut message = vec![CHAT];
-                message.extend(format!("{}: {text}", guest.name).bytes());
-                if let Err(e) = room.send_to_others(from, &message).await {
+                if let Some(guest) = guests.values().find(|g| g.member == from) {
+                    say(format!(
+                        "{}: {}",
+                        guest.name,
+                        String::from_utf8_lossy(&body)
+                    ));
+                }
+                if let Err(e) = room.send_to_others(from, &body).await {
                     say(format!("could not pass that on: {e}"));
                 }
             }
@@ -162,7 +144,7 @@ async fn serve(mut node: Node, say: Say) -> Result<(), Failure> {
                 let inside = |v| (0..=100).contains(&v);
                 let done = match (guest, wanted) {
                     (Some(g), Some((x, y))) if call.method() == MOVE && inside(x) && inside(y) => {
-                        match g.room.set(g.seat, &place(x, y, &g.name)).await {
+                        match g.room.set(g.member.get(), &place(x, y, &g.name)).await {
                             Ok(()) => call.answer(b"").await,
                             Err(_) => call.refuse(OUTSIDE).await,
                         }
@@ -171,15 +153,6 @@ async fn serve(mut node: Node, say: Say) -> Result<(), Failure> {
                 };
                 // The caller may have given up or left.
                 let _ = done;
-            }
-            Event::StreamOpened { from, .. } => {
-                // Listeners only get a member id with the frames. Tell them the name.
-                let guest = guests.values().find(|g| g.member == Some(from));
-                if let Some(guest) = guest {
-                    let mut message = vec![VOICE_OF];
-                    message.extend(guest.name.bytes());
-                    let _ = guest.room.send_to_others(from, &message).await;
-                }
             }
             _ => {}
         }
@@ -200,24 +173,27 @@ struct Client {
     room: Room,
     say: Say,
     started: Instant,
-    /// Position and name of everyone, by seat.
+    /// Position and name of everyone, by member id.
     places: BTreeMap<u32, (i32, i32, String)>,
-    voices: HashMap<MemberId, String>,
     heard: HashMap<(MemberId, StreamId), Heard>,
     talking: Option<JoinHandle<()>>,
 }
 
 impl Client {
+    /// The state may still be on its way, so a number has to do sometimes.
+    fn name_of(&self, member: MemberId) -> String {
+        match self.places.get(&member.get()) {
+            Some((_, _, name)) => name.clone(),
+            None => format!("member {}", member.get()),
+        }
+    }
+
     fn event(&mut self, event: Event) {
         match event {
-            Event::Message { from, body, .. } => match body.split_first() {
-                Some((&CHAT, text)) => (self.say)(String::from_utf8_lossy(text).into_owned()),
-                Some((&VOICE_OF, name)) => {
-                    let name = String::from_utf8_lossy(name).into_owned();
-                    self.voices.insert(from, name);
-                }
-                _ => {}
-            },
+            Event::Message { from, body, .. } => {
+                let text = String::from_utf8_lossy(&body);
+                (self.say)(format!("{}: {text}", self.name_of(from)));
+            }
             Event::State { key, value, .. } => match value.as_deref().and_then(read_place) {
                 Some((x, y, name)) => {
                     (self.say)(format!("* {name} is at {x} {y}"));
@@ -243,7 +219,7 @@ impl Client {
             }
             Event::StreamClosed { from, stream, .. } => {
                 let heard = self.heard.remove(&(from, stream)).unwrap_or_default();
-                let name = self.voices.get(&from).map_or("someone", String::as_str);
+                let name = self.name_of(from);
                 let spread = heard.delay.map_or(0.0, |(least, most)| most - least);
                 (self.say)(format!(
                     "* voice of {name}: {} of {FRAMES} frames came in time, delay spread {:.0} ms",
@@ -350,7 +326,6 @@ async fn join(
         say,
         started: Instant::now(),
         places: BTreeMap::new(),
-        voices: HashMap::new(),
         heard: HashMap::new(),
         talking: None,
     };
@@ -438,6 +413,10 @@ async fn selftest() -> Result<(), Failure> {
     }
     println!("joined: three, and a second ann was refused");
 
+    // Names come with the state, which chat does not wait for.
+    for user in [&bob, &cyd] {
+        user.log.wait("ann is at 0 0").await?;
+    }
     ann.types("hello").await?;
     ann.types("again").await?;
     for user in [&bob, &cyd] {

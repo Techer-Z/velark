@@ -17,9 +17,12 @@ calls and streams. It does not know players, cameras or windows.
 let mut node = Node::listen("0.0.0.0:7000".parse()?, identity, allowed, Limits::default()).await?;
 loop {
     match node.next().await? {
-        Event::JoinRequest(ask) if may_enter(ask.peer(), ask.room()) => ask.accept(),
-        Event::JoinRequest(ask) => ask.refuse(NOT_INVITED),
-        Event::Message { room, from, body } => room.send_to_others(from, &body)?,
+        Event::JoinRequest(ask) if may_enter(ask.peer(), ask.room()) => {
+            let (room, member) = ask.accept().await?;
+            room.set(member.get(), b"here").await?;
+        }
+        Event::JoinRequest(ask) => ask.refuse(NOT_INVITED).await?,
+        Event::Message { room, from, body } => room.send_to_others(from, &body).await?,
         Event::Call(call) if call.method() == BUY => call.answer(shop.buy(call.peer(), call.body())).await?,
         _ => {}
     }
@@ -28,14 +31,14 @@ loop {
 // Client
 let mut node = Node::connect(server_addr, server_key, identity, Limits::default()).await?;
 let room = node.join("lobby", ticket).await?;
-room.send(b"hello")?;                       // reliable, in order
+room.send(b"hello").await?;                 // reliable, in order
 let answer = node.call(BUY, &request, Duration::from_secs(2)).await?;
-let mic = room.open_stream(StreamKind::Voice)?;
+let mic = room.open_stream(StreamKind::Voice).await?;
 mic.push(captured_at, &opus_frame)?;        // in time or not at all
 match node.next().await? {
     Event::State { room, key, value } => world.apply(key, value),
     Event::Stream { from, frame, .. } => speakers.play(from, frame),
-    Event::Resynced { room } => world.mark_fresh(),
+    Event::Resynced { room } => world.mark_fresh(room.members().await?),
     _ => {}
 }
 ```
@@ -117,6 +120,12 @@ member id (4). A room id names the room while it exists, a member id is never us
 room. Room messages carry the room id, and
 the server stamps the sender's member id, which a client can therefore not forge.
 
+Every event about a room carries a `Room`. Only the `was` of `Rejoined` and `RejoinFailed` is a
+bare `RoomId`. A `Room` remembers which one it was, on a server the room and on a client the
+membership, and everything done with it fails once that has ended, so an id that has gone round
+never leads to another room. `RoomId` and `MemberId` convert to and from numbers for the
+application's own messages. Nothing trusts such a number without looking it up.
+
 **State.** Keys are 32-bit numbers and values up to 1024 bytes. The server is the only writer.
 Clients ask for changes through messages or calls. Each room has a tick, 20 per second by
 default, that increases with every update. An update holds its tick, the tick it builds on,
@@ -196,7 +205,7 @@ The engine already survives a change of network and short outages. If a session 
    the server decides again. `Rejoined` names the new `Room` and the old id, before anything
    else about that room. `RejoinFailed` says that the server refused, and the room is
    forgotten. Until then `join` for that name gives `AlreadyJoined`, and `leave` on the old
-   `Room` stops it from being joined again. Everything else on an old `Room` gives `Gone`.
+   `Room` stops it from being joined again. Everything else on an old `Room` gives `Gone`, streams `Closed`.
    Rooms that were left or that the server removed us from are not joined again, and tickets
    are kept only while in a room. Streams are not opened again.
 5. The values of a room are carried over. Only what differs is reported, removals included,
@@ -236,6 +245,9 @@ that would slow down all others: whoever falls 1 MiB behind is disconnected as `
 client that makes more happen than the application of the server keeps up with. If all sessions
 together hold too much, the one with the most goes. `close` first tries for up to 3 seconds to
 deliver what was sent.
+
+A peer that says nothing for `Limits::idle_timeout` is gone: 15 s by default, held to 1 to 60.
+A probe goes out after a third of that in silence, at most 5 s, so a quiet session stays up.
 
 ## Trust
 

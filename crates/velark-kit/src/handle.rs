@@ -22,7 +22,8 @@ pub(crate) type Command = Box<dyn FnOnce(&mut Hub) + Send>;
 #[derive(Clone, Debug)]
 pub(crate) struct Handle {
     sender: mpsc::Sender<Command>,
-    /// The session of a client that a `Room` with this handle belongs to.
+    /// Which membership of a client, or which room of a server, a `Room` with this handle
+    /// belongs to.
     era: u32,
     /// Set when the application takes the event that carries this handle.
     taken: Option<Arc<AtomicBool>>,
@@ -127,5 +128,16 @@ impl Room {
 impl std::fmt::Debug for Room {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_tuple("Room").field(&self.id.0).finish()
+    }
+}
+
+#[cfg(test)]
+impl Room {
+    /// What compares equal to any room of this id.
+    pub(crate) fn test(id: u16) -> Self {
+        Self {
+            id: RoomId(id),
+            handle: Handle::new().0,
+        }
     }
 }

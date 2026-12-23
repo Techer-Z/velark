@@ -17,7 +17,7 @@
 //! does not carry it. So nothing from an earlier membership is taken for the present one.
 use crate::{
     event::Event,
-    handle::Room,
+    handle::{Handle, Room},
     hello::Limits,
     part::{MemberId, Membership, Out, Part, PeerId, Role, RoomId, Violation},
     rooms::Carry,
@@ -87,31 +87,33 @@ impl std::error::Error for StateError {}
 impl Room {
     /// Give `key` a value that every member will end up with. Server only.
     pub async fn set(&self, key: u32, value: &[u8]) -> Result<(), StateError> {
-        let (room, value) = (self.id, value.to_vec());
-        let done = self
-            .handle
-            .with(move |parts, _, _| parts.state.set(room, key, &value));
-        done.await.map_err(|_| StateError::Closed)?
+        let value = value.to_vec();
+        self.on_state(move |state, room| state.set(room, key, &value))
+            .await
     }
     /// Take `key` away from every member. Server only.
     pub async fn remove(&self, key: u32) -> Result<(), StateError> {
-        let room = self.id;
-        let done = self
-            .handle
-            .with(move |parts, _, _| parts.state.remove(room, key));
-        done.await.map_err(|_| StateError::Closed)?
+        self.on_state(move |state, room| state.remove(room, key))
+            .await
     }
-    /// The value of `key`, on a client as far as it has arrived. `Gone` for a `Room` of a
-    /// lost session.
+    /// The value of `key`, on a client as far as it has arrived.
     pub async fn get(&self, key: u32) -> Result<Option<Vec<u8>>, StateError> {
+        self.on_state(move |state, room| Ok(state.get(room, key).map(<[u8]>::to_vec)))
+            .await
+    }
+    /// `Gone` for a `Room` whose room or session has ended.
+    async fn on_state<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut State, RoomId) -> Result<T, StateError> + Send + 'static,
+    ) -> Result<T, StateError> {
         let (room, era) = (self.id, self.handle.era());
-        let value = self.handle.with(move |parts, _, _| {
-            if parts.rooms.stale(era) {
+        let done = self.handle.with(move |parts, _, _| {
+            if parts.rooms.stale(room, era) {
                 return Err(StateError::Gone);
             }
-            Ok(parts.state.get(room, key).map(<[u8]>::to_vec))
+            f(&mut parts.state, room)
         });
-        value.await.map_err(|_| StateError::Closed)?
+        done.await.map_err(|_| StateError::Closed)?
     }
 }
 
@@ -508,6 +510,8 @@ struct Incoming {
 }
 
 struct Replica {
+    /// What events name the room by.
+    room: Room,
     member: MemberId,
     peer: PeerId,
     nonce: u32,
@@ -551,6 +555,8 @@ struct Client {
     /// Values of rooms of a lost session that are to be joined again, by the key that
     /// `rooms` gave them.
     parked: BTreeMap<u32, Map>,
+    /// Fills events until `Event::attach` gives them the real one.
+    unattached: Handle,
 }
 
 impl Client {
@@ -577,6 +583,10 @@ impl Client {
         }
         self.nonce += 1;
         let replica = Replica {
+            room: Room {
+                id: m.room,
+                handle: self.unattached.at(m.era),
+            },
             member: m.member,
             peer: m.peer,
             nonce: self.nonce,
@@ -612,6 +622,7 @@ impl Client {
                 let value = (length != REMOVED).then_some(value);
                 if replica.map.put(key, value) {
                     let value = value.map(<[u8]>::to_vec);
+                    let room = replica.room.clone();
                     out.event(Event::State { room, key, value });
                 }
                 // Catching up in pieces can hold a little more than the room ever did.
@@ -629,7 +640,7 @@ impl Client {
                 }
             }
             replica.applied = upto;
-            say_resynced(room, replica, out);
+            say_resynced(replica, out);
         }
         self.ack(room, out);
         Ok(())
@@ -674,7 +685,7 @@ impl Client {
             && let Some(incoming) = replica.incoming.take()
             && incoming.at > replica.applied
         {
-            install(self.caps, room, replica, incoming, out);
+            install(self.caps, replica, incoming, out);
         }
         self.ack(room, out);
         Ok(())
@@ -697,7 +708,8 @@ impl Client {
 }
 
 /// Put a whole snapshot in the place of what we have, and tell what is different.
-fn install(caps: Caps, room: RoomId, replica: &mut Replica, incoming: Incoming, out: &mut Out) {
+fn install(caps: Caps, replica: &mut Replica, incoming: Incoming, out: &mut Out) {
+    let room = &replica.room;
     let mut new = incoming.map;
     if replica.resync {
         // A later snapshot keeps some of what an earlier one already replaced.
@@ -717,25 +729,26 @@ fn install(caps: Caps, room: RoomId, replica: &mut Replica, incoming: Incoming, 
     }
     let old = &replica.map.values;
     for &key in old.keys().filter(|k| !new.values.contains_key(k)) {
-        let value = None;
+        let (room, value) = (room.clone(), None);
         out.event(Event::State { room, key, value });
     }
     for (&key, value) in &new.values {
         if replica.map.unheard || old.get(&key) != Some(value) {
-            let value = Some(value.clone());
+            let (room, value) = (room.clone(), Some(value.clone()));
             out.event(Event::State { room, key, value });
         }
     }
     replica.map = new;
     replica.applied = incoming.at;
-    say_resynced(room, replica, out);
+    say_resynced(replica, out);
 }
 
 /// Once nothing from before the loss is in the way.
-fn say_resynced(room: RoomId, replica: &mut Replica, out: &mut Out) {
+fn say_resynced(replica: &mut Replica, out: &mut Out) {
     if replica.resync && replica.stale.as_ref().is_some_and(BTreeSet::is_empty) {
         replica.resync = false;
         replica.stale = None;
+        let room = replica.room.clone();
         out.event(Event::Resynced { room });
     }
 }
@@ -772,6 +785,7 @@ impl State {
                 got: 0,
                 next_ask: None,
                 parked: BTreeMap::new(),
+                unattached: Handle::new().0,
             }),
         })
     }
@@ -987,6 +1001,7 @@ mod tests {
                 room: ROOM,
                 peer,
                 member,
+                era: 0,
                 inside,
             };
             let now = self.w.now;
@@ -1258,6 +1273,7 @@ mod tests {
             room: ROOM,
             peer,
             member: MemberId(member),
+            era: 0,
             inside,
         }
     }
@@ -1330,7 +1346,7 @@ mod tests {
     fn event(key: u32, value: Option<&[u8]>) -> Event {
         let value = value.map(<[u8]>::to_vec);
         Event::State {
-            room: ROOM,
+            room: Room::test(ROOM.0),
             key,
             value,
         }
@@ -1625,7 +1641,10 @@ mod tests {
         let (handle, mut commands) = Handle::new();
         tokio::spawn(async move {
             let mut hub = Hub::new(Role::Server, &Limits::default());
-            hub.with(Instant::now(), |p, _, _| p.state.open(ROOM));
+            hub.with(Instant::now(), |p, _, _| {
+                p.rooms.test_room(ROOM);
+                p.state.open(ROOM);
+            });
             while let Some(command) = commands.recv().await {
                 command(&mut hub);
             }

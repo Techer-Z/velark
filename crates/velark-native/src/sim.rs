@@ -105,6 +105,8 @@ fn a_round_trip_much_longer_than_expected_is_learned() {
         (20, 200, 50),
         (1, 1000, 50),
         (50, 300, 50),
+        (20, 2600, 50),
+        (20, 6000, 50),
     ] {
         let mut net = Net::new(&[ChannelConfig::reliable(1)], Link::clean(before * MS), 5);
         for i in 0..warm {

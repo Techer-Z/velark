@@ -6,6 +6,8 @@ may change without notice.
 
 All integers are big endian. Datagrams are at most 1200 bytes until a path proves to
 carry more, see [Datagram size](#datagram-size).
+See the [fixed handshake and DATA vectors](../../velark-interop/README.md#fixed-vectors)
+for byte-level examples.
 
 ## Handshake
 
@@ -126,24 +128,37 @@ forward secret: later theft of the server's static key exposes it. And a thief o
 that key can forge early messages from any client. Use it for requests where that is
 acceptable.
 
+### Ordinary packets
+
 | Packet | Layout | Bytes |
 | --- | --- | ---: |
 | INIT | `01 56 4e 03`, client id (4), random nonce (8), cookie (36), Noise message 1 (96), zero padding | 1200 |
 | COOKIE | `02`, client id (4), nonce (8), issue time (4), HMAC-SHA256 (32) | 49 |
 | RESPONSE | `03`, client id (4), Noise message 2 carrying the server id (52) | 57 |
 
-* The Noise prologue is `velark-native/2` followed by the first 16 bytes of INIT.
-* The cookie MAC covers source IP, port, client id, nonce and issue time. Its key
-  is random per process. Cookies live 10 seconds.
+* The Noise prologue for both formats is the ASCII string `velark-native/2`
+  followed by the first 16 bytes of INIT, including type and version.
+  Ordinary message 1 has an empty payload. Message 2 carries just the four-byte
+  server id. The client checks its own id in both replies.
+* Start with 36 zero bytes. For a COOKIE from the server matching the id and
+  nonce, copy its last 36 bytes (issue time and MAC) into INIT at offset 16.
+  Resend immediately with the same Noise message and keep the same Noise state.
+* The MAC input concatenates the 16-byte source IP (IPv4 mapped to IPv6),
+  port (2), client id (4), nonce (8) and issue time (4, whole seconds since
+  endpoint start). The key is random per endpoint. Ages 0 through 10 are valid.
 * An unknown INIT version is ignored. The number and the prologue change with every
   incompatible change of the format, so ends that differ time out instead of misreading
   each other.
 * The client retries INIT after 250 ms, doubling, and gives up after 5 seconds.
-  A repeated INIT receives the stored response of the same half-open session.
+  The server recognizes retries by source address including port, client id and
+  nonce. It repeats the stored RESPONSE while that session is half-open.
 
 ## Transport keys
 
-Noise `Split()` gives one 32-byte value per direction. From it:
+Noise `Split()` gives two 32-byte values, first client to server, second server
+to client. Use each as an HKDF pseudorandom key directly. Both secrets below
+are 32 bytes. The handshake hash is the final 32-byte Noise hash after message
+2. Labels are ASCII without a terminator.
 
 ```text
 secret[0]   = HKDF-Expand(split,     "velark-native/1 traffic" || handshake hash)
@@ -176,18 +191,25 @@ of what arrived before the jump goes out as a frame of its own.
 | 9 or 7 | n | Encrypted frames |
 | end | 16 | Tag. Everything before the frames is associated data |
 
-The receiver picks the full packet number closest to the next expected one,
-rejects duplicates and anything more than 960 behind the highest, and only then
-decrypts. The window changes only after the tag verifies. A sender uses the short form
-while fewer than 2^14 numbers lie between the packet and the last one it knows to have
-arrived, so the choice is never ambiguous. A wrong guess would fail authentication.
+The receiver expects zero at first, then one past the highest authenticated
+number. For either width, subtract the low bits of that reference modulo the
+field size, interpret the difference as signed and add it to the full reference.
+This chooses the nearest number, breaking ties downward. Drop results outside
+the unsigned 64-bit range, duplicates and packets **960 or more** behind the
+highest. The window changes only after the tag verifies.
+
+For the sender the reference is zero until an ACK arrives, then one past the
+highest packet known to have arrived. Use the short form if the packet number
+minus this reference is less than 2^14. A jump on key change can require a
+long header even when little traffic has passed.
 
 Senders skip a packet number at random intervals of 256 to 2303 packets. A peer
 that acknowledges a skipped number is guessing, and the session ends.
 
 ### Frames
 
-A length takes one byte below 128. Otherwise it takes two, and the highest bit is set.
+A length takes one byte below 128. Otherwise encode it as a big-endian 16-bit
+value with bit 15 set. For example, 128 becomes `80 80`.
 
 | Type | Fields |
 | --- | --- |
@@ -202,6 +224,19 @@ A length takes one byte below 128. Otherwise it takes two, and the highest bit i
 | `1x` unordered | channel (1), number (4, or 2 if bit 3 of the type is set), optional fragment or parity header, optional length, bytes |
 | `2x` latest | same as unordered |
 | `3x` reliable | channel (1), segment number (4 or 2), optional length, bytes |
+
+ACK starts with the word covering the highest number and the preceding 63,
+then works backwards in groups of 64. Each word is big endian. Short ACK
+types in ascending order select 1, 2, 4 and 8 **little-endian** bitmap bytes.
+Bit zero reports the highest packet in both forms. Delay measures time since
+that packet arrived, rounded down and capped at the field maximum.
+
+Match the highest number to the latest number at or below the last sent
+with those low bits. For a short ACK, if this lands in the last jump on key
+change, search again just before the jump. Ignore a short ACK carried in a
+packet 32 or more behind the newest received. PING, LAZY, SUM and data frames
+trigger acknowledgements. ACK-only packets can appear in the bitmap without
+triggering a reply. CLOSE ends processing immediately.
 
 The low four bits of a data frame are flags. Undefined bits must be zero.
 
@@ -224,12 +259,22 @@ shares a packet with data.
 
 ## Delivery
 
+Number messages (reliable segments) from zero independently per channel
+and direction. Send the low 32 or 16 bits and reconstruct either width as for
+packet numbers. The reference starts at zero. For reliable traffic it is the
+first missing segment. For unordered and latest it is the highest message
+number seen, including incomplete messages. Ignore numbers that cannot be
+reconstructed. A sender can always use 32 bits.
+
 * **Unordered** messages are each delivered at most once, in any order.
+  Drop numbers 960 or more behind the highest delivered.
 * **Latest** messages replace queued older ones, except one already partly sent.
   The receiver drops anything not newer than the last delivery.
-* **Reliable** channels number their segments independently. The sender may have
-  `window` segments beyond the oldest unacknowledged one. A gap delays only its
-  own channel.
+* **Reliable** senders may have `window` segments outstanding, including
+  the oldest unacknowledged one. Ignore segments below the first missing
+  number. A segment at least `window` ahead of it is a violation. Retransmit
+  under a fresh packet number with the original segment number. A gap delays
+  only its own channel.
 
 Both peers need identical channel settings, agreed out of band. `repair` and
 `max_age` only affect the sender.

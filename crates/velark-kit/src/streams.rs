@@ -12,7 +12,6 @@ use crate::{
     handle::{Handle, Room},
     hello::Limits,
     jitter::{Frame, Jitter, newer},
-    node::Error,
     part::{MemberId, Membership, Out, Part, PeerId, Role, RoomId, Violation},
     wire::{Channel, Reader},
 };
@@ -205,13 +204,16 @@ impl Drop for Stream {
 impl Room {
     /// Start talking or showing in this room. Clients only.
     pub async fn open_stream(&self, kind: StreamKind) -> Result<Stream, StreamError> {
-        let room = self.id;
+        let (room, era) = (self.id, self.handle.era());
         let handle = self.handle.clone();
         // Made in the task of the node: if this call is given up, the stream is dropped
         // unread, which closes it.
         let opened = self
             .handle
             .with(move |parts, now, out| {
+                if parts.rooms.stale(room, era) {
+                    return Err(StreamError::Closed);
+                }
                 let (id, over) = parts.streams.open(now, room, kind, out)?;
                 Ok(Stream {
                     id,
@@ -226,11 +228,8 @@ impl Room {
     }
     /// Choose who hears all streams of a member, also those it opens later. Servers only.
     /// Forgotten when the member leaves.
-    pub async fn route(&self, member: MemberId, route: Route) -> Result<(), Error> {
-        let room = self.id;
-        self.handle
-            .with(move |parts, _, _| parts.streams.route(room, member, None, route))
-            .await
+    pub async fn route(&self, member: MemberId, route: Route) -> Result<(), StreamError> {
+        self.set_route(member, None, route).await
     }
     /// Choose who hears one stream, instead of what `route` says about its member. Ignored
     /// until `Event::StreamOpened` has told of the stream.
@@ -239,11 +238,24 @@ impl Room {
         member: MemberId,
         stream: StreamId,
         route: Route,
-    ) -> Result<(), Error> {
-        let room = self.id;
-        self.handle
-            .with(move |parts, _, _| parts.streams.route(room, member, Some(stream), route))
-            .await
+    ) -> Result<(), StreamError> {
+        self.set_route(member, Some(stream), route).await
+    }
+    async fn set_route(
+        &self,
+        member: MemberId,
+        stream: Option<StreamId>,
+        route: Route,
+    ) -> Result<(), StreamError> {
+        let (room, era) = (self.id, self.handle.era());
+        let done = self.handle.with(move |parts, _, _| {
+            if parts.rooms.stale(room, era) {
+                return Err(StreamError::Closed);
+            }
+            parts.streams.route(room, member, stream, route);
+            Ok(())
+        });
+        done.await.map_err(|_| StreamError::Closed)?
     }
 }
 
@@ -278,12 +290,14 @@ fn listeners(route: Route) -> Listeners {
 
 struct Member {
     peer: PeerId,
+    era: u32,
     heard_by: Listeners,
 }
 
 /// A stream of a client, as the server knows it.
 struct Source {
     room: RoomId,
+    era: u32,
     member: MemberId,
     kind: StreamKind,
     heard_by: Option<Listeners>,
@@ -337,6 +351,8 @@ struct Local {
 type Key = (RoomId, MemberId, u16);
 
 struct Incoming {
+    /// What events name the room by.
+    room: Room,
     kind: StreamKind,
     voice: Jitter,
     /// The number of the newest video frame.
@@ -361,7 +377,10 @@ pub(crate) struct Streams {
     lingering: BTreeSet<(Instant, PeerId, u16)>,
 
     // Client.
-    rooms: BTreeMap<RoomId, PeerId>,
+    /// The server and the `era` of each room that we are in.
+    rooms: BTreeMap<RoomId, (PeerId, u32)>,
+    /// Fills events until `Event::attach` gives them the real one.
+    unattached: Handle,
     local: BTreeMap<u16, Local>,
     last_id: u16,
     spent: Option<Instant>,
@@ -379,11 +398,19 @@ impl Streams {
             speakers: BTreeMap::new(),
             lingering: BTreeSet::new(),
             rooms: BTreeMap::new(),
+            unattached: Handle::new().0,
             local: BTreeMap::new(),
             last_id: 0,
             spent: None,
             incoming: BTreeMap::new(),
             closed: VecDeque::new(),
+        }
+    }
+
+    fn room(&self, id: RoomId, era: u32) -> Room {
+        Room {
+            id,
+            handle: self.unattached.at(era),
         }
     }
 
@@ -396,7 +423,7 @@ impl Streams {
         kind: StreamKind,
         out: &mut Out,
     ) -> Result<(StreamId, Over), StreamError> {
-        let &server = self.rooms.get(&room).ok_or(StreamError::NotInRoom)?;
+        let &(server, _) = self.rooms.get(&room).ok_or(StreamError::NotInRoom)?;
         self.sweep(out);
         if self.local.len() >= self.most {
             return Err(StreamError::TooMany);
@@ -435,7 +462,7 @@ impl Streams {
         let Some(local) = self.local.get(&id.0) else {
             return;
         };
-        let Some(&server) = self.rooms.get(&local.room) else {
+        let Some(&(server, _)) = self.rooms.get(&local.room) else {
             return;
         };
         if !Arc::ptr_eq(&local.over, over) || data.len() > local.kind.max_frame() {
@@ -471,7 +498,7 @@ impl Streams {
         let rooms = &self.rooms;
         self.local.retain(|&id, l| {
             let over = l.over.load(Relaxed);
-            if over && let Some(&server) = rooms.get(&l.room) {
+            if over && let Some(&(server, _)) = rooms.get(&l.room) {
                 let mut message = vec![CLOSE];
                 message.extend(l.room.0.to_be_bytes());
                 message.extend(id.to_be_bytes());
@@ -589,10 +616,14 @@ impl Streams {
         let Some(&member) = self.seats.get(&(peer, room)) else {
             return;
         };
+        let Some(era) = self.members.get(&(room, member)).map(|m| m.era) else {
+            return;
+        };
         let speaker = self.speakers.entry(peer).or_default();
         let muted = !SERVER_OPENS.take(&mut speaker.spent, now);
         let source = Source {
             room,
+            era,
             member,
             kind,
             heard_by: None,
@@ -609,7 +640,7 @@ impl Streams {
             }
         }
         out.event(Event::StreamOpened {
-            room,
+            room: self.room(room, era),
             from: member,
             stream: StreamId(id),
             kind,
@@ -675,7 +706,7 @@ impl Streams {
             }
         }
         out.event(Event::StreamClosed {
-            room,
+            room: self.room(room, source.era),
             from: member,
             stream: StreamId(id),
         });
@@ -766,10 +797,18 @@ impl Streams {
         }
     }
 
-    fn entered(&mut self, peer: PeerId, room: RoomId, member: MemberId, out: &mut Out) {
+    fn entered(&mut self, m: Membership, out: &mut Out) {
+        let Membership {
+            peer,
+            room,
+            member,
+            era,
+            ..
+        } = m;
         self.seats.insert((peer, room), member);
         let new = Member {
             peer,
+            era,
             heard_by: None,
         };
         self.members.insert((room, member), new);
@@ -846,7 +885,7 @@ impl Streams {
                     stream.voice.push(now, frame);
                 } else if stream.newest.is_none_or(|n| newer(number, n)) {
                     stream.newest = Some(number);
-                    out.event(heard(key, media, frame));
+                    out.event(heard(stream.room.clone(), key, media, frame));
                 }
             }
             _ => return Err(Violation),
@@ -864,6 +903,7 @@ impl Streams {
         out: &mut Out,
     ) -> Option<&mut Incoming> {
         if !self.incoming.contains_key(&key) {
+            let &(_, era) = self.rooms.get(&key.0)?;
             if self.closed.contains(&key) {
                 return None;
             }
@@ -871,10 +911,13 @@ impl Streams {
                 // Make room by giving up the one that has been silent the longest.
                 let quiet = self.incoming.iter().min_by_key(|(_, s)| s.heard);
                 let quiet = *quiet?.0;
-                self.incoming.remove(&quiet);
-                out.event(closed(quiet));
+                if let Some(old) = self.incoming.remove(&quiet) {
+                    out.event(closed(old.room, quiet));
+                }
             }
+            let room = self.room(key.0, era);
             let new = Incoming {
+                room: room.clone(),
                 kind,
                 voice: Jitter::default(),
                 newest: None,
@@ -882,7 +925,7 @@ impl Streams {
                 closing: None,
             };
             self.incoming.insert(key, new);
-            let (room, from, stream) = key;
+            let (_, from, stream) = key;
             out.event(Event::StreamOpened {
                 room,
                 from,
@@ -923,9 +966,9 @@ impl Streams {
             }
             l.room != room
         });
-        self.incoming.retain(|&key, _| {
+        self.incoming.retain(|&key, stream| {
             if key.0 == room {
-                out.event(closed(key));
+                out.event(closed(stream.room.clone(), key));
             }
             key.0 != room
         });
@@ -937,7 +980,7 @@ impl Streams {
         let mut done = vec![];
         for (&key, stream) in &mut self.incoming {
             while let Some(frame) = stream.voice.pop(now) {
-                out.event(heard(key, StreamKind::Voice, frame));
+                out.event(heard(stream.room.clone(), key, StreamKind::Voice, frame));
             }
             let mut wake = stream.voice.wake();
             match stream.closing {
@@ -948,8 +991,9 @@ impl Streams {
             next = [next, wake].into_iter().flatten().min();
         }
         for key in done {
-            self.incoming.remove(&key);
-            out.event(closed(key));
+            if let Some(stream) = self.incoming.remove(&key) {
+                out.event(closed(stream.room, key));
+            }
             self.remember(key);
         }
         next
@@ -970,7 +1014,7 @@ fn opened(room: RoomId, member: MemberId, id: u16, kind: StreamKind) -> Vec<u8> 
     message.push(kind.byte());
     message
 }
-fn heard((room, from, stream): Key, kind: StreamKind, frame: Frame) -> Event {
+fn heard(room: Room, (_, from, stream): Key, kind: StreamKind, frame: Frame) -> Event {
     Event::Stream {
         room,
         from,
@@ -979,7 +1023,7 @@ fn heard((room, from, stream): Key, kind: StreamKind, frame: Frame) -> Event {
         frame,
     }
 }
-fn closed((room, from, stream): Key) -> Event {
+fn closed(room: Room, (_, from, stream): Key) -> Event {
     Event::StreamClosed {
         room,
         from,
@@ -1003,10 +1047,10 @@ impl Part for Streams {
     }
     fn moved(&mut self, _now: Instant, m: Membership, out: &mut Out) {
         match (self.role, m.inside) {
-            (Role::Server, true) => self.entered(m.peer, m.room, m.member, out),
+            (Role::Server, true) => self.entered(m, out),
             (Role::Server, false) => self.left(m.peer, m.room, out),
             (Role::Client, true) => {
-                self.rooms.insert(m.room, m.peer);
+                self.rooms.insert(m.room, (m.peer, m.era));
             }
             (Role::Client, false) => self.leave(m.room, out),
         }
@@ -1110,6 +1154,7 @@ mod tests {
                     room: ROOM,
                     peer,
                     member: member(i),
+                    era: 0,
                     inside,
                 };
                 let now = self.w.now;
@@ -1355,6 +1400,7 @@ mod tests {
                 room: ROOM,
                 peer,
                 member: MemberId(id),
+                era: 0,
                 inside,
             };
             self.part.moved(self.now, m, &mut self.out);
@@ -1816,7 +1862,7 @@ mod tests {
                     break;
                 }
             }
-            server_room = Some(accepted);
+            server_room = Some(accepted.0);
             rooms.push(joined.unwrap());
             clients.push(client);
         }

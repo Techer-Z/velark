@@ -27,6 +27,10 @@ use velark_native::{
     Config, ConnId, Event as Engine, Identity, PublicKey, SendError, net::AsyncSocket,
 };
 
+/// What `Limits::idle_timeout` is held to, and how long a silence draws a probe at most.
+const LEAST_IDLE: Duration = Duration::from_secs(1);
+const MOST_IDLE: Duration = Duration::from_secs(60);
+const KEEPALIVE: Duration = Duration::from_secs(5);
 /// How long to try to say goodbye.
 const FAREWELL: Duration = Duration::from_secs(1);
 /// How long to try to deliver what was sent before that.
@@ -406,8 +410,13 @@ impl Node {
 
     /// Client only: ask to join the room of this name. Returns once the application of the
     /// server has decided. Cancelling it leaves nothing behind.
-    pub async fn join(&self, name: &str, ticket: &[u8]) -> Result<Room, JoinError> {
-        crate::rooms::join(&self.handle, name, ticket).await
+    /// The future does not borrow the node, so `next` can run at the same time.
+    pub fn join(
+        &self,
+        name: &str,
+        ticket: &[u8],
+    ) -> impl Future<Output = Result<Room, JoinError>> + Send + 'static + use<> {
+        crate::rooms::join(self.handle.clone(), name, ticket)
     }
 
     /// End the session with a peer and tell it `code`. Does nothing if the peer has left.
@@ -456,6 +465,11 @@ fn config(identity: Identity, limits: &Limits) -> Config {
     config.max_sessions = limits.sessions;
     config.max_sessions_per_peer = limits.sessions_per_key;
     config.max_strangers = limits.strangers;
+    // Outside this the engine refuses to start, or sessions would end between two probes.
+    let idle = limits.idle_timeout.clamp(LEAST_IDLE, MOST_IDLE);
+    config.idle_timeout = idle;
+    // Often enough that a quiet but living peer is heard several times in that time.
+    config.keepalive = Some((idle / 3).min(KEEPALIVE));
     config
 }
 
@@ -843,7 +857,7 @@ mod tests {
     }
     fn message(peer: u64, bytes: usize) -> (Option<PeerId>, Event) {
         let left = Event::State {
-            room: crate::part::RoomId(1),
+            room: Room::test(1),
             key: 0,
             value: Some(vec![0; bytes]),
         };
@@ -868,7 +882,7 @@ mod tests {
     fn old_frames_make_way_for_new_ones() {
         let mut waiting = waiting();
         let frame = |number| Event::Stream {
-            room: crate::part::RoomId(1),
+            room: Room::test(1),
             from: crate::part::MemberId(1),
             stream: crate::streams::StreamId(1),
             kind: crate::streams::StreamKind::Voice,
@@ -927,11 +941,13 @@ mod tests {
         let (cause, event) = message(1, 2000);
         assert_eq!(waiting.push(cause, event), cause);
         // It may follow in the same batch.
-        let room = crate::part::RoomId(1);
-        assert_eq!(waiting.push(cause, Event::Resynced { room }), None);
+        let resynced = || Event::Resynced {
+            room: Room::test(1),
+        };
+        assert_eq!(waiting.push(cause, resynced()), None);
         assert!(waiting.events.is_empty());
         // The next session is another matter.
-        waiting.push(Some(PeerId(2)), Event::Resynced { room });
+        waiting.push(Some(PeerId(2)), resynced());
         assert_eq!(waiting.events.len(), 1);
         check(&waiting);
     }
@@ -1017,7 +1033,86 @@ mod tests {
         let Event::JoinRequest(ask) = asked else {
             unreachable!()
         };
-        ask.accept().await.unwrap()
+        ask.accept().await.unwrap().0
+    }
+
+    #[tokio::test]
+    async fn a_join_runs_beside_next_and_both_sides_see_the_same_members() {
+        let (mut server, mut client, _) = pair().await;
+        // The node is not borrowed, so both can be awaited at once.
+        let joining = client.join("a", b"");
+        let (room, heard, (served, member)) = tokio::join!(
+            soon(joining),
+            soon(async {
+                loop {
+                    if let Event::State { room, key, .. } = client.next().await.unwrap() {
+                        return (room, key);
+                    }
+                }
+            }),
+            soon(async {
+                loop {
+                    if let Event::JoinRequest(ask) = server.next().await.unwrap() {
+                        let (room, member) = ask.accept().await.unwrap();
+                        room.set(member.get(), b"here").await.unwrap();
+                        return (room, member);
+                    }
+                }
+            })
+        );
+        let room = room.unwrap();
+        assert_eq!(room.me().await.unwrap(), member);
+        assert_eq!(crate::MemberId::from(u32::from(member)), member);
+        assert_eq!(served.members().await.unwrap(), [member]);
+        assert_eq!(room.members().await.unwrap(), [member]);
+        // The room of an event works like any other.
+        let (theirs, key) = heard;
+        assert_eq!(key, member.get());
+        assert_eq!(theirs.get(key).await.unwrap(), Some(b"here".to_vec()));
+    }
+
+    #[test]
+    fn a_silly_idle_timeout_is_brought_into_range() {
+        let of = |idle| {
+            let limits = Limits {
+                idle_timeout: idle,
+                ..Limits::default()
+            };
+            let config = config(Identity::generate().unwrap(), &limits);
+            (config.idle_timeout, config.keepalive.unwrap())
+        };
+        let s = Duration::from_secs;
+        assert_eq!(of(Duration::ZERO), (s(1), s(1) / 3));
+        assert_eq!(of(s(15)), (s(15), s(5)));
+        assert_eq!(of(Duration::MAX), (s(60), s(5)));
+    }
+
+    #[tokio::test]
+    async fn a_quiet_session_outlasts_a_short_idle_timeout_on_either_side() {
+        let (s, c) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+        let (server_key, client_key) = (s.public(), c.public());
+        let short = Limits {
+            idle_timeout: Duration::from_secs(1),
+            ..Limits::default()
+        };
+        let local = "127.0.0.1:0".parse().unwrap();
+        // The other side keeps its default, and so probes far too rarely to help.
+        for (of_server, of_client) in [(short, Limits::default()), (Limits::default(), short)] {
+            let mut server = soon(Node::listen(local, s.clone(), [client_key], of_server))
+                .await
+                .unwrap();
+            let dial = Node::connect(server.local_addr(), server_key, c.clone(), of_client);
+            let mut client = soon(dial).await.unwrap();
+            for node in [&mut server, &mut client] {
+                assert!(matches!(
+                    soon(node.next()).await.unwrap(),
+                    Event::Connected { .. }
+                ));
+            }
+            let quiet = async { tokio::join!(server.next(), client.next()) };
+            let ended = timeout(Duration::from_millis(2500), quiet).await;
+            assert!(ended.is_err(), "{ended:?}");
+        }
     }
 
     #[tokio::test]
@@ -1070,6 +1165,14 @@ mod tests {
         // The id is the same here, and still the old handle is of no use.
         assert_eq!(room.get(1).await, Err(StateError::Gone));
         assert_eq!(room.send(b"old").await, Err(RoomError::Gone));
+        assert_eq!(room.members().await, Err(RoomError::Gone));
+        assert_eq!(room.set(1, b"x").await, Err(crate::StateError::Gone));
+        assert_eq!(room.get(1).await, Err(crate::StateError::Gone));
+        let opened = room.open_stream(crate::StreamKind::Voice).await;
+        assert_eq!(opened.err(), Some(crate::StreamError::Closed));
+        let routed = room.route(new.me().await.unwrap(), crate::Route::Everyone);
+        assert_eq!(routed.await, Err(crate::StreamError::Closed));
+        assert_eq!(new.members().await.unwrap(), [new.me().await.unwrap()]);
         new.send(b"new").await.unwrap();
         until(&mut server, |e| matches!(e, Event::Message { .. })).await;
     }
@@ -1166,7 +1269,7 @@ mod tests {
             async {
                 loop {
                     if let Event::JoinRequest(ask) = soon(server.next()).await.unwrap() {
-                        return ask.accept().await.unwrap();
+                        return ask.accept().await.unwrap().0;
                     }
                 }
             },

@@ -48,34 +48,34 @@ pub enum Event {
     // ---- state ----
     /// A value of a room changed. `None` means that the key was removed.
     State {
-        room: RoomId,
+        room: Room,
         key: u32,
         value: Option<Vec<u8>>,
     },
     /// Client only, after `Rejoined`: the state of the room is current again. What differs
     /// from before the loss was reported before this.
-    Resynced { room: RoomId },
+    Resynced { room: Room },
     // ---- calls ----
     /// A peer asks for something. See `Call`.
     Call(Call),
     // ---- streams ----
     /// A member started a stream. Always comes before its first frame.
     StreamOpened {
-        room: RoomId,
+        room: Room,
         from: MemberId,
         stream: StreamId,
         kind: StreamKind,
     },
     /// A frame to play or show now. Clients only.
     Stream {
-        room: RoomId,
+        room: Room,
         from: MemberId,
         stream: StreamId,
         kind: StreamKind,
         frame: Frame,
     },
     StreamClosed {
-        room: RoomId,
+        room: Room,
         from: MemberId,
         stream: StreamId,
     },
@@ -88,12 +88,12 @@ impl Event {
             | Self::MemberJoined { room, .. }
             | Self::MemberLeft { room, .. }
             | Self::Removed { room, .. }
-            | Self::Rejoined { room, .. } => Some(room.id),
-            Self::State { room, .. }
+            | Self::Rejoined { room, .. }
+            | Self::State { room, .. }
             | Self::StreamOpened { room, .. }
             | Self::Stream { room, .. }
             | Self::StreamClosed { room, .. }
-            | Self::Resynced { room } => Some(*room),
+            | Self::Resynced { room } => Some(room.id),
             Self::Connected { .. }
             | Self::Disconnected { .. }
             | Self::JoinRequest(_)
@@ -124,7 +124,12 @@ impl Event {
             | Self::Message { room, .. }
             | Self::MemberJoined { room, .. }
             | Self::MemberLeft { room, .. }
-            | Self::Removed { room, .. } => room.handle = handle.at(room.handle.era()),
+            | Self::Removed { room, .. }
+            | Self::State { room, .. }
+            | Self::StreamOpened { room, .. }
+            | Self::Stream { room, .. }
+            | Self::StreamClosed { room, .. }
+            | Self::Resynced { room } => room.handle = handle.at(room.handle.era()),
             _ => {}
         }
         // ---- calls ----
