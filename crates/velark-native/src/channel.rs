@@ -230,6 +230,9 @@ pub(crate) struct Channel {
     /// Index into `out` of the first segment never sent.
     fresh: usize,
     lost: usize,
+    /// No pending repair precedes this absolute segment number. Late acknowledgements
+    /// may advance `base` past it or leave an acknowledged segment here.
+    retry_from: u64,
     /// What small messages want from sums over several packets.
     pub cover: Cover,
     /// Losing a small message is no hurry: a later repair is still in time.
@@ -255,6 +258,7 @@ impl Channel {
             out: VecDeque::new(),
             fresh: 0,
             lost: 0,
+            retry_from: 0,
             cover: Cover::default(),
             patient: patient(&cfg, &Path::default()),
             segment: MAX_FRAGMENT,
@@ -416,7 +420,12 @@ impl Channel {
             return self.outbox.next_frame(now, capacity, allow_parity, write);
         }
         let i = if self.lost > 0 {
-            self.out.iter().position(|s| s.state == State::Lost)?
+            let start = self.retry_from.saturating_sub(self.base) as usize;
+            start
+                + self
+                    .out
+                    .range(start..)
+                    .position(|s| s.state == State::Lost)?
         } else if self.fresh < self.out.len().min(self.cfg.window) {
             self.fresh
         } else {
@@ -458,7 +467,10 @@ impl Channel {
         seg.begun = half == Some(false) && seg.arrived & 2 == 0;
         if !seg.begun {
             match seg.state {
-                State::Lost => self.lost -= 1,
+                State::Lost => {
+                    self.lost -= 1;
+                    self.retry_from = self.base + i as u64 + 1;
+                }
                 State::Unsent => self.fresh += 1,
                 _ => {}
             }
@@ -525,6 +537,10 @@ impl Channel {
             return false;
         }
         seg.state = State::Lost;
+        let at = self.base + i as u64;
+        if self.lost == 0 || at < self.retry_from {
+            self.retry_from = at;
+        }
         self.lost += 1;
         true
     }
