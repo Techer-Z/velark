@@ -80,9 +80,9 @@ declares these for every session. Applications do not use the engine's channels 
 
 | Id | Mode | Priority | Carries |
 | ---: | --- | ---: | --- |
-| 0 | reliable | 0 | Hello, join, leave, errors |
+| 0 | reliable | 0 | Hello |
 | 1 | reliable | 32 | Calls and answers |
-| 2 | reliable | 64 | Room messages |
+| 2 | reliable | 64 | Joins, leaves, room messages, opening and closing of streams |
 | 3 | unordered, 150 ms | 16 | Voice frames |
 | 4 | unordered, 200 ms | 48 | State updates and their acknowledgements |
 | 5 | unordered, 250 ms | 96 | Video frames |
@@ -130,9 +130,40 @@ milliseconds (4), and up to 60,000 bytes. An answer holds the id, a status and a
 server drops requests whose time ran out before they started, and says so. A cancelled call
 may still have run.
 
-**Streams.** A frame holds a stream id (2), a frame number (4), a capture time in
-microseconds (8) and one encoded unit. Receivers play voice through a jitter buffer that
-never waits longer than its limit.
+**Streams.** Only clients open them. The client gives each a stream id (2), from 1 upwards, not
+used again in the session. A kind (1) is 0 for voice and 1 for video.
+
+| Kind byte | Message | Channel | Layout after the kind byte |
+| ---: | --- | ---: | --- |
+| `0x40` | open | 2 | room (2), stream (2), kind (1) |
+| `0x41` | close | 2 | room (2), stream (2) |
+| `0x42` | voice frame | 3 | room (2), stream (2), number (4), capture time (8), data |
+| `0x43` | video frame | 5 | room (2), stream (2), number (4), capture time (8), data |
+| `0x48` | opened, from the server | 2 | room (2), member (4), stream (2), kind (1) |
+| `0x49` | closed, from the server | 2 | room (2), member (4), stream (2) |
+| `0x4a` | voice frame, from the server | 3 | room (2), member (4), stream (2), number (4), capture time (8), data |
+| `0x4b` | video frame, from the server | 5 | room (2), member (4), stream (2), number (4), capture time (8), data |
+
+The first four go from client to server. The server stamps the member id of the sender. Each
+kind is valid on its channel only. The capture time is in microseconds of the sender's clock,
+from an arbitrary start, so only differences mean anything. The frame number wraps around.
+
+Opening and closing share the channel of joins and leaves, so neither overtakes the membership
+it belongs to. Frames do not: one may arrive before its open, which creates the stream, or
+after its close. Frames for a room that the receiver is not in are ignored.
+
+* **Linger.** After a close, server and receiver each take late frames for 250 ms, then none.
+* **Frame size.** Voice data up to 2027 bytes, video data up to 256 KiB less 21 bytes.
+* **Ration.** Of each client the server relays 1000 frames a second (1000 at once) and 8 MB of
+  relayed messages a second (4 MB at once), over all its streams. The rest is dropped.
+* **Opens.** A client opens 16 at once and then one a second. The server announces 48 at once
+  and then two a second, and what is beyond that stays mute. It also ignores a stream beyond
+  its own limit of open ones. Neither is a violation.
+* **Keeping.** A client keeps 128 streams of others (`Limits::incoming_streams`) and drops the
+  one silent for longest to make room. A voice stream holds at most 64 frames and 64 KiB.
+* **Playout.** The jitter buffer covers 95 in a hundred recent frames. A frame plays at most
+  150 ms after it arrived, and at most 150 ms after the fastest recent path could have brought
+  it. Video is not delayed, and a frame older than one shown is dropped.
 
 ## Losing the connection
 
@@ -166,7 +197,7 @@ disconnected, and never slows down others.
 | Remembered removals | 4096 |
 
 Relaying one speaker to a full room costs 255 copies, encrypted one by one. So an application
-chooses who hears whom, for example the nearest speakers, with `room.route(stream, members)`.
+chooses who hears whom, for example the nearest speakers, with `room.route(member, route)`.
 
 When a client has 512 KiB on the way, `room.send` waits. A server never waits for a member, since
 that would slow down all others: whoever falls 1 MiB behind is disconnected as `Slow`. So is a
