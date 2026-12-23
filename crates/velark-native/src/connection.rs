@@ -523,9 +523,10 @@ impl Connection {
         }
         let room = self.admit(now, i as usize, payload.len())?;
         let c = &mut self.channels[i as usize];
+        // After a jump of numbers there are two acknowledgements to carry.
+        let taken = if self.overtaken.is_some() { MAX_ACK } else { 0 };
         let direct = !self.backlog
-            && self.overtaken.is_none()
-            && payload.len() <= MAX_FRAGMENT
+            && payload.len() + taken <= MAX_FRAGMENT
             && c.idle()
             && self.recovery.can_send(now);
         if !direct {
