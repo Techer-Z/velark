@@ -31,6 +31,8 @@ pub struct Devices {
     pub speakers: Option<String>,
     /// Send what the microphone hears as it is, without cleaning it.
     pub raw: bool,
+    /// Send only while a key is held: see `Wish::Talk`.
+    pub push_to_talk: bool,
     /// How loud to play people from the start, by name: see `Visit::volumes`.
     pub volumes: HashMap<String, f32>,
 }
@@ -268,6 +270,7 @@ pub async fn host(
             key,
             name,
             raw: devices.raw,
+            push_to_talk: devices.push_to_talk,
             volumes: devices.volumes.clone(),
         };
         talk(visit, devices, wishes, news, || {}).await
@@ -310,6 +313,7 @@ pub async fn enter_nearby(
         key: room.key,
         name,
         raw: devices.raw,
+        push_to_talk: devices.push_to_talk,
         volumes: devices.volumes.clone(),
     };
     let news = tell.clone();
@@ -338,6 +342,7 @@ pub async fn enter(
         key,
         name,
         raw: devices.raw,
+        push_to_talk: devices.push_to_talk,
         volumes: devices.volumes.clone(),
     };
     talk(visit, devices, wishes, tell, || {}).await

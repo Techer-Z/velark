@@ -59,6 +59,15 @@ impl Call {
     pub fn wish(&self, wish: Wish) -> bool {
         self.wishes.try_send(wish).is_ok()
     }
+    /// How push to talk says whether the key is held. It does not keep the call going.
+    pub fn talker(&self) -> Box<dyn FnMut(bool) -> bool + Send> {
+        let wishes = self.wishes.downgrade();
+        Box::new(move |held| {
+            wishes
+                .upgrade()
+                .is_some_and(|w| w.try_send(Wish::Talk(held)).is_ok())
+        })
+    }
     /// Leave, and wait a moment for it to be tidied up.
     pub fn finish(self) {
         self.wish(Wish::Leave);

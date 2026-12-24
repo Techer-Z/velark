@@ -5,6 +5,7 @@
 
 mod app;
 mod engine;
+mod ptt;
 mod settings;
 mod sound_check;
 

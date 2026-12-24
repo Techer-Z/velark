@@ -13,6 +13,10 @@ It is experimental. It has had no security audit, and nobody has used it with a 
 If your friends are not in your home, tick **Friends outside my home can join** before you start. That asks your router to let them in, and closes the way again when you leave. Many routers have this switched off, and some internet providers make it impossible; the window then says so. Whoever has the invite can enter, so send it only to whom you want there.
 
 * **Mute** is also Ctrl+M (Cmd+M on a Mac). A green ring shows who is talking.
+* **Hold a key to talk** (under **Sound**, before you enter): you are heard only while the key is down, V unless you press **Change key** and pick another, such as Caps Lock or a side button of the mouse. The room says which key, and whether your microphone is on. **Mute** wins over the key.
+  * On **Windows** it also works while a game is in front, and the game still gets the key. A letter you type in another program counts too, so pick a key that writes nothing if you type while in a room. A game that runs as administrator hides the key from Velark unless Velark runs as administrator too.
+  * On **macOS and Linux** it works only while the Velark window is in front.
+  * A letter you write in Velark's own chat box does not count.
 * The slider under a name sets how loud *you* hear that person, from silent to twice as loud. It is remembered until you close the program.
 * **Join the last room again** brings you back to the last friend's room that let you in, as long as its host opens it again on the same computer and its address has not changed. **Forget it** deletes the invite from your computer.
 * **Show it to everybody in this network** lets others at home press **Search** and enter without an invite. The first time, they are asked to compare a code with yours, since anybody in a network can give a room your name.
