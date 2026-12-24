@@ -2,11 +2,13 @@
 #![forbid(unsafe_code)]
 
 mod chat;
+mod conceal;
 mod device;
 mod drift;
 mod echo;
 mod fft;
 mod invite;
+mod level;
 mod nearby;
 mod process;
 mod reach;
