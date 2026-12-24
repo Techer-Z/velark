@@ -515,7 +515,11 @@ impl eframe::App for App {
 
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
         let _ = self.settings.save(&self.engine.folder);
-        if let Some(room) = self.room.take() {
+        // On the way into another's room there is nothing to tidy up, and nobody listens for
+        // a wish to leave yet: waiting for that would hang the closing window.
+        if let Some(room) = self.room.take()
+            && (room.own || room.entered)
+        {
             room.call.finish();
         }
     }
@@ -991,5 +995,21 @@ mod tests {
         eframe::App::logic(ann.state_mut(), &ctx, &mut frame);
         let room = ann.state().room.as_ref().unwrap();
         assert!(room.call.updates.try_recv().is_err(), "left waiting");
+    }
+
+    #[test]
+    fn closing_the_window_while_connecting_does_not_hang() {
+        // Takes what comes and says nothing.
+        let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut ann = window("closer");
+        ann.state_mut().go(Order::Join(Invite {
+            addrs: vec![silent.local_addr().unwrap()],
+            key: [9; 32],
+        }));
+        ann.run_steps(2);
+        let before = Instant::now();
+        eframe::App::on_exit(ann.state_mut(), None);
+        let took = before.elapsed();
+        assert!(took < Duration::from_secs(1), "took {took:?}");
     }
 }
