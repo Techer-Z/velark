@@ -147,7 +147,7 @@ Defaults are in `Limits`. Fixed sizes are not configurable.
 | Room messages waiting to be sent to one peer | 1 MiB |
 
 * **`send` returns before delivery.** On a client it waits while a lot is on its way. On a server it never waits, since one slow member would hold up all others: a member that falls 1 MiB behind is disconnected with `Reason::Slow`.
-* **One server uses one thread.** With everybody talking in rooms of 8, 20 changing values per room and a call a second, a server on one Windows PC carried 160 clients without missing a voice frame, was unsteady at 192 and overloaded at 256: a quarter or more of the frames were missing and calls timed out. Clients ran on the same PC over loopback, so a real network will give other numbers. Nearly all of the time goes to sending datagrams. `cargo run --release -p velark-kit --example load` measures yours.
+* **One server uses one thread.** With everybody talking in rooms of 8, 20 changing values per room and a call a second, a server on one Windows PC carried 192 clients without missing a voice frame. At 256 voice still arrived, but calls took up to seconds and values came late or not at all. Clients ran on the same PC over loopback, so a real network will give other numbers. Nearly all of the time goes to sending datagrams, so a busy server takes what has already arrived before it sends and puts what it has for one client into shared datagrams. It never waits for more. `cargo run --release -p velark-kit --example load` measures yours.
 * An application that stops calling `next` does not stall voice or other sessions. A client that keeps sending to it is cut off.
 * A peer that disappears without a word is noticed after `Limits::idle_timeout`: 15 seconds by default, held to 1 to 60.
 
