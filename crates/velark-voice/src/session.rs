@@ -7,7 +7,10 @@ use crate::{
     nearby::{self, Known, Room},
     reach,
 };
-use std::{future::Future, net::SocketAddr, path::Path, pin::pin, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap, future::Future, net::SocketAddr, path::Path, pin::pin, sync::Arc,
+    time::Duration,
+};
 use tokio::{
     net::UdpSocket,
     sync::mpsc::{self, Receiver},
@@ -28,6 +31,8 @@ pub struct Devices {
     pub speakers: Option<String>,
     /// Send what the microphone hears as it is, without cleaning it.
     pub raw: bool,
+    /// How loud to play people from the start, by name: see `Visit::volumes`.
+    pub volumes: HashMap<String, f32>,
 }
 
 /// A room of our own.
@@ -263,6 +268,7 @@ pub async fn host(
             key,
             name,
             raw: devices.raw,
+            volumes: devices.volumes.clone(),
         };
         talk(visit, devices, wishes, news, || {}).await
     })
@@ -304,6 +310,7 @@ pub async fn enter_nearby(
         key: room.key,
         name,
         raw: devices.raw,
+        volumes: devices.volumes.clone(),
     };
     let news = tell.clone();
     let entered = || {
@@ -331,6 +338,7 @@ pub async fn enter(
         key,
         name,
         raw: devices.raw,
+        volumes: devices.volumes.clone(),
     };
     talk(visit, devices, wishes, tell, || {}).await
 }
