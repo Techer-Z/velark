@@ -206,6 +206,13 @@ impl Waiting {
     /// Returns a peer that has to go because it filled its share, or because it holds the
     /// most when all together is too much. What it sent goes with it.
     fn push(&mut self, cause: Option<PeerId>, event: Event) -> Option<PeerId> {
+        // Only the newest word of its kind is of use. Most kinds need no look at the rest.
+        if event.only_newest_counts()
+            && let Some(i) = (self.events.iter()).position(|q| event.replaces(&q.event))
+            && let Some(old) = self.events.remove(i)
+        {
+            self.forget(&old);
+        }
         match event {
             // Not everything of this session has been told, so it is not current.
             Event::Resynced { .. } if cause.is_some() && cause == self.deaf_to => return None,
@@ -403,7 +410,6 @@ impl Node {
         })
     }
 
-    #[cfg(test)]
     pub(crate) fn handle(&self) -> Handle {
         self.handle.clone()
     }
@@ -605,7 +611,12 @@ impl Driver {
             let behind = o.inbox.lock().losses > 0;
             self.hub.hold(behind);
         }
-        let wake = self.hub.tick(Instant::now());
+        let now = Instant::now();
+        if let Some(socket) = &mut self.socket {
+            let endpoint = socket.endpoint();
+            self.hub.measure(now, |conn| endpoint.stats(conn));
+        }
+        let wake = self.hub.tick(now);
         self.act().await?;
         // What became due in `tick` must not wait for the next thing to happen.
         if let Some(o) = &outside {
@@ -1513,8 +1524,6 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    // The lock is held on purpose, and nothing here waits for it.
-    #[allow(clippy::await_holding_lock)]
     async fn events_of_a_left_room_are_gone_when_leave_returns() {
         let (mut server, client, _) = pair().await;
         let (room, served) = tokio::join!(soon(client.join("a", b"")), let_in(&mut server));
@@ -1532,16 +1541,26 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         // Holding the inbox stands for a driver that is slow to get to it. `next` on
-        // another thread may take it first just as well.
-        let inbox = client.inbox.lock();
-        if let Ok(left) = timeout(Duration::from_secs(1), room.leave()).await {
-            left.unwrap();
-            let still = inbox.events.iter().filter(|q| q.event.room().is_some());
-            assert_eq!(
-                still.count(),
-                0,
+        // another thread may take it first just as well. A thread of its own holds it, since
+        // a worker that waits for it may be the one that keeps the runtime's time.
+        let inbox = client.inbox.clone();
+        let (held, holds) = oneshot::channel();
+        let (returned, has_returned) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let inbox = inbox.lock();
+            held.send(()).unwrap();
+            // Without an answer, `leave` waits for us as it should.
+            let early = has_returned.recv_timeout(Duration::from_secs(1)).is_ok();
+            let still = inbox.events.iter().any(|q| q.event.room().is_some());
+            assert!(
+                !(early && still),
                 "leave returned and the events are still there"
             );
-        }
+        });
+        holds.await.unwrap();
+        soon(room.leave()).await.unwrap();
+        let _ = returned.send(());
+        assert!(!waits(), "leave returned and the events are still there");
+        holder.join().unwrap();
     }
 }
