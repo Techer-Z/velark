@@ -261,7 +261,8 @@ impl App {
                 }
             }
         }
-        if call_user && !ctx.input(|i| i.focused) {
+        // The raw input is current also while nothing is drawn.
+        if call_user && !ctx.input(|i| i.raw.focused) {
             let attention = UserAttentionType::Informational;
             ctx.send_viewport_cmd(ViewportCommand::RequestUserAttention(attention));
         }
@@ -497,9 +498,13 @@ impl App {
 }
 
 impl eframe::App for App {
+    /// Also called while the window is minimized, when `ui` is not.
+    fn logic(&mut self, ctx: &Context, _: &mut eframe::Frame) {
+        self.catch_up(ctx);
+    }
+
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        self.catch_up(&ctx);
         if self.room.is_some() {
             self.room_screen(ui);
         } else {
@@ -968,5 +973,23 @@ mod tests {
             app.room.as_mut().unwrap().say(None, n.to_string());
         }
         assert_eq!(ann.state().room.as_ref().unwrap().lines.len(), LINES);
+    }
+
+    /// While minimized nothing is drawn, only `logic` is called. What waits for `ui` piles up
+    /// without end, and nobody is told that there is a message.
+    #[test]
+    fn news_is_taken_while_the_window_is_minimized() {
+        let mut ann = window("hidden");
+        click(&mut ann, "Start");
+        wait(&mut [&mut ann], "Copy invite");
+        let ctx = ann.ctx.clone();
+        let call = &ann.state().room.as_ref().unwrap().call;
+        assert!(call.wish(Wish::Say("while minimized".into())));
+        assert!(call.wish(Wish::Who));
+        sleep(Duration::from_millis(300));
+        let mut frame = eframe::Frame::_new_kittest();
+        eframe::App::logic(ann.state_mut(), &ctx, &mut frame);
+        let room = ann.state().room.as_ref().unwrap();
+        assert!(room.call.updates.try_recv().is_err(), "left waiting");
     }
 }
