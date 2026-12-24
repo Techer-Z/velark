@@ -83,6 +83,8 @@ struct Chain {
     epoch: u32,
     /// Of the next one. Never twice with the same key.
     count: u32,
+    /// The roots after this one, as far as anything has claimed to be ahead.
+    ahead: Vec<Key>,
 }
 impl Chain {
     fn new(root: Key, epoch: u32, count: u32) -> Self {
@@ -92,14 +94,25 @@ impl Chain {
             root,
             epoch,
             count,
+            ahead: vec![],
         }
     }
-    /// The key `steps` later. There is no way back from it.
-    fn later(&self, steps: u32) -> Self {
-        let mut root = self.root.clone();
-        for _ in 0..steps {
-            root = derive(&root, b"next");
+    /// The key `steps` later. There is no way back from it. Each step is computed once: who
+    /// forges a number far ahead, again and again, would otherwise cost us thousands of hashes
+    /// every time.
+    fn later(&mut self, steps: u32) -> Self {
+        let steps_wanted = steps as usize;
+        // All at once: growing would leave copies of keys behind.
+        self.ahead
+            .reserve_exact(steps_wanted.saturating_sub(self.ahead.len()));
+        while self.ahead.len() < steps_wanted {
+            let root = derive(self.ahead.last().unwrap_or(&self.root), b"next");
+            self.ahead.push(root);
         }
+        let root = match steps_wanted.checked_sub(1) {
+            Some(last) => self.ahead[last].clone(),
+            None => self.root.clone(),
+        };
         Self::new(root, self.epoch.wrapping_add(steps), self.count)
     }
     fn write(&self, to: &mut Vec<u8>) {
