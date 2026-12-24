@@ -197,7 +197,6 @@ mod tests {
             assert_eq!((o.voice.lost(), o.event.lost()), (0, 0), "{kind:?}");
             assert!(o.bytes as f64 > o.payload, "{kind:?} bypassed the relay");
         }
-        // ENet waits twice as long after every loss, which a slow machine adds to.
         for (kind, o) in run(15.0, Duration::from_secs(10)) {
             if kind == Transport::UdpRepeating {
                 // It promises nothing, but should repair most.
@@ -212,5 +211,19 @@ mod tests {
             );
             assert_eq!(o.voice.missed(PATIENT) > 5.0, plain, "{kind:?}");
         }
+    }
+
+    /// ENet waits twice as long after every loss, so a repair can outlast any fixed time.
+    #[test]
+    fn enet_gets_to_finish_its_repairs() {
+        let path = Path {
+            one_way: Duration::from_millis(10),
+            loss: 15.0,
+            outage: None,
+        };
+        let length = Duration::from_secs(2);
+        let kind = Transport::EnetReliable;
+        let o = measure(kind, path, length, 5, PATIENT, Duration::ZERO).unwrap();
+        assert_eq!((o.voice.lost(), o.event.lost()), (0, 0));
     }
 }

@@ -240,15 +240,17 @@ impl<K: std::hash::Hash + Eq> Mixer<K> {
     }
     /// What waits of this voice is dropped, and what sounds of it fades out.
     pub fn remove(&mut self, who: &K) {
+        self.sweep();
         if let Some(voice) = self.voices.get_mut(who) {
             voice.waiting.clear();
             voice.leaving.get_or_insert(LEAVING);
         }
-        self.sweep();
     }
-    /// Free the removed voices that have faded. Never in the audio callback.
+    /// Free the removed voices that have faded, or that nobody plays: without speakers they
+    /// would stay for ever. Never in the audio callback.
     fn sweep(&mut self) {
-        self.voices.retain(|_, v| v.leaving != Some(0));
+        let gone = |v: &Voice| matches!(v.leaving, Some(0 | LEAVING));
+        self.voices.retain(|_, v| !gone(v));
     }
     pub fn clear(&mut self) {
         self.voices.clear();
@@ -607,5 +609,15 @@ mod tests {
                 times[250], times[495]
             );
         }
+    }
+
+    #[test]
+    fn who_leaves_is_forgotten_without_speakers_too() {
+        let mut mixer = Mixer::default();
+        for who in 0..100 {
+            mixer.add(who, 0, [1000; FRAME]);
+            mixer.remove(&who);
+        }
+        assert!(mixer.voices.len() <= 1, "{} voices", mixer.voices.len());
     }
 }

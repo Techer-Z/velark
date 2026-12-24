@@ -20,15 +20,40 @@ One person starts the room and talks in it:
 velark-voice host ann
 ```
 
-It prints the line that the others in the same network have to type, with an address and a key. The first time, your firewall may ask whether to let the program accept connections.
+It prints an invite, one long word that starts with `vlk`. Send it to the others in a chat. They type
+
+```sh
+velark-voice join vlk... ben
+```
+
+with the whole invite and their own name. The first time, your firewall may ask whether to let the program accept connections.
+
+## Inviting and finding
+
+An invite holds the key of the room and the addresses it may be reached at: up to three in your network (a VPN adds its own), and your public one with `--internet`. The guest tries them side by side, 250 ms apart, and takes the first that proves the key. It is lowercase letters and digits only, so chat programs leave it alone, and it has a checksum: a cut or mistyped invite is refused as such. **Whoever has an invite can enter**, so send it only to whom you want there. The old form, `join <address> <key> <name>`, still works.
+
+At home nobody has to send anything if the host adds `--nearby`:
+
+```sh
+velark-voice host ann --nearby
+velark-voice find            # on another computer: lists the rooms
+velark-voice join ann ben    # by name, or by the code `find` shows
+```
+
+* **It is off unless asked for.** A room that can be found hands its key to whoever asks, so everybody in that network can see it and enter. That is fine at home and not in a cafe.
+* Nothing is announced. The room answers questions on UDP port 47777, only from private and link-local IPv4 addresses, never with more bytes than the question had, and at most 20 times a second. A flood of questions can therefore keep others from finding the room.
+* **An answer proves nothing.** Anybody in the network can answer under any name. Each room has a code, the start of its key, which the host's program prints: the first time you enter a room by name, you are asked to compare it before your microphone goes on. Entering by code does not ask. The key is then remembered in `velark-voice.known`, and another key under that name is refused later.
+* `serve --nearby` calls its room `room-` and the first 4 digits of its code. Only one room on a computer can be found at a time.
+* Networks that keep computers apart, as in many hotels, and networks that use public addresses inside do not work with `find`. Use an invite.
+* The tests ask over loopback only. **Real broadcasting has not been tried.**
 
 A line you type is chat. `/mute` turns your microphone off and on, `/who` lists who is there and `/quit` leaves.
 
 * `devices` lists microphones and speakers. Without a choice it takes the usual ones of your computer. `--mic headset` or `--speakers "line out"` choose by a part of the name.
 * `--raw` sends the microphone as it is: nothing is cancelled or suppressed, and silence is sent too.
 * `serve` runs only the room, for a computer on which nobody talks.
-* The key of the room is kept in `velark-voice.key`, so the same line works again tomorrow. Whoever has that file can pose as your room.
-* Over the internet, add `--internet` to `host` or `serve`. It asks your router to forward the UDP port, 7000 by default, prints a second line with your public address and removes the forward on `/quit` and Ctrl+C. Without the flag the router is left alone. It fails behind carrier NAT or a router with this off, and says so; see [velark-portmap](../velark-portmap/README.md). It has not been tried on a real router.
+* The key of the room is kept in `velark-voice.key`, so the same invite works again tomorrow, as long as your address stays. Whoever has that file can pose as your room.
+* Over the internet, add `--internet` to `host` or `serve`. It asks your router to forward the UDP port, 7000 by default, prints a second invite with your public address too and removes the forward on `/quit` and Ctrl+C. Without the flag the router is left alone. It fails behind carrier NAT or a router with this off, and says so; see [velark-portmap](../velark-portmap/README.md). It has not been tried on a real router.
 * A client that loses the room dials again by itself.
 
 On Linux it needs the ALSA headers to build: `libasound2-dev` on Debian and Ubuntu, `alsa-lib-devel` on Fedora.
@@ -84,7 +109,7 @@ Clocks of two sound cards 100 parts per million apart cost little: in half an ho
 
 ## Who can listen
 
-Traffic is encrypted between each person and the room. Whoever runs the room can hear everything. Anyone with the address and the key may enter, and everybody is told about it.
+Traffic is encrypted between each person and the room. Whoever runs the room can hear everything. Anyone with an invite, or the address and the key, may enter, and everybody is told about it.
 
 ## How it works
 
@@ -102,5 +127,8 @@ Sound is mono at 24 kHz in frames of 20 ms, packed to 4 bits a sample with IMA A
 | `simulation.rs` | Made-up rooms and voices for the tests |
 | `device.rs` | The microphone and the speakers, through [cpal](https://github.com/RustAudio/cpal) |
 | `chat.rs` | The room and the client |
+| `invite.rs` | The one word that invites |
+| `reach.rs` | Our own addresses, and which address of a room answers |
+| `nearby.rs` | Finding rooms in the local network, and remembered keys |
 
 The tests send tones through a real room over loopback and check who hears what. No test uses a microphone.
