@@ -170,9 +170,7 @@ async fn be_in(
             };
             session::host(opening, name, devices, wishes, tell).await
         }
-        Order::Join(Invite { addrs, key }) => {
-            session::enter(&addrs, key, name, devices, wishes, tell).await
-        }
+        Order::Join(invite) => session::enter(&invite, name, devices, wishes, tell).await,
         Order::Enter(room) => {
             let known_file = folder.join(KNOWN_FILE);
             session::enter_nearby(&room, &known_file, name, devices, wishes, tell).await
@@ -204,6 +202,7 @@ pub mod tests {
         let invite = Invite {
             addrs: vec![silent.local_addr().unwrap()],
             key: [9; 32],
+            door: None,
         };
         let (order, devices) = (Order::Join(invite), Devices::default());
         let call = engine.start(order, "ann", &devices, Arc::new(|| {}));

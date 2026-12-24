@@ -2,7 +2,7 @@
 use crate::chat::Failure;
 use std::{
     net::{IpAddr, SocketAddr, UdpSocket},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{task::JoinSet, time::sleep};
 use velark_kit::{Identity, Limits, Node, PublicKey};
@@ -11,6 +11,8 @@ use velark_kit::{Identity, Limits, Node, PublicKey};
 pub const MOST_OWN: usize = 3;
 /// How much earlier each address is tried than the one after it.
 const HEAD_START: Duration = Duration::from_millis(250);
+/// How long to wait to be let in.
+const LET_IN: Duration = Duration::from_secs(15 * 60);
 
 /// The addresses under which others may reach this computer, the likeliest first. Sends
 /// nothing: it only asks the system which way packets to some places would leave.
@@ -50,9 +52,28 @@ fn distinct(found: impl Iterator<Item = IpAddr>) -> Vec<IpAddr> {
 }
 
 /// The session with whichever address answers first with the right key. The others are
-/// tried side by side, each a little after the one before, and then given up.
-pub async fn connect(addrs: &[SocketAddr], key: PublicKey) -> Result<Node, Failure> {
+/// tried side by side, each a little after the one before, and then given up. `door` is tried
+/// again and again, since somebody has to open it first.
+pub async fn connect(
+    addrs: &[SocketAddr],
+    door: Option<SocketAddr>,
+    key: PublicKey,
+) -> Result<Node, Failure> {
     let mut tries = JoinSet::new();
+    if let Some(door) = door {
+        tries.spawn(async move {
+            let started = Instant::now();
+            loop {
+                let identity = Identity::generate().map_err(std::io::Error::other)?;
+                match Node::connect(door, key, identity, Limits::default()).await {
+                    Err(_) if started.elapsed() < LET_IN => {}
+                    done => return done,
+                }
+                // An answer can also be a refusal, which comes at once.
+                sleep(HEAD_START).await;
+            }
+        });
+    }
     for (n, &addr) in addrs.iter().enumerate() {
         let identity = Identity::generate()?;
         tries.spawn(async move {
@@ -69,6 +90,9 @@ pub async fn connect(addrs: &[SocketAddr], key: PublicKey) -> Result<Node, Failu
             Err(e) => why = Some(e.to_string()),
         }
     }
+    if door.is_some() {
+        return Err("nobody let you in. Ask for a new invite".into());
+    }
     let tried: Vec<_> = addrs.iter().map(SocketAddr::to_string).collect();
     Err(format!(
         "no answer from the room at {} ({}).\nIs it still open? Are you in the same network \
@@ -83,7 +107,6 @@ pub async fn connect(addrs: &[SocketAddr], key: PublicKey) -> Result<Node, Failu
 mod tests {
     use super::*;
     use crate::chat::listen;
-    use std::time::Instant;
 
     async fn room() -> (Node, PublicKey) {
         let identity = Identity::generate().unwrap();
@@ -106,7 +129,7 @@ mod tests {
             node.local_addr(),
         ];
         let started = Instant::now();
-        connect(&addrs, key).await.unwrap();
+        connect(&addrs, None, key).await.unwrap();
         // Well before the tries at the other two have run out.
         assert!(started.elapsed() < Duration::from_secs(3), "{started:?}");
     }
@@ -116,9 +139,13 @@ mod tests {
         let (other, _) = room().await;
         let addr = other.local_addr();
         let wrong = Identity::generate().unwrap().public();
-        let error = connect(&[addr], wrong).await.err().unwrap().to_string();
+        let error = connect(&[addr], None, wrong)
+            .await
+            .err()
+            .unwrap()
+            .to_string();
         assert!(error.contains(&addr.to_string()), "{error}");
-        assert!(connect(&[], wrong).await.is_err());
+        assert!(connect(&[], None, wrong).await.is_err());
     }
 
     #[test]

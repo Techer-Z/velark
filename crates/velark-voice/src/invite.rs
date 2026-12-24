@@ -8,6 +8,10 @@ use velark_kit::PublicKey;
 /// What every invite starts with, to tell it from a name.
 const PREFIX: &str = "vlk";
 const VERSION: u8 = 1;
+/// With a door, which older programs could not use.
+const WITH_DOOR: u8 = 2;
+/// What the code of a friend at the door starts with.
+const KNOCK: &str = "knock";
 /// The most addresses an invite holds.
 pub const MOST: usize = 4;
 /// Lowercase and digits only, so that no chat program makes links, emoji or italics of it and
@@ -21,6 +25,8 @@ pub struct Invite {
     /// Where the room may be, the likeliest first. Never more than `MOST`.
     pub addrs: Vec<SocketAddr>,
     pub key: PublicKey,
+    /// Where the door of the room is, if friends elsewhere have to be let in one by one.
+    pub door: Option<SocketAddr>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -56,19 +62,14 @@ impl Invite {
     /// Addresses past the first `MOST` are left out.
     pub fn to_text(&self) -> String {
         let addrs = &self.addrs[..self.addrs.len().min(MOST)];
-        let mut bytes = vec![VERSION, addrs.len() as u8];
-        for addr in addrs {
-            match addr.ip() {
-                IpAddr::V4(ip) => {
-                    bytes.push(4);
-                    bytes.extend(ip.octets());
-                }
-                IpAddr::V6(ip) => {
-                    bytes.push(6);
-                    bytes.extend(ip.octets());
-                }
-            }
-            bytes.extend(addr.port().to_be_bytes());
+        let version = if self.door.is_some() {
+            WITH_DOOR
+        } else {
+            VERSION
+        };
+        let mut bytes = vec![version, addrs.len() as u8];
+        for addr in addrs.iter().chain(&self.door) {
+            write(&mut bytes, addr);
         }
         bytes.extend(self.key);
         bytes.extend(crc32(&bytes).to_be_bytes());
@@ -94,34 +95,81 @@ impl Invite {
         }
         // Only now: a mistyped version is damage, not a newer program.
         match body.split_first() {
-            Some((&VERSION, rest)) => Self::read(rest).ok_or(Broken::Damaged),
+            Some((version @ (&VERSION | &WITH_DOOR), rest)) => {
+                Self::read(rest, *version == WITH_DOOR).ok_or(Broken::Damaged)
+            }
             Some(_) => Err(Broken::Newer),
             None => Err(Broken::Damaged),
         }
     }
 
-    fn read(mut rest: &[u8]) -> Option<Self> {
+    fn read(mut rest: &[u8], has_door: bool) -> Option<Self> {
         let count = usize::from(take::<1>(&mut rest)?[0]);
         if !(1..=MOST).contains(&count) {
             return None;
         }
         let mut addrs = Vec::with_capacity(count);
         for _ in 0..count {
-            let ip: IpAddr = match take::<1>(&mut rest)?[0] {
-                4 => Ipv4Addr::from(take::<4>(&mut rest)?).into(),
-                6 => Ipv6Addr::from(take::<16>(&mut rest)?).into(),
-                _ => return None,
-            };
-            let port = u16::from_be_bytes(take::<2>(&mut rest)?);
-            let broadcast = matches!(ip, IpAddr::V4(ip) if ip.is_broadcast());
-            if port == 0 || ip.is_unspecified() || ip.is_multicast() || broadcast {
-                return None;
-            }
-            addrs.push(SocketAddr::new(ip, port));
+            addrs.push(read(&mut rest)?);
         }
+        let door = match has_door {
+            true => Some(read(&mut rest)?),
+            false => None,
+        };
         let key = take::<32>(&mut rest)?;
-        rest.is_empty().then_some(Self { addrs, key })
+        rest.is_empty().then_some(Self { addrs, key, door })
     }
+}
+
+/// A friend's own address, as a word for the host of the room to paste.
+pub fn code(at: SocketAddr) -> String {
+    let mut bytes = vec![VERSION];
+    write(&mut bytes, &at);
+    bytes.extend(crc32(&bytes).to_be_bytes());
+    format!("{KNOCK}{}", base32(&bytes))
+}
+
+/// The address in the first such code in a text.
+pub fn read_code(text: &str) -> Option<SocketAddr> {
+    text.split_whitespace().find_map(|word| {
+        let word: String = word
+            .chars()
+            .filter(char::is_ascii_alphanumeric)
+            .take(LONGEST)
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        let bytes = unbase32(word.strip_prefix(KNOCK)?)?;
+        let (body, sum) = bytes.split_last_chunk::<4>()?;
+        let mut rest = body.strip_prefix(&[VERSION])?;
+        let at = read(&mut rest)?;
+        (crc32(body) == u32::from_be_bytes(*sum) && rest.is_empty()).then_some(at)
+    })
+}
+
+fn write(bytes: &mut Vec<u8>, addr: &SocketAddr) {
+    match addr.ip() {
+        IpAddr::V4(ip) => {
+            bytes.push(4);
+            bytes.extend(ip.octets());
+        }
+        IpAddr::V6(ip) => {
+            bytes.push(6);
+            bytes.extend(ip.octets());
+        }
+    }
+    bytes.extend(addr.port().to_be_bytes());
+}
+
+fn read(rest: &mut &[u8]) -> Option<SocketAddr> {
+    let ip: IpAddr = match take::<1>(rest)?[0] {
+        4 => Ipv4Addr::from(take::<4>(rest)?).into(),
+        6 => Ipv6Addr::from(take::<16>(rest)?).into(),
+        _ => return None,
+    };
+    let port = u16::from_be_bytes(take::<2>(rest)?);
+    let broadcast = matches!(ip, IpAddr::V4(ip) if ip.is_broadcast());
+    let nowhere = port == 0 || ip.is_unspecified() || ip.is_multicast() || broadcast;
+    (!nowhere).then_some(SocketAddr::new(ip, port))
 }
 
 fn take<const N: usize>(from: &mut &[u8]) -> Option<[u8; N]> {
@@ -185,6 +233,7 @@ mod tests {
         Invite {
             addrs: addrs.iter().map(|a| a.parse().unwrap()).collect(),
             key: std::array::from_fn(|i| (i * 7 + 3) as u8),
+            door: None,
         }
     }
 
@@ -261,6 +310,35 @@ mod tests {
         }
     }
 
+    #[test]
+    fn an_invite_with_a_door_and_the_code_of_a_friend_come_back() {
+        let sent = Invite {
+            door: Some("203.0.113.9:7001".parse().unwrap()),
+            ..invite(&["192.168.1.20:7000"])
+        };
+        assert_eq!(Invite::from_text(&sent.to_text()), Ok(sent));
+
+        for at in ["203.0.113.9:51000", "[2001:db8::7]:7000"] {
+            let at: SocketAddr = at.parse().unwrap();
+            let text = code(at);
+            assert!(!looks_like_one(&text));
+            assert_eq!(read_code(&text), Some(at));
+            let message = format!("here you go: `{}`, thanks", text.to_uppercase());
+            assert_eq!(read_code(&message), Some(at));
+            for end in 0..text.len() {
+                assert_eq!(read_code(&text[..end]), None, "{end}");
+            }
+            for i in KNOCK.len()..text.len() {
+                let mut wrong = text.clone().into_bytes();
+                wrong[i] = if wrong[i] == b'7' { b'8' } else { b'7' };
+                assert_eq!(read_code(&String::from_utf8(wrong).unwrap()), None, "{i}");
+            }
+        }
+        for other in ["", "knock", "knock knock, who is there", "knocking"] {
+            assert_eq!(read_code(other), None);
+        }
+    }
+
     /// A whole invite around these bytes, with a right checksum.
     fn sealed(mut bytes: Vec<u8>) -> Result<Invite, Broken> {
         bytes.extend(crc32(&bytes).to_be_bytes());
@@ -271,7 +349,7 @@ mod tests {
     fn a_newer_or_made_up_invite_is_refused() {
         // Known value of CRC-32.
         assert_eq!(crc32(b"123456789"), 0xcbf4_3926);
-        assert_eq!(sealed(vec![2, 9, 9]), Err(Broken::Newer));
+        assert_eq!(sealed(vec![3, 9, 9]), Err(Broken::Newer));
         let one = |kind: u8, ip: [u8; 4], port: u16| {
             let mut bytes = vec![VERSION, 1, kind];
             bytes.extend(ip);
@@ -288,6 +366,8 @@ mod tests {
             one(4, [255; 4], 7000),
             vec![VERSION, 0],
             vec![VERSION, 200],
+            // Without the door that it promises.
+            [vec![WITH_DOOR], one(4, [10, 0, 0, 1], 7000).split_off(1)].concat(),
             [one(4, [10, 0, 0, 1], 7000), vec![0]].concat(),
             vec![],
         ] {

@@ -53,6 +53,13 @@ pub enum News {
         invite: String,
         anywhere: bool,
     },
+    /// The router lets nobody in, but friends elsewhere can still come: they get a code from
+    /// their program, and `Wish::LetIn` takes it.
+    Door {
+        invite: String,
+    },
+    /// We are at such a door. The host of the room needs this code to let us in.
+    Knock(String),
     /// This computer seems to be in no network, so there is no invite.
     NoNetwork {
         port: u16,
@@ -90,6 +97,17 @@ impl fmt::Display for News {
                     "in your network"
                 }
             ),
+            Self::Door { invite } => write!(
+                f,
+                "To friends anywhere, send this, with their own name at the end:\n\n  \
+                 velark-voice join {invite} <name>\n\n\
+                 They get a code and send it back. Type it here to let them in.\n"
+            ),
+            Self::Knock(code) => write!(
+                f,
+                "Your friend has to let you in. Send them this code, to type into their \
+                 room:\n\n  {code}\n\nStay here meanwhile."
+            ),
             Self::NoNetwork { port, key } => write!(
                 f,
                 "This computer seems to be in no network. The others would type:\n\n  \
@@ -114,6 +132,8 @@ pub enum Wish {
     Who,
     /// How loud to play a person: 0 is silence, 1 as it comes, 2 the most.
     Volume(String, f32),
+    /// Let the friend with this code in, see `News::Door`. Only for who opened the room.
+    LetIn(String),
     /// A command that does not exist.
     Help,
     Leave,
@@ -448,6 +468,7 @@ impl Client {
                     self.volumes.insert(name, volume);
                 }
             }
+            Wish::LetIn(_) => self.note("* only who opened the room can let others in"),
             Wish::Help => self.note("* commands: /mute, /who, /quit"),
             Wish::Say(text) if text.trim().is_empty() => {}
             Wish::Say(text) => {
@@ -464,6 +485,8 @@ impl Client {
 pub struct Visit<'a> {
     /// Where the server may be. The first that answers with its key is taken.
     pub addrs: &'a [SocketAddr],
+    /// Our end of a way to its door, if it has one. Tried until somebody opens.
+    pub door: Option<SocketAddr>,
     pub key: PublicKey,
     pub name: &'a str,
     /// Send what the microphone hears as it is, without cleaning it.
@@ -483,7 +506,7 @@ pub async fn join(
     tell: Tell,
 ) -> Result<(), Failure> {
     let started = Instant::now();
-    let mut node = reach::connect(visit.addrs, visit.key).await?;
+    let mut node = reach::connect(visit.addrs, visit.door, visit.key).await?;
     let room = match node.join(ROOM, visit.name.as_bytes()).await {
         Ok(room) => room,
         Err(JoinError::Refused(NAME_TAKEN)) => return Err("that name is taken".into()),
@@ -622,6 +645,7 @@ mod tests {
         let task = tokio::spawn(async move {
             let visit = Visit {
                 addrs: &[addr],
+                door: None,
                 key,
                 name,
                 raw,
@@ -908,6 +932,7 @@ mod tests {
         tokio::spawn(async move {
             let visit = Visit {
                 addrs: &[addr],
+                door: None,
                 key,
                 name: "ben",
                 raw: true,
@@ -951,6 +976,7 @@ mod tests {
         tokio::spawn(async move {
             let visit = Visit {
                 addrs: &[addr],
+                door: None,
                 key,
                 name: "ben",
                 raw: true,
