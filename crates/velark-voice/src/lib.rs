@@ -19,3 +19,4 @@ pub mod session;
 mod simulation;
 pub mod sound;
 mod suppress;
+mod talk;
