@@ -31,8 +31,11 @@ const GROUND: Color32 = Color32::from_rgb(0x16, 0x1a, 0x20);
 
 /// Somebody counts as talking for this long after we last heard them.
 const TALKING: Duration = Duration::from_millis(300);
-/// The most lines of chat kept.
+/// The most lines of chat kept, and the most bytes in them.
 const LINES: usize = 1000;
+const KEPT: usize = 100_000;
+/// The most characters of one message. What is longer is cut.
+const LONGEST: usize = 2000;
 
 struct Line {
     /// Nobody for what the program has to say.
@@ -51,6 +54,8 @@ struct InRoom {
     /// Who is here, and when we last heard them.
     people: BTreeMap<String, Option<Instant>>,
     lines: VecDeque<Line>,
+    /// Bytes of text in `lines`.
+    kept: usize,
     draft: String,
     /// Nothing without a microphone.
     microphone: Option<bool>,
@@ -60,21 +65,28 @@ struct InRoom {
 }
 impl InRoom {
     fn say(&mut self, from: Option<String>, text: impl Into<String>) {
-        if self.lines.len() == LINES {
-            self.lines.pop_front();
+        let mut text = text.into();
+        // Every line is laid out for every picture, and others decide how long they are.
+        if let Some((end, _)) = text.char_indices().nth(LONGEST) {
+            text.truncate(end);
+            text.shrink_to_fit();
+            text.push('…');
         }
-        let text = text.into();
+        self.kept += text.len();
+        while self.lines.len() == LINES || self.kept > KEPT {
+            let Some(old) = self.lines.pop_front() else {
+                break;
+            };
+            self.kept -= old.text.len();
+        }
         self.lines.push_back(Line { from, text });
     }
 
     /// Returns whether it is worth calling the user to the window.
-    fn news(&mut self, news: News, volumes: &HashMap<String, f32>) -> bool {
+    fn news(&mut self, news: News) -> bool {
         match news {
             News::Entered(_) => self.entered = true,
             News::Here(name) => {
-                if let Some(&volume) = volumes.get(&name) {
-                    self.call.wish(Wish::Volume(name.clone(), volume));
-                }
                 if name != self.me {
                     self.say(None, format!("{name} is here."));
                 }
@@ -196,8 +208,10 @@ impl App {
         self.save();
         let me = self.settings.name.clone();
         let own = matches!(order, Order::Open { .. });
-        let devices = &self.settings.devices;
-        let call = self.engine.start(order, &me, devices, self.wake.clone());
+        // Known to the call from the start, or they would be heard before it is asked for.
+        let mut devices = self.settings.devices.clone();
+        devices.volumes = self.volumes.clone();
+        let call = self.engine.start(order, &me, &devices, self.wake.clone());
         self.room = Some(InRoom {
             call,
             me,
@@ -207,6 +221,7 @@ impl App {
             lost: false,
             people: BTreeMap::new(),
             lines: VecDeque::new(),
+            kept: 0,
             draft: String::new(),
             microphone: None,
             invite: None,
@@ -253,7 +268,7 @@ impl App {
         let mut call_user = false;
         while let Ok(update) = room.call.updates.try_recv() {
             match update {
-                Update::News(news) => call_user |= room.news(news, &self.volumes),
+                Update::News(news) => call_user |= room.news(news),
                 Update::Over(done) => {
                     self.trouble = done.err().map(|e| sentence(&e));
                     self.room = None;
@@ -261,7 +276,8 @@ impl App {
                 }
             }
         }
-        if call_user && !ctx.input(|i| i.focused) {
+        // The raw input is current also while nothing is drawn.
+        if call_user && !ctx.input(|i| i.raw.focused) {
             let attention = UserAttentionType::Informational;
             ctx.send_viewport_cmd(ViewportCommand::RequestUserAttention(attention));
         }
@@ -497,9 +513,13 @@ impl App {
 }
 
 impl eframe::App for App {
+    /// Also called while the window is minimized, when `ui` is not.
+    fn logic(&mut self, ctx: &Context, _: &mut eframe::Frame) {
+        self.catch_up(ctx);
+    }
+
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        self.catch_up(&ctx);
         if self.room.is_some() {
             self.room_screen(ui);
         } else {
@@ -510,7 +530,11 @@ impl eframe::App for App {
 
     fn on_exit(&mut self) {
         let _ = self.settings.save(&self.engine.folder);
-        if let Some(room) = self.room.take() {
+        // On the way into another's room there is nothing to tidy up, and nobody listens for
+        // a wish to leave yet: waiting for that would hang the closing window.
+        if let Some(room) = self.room.take()
+            && (room.own || room.entered)
+        {
             room.call.finish();
         }
     }
@@ -587,39 +611,42 @@ fn people(ui: &mut Ui, room: &mut InRoom, volumes: &mut HashMap<String, f32>) {
     ui.add_space(6.0);
     ScrollArea::vertical().show(ui, |ui| {
         for (name, heard) in &room.people {
-            let me = *name == room.me;
-            let left = heard.and_then(|at| TALKING.checked_sub(at.elapsed()));
-            if let Some(left) = left {
-                ui.ctx().request_repaint_after(left);
-            }
-            let muted = me && room.microphone == Some(false);
-            ui.horizontal(|ui| {
-                face(ui, name, left.is_some());
-                let shown = if me {
-                    format!("{name} (you)")
-                } else {
-                    name.clone()
-                };
-                ui.add(egui::Label::new(shown).truncate());
-                if muted {
-                    ui.label(RichText::new("muted").color(AMBER));
+            // By name, not by place: the list moves while a slider is held.
+            ui.push_id(name, |ui| {
+                let me = *name == room.me;
+                let left = heard.and_then(|at| TALKING.checked_sub(at.elapsed()));
+                if let Some(left) = left {
+                    ui.ctx().request_repaint_after(left);
                 }
+                let muted = me && room.microphone == Some(false);
+                ui.horizontal(|ui| {
+                    face(ui, name, left.is_some());
+                    let shown = if me {
+                        format!("{name} (you)")
+                    } else {
+                        name.clone()
+                    };
+                    ui.add(egui::Label::new(shown).truncate());
+                    if muted {
+                        ui.label(RichText::new("muted").color(AMBER));
+                    }
+                });
+                if !me {
+                    let mut percent = volumes.get(name).copied().unwrap_or(1.0) * 100.0;
+                    let slider = Slider::new(&mut percent, 0.0..=LOUDEST * 100.0)
+                        .step_by(5.0)
+                        .suffix(" %")
+                        .show_value(true);
+                    let slider = ui
+                        .add(slider)
+                        .on_hover_text(format!("How loud you hear {name}"));
+                    if slider.changed() {
+                        volumes.insert(name.clone(), percent / 100.0);
+                        room.call.wish(Wish::Volume(name.clone(), percent / 100.0));
+                    }
+                }
+                ui.add_space(8.0);
             });
-            if !me {
-                let mut percent = volumes.get(name).copied().unwrap_or(1.0) * 100.0;
-                let slider = Slider::new(&mut percent, 0.0..=LOUDEST * 100.0)
-                    .step_by(5.0)
-                    .suffix(" %")
-                    .show_value(true);
-                let slider = ui
-                    .add(slider)
-                    .on_hover_text(format!("How loud you hear {name}"));
-                if slider.changed() {
-                    volumes.insert(name.clone(), percent / 100.0);
-                    room.call.wish(Wish::Volume(name.clone(), percent / 100.0));
-                }
-            }
-            ui.add_space(8.0);
         }
         if let Some((name, code)) = &room.findable {
             ui.separator();
@@ -639,6 +666,7 @@ fn chat(ui: &mut Ui, room: &mut InRoom) {
                 let clicked = main_button(ui, ready, "Send");
                 let edit = TextEdit::singleline(&mut room.draft)
                     .hint_text("Write to the room")
+                    .char_limit(LONGEST)
                     .desired_width(f32::INFINITY);
                 let edit = ui.add(edit);
                 let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
@@ -950,7 +978,7 @@ mod tests {
         wait(&mut [&mut ann], "Copy invite");
         let news = |ann: &mut Harness<App>, news| {
             let app = ann.state_mut();
-            app.room.as_mut().unwrap().news(news, &app.volumes);
+            app.room.as_mut().unwrap().news(news);
             ann.step();
         };
         news(&mut ann, News::Here("ben".into()));
@@ -968,5 +996,95 @@ mod tests {
             app.room.as_mut().unwrap().say(None, n.to_string());
         }
         assert_eq!(ann.state().room.as_ref().unwrap().lines.len(), LINES);
+    }
+
+    /// While minimized nothing is drawn, only `logic` is called. What waits for `ui` piles up
+    /// without end, and nobody is told that there is a message.
+    #[test]
+    fn news_is_taken_while_the_window_is_minimized() {
+        let mut ann = window("hidden");
+        click(&mut ann, "Start");
+        wait(&mut [&mut ann], "Copy invite");
+        let ctx = ann.ctx.clone();
+        let call = &ann.state().room.as_ref().unwrap().call;
+        assert!(call.wish(Wish::Say("while minimized".into())));
+        assert!(call.wish(Wish::Who));
+        sleep(Duration::from_millis(300));
+        let mut frame = eframe::Frame::_new_kittest();
+        eframe::App::logic(ann.state_mut(), &ctx, &mut frame);
+        let room = ann.state().room.as_ref().unwrap();
+        assert!(room.call.updates.try_recv().is_err(), "left waiting");
+    }
+
+    #[test]
+    fn closing_the_window_while_connecting_does_not_hang() {
+        // Takes what comes and says nothing.
+        let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut ann = window("closer");
+        ann.state_mut().go(Order::Join(Invite {
+            addrs: vec![silent.local_addr().unwrap()],
+            key: [9; 32],
+        }));
+        ann.run_steps(2);
+        let before = Instant::now();
+        eframe::App::on_exit(ann.state_mut(), None);
+        let took = before.elapsed();
+        assert!(took < Duration::from_secs(1), "took {took:?}");
+    }
+
+    /// Anybody in the room can send 64 KiB at once, and again. Laid out in full, a few
+    /// dozen such messages froze the window for seconds.
+    #[test]
+    fn huge_messages_do_not_fill_the_window() {
+        let mut ann = window("flooded");
+        click(&mut ann, "Start");
+        wait(&mut [&mut ann], "Copy invite");
+        let room = ann.state_mut().room.as_mut().unwrap();
+        for _ in 0..LINES {
+            room.say(Some("eve".into()), "ü ".repeat(30_000));
+        }
+        let kept: usize = room.lines.iter().map(|line| line.text.len()).sum();
+        assert!(kept <= KEPT, "{kept} bytes kept");
+        let last = &room.lines.back().unwrap().text;
+        assert!(last.starts_with("ü ü") && last.ends_with('…'), "not cut");
+        // What we write ourselves has to fit, or it would look sent and not be all there.
+        room.draft.clear();
+        let field = ann.get_by_role(egui::accesskit::Role::TextInput);
+        field.focus();
+        field.type_text(&"a".repeat(LONGEST + 100));
+        ann.run_steps(2);
+        assert_eq!(ann.state().room.as_ref().unwrap().draft.len(), LONGEST);
+        let before = Instant::now();
+        ann.step();
+        ann.step();
+        println!("two steps took {:?}", before.elapsed());
+    }
+
+    /// The list is sorted by name, so who joins may push the others down while a slider is
+    /// held. The hand must not take hold of the newcomer's.
+    #[test]
+    fn a_slider_held_stays_with_its_person_when_others_join() {
+        let mut ann = window("mixer");
+        click(&mut ann, "Start");
+        wait(&mut [&mut ann], "Copy invite");
+        let news = |ann: &mut Harness<App>, news| {
+            ann.state_mut().room.as_mut().unwrap().news(news);
+            ann.run_steps(2);
+        };
+        news(&mut ann, News::Here("zed".into()));
+        let held = ann
+            .get_by_role(egui::accesskit::Role::Slider)
+            .rect()
+            .center();
+        ann.hover_at(held);
+        ann.drag_at(held);
+        ann.run_steps(2);
+        news(&mut ann, News::Here("bob".into()));
+        ann.hover_at(held + vec2(20.0, 0.0));
+        ann.run_steps(2);
+        ann.drop_at(held + vec2(20.0, 0.0));
+        ann.run_steps(2);
+        let volumes = &ann.state().volumes;
+        assert_eq!(volumes.get("bob"), None, "{volumes:?}");
     }
 }
