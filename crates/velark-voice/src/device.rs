@@ -1,0 +1,186 @@
+//! The microphone and the speakers of this computer.
+use crate::sound::{Cutter, FRAME, Mixer, RATE, Resampler};
+use cpal::{
+    Device, Error, ErrorKind, FromSample, SampleFormat, SizedSample, Stream, StreamConfig,
+    traits::{DeviceTrait, HostTrait, StreamTrait},
+};
+use std::{
+    collections::VecDeque,
+    hash::Hash,
+    sync::{Arc, Mutex},
+    time::Instant,
+};
+use tokio::sync::mpsc;
+
+/// A frame and when it was complete.
+pub type Captured = (Instant, [i16; FRAME]);
+
+fn complain(e: Error) {
+    // These do not stop the sound.
+    if !matches!(
+        e.kind(),
+        ErrorKind::DeviceChanged | ErrorKind::RealtimeDenied | ErrorKind::Xrun
+    ) {
+        eprintln!("* sound: {e}");
+    }
+}
+
+/// Call `$run` with the type of the samples.
+macro_rules! typed {
+    ($format:expr, $run:ident($($arg:expr),*)) => {
+        match $format {
+            SampleFormat::I8 => $run::<i8>($($arg),*),
+            SampleFormat::I16 => $run::<i16>($($arg),*),
+            SampleFormat::I32 => $run::<i32>($($arg),*),
+            SampleFormat::U8 => $run::<u8>($($arg),*),
+            SampleFormat::U16 => $run::<u16>($($arg),*),
+            SampleFormat::F32 => $run::<f32>($($arg),*),
+            SampleFormat::F64 => $run::<f64>($($arg),*),
+            _ => Err(ErrorKind::UnsupportedConfig.into()),
+        }
+    };
+}
+
+/// Record until the stream is dropped. Frames that nobody takes in time are dropped.
+/// `part` is a part of the name of a device, or `None` for the usual one.
+pub fn record(frames: mpsc::Sender<Captured>, part: Option<&str>) -> Result<Stream, Error> {
+    let host = cpal::default_host();
+    let all = || Ok(host.input_devices()?.collect());
+    let device = choose(part, host.default_input_device(), all)?;
+    let config = device.default_input_config()?;
+    let stream = typed!(
+        config.sample_format(),
+        record_as(&device, config.into(), frames)
+    )?;
+    stream.play()?;
+    Ok(stream)
+}
+
+fn record_as<T: SizedSample>(
+    device: &Device,
+    config: StreamConfig,
+    frames: mpsc::Sender<Captured>,
+) -> Result<Stream, Error>
+where
+    f32: FromSample<T>,
+{
+    let mut cutter = Cutter::new(config.sample_rate);
+    let channels = usize::from(config.channels.max(1));
+    let heard = move |data: &[T], _: &_| {
+        let now = Instant::now();
+        for all in data.chunks_exact(channels) {
+            let sum: f32 = all.iter().map(|s| f32::from_sample_(*s)).sum();
+            cutter.push(sum / channels as f32, |frame| {
+                let _ = frames.try_send((now, frame));
+            });
+        }
+    };
+    device.build_input_stream(config, heard, complain, None)
+}
+
+/// Play what is in the mixer until the stream is dropped.
+pub fn play<K: Hash + Eq + Send + 'static>(
+    mixer: Arc<Mutex<Mixer<K>>>,
+    part: Option<&str>,
+) -> Result<Stream, Error> {
+    let host = cpal::default_host();
+    let all = || Ok(host.output_devices()?.collect());
+    let device = choose(part, host.default_output_device(), all)?;
+    let config = device.default_output_config()?;
+    let stream = typed!(
+        config.sample_format(),
+        play_as(&device, config.into(), mixer)
+    )?;
+    stream.play()?;
+    Ok(stream)
+}
+
+fn play_as<T: SizedSample + FromSample<f32>>(
+    device: &Device,
+    config: StreamConfig,
+    mixer: Arc<Mutex<Mixer<impl Hash + Eq + Send + 'static>>>,
+) -> Result<Stream, Error> {
+    let mut resampler = Resampler::new(RATE, config.sample_rate);
+    let channels = usize::from(config.channels.max(1));
+    let mut ready = VecDeque::new();
+    let wanted = move |data: &mut [T], _: &_| {
+        let mut mixer = mixer.lock().unwrap_or_else(|e| e.into_inner());
+        for all in data.chunks_mut(channels) {
+            let sample = loop {
+                match ready.pop_front() {
+                    Some(sample) => break sample,
+                    None => resampler.push(mixer.next(), |s| ready.push_back(s)),
+                }
+            };
+            all.fill(T::from_sample_(sample));
+        }
+    };
+    device.build_output_stream(config, wanted, complain, None)
+}
+
+/// The names of all microphones and all speakers, the usual one first. Opens none.
+pub fn names() -> Result<[Vec<String>; 2], Error> {
+    let host = cpal::default_host();
+    let list = |usual: Option<Device>, all: Vec<Device>| {
+        let mut names: Vec<_> = usual.iter().map(Device::to_string).collect();
+        for device in all {
+            let name = device.to_string();
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        names
+    };
+    Ok([
+        list(host.default_input_device(), host.input_devices()?.collect()),
+        list(
+            host.default_output_device(),
+            host.output_devices()?.collect(),
+        ),
+    ])
+}
+
+/// Whether a device is meant by what the user typed: a part of its name, in any case.
+fn is_meant(name: &str, part: &str) -> bool {
+    name.to_lowercase().contains(&part.to_lowercase())
+}
+
+/// The usual device, or the first whose name has `part` in it.
+fn choose(
+    part: Option<&str>,
+    usual: Option<Device>,
+    all: impl FnOnce() -> Result<Vec<Device>, Error>,
+) -> Result<Device, Error> {
+    let found = match part {
+        None => usual,
+        Some(part) => all()?.into_iter().find(|d| is_meant(&d.to_string(), part)),
+    };
+    found.ok_or_else(|| ErrorKind::DeviceNotAvailable.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn a_part_of_the_name_is_enough() {
+        assert!(is_meant("Headset (Astro A10)", "astro"));
+        assert!(!is_meant("Headset (Astro A10)", "a20"));
+    }
+
+    /// Plays silence.
+    #[test]
+    #[ignore = "needs speakers"]
+    fn the_speakers_take_what_is_in_the_mixer() {
+        let mixer = Arc::new(Mutex::new(Mixer::default()));
+        for number in 0..5 {
+            mixer.lock().unwrap().add((), number, [0; FRAME]);
+        }
+        assert!(!mixer.lock().unwrap().is_dry());
+        let stream = play(mixer.clone(), None).unwrap();
+        std::thread::sleep(Duration::from_secs(1));
+        drop(stream);
+        assert!(mixer.lock().unwrap().is_dry());
+    }
+}

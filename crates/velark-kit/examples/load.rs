@@ -28,7 +28,9 @@ use tokio::{
     task::JoinSet,
     time::{MissedTickBehavior, interval, sleep, timeout},
 };
-use velark_kit::{Event, Identity, Limits, Node, PublicKey, Room, StreamKind};
+use velark_kit::{
+    Event, Identity, Limits, Node, PublicKey, Room, StreamKind, key_from_text, key_to_text,
+};
 
 type Failure = Box<dyn Error + Send + Sync>;
 
@@ -47,19 +49,6 @@ const SECONDS: u64 = 8;
 fn now() -> u64 {
     let since = SystemTime::now().duration_since(UNIX_EPOCH);
     since.unwrap_or_default().as_micros() as u64
-}
-
-fn hex(key: &PublicKey) -> String {
-    key.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-fn unhex(text: &str) -> Result<PublicKey, Failure> {
-    let mut key = [0; 32];
-    for (i, byte) in key.iter_mut().enumerate() {
-        let digits = text.get(2 * i..2 * i + 2).ok_or("short key")?;
-        *byte = u8::from_str_radix(digits, 16)?;
-    }
-    Ok(key)
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -90,10 +79,10 @@ async fn serve(clients: usize) -> Result<(), Failure> {
     limits.sessions = clients + 8;
     let mut allowed = vec![];
     for line in std::io::stdin().lines().take(clients) {
-        allowed.push(unhex(&line?)?);
+        allowed.push(key_from_text(&line?).ok_or("bad key")?);
     }
     let mut node = Node::listen("127.0.0.1:0".parse()?, identity, allowed, limits).await?;
-    println!("{} {}", node.local_addr(), hex(&key));
+    println!("{} {}", node.local_addr(), key_to_text(&key));
 
     let lost = Arc::new(Mutex::new(BTreeMap::<String, usize>::new()));
     let report = lost.clone();
@@ -147,13 +136,13 @@ impl Server {
             .spawn()?;
         let input = child.stdin.as_mut().ok_or("no input")?;
         for client in clients {
-            writeln!(input, "{}", hex(&client.public()))?;
+            writeln!(input, "{}", key_to_text(&client.public()))?;
         }
         let mut out = BufReader::new(child.stdout.take().ok_or("no output")?);
         let mut line = String::new();
         out.read_line(&mut line)?;
         let (addr, key) = line.trim().split_once(' ').ok_or("server did not start")?;
-        let (addr, key) = (addr.parse()?, unhex(key)?);
+        let (addr, key) = (addr.parse()?, key_from_text(key).ok_or("bad key")?);
         Ok(Self {
             child,
             out,

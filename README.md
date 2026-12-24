@@ -13,14 +13,23 @@ Each kind of data gets the delivery it needs. A player position only matters whi
 | `velark` | QUIC, through Quinn, with mutual TLS | The original library: channels, control streams, media, reconnecting |
 | [`velark-native`](crates/velark-native/README.md) | Its own protocol directly on UDP | The newer engine: lower latency, repair of lost data, moving between networks |
 | [`velark-kit`](crates/velark-kit/README.md) | `velark-native` | The framework on top: rooms, shared state, calls, voice and video streams, reconnecting |
+| [`velark-voice`](crates/velark-voice/README.md) | `velark-kit` | A small voice chat with microphone and speakers |
 | [`velark-compare`](crates/velark-compare/README.md) | – | Sends the same traffic over `velark-native`, Quinn, ENet and plain UDP |
 | [`velark-timer`](crates/velark-timer/src/lib.rs) | winmm, Winsock | Precise waiting on Windows, for `velark-native` |
 
 The two libraries, `velark` and `velark-native`, have separate APIs and cannot talk to each other. `velark-kit` is built on the second. A server owns **rooms**. Their members send messages, see **shared state**, make **calls** to the server and send **streams** of voice or video frames. A client that loses the server dials again and joins its rooms again. The server sees everything, there is no end-to-end encryption between members. The [framework design](docs/framework.md) describes it.
 
-Not done: direct connections between clients through home routers, capturing and encoding audio or video, and any test between real devices.
+Not done: direct connections between clients through home routers, video capture, and any test between real devices.
 
 Browsers are out of reach, because they do not offer raw UDP.
+
+## Talk to somebody
+
+```sh
+cargo run --release -p velark-voice -- host ann   # starts a room and prints what the others type
+```
+
+Wear headphones. See [velark-voice](crates/velark-voice/README.md). On Linux it needs `libasound2-dev` to build, and so does anything with `--workspace`.
 
 ## Try `velark`
 
@@ -78,7 +87,7 @@ On one Android phone over loopback, a small echo takes about 0.03 ms with `velar
 
 The [transport comparison](crates/velark-compare/README.md) sends game traffic over simulated bad connections. `velark-native` delivers more voice in time than Quinn and ENet there, and uses 1.3 to 3.5 times their bandwidth.
 
-Before a release, follow [security validation](https://github.com/YVL113/velark/issues/9) and [realistic network comparisons](https://github.com/YVL113/velark/issues/10). Applications still need their own codecs, audio loss concealment, authorization, connection discovery and network traversal.
+Before a release, follow [security validation](https://github.com/YVL113/velark/issues/9) and [realistic network comparisons](https://github.com/YVL113/velark/issues/10). Applications still need their own codecs, authorization, connection discovery and network traversal.
 
 ## License
 
