@@ -1,19 +1,18 @@
 Ready-made programs. No Rust needed.
 
-* `velark-voice`: talk to each other. One person runs `velark-voice host <name>` and sends the others the invite that it prints. With `--internet` it asks your router to let friends elsewhere in. If in doubt, wear headphones.
+* **`velark-app`: talk to each other in a window.** Unpack, start it, type your name, press Start, and send your friends the invite. They paste it and press Join. On a Mac it is `Velark.app`.
+* `velark-voice`: the same in a terminal, also for a room that runs on its own.
 * `velark-room`: chat, positions and reconnecting without sound, to try the framework.
 
-Unpack, open a terminal in the folder and start them from there. The README in the package says more.
+If in doubt, wear headphones. The README in the package says more.
 
-## New in 0.2.0
+## New in 0.3.0
 
-* **Invites.** One word to paste into a chat, in place of an address and a long key. The old way still works.
-* **Rooms nearby.** `host <name> --nearby` lets others in your network find the room with `find`. Off by default, because everybody in that network can then enter.
-* **Even volume** for loud and quiet microphones, and lost sound is filled at the pitch of the voice.
-* A busy server carries more: 256 talking clients on one PC without a lost voice frame, where 0.1.0 lost 28 to 45 % of the voice.
-* Opening the port on the router copes with lost answers and odd routers, and leaves nothing open behind.
-* Fixed: a microphone that stayed dead after many `/mute`, names that look the same but are not, and "left" for people who only reconnected.
+* **A window.** Start or join a room, see who is talking, chat, mute with Ctrl+M, choose the microphone and speakers, and set the volume of each person.
+* "Friends outside my home can join" asks your router to let them in, and closes the port again when you leave. Not every router allows it.
+* A server with 64 talking clients no longer delivers some of the voice late, and one that hangs for a second gets over it in place of falling behind.
+* A port is no longer left open when the router's answer to the usual two protocols gets lost.
 
-0.1.0 and 0.2.0 can talk to each other.
+0.2.0 and 0.3.0 can talk to each other.
 
-**Experimental.** Nobody independent has checked the security, so do not use it for anything sensitive. The sound has been measured in simulated rooms and never been listened to, and no real router was tried. The programs are not signed, so Windows and macOS warn before the first start. The `.sha256` files let you check a download.
+**Experimental.** Nobody independent has checked the security, so do not use it for anything sensitive. The computer that runs the room can hear everything. The sound has been measured in simulated rooms and never been listened to, no real router was tried, and the window has only been seen on Windows. The programs are not signed, so Windows and macOS warn before the first start. The `.sha256` files let you check a download.
