@@ -467,8 +467,6 @@ struct Incoming {
     room: Room,
     kind: StreamKind,
     voice: Jitter,
-    /// The number of the newest video frame.
-    newest: Option<u32>,
     chain: Chain,
     /// The number of the frame handed over last.
     last: Option<u32>,
@@ -572,14 +570,15 @@ impl Streams {
         }
         self.last_id = id;
         let over = Over::default();
-        let target = Arc::new(AtomicU64::new(self.uplink.target() as u64));
+        let start = (self.uplink.target() as u64).clamp(self.floor, self.ceiling);
+        let target = Arc::new(AtomicU64::new(start));
         let local = Local {
             room,
             kind,
             over: over.clone(),
             target: target.clone(),
             advice: None,
-            reported: (self.uplink.target() as u64, None),
+            reported: (start, None),
             last_frame: None,
         };
         self.local.insert(id, local);
@@ -775,6 +774,7 @@ impl Streams {
         };
         let heard_by = source.heard_by.as_ref().unwrap_or(&sender.heard_by);
         if source.room != room
+            || source.kind != StreamKind::Video
             || source.muted
             || heard_by.as_ref().is_some_and(|l| !l.contains(&listener))
             || source.asked.is_some_and(|at| now < at + KEY_AGAIN)
@@ -1100,10 +1100,12 @@ impl Streams {
                 load.1 += rate;
             }
         }
-        // A key frame would not reach one that takes less than half of what there is.
+        // A key frame would not reach one that is full with less than half of what there is.
         for (peer, listener) in &mut self.listeners {
-            let demand = load.get(peer).map_or(0.0, |l| l.1);
-            listener.hopeless = listener.estimator.target() < demand / 2.0;
+            let (count, demand) = load.get(peer).copied().unwrap_or_default();
+            listener.estimator.shared_by(count);
+            let way = &listener.estimator;
+            listener.hopeless = way.full(now) && way.target() < demand / 2.0;
         }
         for (peer, id, room, _, listeners) in streams {
             if !self.modern.contains(&peer) {
@@ -1139,6 +1141,7 @@ impl Streams {
             l.kind == StreamKind::Video && l.last_frame.is_some_and(|at| now < at + ACTIVE)
         };
         let count = self.local.values().filter(|l| sending(l)).count().max(1);
+        self.uplink.shared_by(count as u32);
         let share = self.uplink.target() as u64 / count as u64;
         for (&id, local) in &mut self.local {
             if local.kind != StreamKind::Video {
@@ -1307,8 +1310,7 @@ impl Streams {
                     for frame in show {
                         stream.hand_over(key, media, frame, out);
                     }
-                } else if stream.newest.is_none_or(|n| newer(number, n)) {
-                    stream.newest = Some(number);
+                } else if stream.last.is_none_or(|n| newer(number, n)) {
                     stream.hand_over(key, media, frame, out);
                 } else {
                     stream.stats.late += 1;
@@ -1332,7 +1334,11 @@ impl Streams {
             return Err(Violation);
         }
         // It may have been closed meanwhile.
-        let Some(local) = self.local.get_mut(&id).filter(|l| l.room == room) else {
+        let Some(local) = self
+            .local
+            .get_mut(&id)
+            .filter(|l| l.room == room && l.kind == StreamKind::Video)
+        else {
             return Ok(());
         };
         if let Some(bits) = bits {
@@ -1376,7 +1382,6 @@ impl Streams {
                 room: room.clone(),
                 kind,
                 voice: Jitter::default(),
-                newest: None,
                 chain: Chain::default(),
                 last: None,
                 stats: StreamStats::default(),

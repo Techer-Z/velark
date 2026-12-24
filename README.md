@@ -14,6 +14,7 @@ Each kind of data gets the delivery it needs. A player position only matters whi
 | [`velark-native`](crates/velark-native/README.md) | Its own protocol directly on UDP | The newer engine: lower latency, repair of lost data, moving between networks |
 | [`velark-kit`](crates/velark-kit/README.md) | `velark-native` | The framework on top: rooms, shared state, calls, voice and video streams, reconnecting |
 | [`velark-voice`](crates/velark-voice/README.md) | `velark-kit` | A small voice chat with microphone and speakers |
+| [`velark-portmap`](crates/velark-portmap/README.md) | – | Asks the home router to forward a UDP port: PCP, NAT-PMP, UPnP |
 | [`velark-compare`](crates/velark-compare/README.md) | – | Sends the same traffic over `velark-native`, Quinn, ENet and plain UDP |
 | [`velark-timer`](crates/velark-timer/src/lib.rs) | winmm, Winsock | Precise waiting on Windows, for `velark-native` |
 
@@ -29,7 +30,7 @@ Browsers are out of reach, because they do not offer raw UDP.
 cargo run --release -p velark-voice -- host ann   # starts a room and prints what the others type
 ```
 
-Wear headphones. See [velark-voice](crates/velark-voice/README.md). On Linux it needs `libasound2-dev` to build, and so does anything with `--workspace`.
+It cancels echo and noise, which is new: if in doubt, wear headphones. See [velark-voice](crates/velark-voice/README.md). On Linux it needs `libasound2-dev` to build, and so does anything with `--workspace`.
 
 ## Try `velark`
 

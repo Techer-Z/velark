@@ -24,11 +24,15 @@ const LEAST_GROWTH: f64 = 50_000.0;
 const MEMORY: usize = 20;
 /// Cuts for delay alone that changed nothing before the delay is taken to be the path.
 const PATIENCE: u8 = 2;
+/// How long after a cut a way still counts as full.
+const FULL: Duration = Duration::from_secs(10);
 
 #[derive(Debug)]
 pub(crate) struct Estimator {
     floor: f64,
+    /// For one stream, and for all that share the way.
     ceiling: f64,
+    most: f64,
     target: f64,
     /// The shortest round trip of each of the last seconds.
     shortest: VecDeque<(Instant, Duration)>,
@@ -47,6 +51,7 @@ impl Estimator {
         Self {
             floor,
             ceiling,
+            most: ceiling,
             target: START.clamp(floor, ceiling),
             shortest: VecDeque::new(),
             dropped: 0,
@@ -60,6 +65,18 @@ impl Estimator {
     /// Bits a second.
     pub fn target(&self) -> f64 {
         self.target
+    }
+
+    /// How many streams share the way. Each may have the highest rate.
+    pub fn shared_by(&mut self, streams: u32) {
+        self.most = self.ceiling * f64::from(streams.max(1));
+        self.target = self.target.min(self.most);
+    }
+
+    /// Whether it was too much lately. Until then a low target only means that nobody has
+    /// tried more.
+    pub fn full(&self, now: Instant) -> bool {
+        self.hold.is_some_and(|until| now < until + FULL)
     }
 
     /// Learn from the counters of the session. `used` is what was sent over it, in bits a
@@ -109,11 +126,11 @@ impl Estimator {
                 self.target
             };
             let to = (from * 0.85).min((capacity * 0.85).max(from * 0.6));
-            self.target = to.clamp(self.floor, self.ceiling);
+            self.target = to.clamp(self.floor, self.most);
             self.hold = Some(now + HOLD.max(rtt * 4));
         } else if !held && queue <= limit / 2 && used >= self.target / 2.0 {
             let rise = (self.target * GROWTH).max(LEAST_GROWTH) * passed;
-            self.target = (self.target + rise).min(self.ceiling);
+            self.target = (self.target + rise).min(self.most);
         }
     }
 
