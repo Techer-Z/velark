@@ -21,6 +21,10 @@ const PATIENCE: usize = 4 * FRAME;
 /// Samples over which a removed voice dies away, 2 ms. Somebody who mutes is gone at once,
 /// but without a click.
 const LEAVING: u32 = 48;
+/// How much louder than it came a voice can be played.
+pub const LOUDEST: f32 = 2.0;
+/// A new volume is reached in about 10 ms.
+const TURNING: f32 = 1.0 / 240.0;
 /// Frames in a row that are made up when they are missing. `Conceal` fades out over these.
 const MADE_UP: u32 = 3;
 
@@ -188,6 +192,9 @@ struct Voice {
     waited: usize,
     /// Once removed, how many samples are left to fade out over.
     leaving: Option<u32>,
+    /// What the listener chose, and what is on its way there so that nothing clicks.
+    volume: f32,
+    applied: f32,
 }
 
 /// Mixes everybody who talks. `K` names a voice.
@@ -221,6 +228,8 @@ impl<K: std::hash::Hash + Eq> Mixer<K> {
             number: number.wrapping_sub(1),
             waited: 0,
             leaving: None,
+            volume: 1.0,
+            applied: 1.0,
         });
         (voice.waited, voice.leaving) = (0, None);
         let missing = number.wrapping_sub(voice.number).wrapping_sub(1);
@@ -236,6 +245,19 @@ impl<K: std::hash::Hash + Eq> Mixer<K> {
         if voice.waiting.len() > MOST {
             voice.waiting.drain(..voice.waiting.len() - START);
             voice.conceal.cut();
+        }
+    }
+    /// Play this voice louder or quieter from now on: 0 is silence, 1 as it came.
+    pub fn set_volume(&mut self, who: &K, volume: f32) {
+        if let Some(voice) = self.voices.get_mut(who) {
+            voice.volume = if volume.is_finite() {
+                volume.clamp(0.0, LOUDEST)
+            } else {
+                1.0
+            };
+            if !voice.playing {
+                voice.applied = voice.volume;
+            }
         }
     }
     /// What waits of this voice is dropped, and what sounds of it fades out.
@@ -261,7 +283,7 @@ impl<K: std::hash::Hash + Eq> Mixer<K> {
         self.voices.values().all(|v| v.waiting.is_empty())
     }
     /// The next sample to play, at `RATE`.
-    pub fn next(&mut self) -> f32 {
+    pub fn next_sample(&mut self) -> f32 {
         let mut sum = 0.0;
         for voice in self.voices.values_mut() {
             if !voice.playing && !voice.waiting.is_empty() {
@@ -278,6 +300,8 @@ impl<K: std::hash::Hash + Eq> Mixer<K> {
                 Some(sample) => voice.conceal.real(sample),
                 None => voice.conceal.fake(),
             };
+            voice.applied += (voice.volume - voice.applied) * TURNING;
+            let sample = sample * voice.applied;
             sum += match &mut voice.leaving {
                 None => sample,
                 Some(left) => {
@@ -405,15 +429,15 @@ mod tests {
         }
         // The voices fade in.
         for _ in 0..FRAME / 2 {
-            mixer.next();
+            mixer.next_sample();
         }
         for _ in FRAME / 2..2 * FRAME {
-            assert_eq!(mixer.next(), 0.375);
+            assert_eq!(mixer.next_sample(), 0.375);
         }
         // Number 3 of "a" never came.
         mixer.remove(&"b");
         mixer.add("a", 4, [8192; FRAME]);
-        let rest: Vec<f32> = (0..3 * FRAME).map(|_| mixer.next()).collect();
+        let rest: Vec<f32> = (0..3 * FRAME).map(|_| mixer.next_sample()).collect();
         // The lost frame goes on at full volume for 10 ms, then fades.
         assert_eq!(rest[FRAME + FRAME / 4], 0.25);
         let end = rest[2 * FRAME - 1];
@@ -425,25 +449,25 @@ mod tests {
     fn a_voice_that_stops_fades_and_starts_again() {
         let mut mixer = Mixer::default();
         mixer.add(1, 0, [16384; FRAME]);
-        assert_eq!(mixer.next(), 0.0, "one frame is too few to start");
+        assert_eq!(mixer.next_sample(), 0.0, "one frame is too few to start");
         mixer.add(1, 1, [16384; FRAME]);
-        let all: Vec<f32> = (0..3 * FRAME).map(|_| mixer.next()).collect();
+        let all: Vec<f32> = (0..3 * FRAME).map(|_| mixer.next_sample()).collect();
         assert_eq!((all[FRAME], all[2 * FRAME - 1]), (0.5, 0.5));
         assert!(all[0] < 0.03 && all.windows(2).all(|w| (w[0] - w[1]).abs() < 0.025));
         // 60 ms after the end there is silence.
-        let tail: Vec<f32> = (0..3 * FRAME).map(|_| mixer.next()).collect();
+        let tail: Vec<f32> = (0..3 * FRAME).map(|_| mixer.next_sample()).collect();
         assert_eq!(tail[2 * FRAME..], [0.0; FRAME]);
         for n in 50..52 {
             mixer.add(1, n, [16384; FRAME]);
         }
-        assert!(mixer.next() < 0.03, "it fades in again");
+        assert!(mixer.next_sample() < 0.03, "it fades in again");
     }
 
     #[test]
     fn a_single_frame_is_played_after_a_while() {
         let mut mixer = Mixer::default();
         mixer.add(1, 0, [16384; FRAME]);
-        let all: Vec<f32> = (0..6 * FRAME).map(|_| mixer.next()).collect();
+        let all: Vec<f32> = (0..6 * FRAME).map(|_| mixer.next_sample()).collect();
         let first = all.iter().position(|s| *s > 0.4).unwrap();
         // Fading in takes a few milliseconds more.
         assert!((PATIENCE..PATIENCE + FRAME / 4).contains(&first), "{first}");
@@ -456,13 +480,13 @@ mod tests {
         mixer.add(1, 0, [16384; FRAME]);
         mixer.add(1, 1, [16384; FRAME]);
         for _ in 0..100 * FRAME {
-            mixer.next();
+            mixer.next_sample();
         }
         assert_eq!(mixer.played.len(), REMEMBERED);
         mixer.add(1, 2, [16384; FRAME]);
         mixer.add(1, 3, [16384; FRAME]);
         for _ in 0..FRAME {
-            mixer.next();
+            mixer.next_sample();
         }
         assert_eq!(mixer.take_played(FRAME)[FRAME / 2..], [0.5; FRAME / 2]);
         assert_eq!(mixer.take_played(FRAME), [0.0; FRAME]);
@@ -476,7 +500,7 @@ mod tests {
                 mixer.add(who, n, [24_000; FRAME]);
             }
         }
-        let all: Vec<f32> = (0..3 * FRAME).map(|_| mixer.next()).collect();
+        let all: Vec<f32> = (0..3 * FRAME).map(|_| mixer.next_sample()).collect();
         assert!(all.iter().all(|s| s.abs() <= 0.901), "clipped");
         assert!(all[2 * FRAME] > 0.89, "{}", all[2 * FRAME]);
         // The echo canceller gets what the speakers got.
@@ -515,7 +539,7 @@ mod tests {
                 let late = f64::from(seed % (FRAME as u32 / 2));
                 due = f64::from(frame) * FRAME as f64 * (1.0 + drift * 1e-6) + late;
             }
-            mixer.next();
+            mixer.next_sample();
             let empty = mixer.voices[&1].waiting.is_empty() && !mixer.voices[&1].playing;
             // The wait before the first start does not count.
             if empty && now > RATE as usize {
@@ -549,10 +573,10 @@ mod tests {
         mixer.add(1, 0, [8192; FRAME]);
         mixer.add(1, 1, [8192; FRAME]);
         for _ in 0..FRAME / 2 {
-            mixer.next();
+            mixer.next_sample();
         }
         mixer.remove(&1);
-        let tail: Vec<f32> = (0..3 * FRAME).map(|_| mixer.next()).collect();
+        let tail: Vec<f32> = (0..3 * FRAME).map(|_| mixer.next_sample()).collect();
         assert!((tail[0] - 0.25).abs() < 0.01, "{}", tail[0]);
         assert!(tail.windows(2).all(|w| (w[0] - w[1]).abs() < 0.02));
         assert_eq!(
@@ -568,12 +592,12 @@ mod tests {
         let mut mixer = Mixer::default();
         mixer.add(1, 0, [8192; FRAME]);
         mixer.add(1, 1, [8192; FRAME]);
-        let mut all: Vec<f32> = (0..FRAME).map(|_| mixer.next()).collect();
+        let mut all: Vec<f32> = (0..FRAME).map(|_| mixer.next_sample()).collect();
         // Far too much at once, so that most of it is left out.
         for n in 2..8 {
             mixer.add(1, n, [-8192; FRAME]);
         }
-        all.extend((0..FRAME).map(|_| mixer.next()));
+        all.extend((0..FRAME).map(|_| mixer.next_sample()));
         let jumps = all[FRAME / 2..].windows(2).map(|w| (w[1] - w[0]).abs());
         let most = jumps.fold(0.0, f32::max);
         assert!((0.001..0.03).contains(&most), "{most}");
@@ -596,7 +620,7 @@ mod tests {
                     }
                     let start = std::time::Instant::now();
                     for _ in 0..3 * FRAME {
-                        std::hint::black_box(mixer.next());
+                        std::hint::black_box(mixer.next_sample());
                     }
                     let took = start.elapsed() / 3;
                     mixer.clear();
@@ -619,5 +643,29 @@ mod tests {
             mixer.remove(&who);
         }
         assert!(mixer.voices.len() <= 1, "{} voices", mixer.voices.len());
+    }
+
+    #[test]
+    fn a_voice_is_played_as_loud_as_the_listener_wants() {
+        let loudness = |volume: Option<f32>| {
+            let mut mixer = Mixer::default();
+            for number in 0..8 {
+                mixer.add("ann", number, [4000; FRAME]);
+                if let Some(volume) = volume {
+                    mixer.set_volume(&"ann", volume);
+                }
+                for _ in 0..FRAME {
+                    mixer.next_sample();
+                }
+            }
+            mixer.next_sample().abs()
+        };
+        let usual = loudness(None);
+        assert!(usual > 0.1);
+        assert!(loudness(Some(0.0)) < 0.001);
+        assert!((loudness(Some(0.5)) / usual - 0.5).abs() < 0.02);
+        assert!((loudness(Some(2.0)) / usual - 2.0).abs() < 0.05);
+        // Nonsense does no harm.
+        assert!(loudness(Some(f32::NAN)) > 0.1 && loudness(Some(1e9)) < 1.0);
     }
 }

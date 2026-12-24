@@ -8,6 +8,7 @@ use crate::{
 use std::{
     collections::{BTreeMap, HashMap},
     error::Error,
+    fmt,
     net::SocketAddr,
     sync::{Arc, Mutex, MutexGuard},
     time::{Duration, Instant},
@@ -19,8 +20,116 @@ use velark_kit::{
 };
 
 pub type Failure = Box<dyn Error + Send + Sync>;
-/// Where lines for the user go.
+/// Where the lines of a server go.
 pub type Say = Arc<dyn Fn(String) + Send + Sync>;
+/// Where the news of a room goes.
+pub type Tell = Arc<dyn Fn(News) + Send + Sync>;
+
+/// What happened, for the user. As text it is the line for a terminal.
+#[derive(Debug, Clone, PartialEq)]
+pub enum News {
+    /// We are in the room, under this name.
+    Entered(String),
+    /// Somebody is in the room, also we ourselves.
+    Here(String),
+    Left(String),
+    /// This person is talking right now. Told a few times a second while it lasts.
+    Heard(String),
+    Said {
+        from: String,
+        text: String,
+    },
+    /// Who is in the room, asked for by `Wish::Who`.
+    Who(Vec<String>),
+    /// Whether our microphone is on.
+    Microphone(bool),
+    /// We lost the server. `again` if we dial again by ourselves.
+    Lost {
+        again: bool,
+    },
+    Back,
+    /// Send this to the others. `anywhere` if it also works from outside our network.
+    Invite {
+        invite: String,
+        anywhere: bool,
+    },
+    /// This computer seems to be in no network, so there is no invite.
+    NoNetwork {
+        port: u16,
+        key: String,
+    },
+    /// Others in this network find the room under this name, and can compare the code.
+    Findable {
+        name: String,
+        code: String,
+    },
+    /// Anything else worth knowing.
+    Note(String),
+}
+impl fmt::Display for News {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Entered(name) => write!(f, "* you are in the room as {name}"),
+            Self::Here(name) => write!(f, "* {name} is here"),
+            Self::Left(name) => write!(f, "* {name} left"),
+            Self::Heard(name) => write!(f, "* {name} is talking"),
+            Self::Said { from, text } => write!(f, "{from}: {text}"),
+            Self::Who(names) => write!(f, "* here: {}", names.join(", ")),
+            Self::Microphone(true) => f.write_str("* your microphone is on"),
+            Self::Microphone(false) => f.write_str("* your microphone is off"),
+            Self::Lost { again: true } => f.write_str("* lost the server, dialing again"),
+            Self::Lost { again: false } => f.write_str("* lost the server"),
+            Self::Back => f.write_str("* back in the room"),
+            Self::Invite { invite, anywhere } => write!(
+                f,
+                "To friends {}, send this, with their own name at the end:\n\n  \
+                 velark-voice join {invite} <name>\n",
+                if *anywhere {
+                    "anywhere"
+                } else {
+                    "in your network"
+                }
+            ),
+            Self::NoNetwork { port, key } => write!(
+                f,
+                "This computer seems to be in no network. The others would type:\n\n  \
+                 velark-voice join <address>:{port} {key} <name>\n"
+            ),
+            Self::Findable { name, code } => write!(
+                f,
+                "* everybody in this network can find the room as {name} and enter it. Its \
+                 code is {code}"
+            ),
+            Self::Note(text) => f.write_str(text),
+        }
+    }
+}
+
+/// What the user wants.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Wish {
+    Say(String),
+    /// Turn the microphone on or off, whichever it is not.
+    Mute,
+    Who,
+    /// How loud to play a person: 0 is silence, 1 as it comes, 2 the most.
+    Volume(String, f32),
+    /// A command that does not exist.
+    Help,
+    Leave,
+}
+/// Reads what was typed.
+impl From<&str> for Wish {
+    fn from(line: &str) -> Self {
+        match line.trim() {
+            "/quit" => Self::Leave,
+            "/who" => Self::Who,
+            "/mute" => Self::Mute,
+            line if line.starts_with('/') => Self::Help,
+            line => Self::Say(line.into()),
+        }
+    }
+}
 /// Everybody we hear.
 pub type Voices = Arc<Mutex<Mixer<(MemberId, StreamId)>>>;
 
@@ -28,6 +137,8 @@ const ROOM: &str = "voice";
 /// Refusal codes.
 const BAD_NAME: u8 = 1;
 const NAME_TAKEN: u8 = 2;
+/// How often to tell that somebody is talking.
+const HEARD_EVERY: Duration = Duration::from_millis(100);
 /// The code of the kick for a member that has come back as a new one.
 const REPLACED: u8 = 3;
 
@@ -139,9 +250,15 @@ pub async fn serve(mut node: Node, say: Say) -> Result<(), Failure> {
 // ---- client ----
 
 struct Client {
+    me: String,
     room: Room,
-    say: Say,
+    tell: Tell,
     names: BTreeMap<u32, String>,
+    /// How loud to play whom, where it is not as it comes. By name, since who comes back is
+    /// another member.
+    volumes: HashMap<String, f32>,
+    /// When we last told that somebody is talking. Only of who is here.
+    heard: HashMap<String, Instant>,
     voices: Voices,
     /// Nothing without a session or without a microphone. It stays open while muted, since
     /// the kit rations how often streams are opened.
@@ -163,11 +280,22 @@ impl Client {
         name.cloned()
             .unwrap_or_else(|| format!("member {}", member.get()))
     }
-    fn who(&self) -> String {
+    fn who(&self) -> Vec<String> {
         let mut names: Vec<_> = self.names.values().cloned().collect();
         let mut seen = std::collections::BTreeSet::new();
         names.retain(|n| seen.insert(n.clone()));
-        names.join(", ")
+        names
+    }
+    fn note(&self, text: impl Into<String>) {
+        (self.tell)(News::Note(text.into()));
+    }
+    fn heard(&mut self, name: &str) {
+        let now = Instant::now();
+        let last = self.heard.get(name);
+        if last.is_none_or(|at| now.duration_since(*at) >= HEARD_EVERY) {
+            self.heard.insert(name.to_owned(), now);
+            (self.tell)(News::Heard(name.to_owned()));
+        }
     }
 
     async fn unmute(&mut self) {
@@ -178,7 +306,7 @@ impl Client {
             Ok(stream) => self.voice = Some(stream),
             // `Rejoined` tries again.
             Err(StreamError::Closed) => {}
-            Err(e) => (self.say)(format!("* the others cannot hear you: {e}")),
+            Err(e) => self.note(format!("* the others cannot hear you: {e}")),
         }
     }
 
@@ -220,6 +348,8 @@ impl Client {
         if voice.push(at, &packed) == Err(StreamError::Closed) {
             self.voice = None;
         }
+        let me = self.me.clone();
+        self.heard(&me);
     }
 
     async fn event(&mut self, event: Event) -> Result<(), Failure> {
@@ -231,22 +361,39 @@ impl Client {
                 ..
             } => {
                 if let Some(sound) = unpack(&frame.data) {
-                    self.voices().add((from, stream), frame.number, sound);
+                    let name = self.names.get(&from.get()).cloned();
+                    let volume = match &name {
+                        Some(name) => self.volumes.get(name).copied().unwrap_or(1.0),
+                        // The name is still on its way. It could be anybody's, also of
+                        // somebody who is turned down.
+                        None => self.volumes.values().copied().fold(1.0, f32::min),
+                    };
+                    let mut voices = self.voices();
+                    voices.add((from, stream), frame.number, sound);
+                    voices.set_volume(&(from, stream), volume);
+                    drop(voices);
+                    if let Some(name) = name {
+                        self.heard(&name);
+                    }
                 }
             }
             Event::StreamClosed { from, stream, .. } => self.voices().remove(&(from, stream)),
             Event::Message { from, body, .. } => {
-                (self.say)(format!("{}: {}", self.name_of(from), clean(&body)));
+                (self.tell)(News::Said {
+                    from: self.name_of(from),
+                    text: clean(&body),
+                });
             }
             Event::State {
                 key,
                 value: Some(name),
                 ..
             } => {
-                let name = clean(&name);
+                // A server that keeps to the rules has none that is longer.
+                let name: String = clean(&name).chars().take(32).collect();
                 // Who comes back has the old place for a moment longer.
                 if !self.names.values().any(|n| *n == name) {
-                    (self.say)(format!("* {name} is here"));
+                    (self.tell)(News::Here(name.clone()));
                 }
                 self.names.insert(key, name);
             }
@@ -254,7 +401,8 @@ impl Client {
                 if let Some(name) = self.names.remove(&key)
                     && !self.names.values().any(|n| *n == name)
                 {
-                    (self.say)(format!("* {name} left"));
+                    self.heard.remove(&name);
+                    (self.tell)(News::Left(name));
                 }
             }
             Event::Removed { code: REPLACED, .. } => {
@@ -263,13 +411,14 @@ impl Client {
             Event::Disconnected { reconnecting, .. } => {
                 self.voice = None;
                 self.voices().clear();
-                let next = if reconnecting { ", dialing again" } else { "" };
-                (self.say)(format!("* lost the server{next}"));
+                (self.tell)(News::Lost {
+                    again: reconnecting,
+                });
             }
             // We are in again, as a new member of what may be a new server.
             Event::Rejoined { room, .. } => {
                 self.room = room;
-                (self.say)("* back in the room".into());
+                (self.tell)(News::Back);
                 self.unmute().await;
             }
             Event::RejoinFailed { error, .. } => {
@@ -281,26 +430,29 @@ impl Client {
     }
 
     /// Returns false to leave.
-    async fn line(&mut self, line: &str) -> bool {
-        match line.trim() {
-            "" => {}
-            "/quit" => return false,
-            "/who" => (self.say)(format!("* here: {}", self.who())),
-            "/mute" if !self.has_mic => (self.say)("* you have no microphone".into()),
-            "/mute" => {
+    async fn wish(&mut self, wish: Wish) -> bool {
+        match wish {
+            Wish::Leave => return false,
+            Wish::Who => (self.tell)(News::Who(self.who())),
+            Wish::Mute if !self.has_mic => self.note("* you have no microphone"),
+            Wish::Mute => {
                 self.muted = !self.muted;
                 if self.voice.is_none() {
                     self.unmute().await;
                 }
-                let now = if self.muted { "off" } else { "on" };
-                (self.say)(format!("* your microphone is {now}"));
+                (self.tell)(News::Microphone(!self.muted));
             }
-            line if line.starts_with('/') => {
-                (self.say)("* commands: /mute, /who, /quit".into());
+            Wish::Volume(name, volume) => {
+                // The next frame of theirs brings it to the mixer. As many as can be here.
+                if self.volumes.contains_key(&name) || self.names.values().any(|n| *n == name) {
+                    self.volumes.insert(name, volume);
+                }
             }
-            line => {
-                if let Err(e) = self.room.send(line.as_bytes()).await {
-                    (self.say)(format!("* not sent: {e}"));
+            Wish::Help => self.note("* commands: /mute, /who, /quit"),
+            Wish::Say(text) if text.trim().is_empty() => {}
+            Wish::Say(text) => {
+                if let Err(e) = self.room.send(text.trim().as_bytes()).await {
+                    self.note(format!("* not sent: {e}"));
                 }
             }
         }
@@ -316,17 +468,19 @@ pub struct Visit<'a> {
     pub name: &'a str,
     /// Send what the microphone hears as it is, without cleaning it.
     pub raw: bool,
+    /// How loud to play whom from the first frame on, by name. `Wish::Volume` changes it.
+    pub volumes: HashMap<String, f32>,
 }
 
-/// Talk until `/quit` or the end of `lines`. The voices of the others go to `voices`. `ready`
+/// Talk until `Wish::Leave` or the end of `wishes`. The voices of the others go to `voices`. `ready`
 /// is called once we are in, so that no microphone is open before. It returns what comes from
 /// one, if there is one.
 pub async fn join(
     visit: Visit<'_>,
     voices: Voices,
     ready: impl FnOnce() -> Option<mpsc::Receiver<Captured>>,
-    mut lines: mpsc::Receiver<String>,
-    say: Say,
+    mut wishes: mpsc::Receiver<Wish>,
+    tell: Tell,
 ) -> Result<(), Failure> {
     let started = Instant::now();
     let mut node = reach::connect(visit.addrs, visit.key).await?;
@@ -336,12 +490,15 @@ pub async fn join(
         Err(JoinError::Refused(BAD_NAME)) => return Err("the server refused that name".into()),
         Err(e) => return Err(e.into()),
     };
-    say(format!("* you are in the room as {}", visit.name));
+    tell(News::Entered(visit.name.into()));
     let mut mic = ready();
     let mut client = Client {
+        me: visit.name.into(),
         room,
-        say,
+        tell,
         names: BTreeMap::new(),
+        volumes: visit.volumes,
+        heard: HashMap::new(),
         voices,
         voice: None,
         packer: Packer::default(),
@@ -359,9 +516,11 @@ pub async fn join(
             }
         };
         tokio::select! {
-            line = lines.recv() => match line {
-                Some(line) if client.line(&line).await => {}
-                _ => break,
+            wish = wishes.recv() => match wish {
+                Some(wish) => if !client.wish(wish).await {
+                    break;
+                },
+                None => break,
             },
             frame = sound => match frame {
                 Some(frame) => client.talk(frame),
@@ -395,6 +554,14 @@ mod tests {
             let log = self.0.clone();
             Arc::new(move |line| log.lock().unwrap().push(line))
         }
+        fn tell(&self) -> Tell {
+            let log = self.0.clone();
+            // Talking would drown the rest.
+            Arc::new(move |news| match news {
+                News::Heard(_) => {}
+                news => log.lock().unwrap().push(news.to_string()),
+            })
+        }
         async fn wait(&self, what: &str) {
             let found = async {
                 while !self.0.lock().unwrap().iter().any(|l| l.contains(what)) {
@@ -409,7 +576,7 @@ mod tests {
     struct Person {
         log: Log,
         voices: Voices,
-        typed: mpsc::Sender<String>,
+        typed: mpsc::Sender<Wish>,
         task: tokio::task::JoinHandle<Result<(), Failure>>,
     }
     /// `hertz` is what this person says all the time.
@@ -451,15 +618,16 @@ mod tests {
             });
             Some(mic)
         };
-        let (say, ears) = (log.say(), voices.clone());
+        let (tell, ears) = (log.tell(), voices.clone());
         let task = tokio::spawn(async move {
             let visit = Visit {
                 addrs: &[addr],
                 key,
                 name,
                 raw,
+                volumes: HashMap::new(),
             };
-            join(visit, ears, ready, lines, say).await
+            join(visit, ears, ready, lines, tell).await
         });
         Person {
             log,
@@ -476,7 +644,7 @@ mod tests {
             for _ in 0..50 {
                 beat.tick().await;
                 let mut voices = self.voices.lock().unwrap();
-                heard.extend((0..FRAME).map(|_| voices.next()));
+                heard.extend((0..FRAME).map(|_| voices.next_sample()));
             }
             let n = heard.len() as f32;
             let volume = tones.map(|hertz| {
@@ -692,5 +860,114 @@ mod tests {
     #[test]
     fn text_of_others_cannot_steer_the_terminal() {
         assert_eq!(clean(b"hi\x1b[2J\r\n you"), "hi[2J you");
+    }
+
+    #[tokio::test]
+    async fn a_person_can_be_turned_down_and_stays_so_after_coming_back() {
+        let identity = Identity::generate().unwrap();
+        let key = identity.public();
+        let node = listen("127.0.0.1:0".parse().unwrap(), identity)
+            .await
+            .unwrap();
+        let addr = node.local_addr();
+        tokio::spawn(serve(node, Log::default().say()));
+        let ann = enter(addr, key, "ann", Some(400.0));
+        let ben = enter(addr, key, "ben", None);
+        ben.log.wait("* ann is here").await;
+        let tones = [400.0, 1000.0];
+        sleep(Duration::from_millis(300)).await;
+        assert!(ben.listen(tones).await.0[0] > 0.17);
+        let down = Wish::Volume("ann".into(), 0.25);
+        ben.typed.send(down).await.unwrap();
+        ben.listen(tones).await;
+        let heard = ben.listen(tones).await.0[0];
+        assert!((0.04..0.08).contains(&heard), "{heard}");
+        ann.typed.send(Wish::Leave).await.unwrap();
+        ben.log.wait("* ann left").await;
+        let _ann = enter(addr, key, "ann", Some(400.0));
+        sleep(Duration::from_millis(500)).await;
+        ben.listen(tones).await;
+        let heard = ben.listen(tones).await.0[0];
+        assert!((0.04..0.08).contains(&heard), "back: {heard}");
+    }
+
+    #[tokio::test]
+    async fn a_person_turned_down_before_we_enter_is_never_heard() {
+        let identity = Identity::generate().unwrap();
+        let key = identity.public();
+        let node = listen("127.0.0.1:0".parse().unwrap(), identity)
+            .await
+            .unwrap();
+        let addr = node.local_addr();
+        tokio::spawn(serve(node, Log::default().say()));
+        let ann = enter(addr, key, "ann", Some(400.0));
+        ann.log.wait("* ann is here").await;
+        let voices = Voices::default();
+        let (_typed, wishes) = mpsc::channel(8);
+        let visit_voices = voices.clone();
+        tokio::spawn(async move {
+            let visit = Visit {
+                addrs: &[addr],
+                key,
+                name: "ben",
+                raw: true,
+                volumes: HashMap::from([("ann".to_owned(), 0.0)]),
+            };
+            let tell: Tell = Arc::new(|_| {});
+            join(visit, visit_voices, || None, wishes, tell).await
+        });
+        let mut loudest = 0.0f32;
+        let mut beat = interval(Duration::from_millis(20));
+        for _ in 0..50 {
+            beat.tick().await;
+            let mut voices = voices.lock().unwrap();
+            for _ in 0..FRAME {
+                loudest = loudest.max(voices.next_sample().abs());
+            }
+        }
+        assert!(loudest < 0.001, "ann was heard at {loudest}");
+    }
+
+    #[tokio::test]
+    async fn it_is_told_who_talks_and_only_while_they_do() {
+        let identity = Identity::generate().unwrap();
+        let key = identity.public();
+        let node = listen("127.0.0.1:0".parse().unwrap(), identity)
+            .await
+            .unwrap();
+        let addr = node.local_addr();
+        tokio::spawn(serve(node, Log::default().say()));
+        let ann = enter(addr, key, "ann", Some(400.0));
+        let heard = Arc::new(Mutex::new(vec![]));
+        let (typed, wishes) = mpsc::channel(8);
+        let tell: Tell = {
+            let heard = heard.clone();
+            Arc::new(move |news| {
+                if let News::Heard(name) = news {
+                    heard.lock().unwrap().push(name);
+                }
+            })
+        };
+        tokio::spawn(async move {
+            let visit = Visit {
+                addrs: &[addr],
+                key,
+                name: "ben",
+                raw: true,
+                volumes: HashMap::new(),
+            };
+            join(visit, Voices::default(), || None, wishes, tell).await
+        });
+        ann.log.wait("* ben is here").await;
+        sleep(Duration::from_secs(1)).await;
+        let count = heard.lock().unwrap().len();
+        assert!((4..=12).contains(&count), "{count} times in a second");
+        assert!(heard.lock().unwrap().iter().all(|n| n == "ann"));
+        ann.typed.send(Wish::Mute).await.unwrap();
+        sleep(Duration::from_millis(300)).await;
+        heard.lock().unwrap().clear();
+        sleep(Duration::from_millis(500)).await;
+        assert!(heard.lock().unwrap().is_empty(), "she is muted");
+        drop(typed);
     }
 }

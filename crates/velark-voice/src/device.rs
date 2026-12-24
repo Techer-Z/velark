@@ -1,5 +1,8 @@
 //! The microphone and the speakers of this computer.
-use crate::sound::{Cutter, FRAME, Mixer, RATE, Resampler};
+use crate::{
+    chat::{News, Tell},
+    sound::{Cutter, FRAME, Mixer, RATE, Resampler},
+};
 use cpal::{
     Device, Error, ErrorKind, FromSample, SampleFormat, SizedSample, Stream, StreamConfig,
     traits::{DeviceTrait, HostTrait, StreamTrait},
@@ -15,13 +18,18 @@ use tokio::sync::mpsc;
 /// A frame and when it was complete.
 pub type Captured = (Instant, [i16; FRAME]);
 
-fn complain(e: Error) {
-    // These do not stop the sound.
-    if !matches!(
-        e.kind(),
-        ErrorKind::DeviceChanged | ErrorKind::RealtimeDenied | ErrorKind::Xrun
-    ) {
-        eprintln!("* sound: {e}");
+/// Told once for each device: some systems repeat an error with every buffer.
+fn complain(tell: &Tell) -> impl FnMut(Error) + Send + 'static {
+    let mut tell = Some(tell.clone());
+    move |e| {
+        // These do not stop the sound.
+        if !matches!(
+            e.kind(),
+            ErrorKind::DeviceChanged | ErrorKind::RealtimeDenied | ErrorKind::Xrun
+        ) && let Some(tell) = tell.take()
+        {
+            tell(News::Note(format!("* sound: {e}")));
+        }
     }
 }
 
@@ -43,14 +51,18 @@ macro_rules! typed {
 
 /// Record until the stream is dropped. Frames that nobody takes in time are dropped.
 /// `part` is a part of the name of a device, or `None` for the usual one.
-pub fn record(frames: mpsc::Sender<Captured>, part: Option<&str>) -> Result<Stream, Error> {
+pub fn record(
+    frames: mpsc::Sender<Captured>,
+    part: Option<&str>,
+    tell: &Tell,
+) -> Result<Stream, Error> {
     let host = cpal::default_host();
     let all = || Ok(host.input_devices()?.collect());
     let device = choose(part, host.default_input_device(), all)?;
     let config = device.default_input_config()?;
     let stream = typed!(
         config.sample_format(),
-        record_as(&device, config.into(), frames)
+        record_as(&device, config.into(), frames, tell)
     )?;
     stream.play()?;
     Ok(stream)
@@ -60,6 +72,7 @@ fn record_as<T: SizedSample>(
     device: &Device,
     config: StreamConfig,
     frames: mpsc::Sender<Captured>,
+    tell: &Tell,
 ) -> Result<Stream, Error>
 where
     f32: FromSample<T>,
@@ -75,13 +88,14 @@ where
             });
         }
     };
-    device.build_input_stream(config, heard, complain, None)
+    device.build_input_stream(config, heard, complain(tell), None)
 }
 
 /// Play what is in the mixer until the stream is dropped.
 pub fn play<K: Hash + Eq + Send + 'static>(
     mixer: Arc<Mutex<Mixer<K>>>,
     part: Option<&str>,
+    tell: &Tell,
 ) -> Result<Stream, Error> {
     let host = cpal::default_host();
     let all = || Ok(host.output_devices()?.collect());
@@ -89,7 +103,7 @@ pub fn play<K: Hash + Eq + Send + 'static>(
     let config = device.default_output_config()?;
     let stream = typed!(
         config.sample_format(),
-        play_as(&device, config.into(), mixer)
+        play_as(&device, config.into(), mixer, tell)
     )?;
     stream.play()?;
     Ok(stream)
@@ -99,6 +113,7 @@ fn play_as<T: SizedSample + FromSample<f32>>(
     device: &Device,
     config: StreamConfig,
     mixer: Arc<Mutex<Mixer<impl Hash + Eq + Send + 'static>>>,
+    tell: &Tell,
 ) -> Result<Stream, Error> {
     let mut resampler = Resampler::new(RATE, config.sample_rate);
     let channels = usize::from(config.channels.max(1));
@@ -109,13 +124,13 @@ fn play_as<T: SizedSample + FromSample<f32>>(
             let sample = loop {
                 match ready.pop_front() {
                     Some(sample) => break sample,
-                    None => resampler.push(mixer.next(), |s| ready.push_back(s)),
+                    None => resampler.push(mixer.next_sample(), |s| ready.push_back(s)),
                 }
             };
             all.fill(T::from_sample_(sample));
         }
     };
-    device.build_output_stream(config, wanted, complain, None)
+    device.build_output_stream(config, wanted, complain(tell), None)
 }
 
 /// The names of all microphones and all speakers, the usual one first. Opens none.
@@ -178,7 +193,7 @@ mod tests {
             mixer.lock().unwrap().add((), number, [0; FRAME]);
         }
         assert!(!mixer.lock().unwrap().is_dry());
-        let stream = play(mixer.clone(), None).unwrap();
+        let stream = play(mixer.clone(), None, &(Arc::new(|_| {}) as Tell)).unwrap();
         std::thread::sleep(Duration::from_secs(1));
         drop(stream);
         assert!(mixer.lock().unwrap().is_dry());

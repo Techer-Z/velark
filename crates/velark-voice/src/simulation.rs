@@ -743,7 +743,7 @@ fn call(minutes: usize, drift: f32, seconds: usize) -> Vec<f32> {
                     mixer.add((), number, frame.map(|s| (s * 32767.0) as i16));
                 }
             }
-            mixer.next();
+            mixer.next_sample();
             played += 1;
         }
         let far = mixer.take_played(processor.wanted());
