@@ -271,6 +271,12 @@ struct Router {
     only_permanent: bool,
     /// Says 718 to every new forward.
     full: bool,
+    /// Says 718 even to the one who holds the forward.
+    strict: bool,
+    /// Will not say who holds a forward.
+    secretive: bool,
+    /// Makes no forward and answers nonsense.
+    muddled: bool,
     calls: Vec<String>,
 }
 
@@ -320,6 +326,7 @@ impl Router {
                 action,
                 &format!("<NewExternalIPAddress>{}</NewExternalIPAddress>", self.ip),
             ),
+            "GetSpecificPortMappingEntry" if self.secretive => fault(606),
             "GetSpecificPortMappingEntry" => match self.forwards.get(&port) {
                 Some(f) => soap(
                     action,
@@ -331,6 +338,8 @@ impl Router {
                 ),
                 None => fault(714),
             },
+            "AddPortMapping" if self.muddled => (500, "?".into()),
+            "AddPortMapping" if self.strict && self.forwards.contains_key(&port) => fault(718),
             "AddPortMapping" => {
                 let seconds = value("NewLeaseDuration").parse().unwrap();
                 if self.only_permanent && seconds != 0 {
@@ -398,6 +407,9 @@ async fn router() -> (Net, Arc<Mutex<Router>>) {
         forwards: BTreeMap::new(),
         only_permanent: false,
         full: false,
+        strict: false,
+        secretive: false,
+        muddled: false,
         calls: vec![],
     }));
     let shared = state.clone();
@@ -457,6 +469,47 @@ async fn a_forward_of_another_computer_is_never_taken_or_removed() {
         *forwards,
         BTreeMap::from([(7000, theirs()), (7001, theirs())])
     );
+}
+
+#[tokio::test]
+async fn a_forward_is_only_removed_if_we_made_it() {
+    let (net, state) = router().await;
+    {
+        let mut r = state.lock().unwrap();
+        r.forwards.insert(7000, theirs());
+        (r.secretive, r.muddled) = (true, true);
+    }
+    assert!(open_in(&net).await.is_err());
+    assert_eq!(state.lock().unwrap().forwards.get(&7000), Some(&theirs()));
+    // One that we did make goes, though the router still does not say whose it is.
+    {
+        let mut r = state.lock().unwrap();
+        r.forwards.clear();
+        r.muddled = false;
+    }
+    let mapping = open_in(&net).await.unwrap();
+    assert_eq!(state.lock().unwrap().forwards.len(), 1);
+    mapping.close().await.unwrap();
+    assert!(state.lock().unwrap().forwards.is_empty());
+}
+
+#[tokio::test]
+async fn a_forward_left_by_a_crash_is_taken_up_again() {
+    let (net, state) = router().await;
+    state.lock().unwrap().strict = true;
+    let first = open_in(&net).await.unwrap();
+    // As if the program had died: nothing is removed.
+    std::mem::forget(first);
+    let again = open_in(&net).await.unwrap();
+    assert_eq!(again.external().port(), 7000);
+    assert_eq!(state.lock().unwrap().forwards.len(), 1);
+}
+
+#[test]
+fn an_empty_element_does_not_swallow_the_next() {
+    let xml = "<a><b/><c>1</c><b>2</b><b x='1' /></a>";
+    assert_eq!(http::elements(xml, "b").collect::<Vec<_>>(), ["2"]);
+    assert_eq!(http::text("<URLBase/><x/>", "URLBase"), None);
 }
 
 #[tokio::test]

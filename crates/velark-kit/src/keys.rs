@@ -29,28 +29,49 @@ pub fn key_from_text(text: &str) -> Option<PublicKey> {
 /// Whoever has the file can pose as its owner. On Unix only the user can read a new one,
 /// elsewhere it has the permissions of its folder.
 pub fn stored_identity(path: &Path) -> io::Result<Identity> {
-    let file = match File::open(path) {
-        Ok(file) => file,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return new_identity(path),
-        Err(e) => return Err(e),
-    };
+    match read_identity(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => new_identity(path),
+        result => result,
+    }
+}
+
+fn read_identity(path: &Path) -> io::Result<Identity> {
     let mut bytes = Vec::new();
     // One more than a key, to tell a longer file from a key.
-    file.take(33).read_to_end(&mut bytes)?;
+    File::open(path)?.take(33).read_to_end(&mut bytes)?;
     let private = <[u8; 32]>::try_from(bytes)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "a key file has 32 bytes"))?;
     Ok(Identity::from_private(private))
 }
 
+/// The key is written elsewhere first and then given its name in one step. So a crash leaves
+/// no half a key there, and of programs that start together all get the same.
 fn new_identity(path: &Path) -> io::Result<Identity> {
     let identity = Identity::generate().map_err(|e| io::Error::other(e.to_string()))?;
+    // Its public key makes the name unlike any other.
+    let mark = &key_to_text(&identity.public())[..16];
+    let mut draft = path.as_os_str().to_owned();
+    draft.push(format!(".{mark}.key"));
+    let draft = Path::new(&draft);
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let mut file = options.open(path)?;
-    file.write_all(identity.private())?;
-    file.sync_all()?;
+    let store = |to: &Path| {
+        let mut file = options.open(to)?;
+        file.write_all(identity.private())?;
+        file.sync_all()
+    };
+    // Unlike a renaming, a link is refused if there is a file already.
+    let named = store(draft).map(|()| std::fs::hard_link(draft, path));
+    let _ = std::fs::remove_file(draft);
+    match named? {
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return read_identity(path),
+        // Simple file systems, as on memory cards, know no links, and every system says so
+        // in another way.
+        Err(_) => store(path)?,
+        Ok(()) => {}
+    }
     Ok(identity)
 }
 
@@ -82,5 +103,24 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         assert_eq!(refused, Some(io::ErrorKind::InvalidData));
         assert_eq!(content, b"somebody's notes");
+    }
+
+    #[test]
+    fn programs_that_start_together_agree_on_a_key() {
+        let folder = std::env::temp_dir().join(format!("velark-keys-{}", std::process::id()));
+        std::fs::create_dir(&folder).unwrap();
+        let path = folder.join("room.key");
+        let all: Vec<_> = (0..16)
+            .map(|_| {
+                let path = path.clone();
+                std::thread::spawn(move || stored_identity(&path).map(|i| i.public()))
+            })
+            .collect();
+        let keys: Vec<_> = all.into_iter().map(|t| t.join().unwrap()).collect();
+        let left = std::fs::read_dir(&folder).unwrap().count();
+        std::fs::remove_dir_all(&folder).unwrap();
+        let first = keys[0].as_ref().unwrap();
+        assert!(keys.iter().all(|k| k.as_ref().is_ok_and(|k| k == first)));
+        assert_eq!(left, 1, "something else was left behind");
     }
 }
