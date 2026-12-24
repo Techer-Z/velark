@@ -403,6 +403,10 @@ impl Hub {
         self.settle(now, None);
         next
     }
+    pub fn has_actions(&self) -> bool {
+        !self.actions.is_empty()
+    }
+
     pub fn action(&mut self) -> Option<Action> {
         self.actions.pop_front()
     }

@@ -8,7 +8,7 @@ use crate::{
     hub::{Action, Hub},
     part::{PeerId, Role, RoomId},
     rooms::JoinError,
-    wire::{MESSAGES_WAITING, channels},
+    wire::{Channel, MESSAGES_WAITING, channels},
 };
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -45,6 +45,44 @@ const FRAMES_WAITING: usize = 256;
 /// made happen. Whoever adds to more than that is disconnected as `Reason::Slow`.
 const MOST_WAITING: usize = 256 << 20;
 const MOST_BY_PEER: usize = 4 << 20;
+/// A busy server takes up to this many datagrams that are already waiting before it
+/// sends, so that what they make it send to one peer shares datagrams. Nothing is ever
+/// waited for.
+const AT_ONCE: usize = 32;
+/// Datagrams are counted over this long to tell whether a server is busy.
+const WINDOW: Duration = Duration::from_millis(100);
+/// From this many in a window it is. A look that finds nothing waiting costs a quiet
+/// server more than it saves, and on Windows delayed some voice frames by 50 ms.
+const BUSY: u32 = 500;
+
+/// How many datagrams come in.
+struct Load {
+    since: Instant,
+    count: u32,
+    busy: bool,
+}
+impl Load {
+    fn new(now: Instant) -> Self {
+        Self {
+            since: now,
+            count: 0,
+            busy: false,
+        }
+    }
+    /// Count `datagrams` and tell whether there are many, judging by the last window.
+    fn busy(&mut self, now: Instant, datagrams: u32) -> bool {
+        let passed = now.saturating_duration_since(self.since);
+        if passed >= WINDOW {
+            // After a pause, what was counted says nothing about now.
+            self.busy = self.count >= BUSY && passed < WINDOW * 2;
+            self.since = now;
+            self.count = 0;
+        }
+        self.count = self.count.saturating_add(datagrams);
+        self.busy
+    }
+}
+
 /// How often to look through all that waits for calls whose time ran out.
 const PRUNE_EVERY: Duration = Duration::from_millis(100);
 
@@ -520,6 +558,9 @@ struct Driver {
     hub: Hub,
     /// Why a session ended most recently.
     last_end: Option<Reason>,
+    /// Queued in the engine, or received, and not yet flushed.
+    unflushed: bool,
+    load: Load,
 }
 impl Driver {
     fn new(role: Role, socket: AsyncSocket, hub: Hub) -> Self {
@@ -531,6 +572,8 @@ impl Driver {
             stopped: None,
             hub,
             last_end: None,
+            unflushed: false,
+            load: Load::new(Instant::now()),
         }
     }
 
@@ -619,21 +662,7 @@ impl Driver {
             let Some(socket) = socket else {
                 return std::future::pending().await;
             };
-            let heard = socket.recv(|event| {
-                let now = Instant::now();
-                match event {
-                    Engine::Connected { conn, peer } => hub.connected(now, conn, peer),
-                    Engine::Message {
-                        conn,
-                        channel,
-                        payload,
-                    } => hub.message(now, conn, channel, payload),
-                    Engine::Closed { conn, reason } => {
-                        *last_end = Some(hub.closed(now, conn, reason));
-                    }
-                }
-            });
-            heard.await
+            socket.recv(|event| hear(hub, last_end, event)).await
         };
         let dialed = async {
             match dialing {
@@ -643,8 +672,12 @@ impl Driver {
         };
         let mut asked = None;
         let mut session = None;
+        let mut received = false;
         tokio::select! {
-            result = receive => result?,
+            result = receive => {
+                result?;
+                received = true;
+            },
             result = dialed => session = Some(result),
             () = caught_up => {}
             command = command => match command {
@@ -663,6 +696,9 @@ impl Driver {
                 }
                 _ => self.hub.failed(now, Reason::Lost),
             }
+        }
+        if received {
+            self.gather()?;
         }
         if let Some(command) = asked {
             command(&mut self.hub);
@@ -696,23 +732,42 @@ impl Driver {
         self.hub.conns().map(queued).max().unwrap_or(0) as usize
     }
 
+    /// Take what else has arrived, so that what it leads to is sent together. Only for
+    /// a server: a client sends little, and its acknowledgements should not wait.
+    fn gather(&mut self) -> io::Result<()> {
+        if self.role != Role::Server || !self.load.busy(Instant::now(), 1) {
+            return Ok(());
+        }
+        let Self {
+            socket,
+            hub,
+            last_end,
+            ..
+        } = self;
+        let Some(socket) = socket else {
+            return Ok(());
+        };
+        let mut taken = 0;
+        while taken < AT_ONCE && socket.try_recv(|event| hear(hub, last_end, event))? {
+            taken += 1;
+        }
+        #[cfg(test)]
+        tests::GATHERED.fetch_add(taken, std::sync::atomic::Ordering::Relaxed);
+        self.unflushed |= taken > 0;
+        self.load.busy(Instant::now(), taken as u32);
+        Ok(())
+    }
+
     async fn act(&mut self) -> io::Result<()> {
         while let Some(action) = self.hub.action() {
             match action {
                 Action::Send(conn, channel, message) => {
-                    let Some(socket) = &mut self.socket else {
-                        continue;
-                    };
-                    let Err(e) = socket.send(conn, channel as u8, &message).await else {
-                        continue;
-                    };
-                    let inner = e.get_ref().and_then(|e| e.downcast_ref::<SendError>());
-                    match inner.copied() {
-                        Some(error) => self.hub.refused(conn, error),
-                        None => return Err(e),
-                    }
+                    // A lone message leaves quickest when sent directly.
+                    let alone = !self.unflushed && !self.hub.has_actions();
+                    self.send(conn, channel, &message, alone).await?;
                 }
                 Action::Close(conn, code) => {
+                    self.flush().await?;
                     if let Some(socket) = &mut self.socket {
                         socket.close(conn, code).await?;
                     }
@@ -727,11 +782,68 @@ impl Driver {
                 }
             }
         }
+        self.flush().await?;
         if self.role == Role::Client {
             let much = self.queued() > ENOUGH;
             self.hub.congested(much);
         }
         Ok(())
+    }
+
+    /// Hand a message to the engine: at once, or queued until the next `flush`.
+    async fn send(
+        &mut self,
+        conn: ConnId,
+        channel: Channel,
+        message: &[u8],
+        now: bool,
+    ) -> io::Result<()> {
+        let Some(socket) = &mut self.socket else {
+            return Ok(());
+        };
+        let result = match now {
+            true => socket.send(conn, channel as u8, message).await,
+            false => {
+                self.unflushed = true;
+                socket.queue(conn, channel as u8, message)
+            }
+        };
+        let Err(e) = result else {
+            return Ok(());
+        };
+        let inner = e.get_ref().and_then(|e| e.downcast_ref::<SendError>());
+        match inner.copied() {
+            Some(error) => {
+                self.hub.refused(conn, error);
+                Ok(())
+            }
+            None => Err(e),
+        }
+    }
+
+    async fn flush(&mut self) -> io::Result<()> {
+        if std::mem::take(&mut self.unflushed)
+            && let Some(socket) = &mut self.socket
+        {
+            socket.flush().await?;
+        }
+        Ok(())
+    }
+}
+
+/// Tell the hub what the engine says.
+fn hear(hub: &mut Hub, last_end: &mut Option<Reason>, event: Engine<'_>) {
+    let now = Instant::now();
+    match event {
+        Engine::Connected { conn, peer } => hub.connected(now, conn, peer),
+        Engine::Message {
+            conn,
+            channel,
+            payload,
+        } => hub.message(now, conn, channel, payload),
+        Engine::Closed { conn, reason } => {
+            *last_end = Some(hub.closed(now, conn, reason));
+        }
     }
 }
 
@@ -886,6 +998,77 @@ mod tests {
                 assert!(matches!(soon(node.next()).await, Err(Error::Closed)));
             }
         }
+    }
+
+    /// Reads of the socket beyond the first in a turn, by all servers of this process.
+    pub(super) static GATHERED: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_flooded_server_loses_nothing_and_keeps_the_order() {
+        const CLIENTS: usize = 6;
+        const EACH: u32 = 3000;
+        let ids: Vec<_> = (0..CLIENTS)
+            .map(|_| Identity::generate().unwrap())
+            .collect();
+        let keys: Vec<_> = ids.iter().map(Identity::public).collect();
+        let (host, limits) = (Identity::generate().unwrap(), Limits::default());
+        let key = host.public();
+        let local = "127.0.0.1:0".parse().unwrap();
+        let mut server = Node::listen(local, host, keys, limits).await.unwrap();
+        let addr = server.local_addr();
+        tokio::spawn(async move {
+            loop {
+                match server.next().await.unwrap() {
+                    Event::JoinRequest(ask) => drop(ask.accept().await.unwrap()),
+                    Event::Message { room, from, body } => {
+                        room.send_to(from, &body).await.unwrap();
+                    }
+                    _ => {}
+                }
+            }
+        });
+        let before = GATHERED.load(std::sync::atomic::Ordering::Relaxed);
+        let mut all = tokio::task::JoinSet::new();
+        for id in ids {
+            all.spawn(async move {
+                let mut client = Node::connect(addr, key, id, Limits::default())
+                    .await
+                    .unwrap();
+                let room = client.join("a", b"").await.unwrap();
+                let send = async {
+                    for n in 0..EACH {
+                        room.send(&n.to_be_bytes()).await.unwrap();
+                    }
+                };
+                let hear = async {
+                    let mut next = 0;
+                    while next < EACH {
+                        if let Event::Message { body, .. } = client.next().await.unwrap() {
+                            assert_eq!(body[..], next.to_be_bytes());
+                            next += 1;
+                        }
+                    }
+                };
+                tokio::join!(send, hear);
+            });
+        }
+        soon(async { while all.join_next().await.transpose().unwrap().is_some() {} }).await;
+        let gathered = GATHERED.load(std::sync::atomic::Ordering::Relaxed) - before;
+        assert!(gathered > 0, "it was never busy, so this showed nothing");
+    }
+
+    #[test]
+    fn only_many_datagrams_make_a_server_busy() {
+        let start = Instant::now();
+        let after = |datagrams, passed| {
+            let mut load = Load::new(start);
+            assert!(!load.busy(start, datagrams), "nothing is known yet");
+            load.busy(start + passed, 1)
+        };
+        assert!(!after(BUSY - 1, WINDOW));
+        assert!(after(BUSY, WINDOW));
+        assert!(!after(BUSY, WINDOW * 2), "after a pause");
     }
 
     fn waiting() -> Waiting {

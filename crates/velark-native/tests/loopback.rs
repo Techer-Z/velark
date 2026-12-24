@@ -354,3 +354,67 @@ async fn the_end_of_a_session_does_not_wait_for_the_network() {
     assert_eq!(ended, Some(CloseReason::Local));
     serve.abort();
 }
+
+#[tokio::test]
+async fn queued_messages_share_a_datagram_and_waiting_ones_are_taken_without_sending() {
+    let (c, s) = configs();
+    let key = s.identity.public();
+    let mut server = AsyncSocket::listen(any(), s).await.unwrap();
+    let to = server.local_addr().unwrap();
+    let serve = tokio::spawn(async move {
+        let mut peer = None;
+        while peer.is_none() {
+            let connected = |e: Event<'_>| {
+                if let Event::Connected { conn, .. } = e {
+                    peer = Some(conn);
+                }
+            };
+            server.recv(connected).await.unwrap();
+        }
+        (server, peer.unwrap())
+    });
+    let (mut client, id) = AsyncSocket::connect(any(), to, key, c).await.unwrap();
+    client.send(id, 3, b"hello").await.unwrap();
+    let (mut server, peer) = serve.await.unwrap();
+    // Take what the handshake and the greeting left behind.
+    while tokio::time::timeout(WAIT, server.recv(|_| {}))
+        .await
+        .is_ok()
+    {}
+    while tokio::time::timeout(WAIT, client.recv(|_| {}))
+        .await
+        .is_ok()
+    {}
+
+    let before = server.endpoint().stats(peer).unwrap().packets_sent;
+    for i in 0..5u8 {
+        server.queue(peer, 3, &[i; 50]).unwrap();
+    }
+    assert_eq!(server.endpoint().stats(peer).unwrap().packets_sent, before);
+    server.flush().await.unwrap();
+    assert_eq!(
+        server.endpoint().stats(peer).unwrap().packets_sent,
+        before + 1
+    );
+
+    // They arrive as separate messages, in one take and without the client sending.
+    let sent = client.endpoint().stats(id).unwrap().packets_sent;
+    let mut got = vec![];
+    for _ in 0..100 {
+        let more = client
+            .try_recv(|e| {
+                if let Event::Message { payload, .. } = e {
+                    got.push(payload[0]);
+                }
+            })
+            .unwrap();
+        if !more {
+            if got.len() == 5 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+    assert_eq!(got, [0, 1, 2, 3, 4]);
+    assert_eq!(client.endpoint().stats(id).unwrap().packets_sent, sent);
+}
