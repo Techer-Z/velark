@@ -99,7 +99,11 @@ async fn with_internet(
         Ok(mapping) => mapping,
         Err(e) => {
             say(why_not(&e, port));
-            return work.await;
+            // Having listened for Ctrl+C once, it no longer ends the program by itself.
+            return tokio::select! {
+                done = work => done,
+                _ = &mut stop => Ok(()),
+            };
         }
     };
     say(format!(
