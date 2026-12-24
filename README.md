@@ -9,7 +9,7 @@
 * Voice with echo and noise removed, a volume for each person, and chat.
 * Friends elsewhere can join without you changing your router: the program asks it by itself, and if it refuses, a short code lets them in. This is new and has only met simulated routers.
 * The same invite works again tomorrow if your router forwards the port, or in your own network.
-* Encrypted between each of you and the computer with the room. That computer can hear everything.
+* End-to-end encrypted: only who has the invite can read and hear you. The exceptions are a room that you show to everybody in your network, and one of `velark-voice serve`.
 * Built on Rust libraries that you can use for games and anything else live, see below.
 
 **Experimental.** No independent security audit, and no real call between two homes that we know of: do not use it for anything sensitive. The programs are not signed, so your system warns before the first start. If in doubt, wear headphones.
@@ -40,7 +40,7 @@ One encrypted connection for games, voice, video, remote desktop and anything el
 | [`velark-compare`](crates/velark-compare/README.md) | – | Sends the same traffic over `velark-native`, Quinn, ENet and plain UDP |
 | [`velark-timer`](crates/velark-timer/src/lib.rs) | winmm, Winsock | Precise waiting on Windows, for `velark-native` |
 
-The two libraries, `velark` and `velark-native`, have separate APIs and cannot talk to each other. `velark-kit` is built on the second. A server owns **rooms**. Their members send messages, see **shared state**, make **calls** to the server and send **streams** of voice or video frames. A client that loses the server dials again and joins its rooms again. The server sees everything, there is no end-to-end encryption between members. The [framework design](docs/framework.md) describes it.
+The two libraries, `velark` and `velark-native`, have separate APIs and cannot talk to each other. `velark-kit` is built on the second. A server owns **rooms**. Their members send messages, see **shared state**, make **calls** to the server and send **streams** of voice or video frames. A client that loses the server dials again and joins its rooms again. The server sees everything that the members do not encrypt themselves, as `velark-voice` does. The [framework design](docs/framework.md) describes it.
 
 Not done: a relay for the few networks that let nobody in, video capture, and any test between real devices.
 

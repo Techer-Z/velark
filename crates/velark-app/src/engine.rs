@@ -212,6 +212,7 @@ pub mod tests {
             addrs: vec![silent.local_addr().unwrap()],
             key: [9; 32],
             door: None,
+            secret: None,
         };
         let (order, devices) = (Order::Join(invite), Devices::default());
         let call = engine.start(order, "ann", &devices, Arc::new(|| {}));

@@ -9,6 +9,7 @@ use velark_voice::{
     device,
     invite::{self, Invite},
     nearby,
+    private::Secret,
     session::{self, Devices, Opening},
 };
 
@@ -23,6 +24,8 @@ headphones.
   velark-voice find                      list the rooms in your network
   velark-voice join <addr> <key> <name>  enter a room by its address and key
   velark-voice serve [addr] [key-file]   only the room, by default on 0.0.0.0:7000
+  velark-voice private <invite>          make an invite of `serve` private: a new one that
+                                         keeps the computer with the room from listening
   velark-voice devices                   list microphones and speakers
 
 It uses the usual devices of your computer. To choose others, add a part of their name:
@@ -45,8 +48,13 @@ there, /quit leaves.
 
 The key of the room is kept in the file velark-voice.key of the folder you start it in, so
 the others can use the same line again. Whoever has that file can pose as your room.
-Whoever has an invite, or knows the address and the key, may enter. The computer with the room can hear
-everything. Over the internet, its router has to forward the UDP port to it, by --internet
+Whoever has an invite, or knows the address and the key, may enter.
+
+A room of `host` is encrypted from person to person: only who has the invite can listen.
+With --nearby, and with `serve`, it is only encrypted up to the computer with the room, which
+can hear everything. Nothing keeps a person in the room from recording it.
+
+Over the internet, its router has to forward the UDP port to it, by --internet
 or by hand.";
 
 const KEY_FILE: &str = "velark-voice.key";
@@ -191,6 +199,7 @@ async fn run() -> Result<(), Failure> {
                 addrs: vec![addr],
                 key,
                 door: None,
+                secret: None,
             };
             session::enter(&invite, name, &devices, typed(), print).await
         }
@@ -214,6 +223,16 @@ async fn run() -> Result<(), Failure> {
                 nearby: nearby.then_some(None),
             };
             session::run(opening, print).await
+        }
+        ["private", invite] => {
+            let mut invite = Invite::from_text(invite)?;
+            invite.secret = Some(Secret::new().ok_or("the system gives no random numbers")?);
+            println!(
+                "Everybody joins with this one, each with their own name at the end:\n\n  \
+                 velark-voice join {} <name>\n\nWho uses the old one hears none of you.",
+                invite.to_text()
+            );
+            Ok(())
         }
         ["devices"] => {
             let [microphones, speakers] = device::names();
