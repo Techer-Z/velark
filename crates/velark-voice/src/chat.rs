@@ -166,6 +166,11 @@ impl Client {
             .unwrap_or_else(|e| e.into_inner())
             .take_played(wanted);
         let (frame, speech) = processor.process(&frame, &far);
+        if self.voice.is_none() {
+            // Nothing recorded while muted may follow later.
+            *gate = Gate::default();
+            return;
+        }
         let mut through = [None, None];
         gate.push(at, frame, speech, |at, frame| {
             let free = usize::from(through[0].is_some());
