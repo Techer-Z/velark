@@ -6,6 +6,7 @@ use crate::{
     door::{self, Door, NoDoor, Way},
     invite::{self, Invite},
     nearby::{self, Known, Room},
+    private::Secret,
     reach,
 };
 use std::{
@@ -87,30 +88,39 @@ fn note(tell: &Tell, text: impl Into<String>) {
     tell(News::Note(text.into()));
 }
 
-fn invite(addrs: Vec<SocketAddr>, key: &PublicKey, anywhere: bool) -> News {
+/// What the invites of a room are made with.
+#[derive(Clone, Copy)]
+struct Keys {
+    room: PublicKey,
+    secret: Option<Secret>,
+}
+
+fn invite(addrs: Vec<SocketAddr>, keys: &Keys, anywhere: bool) -> News {
     let invite = Invite {
         addrs,
-        key: *key,
+        key: keys.room,
         door: None,
+        secret: keys.secret,
     }
     .to_text();
     News::Invite { invite, anywhere }
 }
 
 /// `own` come first, for friends who are at home with us.
-fn invite_for_all(own: &[SocketAddr], at: SocketAddr, key: &PublicKey) -> News {
+fn invite_for_all(own: &[SocketAddr], at: SocketAddr, keys: &Keys) -> News {
     let mut addrs = own.to_vec();
     addrs.truncate(invite::MOST - 1);
     addrs.push(at);
-    invite(addrs, key, true)
+    invite(addrs, keys, true)
 }
 
 /// For friends elsewhere who have to be let in one by one.
-fn invite_to_door(own: &[SocketAddr], at: SocketAddr, key: &PublicKey) -> News {
+fn invite_to_door(own: &[SocketAddr], at: SocketAddr, keys: &Keys) -> News {
     let invite = Invite {
         addrs: own.to_vec(),
-        key: *key,
+        key: keys.room,
         door: Some(at),
+        secret: keys.secret,
     };
     News::Door {
         invite: invite.to_text(),
@@ -161,7 +171,7 @@ fn take_codes(
 async fn with_door(
     port: u16,
     own: &[SocketAddr],
-    key: PublicKey,
+    keys: Keys,
     why: &Error,
     knocks: Receiver<SocketAddr>,
     tell: &Tell,
@@ -177,9 +187,9 @@ async fn with_door(
         Ok(door) => door,
         Err(e) => return e,
     };
-    tell(invite_to_door(own, door.public, &key));
+    tell(invite_to_door(own, door.public, &keys));
     let room = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-    let moved = |at| tell(invite_to_door(own, at, &key));
+    let moved = |at| tell(invite_to_door(own, at, &keys));
     door.host(room, knocks, moved).await;
     NoDoor::Silent
 }
@@ -189,7 +199,7 @@ async fn with_door(
 async fn with_internet(
     port: u16,
     own: &[SocketAddr],
-    key: PublicKey,
+    keys: Keys,
     knocks: Option<Receiver<SocketAddr>>,
     tell: Tell,
     work: impl Future<Output = Result<(), Failure>>,
@@ -213,7 +223,7 @@ async fn with_internet(
         (Err(e), None) => {
             let other_way = async {
                 if let Some(knocks) = knocks {
-                    let no = with_door(port, own, key, &e, knocks, &tell).await;
+                    let no = with_door(port, own, keys, &e, knocks, &tell).await;
                     note(&tell, format!("* that did not work either: {no}."));
                 }
                 note(&tell, why_not(&e, port));
@@ -237,7 +247,7 @@ async fn with_internet(
             mapping.protocol()
         ),
     );
-    tell(invite_for_all(own, mapping.external(), &key));
+    tell(invite_for_all(own, mapping.external(), &keys));
     note(
         &tell,
         "* whoever has that invite can enter. Leaving closes the port again.",
@@ -247,7 +257,7 @@ async fn with_internet(
             done = &mut work => break done,
             _ = &mut stop => break Ok(()),
             Some(event) = mapping.next_event() => match event {
-                Event::Changed(at) | Event::Recovered(at) => tell(invite_for_all(own, at, &key)),
+                Event::Changed(at) | Event::Recovered(at) => tell(invite_for_all(own, at, &keys)),
                 Event::Failed(e) => note(&tell, format!(
                     "* the router did not renew the port: {e}. Trying again."
                 )),
@@ -312,12 +322,25 @@ impl Drop for Until {
     }
 }
 
-/// Open a room and run `work` in it, which gets the server, its key and its address here.
+/// The secret of the room with this key file, in a file beside it, so that an invite works
+/// again tomorrow.
+fn stored_secret(key_file: &Path) -> Result<Secret, Failure> {
+    let mut path = key_file.as_os_str().to_owned();
+    path.push(".secret");
+    let path = Path::new(&path);
+    // A key pair that is never shown to anybody, only to make the secret from it.
+    let stored = stored_identity(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(Secret::from_key(&stored.public()))
+}
+
+/// Open a room and run `work` in it, which gets the server, its keys and its address here.
+/// `talked_in` if somebody here takes part, and so may know the secret of the room.
 async fn with_room<W: Future<Output = Result<(), Failure>>>(
     opening: Opening<'_>,
+    talked_in: bool,
     knocks: Option<Receiver<SocketAddr>>,
     tell: Tell,
-    work: impl FnOnce(Node, PublicKey, SocketAddr) -> W,
+    work: impl FnOnce(Node, Keys, SocketAddr) -> W,
 ) -> Result<(), Failure> {
     let Opening {
         addr,
@@ -329,7 +352,13 @@ async fn with_room<W: Future<Output = Result<(), Failure>>>(
         return Err("--internet and --nearby need an address that others can reach".into());
     }
     let identity = stored_identity(key_file).map_err(|e| format!("{}: {e}", key_file.display()))?;
+    // Whoever finds the room in the network has no invite, and so could not get the secret.
+    let secret = match talked_in && nearby.is_none() {
+        true => Some(stored_secret(key_file)?),
+        false => None,
+    };
     let key = identity.public();
+    let keys = Keys { room: key, secret };
     let node = listen(addr, identity).await?;
     let here = node.local_addr();
     let ips = match addr.ip() {
@@ -344,7 +373,7 @@ async fn with_room<W: Future<Output = Result<(), Failure>>>(
             key: key_to_text(&key),
         });
     } else {
-        tell(invite(own.clone(), &key, false));
+        tell(invite(own.clone(), &keys, false));
     }
     let _shown = Until(match nearby {
         Some(name) => show_nearby(port, key, name, &tell).await,
@@ -352,9 +381,9 @@ async fn with_room<W: Future<Output = Result<(), Failure>>>(
     });
     // Nobody lets anybody in to a room that is not open to the internet.
     let knocks = knocks.filter(|_| internet);
-    let work = work(node, key, here);
+    let work = work(node, keys, here);
     if internet {
-        with_internet(port, &own, key, knocks, tell, work).await
+        with_internet(port, &own, keys, knocks, tell, work).await
     } else {
         work.await
     }
@@ -373,9 +402,10 @@ pub async fn host(
     let wishes = take_codes(wishes, knocks, tell.clone());
     with_room(
         opening,
+        true,
         Some(knocked),
         tell,
-        async move |node, key, here| {
+        async move |node, keys, here| {
             // The client tells who comes and goes.
             let _room = Until(Some(tokio::spawn(async move {
                 let _ = serve(node, Arc::new(|_| {})).await;
@@ -384,7 +414,8 @@ pub async fn host(
             let visit = Visit {
                 addrs: &here,
                 door: None,
-                key,
+                key: keys.room,
+                secret: keys.secret,
                 name,
                 raw: devices.raw,
                 push_to_talk: devices.push_to_talk,
@@ -400,7 +431,12 @@ pub async fn host(
 pub async fn run(opening: Opening<'_>, tell: Tell) -> Result<(), Failure> {
     let news = tell.clone();
     let say = Arc::new(move |line| news(News::Note(line)));
-    with_room(opening, None, tell, |node, _, _| serve(node, say)).await
+    note(
+        &tell,
+        "* this computer can hear what is said in the room. To prevent that, one of you makes \
+         the invite private, on another computer: velark-voice private <invite>",
+    );
+    with_room(opening, false, None, tell, |node, _, _| serve(node, say)).await
 }
 
 /// The rooms in this network that want to be found.
@@ -430,6 +466,7 @@ pub async fn enter_nearby(
         addrs: &room.addrs,
         door: None,
         key: room.key,
+        secret: None,
         name,
         raw: devices.raw,
         push_to_talk: devices.push_to_talk,
@@ -480,6 +517,7 @@ pub async fn enter(
         addrs: &invite.addrs,
         door: way.as_ref().map(|way| way.dial),
         key: invite.key,
+        secret: invite.secret,
         name,
         raw: devices.raw,
         push_to_talk: devices.push_to_talk,
@@ -582,7 +620,11 @@ mod tests {
     fn the_internet_invite_has_the_home_address_too() {
         let own = [1, 2, 3, 4].map(|n| SocketAddr::from(([192, 168, 0, n], 7000)));
         let public = "203.0.113.5:7000".parse().unwrap();
-        let News::Invite { invite, anywhere } = invite_for_all(&own, public, &[9; 32]) else {
+        let keys = Keys {
+            room: [9; 32],
+            secret: Some(Secret([5; 16])),
+        };
+        let News::Invite { invite, anywhere } = invite_for_all(&own, public, &keys) else {
             panic!("no invite");
         };
         let invite = Invite::from_text(&invite).unwrap();
@@ -639,7 +681,7 @@ mod tests {
         };
         let (knocks, knocked) = mpsc::channel(8);
         let tell: Tell = Arc::new(|_| {});
-        let done = with_room(opening, Some(knocked), tell, async |_, _, _| {
+        let done = with_room(opening, true, Some(knocked), tell, async |_, _, _| {
             // Otherwise a code is said to let them in, and the ninth stops all typing.
             assert!(knocks.is_closed());
             Ok(())

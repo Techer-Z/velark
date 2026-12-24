@@ -1,13 +1,14 @@
 //! The server and the client of the voice chat.
 use crate::{
     device::Captured,
+    private::{self, Got, Private, Secret},
     process::{Gate, Processor},
     reach,
     sound::{FRAME, Mixer, Packer, unpack},
     talk::Switch,
 };
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     error::Error,
     fmt,
     net::SocketAddr,
@@ -29,6 +30,9 @@ pub type Tell = Arc<dyn Fn(News) + Send + Sync>;
 /// What happened, for the user. As text it is the line for a terminal.
 #[derive(Debug, Clone, PartialEq)]
 pub enum News {
+    /// Whether what we say is encrypted for the people in the room only. Otherwise the computer
+    /// with the room can read and hear it.
+    Private(bool),
     /// We are in the room, under this name.
     Entered(String),
     /// Somebody is in the room, also we ourselves.
@@ -82,6 +86,12 @@ pub enum News {
 impl fmt::Display for News {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Private(true) => f.write_str(
+                "* encrypted from person to person: only who has the invite can read and hear you",
+            ),
+            Self::Private(false) => f.write_str(
+                "* encrypted up to the computer with the room, which can read and hear everything",
+            ),
             Self::Entered(name) => write!(f, "* you are in the room as {name}"),
             Self::Here(name) => write!(f, "* {name} is here"),
             Self::Left(name) => write!(f, "* {name} left"),
@@ -169,6 +179,8 @@ const BAD_NAME: u8 = 1;
 const NAME_TAKEN: u8 = 2;
 /// How often to tell that somebody is talking.
 const HEARD_EVERY: Duration = Duration::from_millis(100);
+/// How long a message waits for the keys of who has just come.
+const SETTLE: Duration = Duration::from_secs(5);
 /// The code of the kick for a member that has come back as a new one.
 const REPLACED: u8 = 3;
 
@@ -279,9 +291,31 @@ pub async fn serve(mut node: Node, say: Say) -> Result<(), Failure> {
 
 // ---- client ----
 
+/// The encryption of a private room.
+struct Lock {
+    secret: Secret,
+    key: PublicKey,
+    /// Nothing without a session. Then nothing is sent either.
+    open: Option<Private>,
+}
+impl Lock {
+    async fn renew(&mut self, room: &Room, name: &str) {
+        let me = room.me().await.ok();
+        self.open = me.and_then(|me| Private::new(self.secret, self.key, name, me.get()));
+    }
+}
+
 struct Client {
     me: String,
     room: Room,
+    lock: Option<Lock>,
+    /// What was said while somebody's keys were on their way, and until when it waits.
+    waiting: Vec<String>,
+    settle: Option<Instant>,
+    /// Who the user knows to be here without the secret.
+    named: BTreeSet<u32>,
+    /// Whether the user knows that the room is private and we lack the secret.
+    told: bool,
     tell: Tell,
     names: BTreeMap<u32, String>,
     /// How loud to play whom, where it is not as it comes. By name, since who comes back is
@@ -307,13 +341,19 @@ impl Client {
     }
     /// The state may still be on its way, so a number has to do sometimes.
     fn name_of(&self, member: MemberId) -> String {
-        let name = self.names.get(&member.get());
-        name.cloned()
+        self.known_name(member)
             .unwrap_or_else(|| format!("member {}", member.get()))
+    }
+    /// What the keys of somebody say goes before what the room says.
+    fn known_name(&self, member: MemberId) -> Option<String> {
+        let open = self.lock.as_ref().and_then(|lock| lock.open.as_ref());
+        let proven = open.and_then(|open| open.name(member.get()));
+        let name = proven.or_else(|| self.names.get(&member.get()).map(String::as_str));
+        name.map(str::to_owned)
     }
     fn who(&self) -> Vec<String> {
         let mut names: Vec<_> = self.names.values().cloned().collect();
-        let mut seen = std::collections::BTreeSet::new();
+        let mut seen = BTreeSet::new();
         names.retain(|n| seen.insert(n.clone()));
         names
     }
@@ -326,6 +366,99 @@ impl Client {
         if last.is_none_or(|at| now.duration_since(*at) >= HEARD_EVERY) {
             self.heard.insert(name.to_owned(), now);
             (self.tell)(News::Heard(name.to_owned()));
+        }
+    }
+
+    /// Give our keys to who has come, or answer who gives us theirs.
+    async fn hand_over(&mut self, message: Option<Vec<u8>>) {
+        if let Some(message) = message {
+            // If the session is gone, all of it begins anew.
+            let _ = self.room.send(&message).await;
+        }
+        let open = self.lock.as_ref().and_then(|lock| lock.open.as_ref());
+        if self.settle.is_some() && !open.is_some_and(Private::settling) {
+            self.settled().await;
+        }
+    }
+
+    /// Everybody has our keys, or takes too long.
+    async fn settled(&mut self) {
+        self.settle = None;
+        let open = self.lock.as_ref().and_then(|lock| lock.open.as_ref());
+        let strangers = open.map_or(vec![], |open| open.strangers().collect());
+        for member in strangers {
+            if !self.named.insert(member) {
+                continue;
+            }
+            let name = self.names.get(&member).map_or("somebody", String::as_str);
+            self.note(format!(
+                "* {name} is here without the secret of this room, so you cannot hear or read \
+                 each other. They need the new invite, and the newest program."
+            ));
+        }
+        self.say_waiting().await;
+    }
+
+    async fn say_waiting(&mut self) {
+        for text in std::mem::take(&mut self.waiting) {
+            self.say(text).await;
+        }
+    }
+
+    async fn say(&mut self, text: String) {
+        let sent = match &mut self.lock {
+            None => self
+                .room
+                .send(text.as_bytes())
+                .await
+                .map_err(|e| e.to_string()),
+            Some(lock) => match lock
+                .open
+                .as_mut()
+                .and_then(|open| open.say(text.as_bytes()))
+            {
+                Some(sealed) => self.room.send(&sealed).await.map_err(|e| e.to_string()),
+                None => Err("there is no connection".into()),
+            },
+        };
+        if let Err(why) = sent {
+            (self.tell)(News::Unsent { text, why });
+        }
+    }
+
+    async fn message(&mut self, from: MemberId, body: Vec<u8>) {
+        let Some(lock) = &mut self.lock else {
+            if private::is_private(&body) {
+                self.lacks_secret();
+                return;
+            }
+            let (from, text) = (self.name_of(from), clean(&body));
+            (self.tell)(News::Said { from, text });
+            return;
+        };
+        let Some(open) = &mut lock.open else { return };
+        match open.receive(from.get(), &body) {
+            Got::Handshake(reply) => self.hand_over(reply).await,
+            Got::Said { name, body, missed } => {
+                if missed > 0 {
+                    self.note(format!(
+                        "* the room held back {missed} of the messages of {name}"
+                    ));
+                }
+                let text = clean(&body);
+                (self.tell)(News::Said { from: name, text });
+            }
+            // Who sends it was named by `settled`.
+            Got::Refused => {}
+        }
+    }
+
+    fn lacks_secret(&mut self) {
+        if !std::mem::replace(&mut self.told, true) {
+            self.note(
+                "* this room is private, and your invite lacks its secret: you cannot hear or \
+                 read the others. Ask for the new invite. What you write is not private.",
+            );
         }
     }
 
@@ -377,7 +510,13 @@ impl Client {
         let Some(voice) = self.voice.as_ref() else {
             return;
         };
-        let packed = self.packer.pack(frame);
+        let mut packed = self.packer.pack(frame).to_vec();
+        if let Some(lock) = &mut self.lock {
+            let Some(sealed) = lock.open.as_mut().and_then(|open| open.talk(&packed)) else {
+                return;
+            };
+            packed = sealed;
+        }
         // A frame that is not taken is a frame lost, which the listeners bridge.
         if voice.push(at, &packed) == Err(StreamError::Closed) {
             self.voice = None;
@@ -394,8 +533,15 @@ impl Client {
                 frame,
                 ..
             } => {
-                if let Some(sound) = unpack(&frame.data) {
-                    let name = self.names.get(&from.get()).cloned();
+                let data = match &mut self.lock {
+                    None => Some(frame.data),
+                    Some(lock) => {
+                        let open = lock.open.as_mut();
+                        open.and_then(|open| open.hear(from.get(), &frame.data))
+                    }
+                };
+                if let Some(sound) = data.and_then(|data| unpack(&data)) {
+                    let name = self.known_name(from);
                     let volume = match &name {
                         Some(name) => self.volumes.get(name).copied().unwrap_or(1.0),
                         // The name is still on its way. It could be anybody's, also of
@@ -412,11 +558,21 @@ impl Client {
                 }
             }
             Event::StreamClosed { from, stream, .. } => self.voices().remove(&(from, stream)),
-            Event::Message { from, body, .. } => {
-                (self.tell)(News::Said {
-                    from: self.name_of(from),
-                    text: clean(&body),
-                });
+            Event::Message { from, body, .. } => self.message(from, body).await,
+            Event::MemberJoined { member, .. } => {
+                let open = self.lock.as_mut().and_then(|lock| lock.open.as_mut());
+                if let Some(open) = open {
+                    let hello = open.joined(member.get());
+                    self.settle = Some(Instant::now() + SETTLE);
+                    self.hand_over(hello).await;
+                }
+            }
+            Event::MemberLeft { member, .. } => {
+                let open = self.lock.as_mut().and_then(|lock| lock.open.as_mut());
+                if let Some(open) = open {
+                    open.left(member.get());
+                    self.hand_over(None).await;
+                }
             }
             Event::State {
                 key,
@@ -445,6 +601,12 @@ impl Client {
             Event::Disconnected { reconnecting, .. } => {
                 self.voice = None;
                 self.voices().clear();
+                self.settle = None;
+                self.named.clear();
+                if let Some(lock) = &mut self.lock {
+                    lock.open = None;
+                }
+                self.say_waiting().await;
                 (self.tell)(News::Lost {
                     again: reconnecting,
                 });
@@ -452,6 +614,9 @@ impl Client {
             // We are in again, as a new member of what may be a new server.
             Event::Rejoined { room, .. } => {
                 self.room = room;
+                if let Some(lock) = &mut self.lock {
+                    lock.renew(&self.room, &self.me).await;
+                }
                 (self.tell)(News::Back);
                 self.unmute().await;
             }
@@ -466,7 +631,10 @@ impl Client {
     /// Returns false to leave.
     async fn wish(&mut self, wish: Wish) -> bool {
         match wish {
-            Wish::Leave => return false,
+            Wish::Leave => {
+                self.say_waiting().await;
+                return false;
+            }
             Wish::Who => (self.tell)(News::Who(self.who())),
             Wish::Mute if !self.has_mic => self.note("* you have no microphone"),
             Wish::Mute => {
@@ -488,9 +656,11 @@ impl Client {
             Wish::Help => self.note("* commands: /mute, /who, /quit"),
             Wish::Say(text) if text.trim().is_empty() => {}
             Wish::Say(text) => {
-                if let Err(e) = self.room.send(text.trim().as_bytes()).await {
-                    let why = e.to_string();
-                    (self.tell)(News::Unsent { text, why });
+                let text = text.trim().to_owned();
+                if self.settle.is_some() {
+                    self.waiting.push(text);
+                } else {
+                    self.say(text).await;
                 }
             }
         }
@@ -505,6 +675,8 @@ pub struct Visit<'a> {
     /// Our end of a way to its door, if it has one. Tried until somebody opens.
     pub door: Option<SocketAddr>,
     pub key: PublicKey,
+    /// Encrypt for who has it too. Without it, the room can read and hear everything.
+    pub secret: Option<Secret>,
     pub name: &'a str,
     /// Send what the microphone hears as it is, without cleaning it.
     pub raw: bool,
@@ -532,11 +704,25 @@ pub async fn join(
         Err(JoinError::Refused(BAD_NAME)) => return Err("the server refused that name".into()),
         Err(e) => return Err(e.into()),
     };
+    let mut lock = visit.secret.map(|secret| Lock {
+        secret,
+        key: visit.key,
+        open: None,
+    });
+    if let Some(lock) = &mut lock {
+        lock.renew(&room, visit.name).await;
+    }
     tell(News::Entered(visit.name.into()));
+    tell(News::Private(lock.is_some()));
     let mut mic = ready();
     let mut client = Client {
         me: visit.name.into(),
         room,
+        lock,
+        waiting: vec![],
+        settle: None,
+        named: BTreeSet::new(),
+        told: false,
         tell,
         names: BTreeMap::new(),
         volumes: visit.volumes,
@@ -557,7 +743,15 @@ pub async fn join(
                 None => std::future::pending().await,
             }
         };
+        let settle = client.settle;
+        let settled = async {
+            match settle {
+                Some(at) => tokio::time::sleep_until(at.into()).await,
+                None => std::future::pending().await,
+            }
+        };
         tokio::select! {
+            () = settled => client.settled().await,
             wish = wishes.recv() => match wish {
                 Some(wish) => if !client.wish(wish).await {
                     break;
@@ -640,7 +834,16 @@ mod tests {
         hertz: Option<f32>,
         raw: bool,
     ) -> Person {
-        enter_with(addr, key, name, hertz, raw, false)
+        enter_with(addr, key, name, hertz, raw, false, None)
+    }
+    const SECRET: Secret = Secret([5; 16]);
+    fn enter_private(
+        addr: SocketAddr,
+        key: PublicKey,
+        name: &'static str,
+        hertz: Option<f32>,
+    ) -> Person {
+        enter_with(addr, key, name, hertz, true, false, Some(SECRET))
     }
     fn enter_with(
         addr: SocketAddr,
@@ -649,6 +852,7 @@ mod tests {
         hertz: Option<f32>,
         raw: bool,
         push_to_talk: bool,
+        secret: Option<Secret>,
     ) -> Person {
         let (log, voices) = (Log::default(), Voices::default());
         let (typed, lines) = mpsc::channel(8);
@@ -681,6 +885,7 @@ mod tests {
                 addrs: &[addr],
                 door: None,
                 key,
+                secret,
                 name,
                 raw,
                 push_to_talk,
@@ -969,6 +1174,7 @@ mod tests {
                 addrs: &[addr],
                 door: None,
                 key,
+                secret: None,
                 name: "ben",
                 raw: true,
                 push_to_talk: false,
@@ -1014,6 +1220,7 @@ mod tests {
                 addrs: &[addr],
                 door: None,
                 key,
+                secret: None,
                 name: "ben",
                 raw: true,
                 push_to_talk: false,
@@ -1064,7 +1271,7 @@ mod tests {
     #[tokio::test]
     async fn with_push_to_talk_nothing_goes_out_unless_the_key_is_held() {
         let (addr, key, _server) = a_room().await;
-        let ann = enter_with(addr, key, "ann", Some(400.0), true, true);
+        let ann = enter_with(addr, key, "ann", Some(400.0), true, true, None);
         let ben = enter(addr, key, "ben", None);
         ben.log.wait("* ann is here").await;
         ann.log.wait("* ben is here").await;
@@ -1092,6 +1299,124 @@ mod tests {
         // Pressed, and the release never comes.
         ann.typed.send(Wish::Talk(true)).await.unwrap();
         assert!(loudness(&ben).await < 0.01, "stuck open");
+    }
+
+    /// A room that writes down what it is given to pass on.
+    async fn a_curious_room() -> (SocketAddr, PublicKey, Arc<Mutex<Vec<u8>>>) {
+        let identity = Identity::generate().unwrap();
+        let key = identity.public();
+        let addr = "127.0.0.1:0".parse().unwrap();
+        let mut node = listen(addr, identity).await.unwrap();
+        let addr = node.local_addr();
+        let seen = Arc::new(Mutex::new(vec![]));
+        let notes = seen.clone();
+        tokio::spawn(async move {
+            while let Ok(event) = node.next().await {
+                match event {
+                    Event::JoinRequest(ask) => {
+                        let name = ask.ticket().to_vec();
+                        let (room, member) = ask.accept().await.unwrap();
+                        room.set(member.get(), &name).await.unwrap();
+                    }
+                    Event::Message { room, from, body } => {
+                        notes.lock().unwrap().extend(&body);
+                        room.send_to_others(from, &body).await.unwrap();
+                    }
+                    _ => {}
+                }
+            }
+        });
+        (addr, key, seen)
+    }
+
+    #[tokio::test]
+    async fn in_a_private_room_people_understand_each_other_and_the_room_does_not() {
+        let (addr, key, seen) = a_curious_room().await;
+        let ann = enter_private(addr, key, "ann", Some(400.0));
+        ann.log.wait("person to person").await;
+        // Said to nobody, and before ben came.
+        ann.typed.send("anybody here?".into()).await.unwrap();
+        ann.log.wait("* ann is here").await;
+        let ben = enter_private(addr, key, "ben", Some(1000.0));
+        ben.log.wait("* ann is here").await;
+        // At once, while the keys are still on their way.
+        ben.typed
+            .send("the treasure is under the oak".into())
+            .await
+            .unwrap();
+        ann.log.wait("ben: the treasure is under the oak").await;
+        ann.typed.send("on my way".into()).await.unwrap();
+        ben.log.wait("ann: on my way").await;
+        let tones = [400.0, 1000.0];
+        sleep(Duration::from_millis(500)).await;
+        let (a, b) = tokio::join!(ann.listen(tones), ben.listen(tones));
+        assert!(a.0[1] > 0.17 && b.0[0] > 0.17, "{a:?} {b:?}");
+        let seen = seen.lock().unwrap();
+        for word in ["treasure", "on my way", "anybody"] {
+            assert!(!seen.windows(word.len()).any(|w| w == word.as_bytes()));
+        }
+        assert!(
+            !ben.log
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|l| l.contains("anybody"))
+        );
+    }
+
+    #[tokio::test]
+    async fn who_lacks_the_secret_hears_nothing_and_everybody_is_told() {
+        let (addr, key, _server) = a_room().await;
+        let ann = enter_private(addr, key, "ann", Some(400.0));
+        ann.log.wait("* ann is here").await;
+        let ben = enter(addr, key, "ben", Some(1000.0));
+        ben.log.wait("up to the computer with the room").await;
+        ben.log.wait("your invite lacks its secret").await;
+        ann.typed.send("for friends only".into()).await.unwrap();
+        ann.log.wait("* ben is here without the secret").await;
+        ben.typed.send("let me in".into()).await.unwrap();
+        // Somebody else who has it, and is heard as ever.
+        let mia = enter_private(addr, key, "mia", None);
+        mia.log.wait("* ann is here").await;
+        ann.typed.send("hello mia".into()).await.unwrap();
+        mia.log.wait("ann: hello mia").await;
+        let tones = [400.0, 1000.0];
+        let (a, b) = tokio::join!(ann.listen(tones), ben.listen(tones));
+        assert!(a.1 < 0.001 && b.1 < 0.001, "{a:?} {b:?}");
+        assert!(mia.listen(tones).await.0[0] > 0.17);
+        for person in [&ann, &ben, &mia] {
+            let log = person.log.0.lock().unwrap();
+            let bad = |l: &&String| l.contains("friends only") || l.contains("let me in");
+            assert_eq!(log.iter().find(bad), None);
+            let named = |l: &&String| l.contains("without the secret");
+            assert!(log.iter().filter(named).count() <= 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_private_room_is_private_again_after_a_lost_connection() {
+        let (addr, key, seen) = a_curious_room().await;
+        let (through, cut) = relay(addr).await;
+        let ann = enter_private(through, key, "ann", Some(400.0));
+        let ben = enter_private(addr, key, "ben", None);
+        ann.log.wait("* ben is here").await;
+        ben.log.wait("* ann is here").await;
+        cut.store(true, Ordering::Relaxed);
+        ann.log.wait("lost the server").await;
+        ann.typed.send("into the void".into()).await.unwrap();
+        ann.log.wait("* not sent").await;
+        cut.store(false, Ordering::Relaxed);
+        ann.log.wait("back in the room").await;
+        ann.typed.send("here again".into()).await.unwrap();
+        ben.log.wait("ann: here again").await;
+        ben.typed.send("welcome back".into()).await.unwrap();
+        ann.log.wait("ben: welcome back").await;
+        assert!(loudness(&ben).await > 0.17);
+        let seen = seen.lock().unwrap();
+        for word in ["void", "again", "welcome"] {
+            assert!(!seen.windows(word.len()).any(|w| w == word.as_bytes()));
+        }
     }
 
     /// Passes packets between one client and the server, until it is cut.
@@ -1129,7 +1454,7 @@ mod tests {
     async fn coming_back_after_a_lost_connection_opens_no_microphone() {
         let (addr, key, _server) = a_room().await;
         let (through, cut) = relay(addr).await;
-        let ann = enter_with(through, key, "ann", Some(400.0), true, true);
+        let ann = enter_with(through, key, "ann", Some(400.0), true, true, None);
         let ben = enter(addr, key, "ben", None);
         ann.log.wait("* ben is here").await;
         let held = hold(&ann);

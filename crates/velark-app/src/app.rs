@@ -52,6 +52,8 @@ struct InRoom {
     me: String,
     own: bool,
     entered: bool,
+    /// Encrypted from person to person.
+    private: bool,
     leaving: bool,
     lost: bool,
     /// Who is here, and when we last heard them.
@@ -99,6 +101,7 @@ impl InRoom {
     fn news(&mut self, news: News) -> bool {
         match news {
             News::Entered(_) => self.entered = true,
+            News::Private(private) => self.private = private,
             News::Here(name) => {
                 if name != self.me {
                     self.say(None, format!("{name} is here."));
@@ -304,6 +307,7 @@ impl App {
             me,
             own,
             entered: false,
+            private: false,
             leaving: false,
             lost: false,
             people: BTreeMap::new(),
@@ -456,7 +460,10 @@ impl App {
                      you let each friend in with a code.",
                 );
             ui.checkbox(&mut self.nearby, "Show it to everybody in this network")
-                .on_hover_text("They see your name and can enter without an invite.");
+                .on_hover_text(
+                    "They see your name and can enter without an invite. Such a room is not \
+                     end-to-end encrypted, since they do not get its secret.",
+                );
             go = main_button(ui, ready, "Start");
         });
         if go {
@@ -760,6 +767,20 @@ fn bar(ui: &mut Ui, room: &mut InRoom) -> bool {
         };
         dot(ui, color);
         ui.label(RichText::new(text).strong());
+        let (color, text, hint) = match room.private {
+            true => (
+                GREEN,
+                "End-to-end encrypted",
+                "Only who has the invite can read and hear you. Nothing keeps a person in the \
+                 room from recording it.",
+            ),
+            false => (
+                QUIET,
+                "Encrypted to the host",
+                "The computer with the room can read and hear everything.",
+            ),
+        };
+        ui.label(RichText::new(text).color(color)).on_hover_text(hint);
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let (text, hint) = if room.own {
                 ("End the room", "You opened it, so it ends for everybody.")
@@ -1299,6 +1320,23 @@ mod tests {
     }
 
     #[test]
+    fn it_says_how_private_a_room_is() {
+        let (mut ann, mut ben) = (window("private"), window("friend"));
+        click(&mut ann, "Start");
+        wait(&mut [&mut ann], "End-to-end encrypted");
+        let invite = ann.state().room.as_ref().unwrap().invite.clone();
+        let mut invite = Invite::from_text(&invite.unwrap().0).unwrap();
+        assert!(invite.secret.is_some());
+        // An invite from before the room was private.
+        invite.secret = None;
+        ben.state_mut().go(Order::Join(invite));
+        wait(&mut [&mut ben, &mut ann], "lacks its secret");
+        assert!(ben.query_by_label("Encrypted to the host").is_some());
+        assert!(ben.query_by_label("End-to-end encrypted").is_none());
+        wait(&mut [&mut ann, &mut ben], "without the secret");
+    }
+
+    #[test]
     fn the_sound_card_unfolds_into_view() {
         let mut ann = window("small");
         ann.set_size(vec2(860.0, 620.0));
@@ -1574,6 +1612,7 @@ mod tests {
             addrs: vec![silent.local_addr().unwrap()],
             key: [9; 32],
             door: None,
+            secret: None,
         }));
         ann.run_steps(2);
         let before = Instant::now();

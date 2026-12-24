@@ -4384,9 +4384,12 @@ name = "velark-voice"
 version = "0.4.0"
 dependencies = [
  "cpal",
+ "ring",
+ "snow",
  "tokio",
  "velark-kit",
  "velark-portmap",
+ "zeroize",
 ]
 
 [[package]]
