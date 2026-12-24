@@ -156,7 +156,7 @@ fn take_codes(
     rest
 }
 
-/// Run `work` with a door for friends elsewhere, since the router did not forward the port
+/// Keep a door open for friends elsewhere, since the router did not forward the port
 /// for the reason `why`.
 async fn with_door(
     port: u16,
