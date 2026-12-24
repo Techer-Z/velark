@@ -1,10 +1,31 @@
 # Velark
 
-Velark is a real-time networking library for Rust, growing into a universal framework: one encrypted connection for games, voice, video, remote desktop and anything else live.
+**Talk with friends without an account.** One of you opens a room, the others paste an invite. The room runs on that person's own computer, and no company sits in between.
 
-Each kind of data gets the delivery it needs. A player position only matters while it is the newest. Voice is useful in time or not at all. A button press must arrive, in order. None of them waits for another.
+![The window of the voice chat: four people in a room, one of them talking, and a chat beside it](docs/app.png)
 
-**Experimental.** It has had no independent security audit and no test on a real network. The API and both protocols can still change. Do not use it for anything sensitive yet.
+**[Download for Windows, Linux and macOS](https://github.com/Techer-Z/velark/releases)** · [How to use it](crates/velark-app/README.md) · [For the terminal](crates/velark-voice/README.md)
+
+* Voice with echo and noise removed, a volume for each person, and chat.
+* Friends elsewhere can join without you changing your router: the program asks it by itself, and if it refuses, a short code lets them in. This is new and has only met simulated routers.
+* The same invite works again tomorrow if your router forwards the port, or in your own network.
+* Encrypted between each of you and the computer with the room. That computer can hear everything.
+* Built on Rust libraries that you can use for games and anything else live, see below.
+
+**Experimental.** No independent security audit, and no real call between two homes that we know of: do not use it for anything sensitive. The programs are not signed, so your system warns before the first start. If in doubt, wear headphones.
+
+## Build it yourself
+
+```sh
+cargo run --release -p velark-app                 # opens a window
+cargo run --release -p velark-voice -- host ann   # the same in a terminal
+```
+
+On Linux that needs `libasound2-dev`, and so does anything with `--workspace`.
+
+# The libraries
+
+One encrypted connection for games, voice, video, remote desktop and anything else live. Each kind of data gets the delivery it needs. A player position only matters while it is the newest. Voice is useful in time or not at all. A button press must arrive, in order. None of them waits for another. The API and both protocols can still change.
 
 ## What is here
 
@@ -21,20 +42,9 @@ Each kind of data gets the delivery it needs. A player position only matters whi
 
 The two libraries, `velark` and `velark-native`, have separate APIs and cannot talk to each other. `velark-kit` is built on the second. A server owns **rooms**. Their members send messages, see **shared state**, make **calls** to the server and send **streams** of voice or video frames. A client that loses the server dials again and joins its rooms again. The server sees everything, there is no end-to-end encryption between members. The [framework design](docs/framework.md) describes it.
 
-Not done: direct connections between clients through home routers, video capture, and any test between real devices.
+Not done: a relay for the few networks that let nobody in, video capture, and any test between real devices.
 
 Browsers are out of reach, because they do not offer raw UDP.
-
-## Talk to somebody
-
-Take a ready-made program from the [releases](https://github.com/Techer-Z/velark/releases), or build it:
-
-```sh
-cargo run --release -p velark-app                 # opens a window
-cargo run --release -p velark-voice -- host ann   # the same in a terminal
-```
-
-One person starts a room and sends the invite to the others, who paste it. See [velark-app](crates/velark-app/README.md). It cancels echo and noise, which is new: if in doubt, wear headphones. On Linux it needs `libasound2-dev` to build, and so does anything with `--workspace`.
 
 ## Try `velark`
 

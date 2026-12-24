@@ -55,7 +55,13 @@ A line you type is chat. `/mute` turns your microphone off and on, `/who` lists 
 * `--raw` sends the microphone as it is: nothing is cancelled or suppressed, and silence is sent too.
 * `serve` runs only the room, for a computer on which nobody talks.
 * The key of the room is kept in `velark-voice.key`, so the same invite works again tomorrow, as long as your address stays. Whoever has that file can pose as your room.
-* Over the internet, add `--internet` to `host` or `serve`. It asks your router to forward the UDP port, 7000 by default, prints a second invite with your public address too and removes the forward on `/quit` and Ctrl+C. Without the flag the router is left alone. It fails behind carrier NAT or a router with this off, and says so; see [velark-portmap](../velark-portmap/README.md). It has not been tried on a real router.
+* Over the internet, add `--internet` to `host` or `serve`. It asks your router to forward the UDP port, 7000 by default, prints a second invite with your public address too and removes the forward on `/quit` and Ctrl+C. Without the flag the router is left alone. It has not been tried on a real router. See [velark-portmap](../velark-portmap/README.md).
+* If the router refuses, or sits behind carrier NAT, `host` tries **the door**: friends are let in one by one.
+  1. The room asks public STUN servers (of Google, Cloudflare and Nextcloud) for its address and prints an invite for it. They learn your address and that you use such a program, nothing of the room. The guest's program asks them too.
+  2. The guest joins with that invite and gets a code, such as `knock04bnw0e6wcatfs0r4g`, which holds their address. They send it back.
+  3. You type the code into the room. Both routers now see datagrams going out to the other side and let the answers in, usually within seconds.
+
+  This does not work if either router shows another port to everybody it talks to, as some company and mobile networks do. The program finds that out and says so. The invite is good only while the room is open, and `serve` has no door. A guest needs version 0.4.0 or newer. All of this was tested with simulated routers of four kinds, and the servers were asked from one real network, but no two real networks have been connected with it yet.
 * A client that loses the room dials again by itself.
 
 On Linux it needs the ALSA headers to build: `libasound2-dev` on Debian and Ubuntu, `alsa-lib-devel` on Fedora.

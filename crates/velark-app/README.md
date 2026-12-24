@@ -1,5 +1,7 @@
 # velark-app
 
+![The start screen: your name, start a room, or join with an invite](https://raw.githubusercontent.com/Techer-Z/velark/main/docs/app-start.png)
+
 [`velark-voice`](../velark-voice/README.md) with a window: talk and write with friends, without an account and without a company in between. One of you opens the room, on their own computer.
 
 It is experimental. It has had no security audit, and nobody has used it with a real microphone yet.
@@ -10,7 +12,7 @@ It is experimental. It has had no security audit, and nobody has used it with a 
 2. One of you presses **Start**, then **Copy invite**, and sends the invite to the others in any chat.
 3. The others paste it (the whole message is fine) and press **Join**.
 
-If your friends are not in your home, tick **Friends outside my home can join** before you start. That asks your router to let them in, and closes the way again when you leave. Many routers have this switched off, and some internet providers make it impossible; the window then says so. Whoever has the invite can enter, so send it only to whom you want there.
+If your friends are not in your home, tick **Friends outside my home can join** before you start. That asks your router to let them in, and closes the way again when you leave. If your router refuses, there is another way: your friends join with the invite, their window shows a short code, they send it to you, and you paste it under **Let a friend in**. For that, both programs ask public servers of Google, Cloudflare and Nextcloud for your address. Only some company and mobile networks allow neither; the window then says so. Whoever has the invite can enter, so send it only to whom you want there.
 
 * **Mute** is also Ctrl+M (Cmd+M on a Mac). A green ring shows who is talking.
 * The slider under a name sets how loud *you* hear that person, from silent to twice as loud. It is remembered until you close the program.
