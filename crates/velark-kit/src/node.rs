@@ -1402,8 +1402,6 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    // The lock is held on purpose, and nothing here waits for it.
-    #[allow(clippy::await_holding_lock)]
     async fn events_of_a_left_room_are_gone_when_leave_returns() {
         let (mut server, client, _) = pair().await;
         let (room, served) = tokio::join!(soon(client.join("a", b"")), let_in(&mut server));
@@ -1421,20 +1419,26 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         // Holding the inbox stands for a driver that is slow to get to it. `next` on
-        // another thread may take it first just as well.
-        let inbox = client.inbox.lock();
-        // Waited for without the timers of the runtime: a driver that waits for the lock
-        // can be the thread that would have to fire them.
-        let (done, leaving) = std::sync::mpsc::channel();
-        tokio::spawn(async move { done.send(room.leave().await) });
-        if let Ok(left) = leaving.recv_timeout(Duration::from_secs(1)) {
-            left.unwrap();
-            let still = inbox.events.iter().filter(|q| q.event.room().is_some());
-            assert_eq!(
-                still.count(),
-                0,
+        // another thread may take it first just as well. A thread of its own holds it, since
+        // a worker that waits for it may be the one that keeps the runtime's time.
+        let inbox = client.inbox.clone();
+        let (held, holds) = oneshot::channel();
+        let (returned, has_returned) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let inbox = inbox.lock();
+            held.send(()).unwrap();
+            // Without an answer, `leave` waits for us as it should.
+            let early = has_returned.recv_timeout(Duration::from_secs(1)).is_ok();
+            let still = inbox.events.iter().any(|q| q.event.room().is_some());
+            assert!(
+                !(early && still),
                 "leave returned and the events are still there"
             );
-        }
+        });
+        holds.await.unwrap();
+        soon(room.leave()).await.unwrap();
+        let _ = returned.send(());
+        assert!(!waits(), "leave returned and the events are still there");
+        holder.join().unwrap();
     }
 }

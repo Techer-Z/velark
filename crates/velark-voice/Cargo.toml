@@ -8,5 +8,6 @@ description = "Talk to each other from two computers, over velark-kit"
 
 [dependencies]
 cpal = "0.18"
-tokio = { version = "1", features = ["io-std", "io-util", "macros", "rt-multi-thread", "sync", "time"] }
+tokio = { version = "1", features = ["io-std", "io-util", "macros", "rt-multi-thread", "signal", "sync", "time"] }
 velark-kit = { path = "../velark-kit" }
+velark-portmap = { path = "../velark-portmap" }

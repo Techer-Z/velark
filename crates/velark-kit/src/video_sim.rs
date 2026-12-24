@@ -461,3 +461,92 @@ fn a_listener_that_keeps_asking_for_key_frames_is_heard_twice_a_second_at_most()
     call.w.run(Duration::from_secs(1), |_| false);
     assert_eq!(call.w.nodes[0].hub.sessions(), 1);
 }
+
+/// Three video streams of one sender to one listener over links that carry anything.
+/// Returns the rate that each stream may have after so many seconds.
+fn three_streams(call: &mut Call, seconds: u64) -> [u64; 3] {
+    for node in &mut call.w.nodes {
+        (node.up, node.down) = (None, None);
+    }
+    let (room, now) = (call.room, call.w.now);
+    let streams = [(); 3].map(|()| {
+        let open = |p: &mut Parts, now, out: &mut Out| {
+            p.streams.open(now, room, StreamKind::Video, out).unwrap()
+        };
+        call.w.nodes[SENDER].hub.with(now, open)
+    });
+    let rate = |i: usize| streams[i].2.load(std::sync::atomic::Ordering::Relaxed);
+    for number in 0..(seconds * FPS) as u32 {
+        for (i, (id, over, _)) in streams.iter().enumerate() {
+            let data = vec![0; (rate(i) / 8 / FPS) as usize];
+            let frame = (number, 0, Some((number, FrameKind::Key)));
+            let now = call.w.now;
+            call.w.nodes[SENDER].hub.with(now, |p, now, out| {
+                p.streams.send(now, *id, over, frame, &data, out);
+            });
+        }
+        call.w
+            .run(Duration::from_micros(1_000_000 / FPS), |_| false);
+        for node in &mut call.w.nodes {
+            node.events.clear();
+        }
+    }
+    std::array::from_fn(rate)
+}
+
+#[test]
+fn several_streams_may_each_have_the_highest_rate() {
+    let mut call = Call::new(6, 1, Policy::Advised);
+    let rates = three_streams(&mut call, 45);
+    assert!(rates.iter().all(|r| *r > RATE * 9 / 10), "{rates:?}");
+}
+
+#[test]
+fn who_is_new_among_many_streams_gets_its_key_frame() {
+    let mut call = Call::new(7, 1, Policy::Marked);
+    let (room, now) = (call.room, call.w.now);
+    for node in &mut call.w.nodes {
+        (node.up, node.down) = (None, None);
+    }
+    // Far more than the megabit that every way is thought to carry at first.
+    let streams = [(); 4].map(|()| {
+        let open = |p: &mut Parts, now, out: &mut Out| {
+            p.streams.open(now, room, StreamKind::Video, out).unwrap()
+        };
+        call.w.nodes[SENDER].hub.with(now, open)
+    });
+    for number in 0..45 {
+        let now = call.w.now;
+        for (id, over, _) in &streams {
+            // The first frame is missing.
+            let frame = (number + 1, 0, Some((number, FrameKind::Delta)));
+            call.w.nodes[SENDER].hub.with(now, |p, now, out| {
+                p.streams.send(now, *id, over, frame, &[0; 6000], out);
+            });
+        }
+        call.w
+            .run(Duration::from_micros(1_000_000 / FPS), |_| false);
+        if number == 20 {
+            // Those from before the server has looked at the ways do not count.
+            call.w.nodes[SENDER].events.clear();
+        }
+    }
+    let asked = |e: &&Event| matches!(e, Event::KeyFrameWanted { .. });
+    let count = call.w.nodes[SENDER].events.iter().filter(asked).count();
+    assert!(count >= 4, "{count} requests came through");
+}
+
+#[test]
+fn nobody_asks_for_a_key_frame_of_a_voice() {
+    let mut call = Call::new(8, 1, Policy::Advised);
+    let (room, now) = (call.room, call.w.now);
+    // The second stream, after the video.
+    call.w.nodes[SENDER].hub.with(now, |p, now, out| {
+        p.streams.open(now, room, StreamKind::Voice, out).unwrap();
+    });
+    let mut message = vec![0x45];
+    message.extend(room.0.to_be_bytes());
+    message.extend(2_u16.to_be_bytes());
+    message.extend(1_u32.to_be_bytes());
+    assert_eq!(asked(&mut call, 2, &message), 0);
+}

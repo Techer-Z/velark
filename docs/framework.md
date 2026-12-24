@@ -241,10 +241,10 @@ within 400 ms of its capture. The number in brackets is the kbit/s of those fram
 
 | Trouble | `push` at 1.5 Mbit/s | `push_video` at 1.5 Mbit/s | `push_video` at the advised rate |
 | --- | --- | --- | --- |
-| Sender falls to 30 % for 20 s | 48 % (726) | 50 % (762) | 92 % (1154) |
+| Sender falls to 30 % for 20 s | 48 % (724) | 50 % (760) | 94 % (1160) |
 | Listeners fall to 30 % for 20 s | 50 % (762) | 49 % (738) | 89 % (1077) |
-| 5 % loss, no queue | 5 % (140) | 59 % (983) | 82 % (917) |
-| Path 150 ms longer | 69 % (1052) | 69 % (1050) | 80 % (607) |
+| 5 % loss, no queue | 4 % (140) | 64 % (1050) | 75 % (940) |
+| Path 150 ms longer | 69 % (1050) | 66 % (1010) | 77 % (570) |
 | One of four at 0.6 Mbit/s: that one | 0 % | 0 % | 0 % |
 | and the other three | 100 % (1500) | 100 % (1500) | 100 % (1500) |
 
