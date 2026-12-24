@@ -129,6 +129,10 @@ impl InRoom {
         false
     }
 
+    fn leave(&mut self) {
+        self.leaving |= self.call.wish(Wish::Leave);
+    }
+
     fn send(&mut self) {
         let text = self.draft.trim().to_owned();
         // While it cannot be sent, it stays where it was typed.
@@ -173,6 +177,8 @@ pub struct App {
     names: Names,
     /// How loud to play whom, also if they come back.
     volumes: HashMap<String, f32>,
+    /// The window goes as soon as we are out of the room.
+    closing: bool,
 }
 
 impl App {
@@ -193,6 +199,7 @@ impl App {
             doubt: None,
             names: Names::Unasked,
             volumes: HashMap::new(),
+            closing: false,
         }
     }
 
@@ -488,7 +495,12 @@ impl App {
                 });
             });
             if give_up {
-                self.room = None;
+                if room.own {
+                    // The router may have been asked already.
+                    room.leave();
+                } else {
+                    self.room = None;
+                }
             }
             return;
         }
@@ -507,7 +519,24 @@ impl App {
             .show(ui, |ui| people(ui, room, &mut self.volumes));
         CentralPanel::default().show(ui, |ui| chat(ui, room));
         if leave {
-            room.leaving = room.call.wish(Wish::Leave);
+            room.leave();
+        }
+    }
+
+    /// Leaving can take the router a moment, and the window stays to say so. Whoever closes
+    /// it a second time does not want to wait.
+    fn close(&mut self, ctx: &Context) {
+        let asked = ctx.input(|i| i.viewport().close_requested());
+        if let Some(room) = &mut self.room
+            && asked
+            && !self.closing
+            && (room.own || room.entered)
+        {
+            room.leave();
+            self.closing = true;
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+        } else if self.closing && self.room.is_none() {
+            ctx.send_viewport_cmd(ViewportCommand::Close);
         }
     }
 }
@@ -516,6 +545,7 @@ impl eframe::App for App {
     /// Also called while the window is minimized, when `ui` is not.
     fn logic(&mut self, ctx: &Context, _: &mut eframe::Frame) {
         self.catch_up(ctx);
+        self.close(ctx);
     }
 
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
@@ -534,6 +564,7 @@ impl eframe::App for App {
         // a wish to leave yet: waiting for that would hang the closing window.
         if let Some(room) = self.room.take()
             && (room.own || room.entered)
+            && !self.closing
         {
             room.call.finish();
         }
@@ -562,7 +593,13 @@ fn bar(ui: &mut Ui, room: &mut InRoom) -> bool {
             if !hint.is_empty() {
                 button.on_hover_text(hint);
             }
-            let shortcut = ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::M));
+            // Held down, the key repeats, which would turn it on and off again and again.
+            let shortcut = ui.input(|i| {
+                i.events.iter().any(|e| {
+                    matches!(e, egui::Event::Key { key: Key::M, pressed: true, repeat: false, modifiers, .. }
+                        if modifiers.matches_logically(Modifiers::COMMAND))
+                })
+            });
             match room.microphone {
                 Some(on) => {
                     let text = if on { "Mute" } else { "Unmute" };
@@ -1027,7 +1064,7 @@ mod tests {
         }));
         ann.run_steps(2);
         let before = Instant::now();
-        eframe::App::on_exit(ann.state_mut(), None);
+        eframe::App::on_exit(ann.state_mut());
         let took = before.elapsed();
         assert!(took < Duration::from_secs(1), "took {took:?}");
     }
@@ -1086,5 +1123,47 @@ mod tests {
         ann.run_steps(2);
         let volumes = &ann.state().volumes;
         assert_eq!(volumes.get("bob"), None, "{volumes:?}");
+    }
+
+    #[test]
+    fn a_held_key_mutes_only_once() {
+        let mut ann = window("holder");
+        click(&mut ann, "Start");
+        wait(&mut [&mut ann], "Copy invite");
+        // The core would answer a wish with this note, as there is no microphone.
+        let count = |ann: &Harness<App>| {
+            let lines = &ann.state().room.as_ref().unwrap().lines;
+            let asked = |l: &&Line| l.text.contains("You have no microphone");
+            lines.iter().filter(asked).count()
+        };
+        ann.state_mut().room.as_mut().unwrap().microphone = Some(true);
+        for repeat in [false, true, true, true] {
+            ann.input_mut().events.push(egui::Event::Key {
+                key: Key::M,
+                physical_key: None,
+                pressed: true,
+                repeat,
+                modifiers: Modifiers::COMMAND,
+            });
+            ann.step();
+        }
+        wait(&mut [&mut ann], "You have no microphone");
+        sleep(Duration::from_millis(100));
+        ann.run_steps(2);
+        assert_eq!(count(&ann), 1);
+    }
+
+    #[test]
+    fn closing_the_window_leaves_the_room_first() {
+        let mut ann = window("closer");
+        click(&mut ann, "Start");
+        wait(&mut [&mut ann], "Copy invite");
+        let root = egui::ViewportId::ROOT;
+        let viewport = ann.input_mut().viewports.entry(root).or_default();
+        viewport.events.push(egui::ViewportEvent::Close);
+        ann.step();
+        assert!(ann.state().closing);
+        assert!(ann.state().room.as_ref().is_none_or(|r| r.leaving));
+        wait(&mut [&mut ann], "Start a room");
     }
 }
