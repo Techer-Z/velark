@@ -243,7 +243,8 @@ fn take_devices(args: &mut Vec<String>) -> Result<Devices, Failure> {
         let Some(at) = args.iter().position(|a| a == option) else {
             return Ok(None);
         };
-        if at + 1 == args.len() {
+        let value = args.get(at + 1);
+        if value.is_none_or(|v| v.is_empty() || v.starts_with("--")) {
             return Err(format!("{option} needs a part of the name, see `devices`"));
         }
         args.remove(at);
@@ -342,7 +343,13 @@ mod tests {
         assert_eq!(line, ["host", "ann", "7001"]);
         assert!(!devices.raw);
         assert!(take_devices(&mut args("host ann --raw")).unwrap().raw);
-        assert!(take_devices(&mut args("host ann --mic")).is_err());
+        for wrong in [
+            "host ann --mic",
+            "host ann --mic --speakers usb",
+            "host ann --mic ",
+        ] {
+            assert!(take_devices(&mut args(wrong)).is_err(), "{wrong}");
+        }
     }
 
     #[test]
