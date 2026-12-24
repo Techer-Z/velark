@@ -47,9 +47,11 @@ const MOST_WAITING: usize = 256 << 20;
 const MOST_BY_PEER: usize = 4 << 20;
 /// A busy server reads what is already waiting, up to this many times, before it sends,
 /// so that what that makes it send to one peer shares datagrams. Sending is what costs
-/// most. The more the server falls behind, the more shares a datagram, so this has to be
-/// large: with 32, 256 talking clients were too much. Nothing is ever waited for.
-const AT_ONCE: usize = 256;
+/// most. Nothing is ever waited for.
+const AT_ONCE: usize = 32;
+/// The same for one that is behind, which had at least `AT_ONCE` waiting the last time. The
+/// more it reads, the more shares a datagram: with 32, 256 talking clients were too much.
+const BEHIND: usize = 256;
 /// And for no longer than this. Where the kernel joins datagrams, one read can bring many,
 /// and what they lead to is held in memory until it is sent.
 const AT_MOST: Duration = Duration::from_millis(5);
@@ -577,6 +579,8 @@ struct Driver {
     /// Queued in the engine, or received, and not yet flushed.
     unflushed: bool,
     load: Load,
+    /// How often to read the next time, `AT_ONCE` or `BEHIND`.
+    reads: usize,
 }
 impl Driver {
     fn new(role: Role, socket: AsyncSocket, hub: Hub) -> Self {
@@ -590,6 +594,7 @@ impl Driver {
             last_end: None,
             unflushed: false,
             load: Load::new(Instant::now()),
+            reads: AT_ONCE,
         }
     }
 
@@ -788,18 +793,20 @@ impl Driver {
             socket,
             hub,
             last_end,
+            reads,
             ..
         } = self;
         let Some(socket) = socket else {
             return Ok(());
         };
         let (mut taken, since) = (0, Instant::now());
-        while taken < AT_ONCE
+        while taken < *reads
             && since.elapsed() < AT_MOST
             && socket.try_recv(|event| hear(hub, last_end, event))?
         {
             taken += 1;
         }
+        *reads = if taken >= AT_ONCE { BEHIND } else { AT_ONCE };
         #[cfg(test)]
         tests::GATHERED.fetch_add(taken, std::sync::atomic::Ordering::Relaxed);
         self.unflushed |= taken > 0;
