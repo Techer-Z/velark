@@ -6,7 +6,7 @@ It is experimental. It has had no security audit.
 
 ## Talk to somebody
 
-The program cancels echo and noise, so speakers should work. **This has only been tried on simulated rooms, never in a real one.** If the others hear themselves or you sound bad, wear headphones, and try `--raw`.
+The program cancels echo and noise, so speakers should work. **This has only been tried on simulated rooms, never in a real one, and nobody has listened to it.** If the others hear themselves or you sound bad, wear headphones, and try `--raw`.
 
 Everybody installs it once, from a copy of this repository:
 
@@ -20,15 +20,40 @@ One person starts the room and talks in it:
 velark-voice host ann
 ```
 
-It prints the line that the others in the same network have to type, with an address and a key. The first time, your firewall may ask whether to let the program accept connections.
+It prints an invite, one long word that starts with `vlk`. Send it to the others in a chat. They type
+
+```sh
+velark-voice join vlk... ben
+```
+
+with the whole invite and their own name. The first time, your firewall may ask whether to let the program accept connections.
+
+## Inviting and finding
+
+An invite holds the key of the room and the addresses it may be reached at: up to three in your network (a VPN adds its own), and your public one with `--internet`. The guest tries them side by side, 250 ms apart, and takes the first that proves the key. It is lowercase letters and digits only, so chat programs leave it alone, and it has a checksum: a cut or mistyped invite is refused as such. **Whoever has an invite can enter**, so send it only to whom you want there. The old form, `join <address> <key> <name>`, still works.
+
+At home nobody has to send anything if the host adds `--nearby`:
+
+```sh
+velark-voice host ann --nearby
+velark-voice find            # on another computer: lists the rooms
+velark-voice join ann ben    # by name, or by the code `find` shows
+```
+
+* **It is off unless asked for.** A room that can be found hands its key to whoever asks, so everybody in that network can see it and enter. That is fine at home and not in a cafe.
+* Nothing is announced. The room answers questions on UDP port 47777, only from private and link-local IPv4 addresses, never with more bytes than the question had, and at most 20 times a second. A flood of questions can therefore keep others from finding the room.
+* **An answer proves nothing.** Anybody in the network can answer under any name. Each room has a code, the start of its key, which the host's program prints: the first time you enter a room by name, you are asked to compare it before your microphone goes on. Entering by code does not ask. The key is then remembered in `velark-voice.known`, and another key under that name is refused later.
+* `serve --nearby` calls its room `room-` and the first 4 digits of its code. Only one room on a computer can be found at a time.
+* Networks that keep computers apart, as in many hotels, and networks that use public addresses inside do not work with `find`. Use an invite.
+* The tests ask over loopback only. **Real broadcasting has not been tried.**
 
 A line you type is chat. `/mute` turns your microphone off and on, `/who` lists who is there and `/quit` leaves.
 
 * `devices` lists microphones and speakers. Without a choice it takes the usual ones of your computer. `--mic headset` or `--speakers "line out"` choose by a part of the name.
 * `--raw` sends the microphone as it is: nothing is cancelled or suppressed, and silence is sent too.
 * `serve` runs only the room, for a computer on which nobody talks.
-* The key of the room is kept in `velark-voice.key`, so the same line works again tomorrow. Whoever has that file can pose as your room.
-* Over the internet, add `--internet` to `host` or `serve`. It asks your router to forward the UDP port, 7000 by default, prints a second line with your public address and removes the forward on `/quit` and Ctrl+C. Without the flag the router is left alone. It fails behind carrier NAT or a router with this off, and says so; see [velark-portmap](../velark-portmap/README.md). It has not been tried on a real router.
+* The key of the room is kept in `velark-voice.key`, so the same invite works again tomorrow, as long as your address stays. Whoever has that file can pose as your room.
+* Over the internet, add `--internet` to `host` or `serve`. It asks your router to forward the UDP port, 7000 by default, prints a second invite with your public address too and removes the forward on `/quit` and Ctrl+C. Without the flag the router is left alone. It fails behind carrier NAT or a router with this off, and says so; see [velark-portmap](../velark-portmap/README.md). It has not been tried on a real router.
 * A client that loses the room dials again by itself.
 
 On Linux it needs the ALSA headers to build: `libasound2-dev` on Debian and Ubuntu, `alsa-lib-devel` on Fedora.
@@ -41,7 +66,9 @@ In this order, on your own computer, before anything is sent:
 2. **Suppression** of what is left of the echo and of steady noise such as fans, by at most 15 dB for noise. Steady sounds count as noise: it also takes away a long held tone, and it is bad for music.
 3. **Silence is not sent.** A frame before each word and 300 ms after it go along, so nothing starts or ends cut.
 
-It adds 10 ms of delay. Each 20 ms of sound takes about half a millisecond of one processor core, outside of the audio callbacks. There is no automatic volume control: set your microphone's level in your system.
+4. **Even volume.** Your speech is brought to about -20 dB of full scale, turned up by at most 24 dB and down by at most 18. It only moves while you talk and nothing can be heard from the speakers, so pauses do not pump. It does not turn noise up above -50 dB, and a limiter keeps peaks from clipping. It takes a second or two of talking to find a new microphone. With speakers it only learns while the others are quiet, and with `--raw` there is none.
+
+It adds 10 ms of delay. Each 20 ms of sound takes about half a millisecond of one processor core, outside of the audio callbacks. A microphone quieter than about -50 dB while you talk is still too quiet: turn it up in your system.
 
 ### Measured on made-up rooms
 
@@ -63,23 +90,45 @@ So turning the microphone down, the plain way, is not nearly as good: it hides e
 
 The numbers come from `cargo test --release -p velark-voice report -- --ignored --nocapture`.
 
+Volume: six voices on six microphones from 24 dB too quiet to 10 dB too loud were 34 dB apart before and 1 dB apart after (`volume_report`). The gain then stays within 1.5 dB. Real voices and distances will spread more than that.
+
+## Playing the others
+
+Several loud voices are limited, not clipped. A voice fades in and out, so that nothing clicks. Lost or late frames are filled by repeating the last periods of the voice, fading out over 60 ms, which takes at most 0.2 ms of the audio callback for 8 voices.
+
+How far the filled sound is from the lost one, as spectral distance in dB (less is better), on synthetic speech over 60 voices (`hidden_loss`):
+
+| Frames lost | silence | the last frame, fading | at the pitch of the voice |
+|---|---|---|---|
+| 2 to 10 % one by one | 6.5 | 4.3 | 3.8 to 3.9 |
+| 10 % in runs of 2 or 3 | 10.6 | 6.5 | 5.5 |
+
+With a trembling pitch and breath the gain is smaller: 4.2 against 4.5, and 5.9 against 6.8. By signal to error ratio silence is best, as for any guess that is out of step.
+
+Clocks of two sound cards 100 parts per million apart cost little: in half an hour of talking without a pause, a fast sender has 80 ms left out twice, a slow one runs dry 11 times for under a millisecond in all (`clocks_apart`).
+
 ## Who can listen
 
-Traffic is encrypted between each person and the room. Whoever runs the room can hear everything. Anyone with the address and the key may enter, and everybody is told about it.
+Traffic is encrypted between each person and the room. Whoever runs the room can hear everything. Anyone with an invite, or the address and the key, may enter, and everybody is told about it.
 
 ## How it works
 
-Sound is mono at 24 kHz in frames of 20 ms, packed to 4 bits a sample with IMA ADPCM: about 100 kbit/s for each voice, before headers. A codec like Opus would need a third of that or less, but also a C compiler setup. Frames lost on the way are bridged with a fading copy of the last one.
+Sound is mono at 24 kHz in frames of 20 ms, packed to 4 bits a sample with IMA ADPCM: about 100 kbit/s for each voice, before headers. A codec like Opus would need a third of that or less, but also a C compiler setup. Every voice is mixed with its gaps filled, see above.
 
 | File | Holds |
 |---|---|
 | `sound.rs` | Rates, packing and mixing. No device and no network |
 | `process.rs` | Puts the cleaning together and holds back silence |
+| `level.rs` | Even volume, and the limiter |
+| `conceal.rs` | Fills gaps, and fades voices in and out |
 | `echo.rs`, `drift.rs` | The echo canceller, and two clocks |
 | `suppress.rs` | Noise, left over echo, and whether anyone talks |
 | `fft.rs` | The Fourier transform that they share |
 | `simulation.rs` | Made-up rooms and voices for the tests |
 | `device.rs` | The microphone and the speakers, through [cpal](https://github.com/RustAudio/cpal) |
 | `chat.rs` | The room and the client |
+| `invite.rs` | The one word that invites |
+| `reach.rs` | Our own addresses, and which address of a room answers |
+| `nearby.rs` | Finding rooms in the local network, and remembered keys |
 
 The tests send tones through a real room over loopback and check who hears what. No test uses a microphone.

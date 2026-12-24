@@ -22,6 +22,9 @@ pub struct Router {
     service: &'static str,
     /// Our address as the router sees it.
     me: Ipv4Addr,
+    /// Where we made a forward. It is known as ours there even if the router does not
+    /// keep its description.
+    made: Option<u16>,
 }
 
 /// What the router holds at one external port.
@@ -112,6 +115,7 @@ async fn describe(net: &Net, url: &http::Url) -> Result<Vec<Router>, Error> {
             control,
             service,
             me,
+            made: None,
         })
         .collect())
 }
@@ -193,7 +197,8 @@ impl Router {
                 let is = |name, value: String| http::text(&reply, name) == Some(value.as_str());
                 let ours = is("NewInternalClient", self.me.to_string())
                     && is("NewInternalPort", wish.local_port.to_string())
-                    && is("NewPortMappingDescription", DESCRIPTION.into());
+                    && (self.made == Some(port)
+                        || is("NewPortMappingDescription", DESCRIPTION.into()));
                 Ok(if ours { Entry::Ours } else { Entry::Theirs })
             }
             // NoSuchEntryInArray.
@@ -245,20 +250,37 @@ impl Router {
                 added = self.add(net, wish, port, seconds).await;
             }
             match added {
-                Ok(()) => return Ok(Granted { ip, port, seconds }),
+                Ok(()) => {
+                    self.made = Some(port);
+                    return Ok(Granted { ip, port, seconds });
+                }
                 // Taken, or only the same port inside and out will do.
                 Err(Error::Refused(718 | 724)) => {}
                 Err(e) => {
-                    // It may have been made and only the answer lost.
+                    // It may have been made and only the answer lost. Not if we held the
+                    // port before: that would remove a forward that works.
                     let lost = !matches!(e, Error::Refused(_));
-                    if lost && self.entry(net, wish, port).await == Ok(Entry::Ours) {
-                        let _ = self.delete(net, port).await;
+                    if lost && entry != Entry::Ours {
+                        self.made = Some(port);
+                        if self.entry(net, wish, port).await == Ok(Entry::Ours) {
+                            let _ = self.delete(net, port).await;
+                        }
                     }
                     return Err(e);
                 }
             }
         }
         Err(Error::Conflict)
+    }
+
+    /// The same service as `old` of a router found again, which may answer elsewhere now.
+    pub fn is_again(&self, old: &Router) -> bool {
+        self.control.path == old.control.path
+    }
+
+    /// Take over what `old` knows about our forward.
+    pub fn follows(&mut self, old: &Router) {
+        self.made = old.made;
     }
 
     /// Removes the forward that we made at `port`, unless it has become somebody else's.

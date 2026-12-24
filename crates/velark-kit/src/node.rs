@@ -64,6 +64,9 @@ struct Load {
     since: Instant,
     count: u32,
     busy: bool,
+    /// For tests, which must not depend on how fast the machine is.
+    #[cfg(test)]
+    always: bool,
 }
 impl Load {
     fn new(now: Instant) -> Self {
@@ -71,6 +74,8 @@ impl Load {
             since: now,
             count: 0,
             busy: false,
+            #[cfg(test)]
+            always: false,
         }
     }
     /// Count `datagrams` and tell whether there are many, judging by the last window.
@@ -83,6 +88,10 @@ impl Load {
             self.count = 0;
         }
         self.count = self.count.saturating_add(datagrams);
+        #[cfg(test)]
+        if self.always {
+            return true;
+        }
         self.busy
     }
 }
@@ -219,8 +228,11 @@ impl Waiting {
             self.forget(&old);
         }
         match event {
-            // Not everything of this session has been told, so it is not current.
-            Event::Resynced { .. } if cause.is_some() && cause == self.deaf_to => return None,
+            // Not everything of this session has been told. So it is not current, and what
+            // was still on its way would follow a gap.
+            _ if cause.is_some() && cause == self.deaf_to && !outlives_overrun(&event) => {
+                return None;
+            }
             // A client always hears that it lost the server.
             Event::Connected { peer, .. } if self.role == Role::Server => {
                 self.unseen.insert(peer);
@@ -1052,7 +1064,12 @@ mod tests {
         let (host, limits) = (Identity::generate().unwrap(), Limits::default());
         let key = host.public();
         let local = "127.0.0.1:0".parse().unwrap();
-        let mut server = Node::listen(local, host, keys, limits).await.unwrap();
+        let mut config = config(host, &limits);
+        config.allowed_peers.extend(keys);
+        let socket = AsyncSocket::listen(local, config).await.unwrap();
+        let mut driver = Driver::new(Role::Server, socket, Hub::new(Role::Server, &limits));
+        driver.load.always = true;
+        let mut server = Node::run(driver, Inbox::new(Role::Server)).unwrap();
         let addr = server.local_addr();
         tokio::spawn(async move {
             loop {
@@ -1092,7 +1109,7 @@ mod tests {
         }
         soon(async { while all.join_next().await.transpose().unwrap().is_some() {} }).await;
         let gathered = GATHERED.load(std::sync::atomic::Ordering::Relaxed) - before;
-        assert!(gathered > 0, "it was never busy, so this showed nothing");
+        assert!(gathered > 0, "nothing was gathered, so this showed nothing");
     }
 
     #[tokio::test]
@@ -1180,6 +1197,23 @@ mod tests {
         check(&waiting);
         assert_eq!(waiting.events.len(), 1000 + FRAMES_WAITING);
         assert_eq!(waiting.events.back().map(|q| &q.event), Some(&frame(9999)));
+    }
+
+    #[test]
+    fn nothing_follows_what_was_thrown_away() {
+        let mut waiting = waiting();
+        waiting.most_by_peer = 100_000;
+        let mut push = |peer| {
+            let (cause, event) = message(peer, 60_000);
+            waiting.push(cause, event)
+        };
+        assert_eq!((push(1), push(2)), (None, None));
+        assert_eq!(push(1), Some(PeerId(1)));
+        // Already on its way when the session was given up.
+        assert_eq!(push(1), None);
+        check(&waiting);
+        let from: Vec<_> = waiting.events.iter().map(|q| q.cause).collect();
+        assert_eq!(from, [Some(PeerId(2))]);
     }
 
     #[test]

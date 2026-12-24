@@ -424,19 +424,43 @@ impl Keeper {
             .await
     }
 
+    /// Find the UPnP router anew and ask each of its services, since one of them may not
+    /// be in use. `None` if there is nothing to ask.
+    async fn look_again(&mut self, port: u16) -> Option<Result<Granted, Error>> {
+        let Hole::Upnp(old) = &self.hole else {
+            return None;
+        };
+        let routers = upnp::discover(&self.net, &[old.address()]).await.ok()?;
+        let (mut result, mut same) = (None, None);
+        for mut router in routers {
+            let Hole::Upnp(old) = &self.hole else {
+                return result;
+            };
+            router.follows(old);
+            let got = router.map(&self.net, self.wish, port).await;
+            if got.is_ok() {
+                self.hole = Hole::Upnp(router);
+                return Some(got);
+            }
+            if router.is_again(old) {
+                same = Some(router);
+            }
+            result = Some(got);
+        }
+        // Where it is now, for the next renewal and for removing.
+        if let Some(router) = same {
+            self.hole = Hole::Upnp(router);
+        }
+        result
+    }
+
     /// Returns whether the forward is good.
     async fn renew(&mut self, was_failing: bool) -> bool {
         let port = self.granted.port;
         let mut result = self.hole.map(&self.net, self.wish, port).await;
         // A router that restarted may serve UPnP at another place.
-        if let (Hole::Upnp(old), true) = (&self.hole, result.is_err()) {
-            let trusted = [old.address()];
-            if let Ok(routers) = upnp::discover(&self.net, &trusted).await
-                && let Some(router) = routers.into_iter().next()
-            {
-                self.hole = Hole::Upnp(router);
-                result = self.hole.map(&self.net, self.wish, port).await;
-            }
+        if result.is_err() {
+            result = self.look_again(port).await.unwrap_or(result);
         }
         let result = match result {
             Ok(g) if !is_public(g.ip) => {
