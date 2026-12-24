@@ -1,6 +1,6 @@
 //! A fake PCP and NAT-PMP gateway and a fake UPnP router, all on 127.0.0.1.
 use super::*;
-use crate::{http, upnp};
+use crate::{gateway, http, upnp};
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex},
@@ -277,6 +277,10 @@ struct Router {
     secretive: bool,
     /// Makes no forward and answers nonsense.
     muddled: bool,
+    /// Keeps no description of a forward.
+    forgetful: bool,
+    /// Lists a second, dead WAN service before the working one.
+    dead_first: bool,
     calls: Vec<String>,
 }
 
@@ -308,7 +312,19 @@ const DESCRIPTION: &str = r#"<?xml version="1.0"?>
 impl Router {
     fn answer(&mut self, request: &str) -> (u16, String) {
         if request.starts_with("GET /desc.xml ") {
-            return (200, DESCRIPTION.into());
+            let dead = "<service><serviceType>urn:schemas-upnp-org:service:WANIPConnection:1\
+                        </serviceType><controlURL>/dead</controlURL></service><service>";
+            return match self.dead_first {
+                true => (200, DESCRIPTION.replacen("<service>", dead, 1)),
+                false => (200, DESCRIPTION.into()),
+            };
+        }
+        // A WAN connection that is not in use has no address.
+        if request.starts_with("POST /dead ") {
+            return soap(
+                "GetExternalIPAddress",
+                "<NewExternalIPAddress>0.0.0.0</NewExternalIPAddress>",
+            );
         }
         assert!(request.starts_with("POST /control "), "{request}");
         let action = request
@@ -351,7 +367,10 @@ impl Router {
                 let forward = Forward {
                     client: value("NewInternalClient"),
                     port: value("NewInternalPort").parse().unwrap(),
-                    description: value("NewPortMappingDescription"),
+                    description: match self.forgetful {
+                        true => String::new(),
+                        false => value("NewPortMappingDescription"),
+                    },
                     seconds,
                 };
                 self.forwards.insert(port, forward);
@@ -410,6 +429,8 @@ async fn router() -> (Net, Arc<Mutex<Router>>) {
         strict: false,
         secretive: false,
         muddled: false,
+        forgetful: false,
+        dead_first: false,
         calls: vec![],
     }));
     let shared = state.clone();
@@ -576,6 +597,45 @@ async fn upnp_renews_and_reports_a_new_address() {
     assert_eq!(event(&mut mapping).await, Event::Changed(moved));
     assert!(state.lock().unwrap().forwards.contains_key(&7000));
     mapping.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_renewal_without_a_clear_answer_keeps_the_forward_that_works() {
+    let (mut net, state) = router().await;
+    net.renew.1 = Duration::from_millis(30);
+    let mut mapping = open_in(&net).await.unwrap();
+    state.lock().unwrap().muddled = true;
+    assert!(matches!(event(&mut mapping).await, Event::Failed(_)));
+    sleep(Duration::from_millis(100)).await;
+    assert!(state.lock().unwrap().forwards.contains_key(&7000));
+}
+
+#[tokio::test]
+async fn a_router_that_keeps_no_description_gets_no_second_forward_and_no_leftover() {
+    let (mut net, state) = router().await;
+    net.renew.1 = Duration::from_millis(30);
+    state.lock().unwrap().forgetful = true;
+    let mapping = open_in(&net).await.unwrap();
+    sleep(Duration::from_millis(200)).await;
+    let open: Vec<u16> = state.lock().unwrap().forwards.keys().copied().collect();
+    assert_eq!(open, [7000]);
+    mapping.close().await.unwrap();
+    assert!(state.lock().unwrap().forwards.is_empty());
+}
+
+#[tokio::test]
+async fn after_a_failed_renewal_the_working_service_of_two_is_found_again() {
+    let (mut net, state) = router().await;
+    net.renew.1 = Duration::from_millis(30);
+    state.lock().unwrap().dead_first = true;
+    let mut mapping = open_in(&net).await.unwrap();
+    state.lock().unwrap().muddled = true;
+    assert!(matches!(event(&mut mapping).await, Event::Failed(_)));
+    state.lock().unwrap().muddled = false;
+    let back = Event::Recovered((PUBLIC, 7000).into());
+    assert_eq!(event(&mut mapping).await, back);
+    mapping.close().await.unwrap();
+    assert!(state.lock().unwrap().forwards.is_empty());
 }
 
 // ---- what comes from the network ----
@@ -804,4 +864,49 @@ fn ports_to_try_differ_and_wrap() {
     ports.sort_unstable();
     ports.dedup();
     assert_eq!(ports.len(), 8);
+}
+
+/// A small generator of numbers, so that a failure can be found again.
+fn random(seed: &mut u64) -> usize {
+    *seed ^= *seed << 13;
+    *seed ^= *seed >> 7;
+    *seed ^= *seed << 17;
+    *seed as usize
+}
+
+#[test]
+fn mangled_replies_never_stop_the_program() {
+    let base = http::url("http://192.168.1.1/d.xml").unwrap();
+    let chunked = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhi\r\n0\r\n\r\n";
+    let ssdp = "HTTP/1.1 200 OK\r\nLOCATION: http://192.168.1.1:5/d.xml\r\n\r\n";
+    let table = "eth0 00000000 0101A8C0 0003 0 0 100 00000000\n gateway: 192.168.1.1\n";
+    let good = [chunked, ssdp, table, DESCRIPTION, "http://192.168.1.1:80/a"];
+    let pieces = [
+        "<", ">", "/", ":", "\r\n", "é", "&", "ffff", "-1", " ", "\0", "http://",
+    ];
+    let mut seed = 1;
+    let net = Net::real();
+    let ip = Ipv4Addr::new(192, 168, 1, 1);
+    for round in 0..20_000 {
+        let mut text: Vec<u8> = good[round % good.len()].into();
+        for _ in 0..1 + random(&mut seed) % 6 {
+            let at = random(&mut seed) % (text.len() + 1);
+            let end = (at + random(&mut seed) % 20).min(text.len());
+            let new = match random(&mut seed) % 3 {
+                0 => vec![],
+                1 => pieces[random(&mut seed) % pieces.len()].into(),
+                _ => vec![random(&mut seed) as u8],
+            };
+            text.splice(at..end, new);
+        }
+        let _ = http::response(&text, round % 2 == 0);
+        upnp::location(&net, &[], &text, ip);
+        let text = String::from_utf8_lossy(&text);
+        upnp::services(&base, &text);
+        http::url(&text);
+        http::join(&base, &text);
+        gateway::from_proc(&text);
+        gateway::from_windows(&text);
+        gateway::from_bsd(&text);
+    }
 }
