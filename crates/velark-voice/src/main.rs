@@ -256,17 +256,27 @@ fn list(rooms: &[nearby::Room]) {
     println!("\nTo enter one: velark-voice join <room> <your name>");
 }
 
+/// Ask before the microphone goes to somebody who only claims to be the host.
+fn confirmed() -> Result<bool, Failure> {
+    println!(
+        "You have not been in this room before, and anybody in your network can use its name.\n\
+         Does your host see the same code? Type yes to enter:"
+    );
+    let mut answer = String::new();
+    std::io::stdin().read_line(&mut answer)?;
+    Ok(matches!(answer.trim().to_lowercase().as_str(), "yes" | "y"))
+}
+
 /// Enter the room of this name or code, and remember its key once it has proven it.
 async fn join_nearby(wanted: &str, name: &str, devices: &Devices, say: Say) -> Result<(), Failure> {
     let known_file = Path::new(KNOWN_FILE);
     let known = nearby::recall(known_file).map_err(|e| format!("{KNOWN_FILE}: {e}"))?;
     let rooms = rooms_nearby().await?;
     let room = nearby::choose(&rooms, wanted, &known)?;
-    println!(
-        "* found {}, code {}. If in doubt, ask the host whether that is their code.",
-        room.name,
-        nearby::code(&room.key)
-    );
+    println!("* found {}, code {}", room.name, nearby::code(&room.key));
+    if !nearby::vouched(room, wanted, &known) && !confirmed()? {
+        return Err("not joined".into());
+    }
     let visit = Visit {
         addrs: &room.addrs,
         key: room.key,

@@ -42,7 +42,7 @@ velark-voice join ann ben    # by name, or by the code `find` shows
 
 * **It is off unless asked for.** A room that can be found hands its key to whoever asks, so everybody in that network can see it and enter. That is fine at home and not in a cafe.
 * Nothing is announced. The room answers questions on UDP port 47777, only from private and link-local IPv4 addresses, never with more bytes than the question had, and at most 20 times a second. A flood of questions can therefore keep others from finding the room.
-* **An answer proves nothing.** Anybody in the network can answer under any name. Each room has a code, the start of its key, which the host's program prints: compare it if it matters. The key of a room entered by name is remembered in `velark-voice.known`, and another key under that name is refused later. This does not help the first time.
+* **An answer proves nothing.** Anybody in the network can answer under any name. Each room has a code, the start of its key, which the host's program prints: the first time you enter a room by name, you are asked to compare it before your microphone goes on. Entering by code does not ask. The key is then remembered in `velark-voice.known`, and another key under that name is refused later.
 * `serve --nearby` calls its room `room-` and the first 4 digits of its code. Only one room on a computer can be found at a time.
 * Networks that keep computers apart, as in many hotels, and networks that use public addresses inside do not work with `find`. Use an invite.
 * The tests ask over loopback only. **Real broadcasting has not been tried.**
