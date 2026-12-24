@@ -33,10 +33,9 @@ const INITIAL_RTT: Duration = Duration::from_millis(100);
 pub(crate) const MAX_ACK_DELAY: Duration = Duration::from_millis(5);
 /// And this long if the sender expects a later packet to reveal a loss.
 pub(crate) const LAZY_ACK_DELAY: Duration = Duration::from_millis(50);
-/// The most that a peer's timer is taken to run late on top of that: Windows wakes on
-/// ticks of 15.6 ms. A sender that expects punctual answers from such a peer takes packets
-/// for lost whose acknowledgement is only waiting for the next tick, and shrinks its window
-/// on a path that lost nothing. It is only allowed to a peer that has shown it.
+/// How late a peer's timer may run on top of that: Windows wakes on ticks of 15.6 ms. A
+/// sender asks again before this has passed, but calls nothing lost for silence until it
+/// has. Otherwise it shrinks its window on a path that lost nothing.
 const PEER_TIMER: Duration = Duration::from_millis(16);
 /// After this many timeouts in a row, the round trip may have become longer than we think.
 /// Only a late acknowledgement can tell, so lost packets are then remembered for longer.
@@ -332,8 +331,6 @@ pub(crate) struct Recovery {
     samples: usize,
     /// Round trip of the newest packet that arrived.
     delivered: Duration,
-    /// The latest the peer has been with an acknowledgement, up to `PEER_TIMER`.
-    peer_lag: Duration,
     /// Extra time that reordered packets have needed.
     reorder: Duration,
     reordered_at: Instant,
@@ -406,7 +403,6 @@ impl Recovery {
             recent: [Duration::ZERO; 8],
             samples: 0,
             delivered: INITIAL_RTT,
-            peer_lag: Duration::ZERO,
             reorder: Duration::ZERO,
             reordered_at: now,
             window: INITIAL_WINDOW,
@@ -661,10 +657,8 @@ impl Recovery {
                 true => LAZY_ACK_DELAY + MAX_ACK_DELAY,
                 false => MAX_ACK_DELAY,
             };
-            let held = Duration::from_micros(ack.delay_us.into());
-            let lag = held.saturating_sub(meant).min(PEER_TIMER);
-            self.peer_lag = self.peer_lag.max(lag);
-            let delay = held.min(meant + PEER_TIMER);
+            // A late timer is no part of the round trip.
+            let delay = Duration::from_micros(ack.delay_us.into()).min(meant + PEER_TIMER);
             self.sample(now, took, delay);
             if lazy {
                 // An earlier packet did not have to wait for this acknowledgement.
@@ -1040,8 +1034,7 @@ impl Recovery {
 
     fn base_timeout(&self, lazy: bool) -> Duration {
         let delay = if lazy { LAZY_ACK_DELAY } else { MAX_ACK_DELAY };
-        let held = delay + self.peer_lag;
-        self.srtt.unwrap_or(INITIAL_RTT) + (self.rttvar * 4).max(GRANULARITY) + held
+        self.srtt.unwrap_or(INITIAL_RTT) + (self.rttvar * 4).max(GRANULARITY) + delay
     }
     fn timeout(&self, lazy: bool) -> Duration {
         let base = self.base_timeout(lazy);
@@ -1083,8 +1076,18 @@ impl Recovery {
         if self.loss_time.is_some() {
             return self.detect(now, lost);
         }
-        self.timeouts += 1;
         self.probes = 2;
+        let due_a_verdict = |p: &Packet| {
+            p.status == Status::Flying
+                && now.saturating_duration_since(p.at) >= self.base_timeout(p.lazy) + PEER_TIMER
+        };
+        // Before the first round trip is known, the wait is far longer than any timer.
+        if self.timeouts == 0 && self.srtt.is_some() && !self.sent.iter().any(due_a_verdict) {
+            // Asking again costs little, and the peer may only be waiting for its timer.
+            self.probed_at = Some(now);
+            return;
+        }
+        self.timeouts += 1;
         // Everything this old counts as lost, so that it no longer blocks newer
         // data. A late acknowledgement takes that back.
         let old = [false, true].map(|lazy| self.base_timeout(lazy));
@@ -1248,24 +1251,36 @@ mod tests {
     }
 
     #[test]
-    fn a_peer_whose_timer_runs_late_is_waited_for_and_a_punctual_one_is_not() {
+    fn a_peer_whose_timer_runs_late_is_asked_again_and_nothing_is_called_lost() {
         let ms = Duration::from_millis;
         let mut now = Instant::now();
         let mut r = Recovery::new(now);
         for pn in 0..50 {
             answered(&mut r, &mut now, pn, ms(1), ms(0));
         }
-        let punctual = r.timeout(false);
-        assert!(punctual < ms(9), "{punctual:?}");
-        // Held until the next tick of 15.6 ms.
-        answered(&mut r, &mut now, 50, ms(16), ms(15));
-        assert!(r.timeout(false) >= punctual + ms(10));
-        // So the same lateness again loses nothing.
+        let (window, sent) = (r.window(), now);
+        send(&mut r, now, 50);
+        // Silent until the peer's next tick of 15.6 ms.
+        while r.deadline().unwrap() < sent + ms(16) {
+            now = r.deadline().unwrap();
+            r.on_timeout(now, |_| panic!("lost"));
+            assert!(r.can_probe());
+        }
+        now = sent + ms(16);
+        let ack = Ack {
+            delay_us: 15_000,
+            ..ack(50, 1)
+        };
+        r.on_ack(now, 51, &ack, |_, _| {}).unwrap();
+        assert_eq!((r.lost, r.window() >= window), (0, true));
+        assert!(r.rtt().unwrap() < ms(2), "{:?}", r.rtt());
+        // Silence beyond that is loss.
         send(&mut r, now, 51);
-        assert!(r.deadline().unwrap() > now + ms(16));
-        // However late a peer says that it was, it gets only so much.
-        answered(&mut r, &mut now, 52, ms(900), ms(899));
-        assert_eq!(r.peer_lag, PEER_TIMER);
+        while r.lost == 0 {
+            now = r.deadline().unwrap();
+            r.on_timeout(now, |_| {});
+            assert!(now < sent + ms(100));
+        }
     }
 
     #[test]
