@@ -9,7 +9,7 @@
 * Voice with echo and noise removed, a volume for each person, and chat.
 * Friends elsewhere can join without you changing your router: the program asks it by itself, and if it refuses, a short code lets them in. This is new and has only met simulated routers.
 * The same invite works again tomorrow if your router forwards the port, or in your own network.
-* End-to-end encrypted: only who has the invite can read and hear you. A room that you show to everybody in your network is the exception.
+* End-to-end encrypted: only who has the invite can read and hear you. The exceptions are a room that you show to everybody in your network, and one of `velark-voice serve`.
 * Built on Rust libraries that you can use for games and anything else live, see below.
 
 **Experimental.** No independent security audit, and no real call between two homes that we know of: do not use it for anything sensitive. The programs are not signed, so your system warns before the first start. If in doubt, wear headphones.

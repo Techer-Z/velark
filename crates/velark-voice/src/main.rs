@@ -229,7 +229,7 @@ async fn run() -> Result<(), Failure> {
             invite.secret = Some(Secret::new().ok_or("the system gives no random numbers")?);
             println!(
                 "Everybody joins with this one, each with their own name at the end:\n\n  \
-                 velark-voice join {} <name>\n\nWho uses the old one hears nobody.",
+                 velark-voice join {} <name>\n\nWho uses the old one hears none of you.",
                 invite.to_text()
             );
             Ok(())
