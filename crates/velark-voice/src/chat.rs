@@ -325,6 +325,8 @@ struct Client {
     told: bool,
     tell: Tell,
     names: BTreeMap<u32, String>,
+    /// Back in the room, and the names are still of before: numbers may be others now.
+    stale: bool,
     /// How loud to play whom, where it is not as it comes. By name, since who comes back is
     /// another member.
     volumes: HashMap<String, f32>,
@@ -358,6 +360,7 @@ impl Client {
         let proven = open.and_then(|open| open.name(member.get()));
         let listed = self.names.get(&member.get()).map(String::as_str);
         match (proven, listed) {
+            (Some(_), _) if self.stale => None,
             (Some(proven), listed) if Some(proven) != listed => None,
             _ => listed.map(str::to_owned),
         }
@@ -370,7 +373,7 @@ impl Client {
         let (Some(proven), Some(listed)) = (proven, self.names.get(&member)) else {
             return;
         };
-        if proven != listed && !self.posing.contains(&member) {
+        if !self.stale && proven != listed && !self.posing.contains(&member) {
             self.note(format!(
                 "* {listed} calls itself {proven} to those with the secret, so somebody may be \
                  posing. What it says is shown as of member {member}."
@@ -459,9 +462,8 @@ impl Client {
         let now = Instant::now();
         self.release(|_, until| until <= now);
         let open = self.lock.as_ref().and_then(|lock| lock.open.as_ref());
-        let strangers: BTreeSet<u32> = open.map_or_else(Default::default, |open| {
-            open.strangers().collect()
-        });
+        let strangers: BTreeSet<u32> =
+            open.map_or_else(Default::default, |open| open.strangers().collect());
         self.due.retain(|member, _| strangers.contains(member));
         let late: Vec<u32> = self
             .due
@@ -539,7 +541,7 @@ impl Client {
                     ));
                 }
                 let text = clean(&body);
-                if self.names.contains_key(&from.get()) {
+                if !self.stale && self.names.contains_key(&from.get()) {
                     (self.tell)(News::Said { from: name, text });
                     return;
                 }
@@ -686,8 +688,10 @@ impl Client {
                     (self.tell)(News::Here(name.clone()));
                 }
                 self.names.insert(key, name);
-                self.check_name(key);
-                self.release(|member, _| member.get() == key);
+                if !self.stale {
+                    self.check_name(key);
+                    self.release(|member, _| member.get() == key);
+                }
             }
             Event::State { key, .. } => {
                 if let Some(name) = self.names.remove(&key)
@@ -718,12 +722,21 @@ impl Client {
             // We are in again, as a new member of what may be a new server.
             Event::Rejoined { room, .. } => {
                 self.room = room;
+                self.stale = true;
                 if let Some(lock) = &mut self.lock {
                     lock.renew(&self.room, &self.me).await;
                 }
                 (self.tell)(News::Back);
                 self.meet_all().await;
                 self.unmute().await;
+            }
+            Event::Resynced { .. } => {
+                self.stale = false;
+                for member in self.names.keys().copied().collect::<Vec<_>>() {
+                    self.check_name(member);
+                }
+                let listed: BTreeSet<u32> = self.names.keys().copied().collect();
+                self.release(|member, _| listed.contains(&member.get()));
             }
             Event::RejoinFailed { error, .. } => {
                 return Err(format!("not let back in: {error}").into());
@@ -834,6 +847,7 @@ pub async fn join(
         told: false,
         tell,
         names: BTreeMap::new(),
+        stale: false,
         volumes: visit.volumes,
         heard: HashMap::new(),
         voices,
@@ -1423,7 +1437,11 @@ mod tests {
         let typed = Instant::now();
         ann.typed.send("quick one".into()).await.unwrap();
         ben.log.wait("ann: quick one").await;
-        assert!(typed.elapsed() < Duration::from_secs(2), "{:?}", typed.elapsed());
+        assert!(
+            typed.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            typed.elapsed()
+        );
         // Strangers who keep coming.
         let comers = tokio::spawn(async move {
             let mut kept = vec![];
@@ -1437,7 +1455,11 @@ mod tests {
         let typed = Instant::now();
         ann.typed.send("still here".into()).await.unwrap();
         ben.log.wait("ann: still here").await;
-        assert!(typed.elapsed() < Duration::from_secs(7), "{:?}", typed.elapsed());
+        assert!(
+            typed.elapsed() < Duration::from_secs(7),
+            "{:?}",
+            typed.elapsed()
+        );
         comers.abort();
     }
 
@@ -1464,6 +1486,45 @@ mod tests {
         let ben = enter_private(addr, key, "ben", None);
         ben.log.wait("ann is here without the secret").await;
         ann.log.wait("your invite lacks its secret").await;
+    }
+
+    #[tokio::test]
+    async fn a_restarted_server_that_numbers_people_anew_accuses_nobody() {
+        let file = std::env::temp_dir().join(format!("velark-restart-{}.key", std::process::id()));
+        let identity = velark_kit::stored_identity(&file).unwrap();
+        let key = identity.public();
+        let any = "127.0.0.1:0".parse().unwrap();
+        let node = listen(any, identity).await.unwrap();
+        let addr = node.local_addr();
+        let server = tokio::spawn(serve(node, Log::default().say()));
+        let (through, cut) = relay(addr).await;
+        let ann = enter_private(through, key, "ann", None);
+        ann.log.wait("* ann is here").await;
+        let ben = enter_private(addr, key, "ben", None);
+        ann.log.wait("* ben is here").await;
+        ben.log.wait("* ann is here").await;
+        // Ben is back first, and gets the number that ann had.
+        cut.store(true, Ordering::Relaxed);
+        server.abort();
+        let _ = server.await;
+        sleep(Duration::from_millis(300)).await;
+        let identity = velark_kit::stored_identity(&file).unwrap();
+        let node = listen(addr, identity).await.unwrap();
+        std::fs::remove_file(&file).unwrap();
+        tokio::spawn(serve(node, Log::default().say()));
+        ben.log.wait("back in the room").await;
+        sleep(Duration::from_millis(500)).await;
+        cut.store(false, Ordering::Relaxed);
+        ann.log.wait("back in the room").await;
+        ben.typed.send("there you are".into()).await.unwrap();
+        ann.log.wait("ben: there you are").await;
+        ann.typed.send("here I am".into()).await.unwrap();
+        ben.log.wait("ann: here I am").await;
+        for person in [&ann, &ben] {
+            let log = person.log.0.lock().unwrap();
+            let wrong = |l: &&String| l.contains("posing") || l.contains("member ");
+            assert_eq!(log.iter().find(wrong), None, "{log:?}");
+        }
     }
 
     /// Say that the key is held, as a program does, until the task is aborted.
