@@ -225,7 +225,8 @@ impl Router {
             return Err(Error::NotPublic(ip));
         }
         for port in candidates(port, wish.local_port) {
-            if self.entry(net, wish, port).await? == Entry::Theirs {
+            let entry = self.entry(net, wish, port).await?;
+            if entry == Entry::Theirs {
                 continue;
             }
             let mut seconds = wish.seconds;
@@ -238,14 +239,20 @@ impl Router {
                 seconds = 0;
                 added = self.add(net, wish, port, seconds).await;
             }
+            // Some routers do not even let its owner renew one, or take it up after a crash.
+            if added == Err(Error::Refused(718)) && entry == Entry::Ours {
+                self.delete(net, port).await?;
+                added = self.add(net, wish, port, seconds).await;
+            }
             match added {
                 Ok(()) => return Ok(Granted { ip, port, seconds }),
                 // Taken, or only the same port inside and out will do.
                 Err(Error::Refused(718 | 724)) => {}
                 Err(e) => {
                     // It may have been made and only the answer lost.
-                    if !matches!(e, Error::Refused(_)) {
-                        let _ = self.unmap(net, wish, port).await;
+                    let lost = !matches!(e, Error::Refused(_));
+                    if lost && self.entry(net, wish, port).await == Ok(Entry::Ours) {
+                        let _ = self.delete(net, port).await;
                     }
                     return Err(e);
                 }
@@ -254,7 +261,7 @@ impl Router {
         Err(Error::Conflict)
     }
 
-    /// Removes the forward at `port`, unless it has become somebody else's.
+    /// Removes the forward that we made at `port`, unless it has become somebody else's.
     pub async fn unmap(&self, net: &Net, wish: Wish, port: u16) -> Result<(), Error> {
         if matches!(
             self.entry(net, wish, port).await?,
@@ -262,6 +269,10 @@ impl Router {
         ) {
             return Ok(());
         }
+        self.delete(net, port).await
+    }
+
+    async fn delete(&self, net: &Net, port: u16) -> Result<(), Error> {
         let arguments = Self::port_arguments(port);
         self.call(net, "DeletePortMapping", &arguments)
             .await

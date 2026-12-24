@@ -169,7 +169,8 @@ fn tag(xml: &str, from: usize) -> Option<(usize, usize, &str, bool)> {
     Some((start, end, name, closes))
 }
 
-/// What stands inside each element of this name, which must not nest in itself. It stops at
+/// What stands inside each element of this name, which must not nest in itself. Empty ones
+/// like `<a/>` are passed over. It stops at
 /// the first that is not closed, so that the time stays in proportion to the text.
 pub fn elements<'a>(xml: &'a str, wanted: &'a str) -> impl Iterator<Item = &'a str> {
     let mut at = 0;
@@ -177,7 +178,8 @@ pub fn elements<'a>(xml: &'a str, wanted: &'a str) -> impl Iterator<Item = &'a s
         loop {
             let (_, inside, name, closes) = tag(xml, at)?;
             at = inside;
-            if closes || name != wanted {
+            let empty = xml[..inside].ends_with("/>");
+            if closes || empty || name != wanted {
                 continue;
             }
             loop {
