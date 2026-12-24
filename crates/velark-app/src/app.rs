@@ -111,6 +111,7 @@ impl InRoom {
                 self.say(Some(from), text);
                 return true;
             }
+            News::Unsent { text, why } => self.take_back(&text, &why),
             News::Microphone(on) => self.microphone = Some(on),
             News::Lost { again } => {
                 self.lost = true;
@@ -146,6 +147,24 @@ impl InRoom {
             News::Who(_) => {}
         }
         false
+    }
+
+    /// What nobody got goes back to where it was typed, unless something else is there by now.
+    fn take_back(&mut self, text: &str, why: &str) {
+        let ours = |line: &Line| line.from.as_ref() == Some(&self.me) && line.text == text;
+        let at = self.lines.iter().rposition(ours);
+        if self.draft.trim().is_empty() {
+            self.draft = text.to_owned();
+            if let Some(line) = at.and_then(|at| self.lines.remove(at)) {
+                self.kept -= line.text.len();
+            }
+            self.say(
+                None,
+                format!("Not sent: {why}. Your message is back below."),
+            );
+        } else {
+            self.say(None, format!("Not sent: {why}. That was: {text}"));
+        }
     }
 
     fn leave(&mut self) {
@@ -196,6 +215,8 @@ pub struct App {
     names: Names,
     /// How loud to play whom, also if they come back.
     volumes: HashMap<String, f32>,
+    /// Messages that came while the user looked elsewhere.
+    unread: usize,
     /// The window goes as soon as we are out of the room.
     closing: bool,
 }
@@ -218,6 +239,7 @@ impl App {
             doubt: None,
             names: Names::Unasked,
             volumes: HashMap::new(),
+            unread: 0,
             closing: false,
         }
     }
@@ -298,10 +320,10 @@ impl App {
             self.names = Names::Here(names);
         }
         let Some(room) = &mut self.room else { return };
-        let mut call_user = false;
+        let mut messages = 0;
         while let Ok(update) = room.call.updates.try_recv() {
             match update {
-                Update::News(news) => call_user |= room.news(news),
+                Update::News(news) => messages += usize::from(room.news(news)),
                 Update::Over(done) => {
                     self.trouble = done.err().map(|e| sentence(&e));
                     self.room = None;
@@ -315,7 +337,9 @@ impl App {
             self.save();
         }
         // The raw input is current also while nothing is drawn.
-        if call_user && !ctx.input(|i| i.raw.focused) {
+        if messages > 0 && !ctx.input(|i| i.raw.focused) {
+            self.unread += messages;
+            ctx.send_viewport_cmd(ViewportCommand::Title(title(self.unread)));
             let attention = UserAttentionType::Informational;
             ctx.send_viewport_cmd(ViewportCommand::RequestUserAttention(attention));
         }
@@ -616,6 +640,10 @@ impl eframe::App for App {
     fn logic(&mut self, ctx: &Context, _: &mut eframe::Frame) {
         self.catch_up(ctx);
         self.close(ctx);
+        if self.unread > 0 && ctx.input(|i| i.raw.focused) {
+            self.unread = 0;
+            ctx.send_viewport_cmd(ViewportCommand::Title(title(0)));
+        }
     }
 
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
@@ -815,7 +843,7 @@ fn chat(ui: &mut Ui, room: &mut InRoom) {
                         };
                         ui.horizontal_wrapped(|ui| {
                             ui.label(RichText::new(from).strong().color(color));
-                            ui.label(&line.text);
+                            words(ui, &line.text);
                         });
                     }
                 }
@@ -946,6 +974,57 @@ fn read_invite(text: &str) -> Result<Invite, String> {
     Invite::from_text(word.unwrap_or(text.trim())).map_err(|e| sentence(&e.to_string()))
 }
 
+/// The title of the window, which is all that shows of it in the bar of the system.
+fn title(unread: usize) -> String {
+    match unread {
+        0 => "Velark".into(),
+        n => format!("({n}) Velark"),
+    }
+}
+
+/// The text in parts, and which of them are links. Only to websites: whatever else a computer
+/// can open is not for others to offer.
+fn parts(text: &str) -> Vec<(&str, bool)> {
+    let (mut all, mut plain, mut at) = (vec![], 0, 0);
+    for word in text.split_inclusive(char::is_whitespace) {
+        let start = at;
+        at += word.len();
+        let is_site = |scheme: &str| {
+            let head = word.get(..scheme.len());
+            head.is_some_and(|h| h.eq_ignore_ascii_case(scheme))
+                && word[scheme.len()..].starts_with(char::is_alphanumeric)
+        };
+        if !is_site("https://") && !is_site("http://") {
+            continue;
+        }
+        // What ends a sentence is no part of the link.
+        let link = word
+            .trim_end()
+            .trim_end_matches(['.', ',', ';', ':', '!', '?', ')', '"', '\'']);
+        all.push((&text[plain..start], false));
+        all.push((link, true));
+        plain = start + link.len();
+    }
+    all.push((&text[plain..], false));
+    all.retain(|(part, _)| !part.is_empty());
+    all
+}
+
+/// What somebody wrote. A link shows where it leads, since it is its own text.
+fn words(ui: &mut Ui, text: &str) {
+    let parts = parts(text);
+    if parts.len() > 1 {
+        ui.spacing_mut().item_spacing.x = 0.0;
+    }
+    for (part, is_link) in parts {
+        if is_link {
+            ui.hyperlink(part);
+        } else {
+            ui.label(part);
+        }
+    }
+}
+
 /// What the core says, as a sentence of its own.
 fn sentence(text: &str) -> String {
     let text = text.trim_start_matches("* ");
@@ -1051,6 +1130,96 @@ mod tests {
 
         click(&mut ann, "End the room");
         wait(&mut [&mut ann], "Start a room");
+    }
+
+    #[test]
+    fn only_websites_become_links() {
+        let site = "https://example.org/a?b=(c)";
+        let text = format!("see {site}x, or HTTP://b.example. bye");
+        let expected = [
+            ("see ", false),
+            ("https://example.org/a?b=(c)x", true),
+            (", or ", false),
+            ("HTTP://b.example", true),
+            (". bye", false),
+        ];
+        assert_eq!(parts(&text), expected);
+        for plain in [
+            "",
+            "hello  you ",
+            "file:///c:/x.exe",
+            "javascript:alert(1)",
+            "https://",
+            "https://.",
+            "ms-settings:x",
+            "https://\u{202e}x",
+            "日本http://a.example",
+        ] {
+            assert!(parts(plain).iter().all(|(_, link)| !link), "{plain}");
+            let whole: String = parts(plain).iter().map(|(part, _)| *part).collect();
+            assert_eq!(whole, plain);
+        }
+    }
+
+    #[test]
+    fn a_message_that_nobody_got_comes_back() {
+        let mut ann = window("sender");
+        click(&mut ann, "Start");
+        wait(&mut [&mut ann], "Copy invite");
+        let unsent = || News::Unsent {
+            text: "hello".into(),
+            why: "gone".into(),
+        };
+        let room = ann.state_mut().room.as_mut().unwrap();
+        room.say(Some("sender".into()), "hello");
+        let kept = room.kept;
+        room.news(unsent());
+        let said = |room: &InRoom| room.lines.iter().filter(|l| l.from.is_some()).count();
+        assert_eq!((room.draft.as_str(), said(room)), ("hello", 0));
+        assert_eq!(room.kept, kept - 5 + room.lines.back().unwrap().text.len());
+        // Something else is being typed by now, which stays.
+        room.say(Some("sender".into()), "hello");
+        room.draft = "and now".into();
+        room.news(unsent());
+        assert_eq!((room.draft.as_str(), said(room)), ("and now", 1));
+        assert!(room.lines.back().unwrap().text.ends_with("hello"));
+    }
+
+    #[test]
+    fn the_title_counts_what_was_missed() {
+        let titles = |ann: &Harness<App>| -> Vec<String> {
+            let output = &ann.output().viewport_output[&egui::ViewportId::ROOT];
+            let title = |c: &ViewportCommand| match c {
+                ViewportCommand::Title(title) => Some(title.clone()),
+                _ => None,
+            };
+            output.commands.iter().filter_map(title).collect()
+        };
+        let mut ann = window("away");
+        click(&mut ann, "Start");
+        wait(&mut [&mut ann], "Copy invite");
+        ann.input_mut().focused = false;
+        ann.step();
+        for n in 1..=2 {
+            let call = &ann.state().room.as_ref().unwrap().call;
+            assert!(call.wish(Wish::Say("psst".into())));
+            // The server passes it on to the others only, so it is said by hand.
+            let (update, updates) = std::sync::mpsc::channel();
+            let from = "ben".into();
+            let text = "psst".into();
+            update
+                .send(Update::News(News::Said { from, text }))
+                .unwrap();
+            let call = &mut ann.state_mut().room.as_mut().unwrap().call;
+            let real = std::mem::replace(&mut call.updates, updates);
+            ann.step();
+            assert_eq!(titles(&ann), [format!("({n}) Velark")]);
+            ann.state_mut().room.as_mut().unwrap().call.updates = real;
+            drop(update);
+        }
+        ann.input_mut().focused = true;
+        ann.step();
+        assert_eq!(titles(&ann), ["Velark"]);
     }
 
     #[test]

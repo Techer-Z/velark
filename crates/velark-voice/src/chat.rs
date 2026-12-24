@@ -39,6 +39,11 @@ pub enum News {
         from: String,
         text: String,
     },
+    /// What we said and nobody got.
+    Unsent {
+        text: String,
+        why: String,
+    },
     /// Who is in the room, asked for by `Wish::Who`.
     Who(Vec<String>),
     /// Whether our microphone is on.
@@ -81,6 +86,7 @@ impl fmt::Display for News {
             Self::Left(name) => write!(f, "* {name} left"),
             Self::Heard(name) => write!(f, "* {name} is talking"),
             Self::Said { from, text } => write!(f, "{from}: {text}"),
+            Self::Unsent { text, why } => write!(f, "* not sent ({why}): {text}"),
             Self::Who(names) => write!(f, "* here: {}", names.join(", ")),
             Self::Microphone(true) => f.write_str("* your microphone is on"),
             Self::Microphone(false) => f.write_str("* your microphone is off"),
@@ -473,7 +479,8 @@ impl Client {
             Wish::Say(text) if text.trim().is_empty() => {}
             Wish::Say(text) => {
                 if let Err(e) = self.room.send(text.trim().as_bytes()).await {
-                    self.note(format!("* not sent: {e}"));
+                    let why = e.to_string();
+                    (self.tell)(News::Unsent { text, why });
                 }
             }
         }
