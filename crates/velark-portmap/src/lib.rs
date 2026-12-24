@@ -239,7 +239,8 @@ impl Mapping {
         self.protocol
     }
 
-    /// Whether the router was made to keep it forever, which only happens if allowed.
+    /// Whether the router was made to keep it forever when it was opened, which only happens
+    /// if allowed.
     pub fn permanent(&self) -> bool {
         self.permanent
     }
@@ -437,10 +438,14 @@ impl Keeper {
                 result = self.hole.map(&self.net, self.wish, port).await;
             }
         }
-        let result = result.and_then(|g| match is_public(g.ip) {
-            true => Ok(g),
-            false => Err(Error::NotPublic(g.ip)),
-        });
+        let result = match result {
+            Ok(g) if !is_public(g.ip) => {
+                // Of no use. It is made again once the router is on the internet again.
+                let _ = self.hole.unmap(&self.net, self.wish, g.port).await;
+                Err(Error::NotPublic(g.ip))
+            }
+            result => result,
+        };
         match result {
             Ok(granted) => {
                 self.granted = granted;
