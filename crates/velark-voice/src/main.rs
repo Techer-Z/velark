@@ -314,7 +314,7 @@ async fn main() -> Result<(), Failure> {
             }
         }
         ["devices"] => {
-            let [microphones, speakers] = device::names()?;
+            let [microphones, speakers] = device::names();
             println!("microphones, the usual one first:");
             microphones.iter().for_each(|name| println!("  {name}"));
             println!("speakers, the usual one first:");

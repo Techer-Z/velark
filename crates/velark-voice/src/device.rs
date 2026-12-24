@@ -119,8 +119,9 @@ fn play_as<T: SizedSample + FromSample<f32>>(
 }
 
 /// The names of all microphones and all speakers, the usual one first. Opens none.
-pub fn names() -> Result<[Vec<String>; 2], Error> {
+pub fn names() -> [Vec<String>; 2] {
     let host = cpal::default_host();
+    // If the system will not list them, the usual one is still worth showing.
     let list = |usual: Option<Device>, all: Vec<Device>| {
         let mut names: Vec<_> = usual.iter().map(Device::to_string).collect();
         for device in all {
@@ -131,13 +132,12 @@ pub fn names() -> Result<[Vec<String>; 2], Error> {
         }
         names
     };
-    Ok([
-        list(host.default_input_device(), host.input_devices()?.collect()),
-        list(
-            host.default_output_device(),
-            host.output_devices()?.collect(),
-        ),
-    ])
+    let microphones = host.input_devices().map_or(vec![], Iterator::collect);
+    let speakers = host.output_devices().map_or(vec![], Iterator::collect);
+    [
+        list(host.default_input_device(), microphones),
+        list(host.default_output_device(), speakers),
+    ]
 }
 
 /// Whether a device is meant by what the user typed: a part of its name, in any case.
