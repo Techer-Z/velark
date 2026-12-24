@@ -3,7 +3,7 @@
 use crate::{
     calls::{self, CallError},
     event::{Event, Reason},
-    handle::{Command, Handle, Room},
+    handle::{COMMANDS, Command, Handle, Room},
     hello::Limits,
     hub::{Action, Hub},
     part::{PeerId, Role, RoomId},
@@ -20,7 +20,7 @@ use std::{
 };
 use tokio::{
     sync::{Notify, mpsc, oneshot},
-    task::JoinHandle,
+    task::{JoinHandle, yield_now},
     time::{sleep_until, timeout},
 };
 use velark_native::{
@@ -45,10 +45,14 @@ const FRAMES_WAITING: usize = 256;
 /// made happen. Whoever adds to more than that is disconnected as `Reason::Slow`.
 const MOST_WAITING: usize = 256 << 20;
 const MOST_BY_PEER: usize = 4 << 20;
-/// A busy server takes up to this many datagrams that are already waiting before it
-/// sends, so that what they make it send to one peer shares datagrams. Nothing is ever
-/// waited for.
-const AT_ONCE: usize = 32;
+/// A busy server reads what is already waiting, up to this many times, before it sends,
+/// so that what that makes it send to one peer shares datagrams. Sending is what costs
+/// most. The more the server falls behind, the more shares a datagram, so this has to be
+/// large: with 32, 256 talking clients were too much. Nothing is ever waited for.
+const AT_ONCE: usize = 256;
+/// And for no longer than this. Where the kernel joins datagrams, one read can bring many,
+/// and what they lead to is held in memory until it is sent.
+const AT_MOST: Duration = Duration::from_millis(5);
 /// Datagrams are counted over this long to tell whether a server is busy.
 const WINDOW: Duration = Duration::from_millis(100);
 /// From this many in a window it is. A look that finds nothing waiting costs a quiet
@@ -580,7 +584,15 @@ impl Driver {
     async fn run(mut self, mut outside: Outside, inbox: Arc<Inbox>) {
         loop {
             match self.turn(Some(&mut outside)).await {
-                Ok(true) => self.deliver(&inbox),
+                Ok(true) => {
+                    self.deliver(&inbox);
+                    // A busy server always finds something to read, so the runtime would
+                    // take this task off its thread only after many turns. An application
+                    // that shares the thread waits all that time, and so does every call.
+                    if self.load.busy {
+                        yield_now().await;
+                    }
+                }
                 Ok(false) => break,
                 Err(e) => return inbox.end(e.into()),
             }
@@ -607,7 +619,7 @@ impl Driver {
 
     /// Do what is due, then wait for one thing to happen. Returns false once the
     /// node is gone.
-    async fn turn(&mut self, outside: Option<&mut Outside>) -> io::Result<bool> {
+    async fn turn(&mut self, mut outside: Option<&mut Outside>) -> io::Result<bool> {
         if let Some(o) = &outside {
             let behind = o.inbox.lock().losses > 0;
             self.hub.hold(behind);
@@ -633,7 +645,7 @@ impl Driver {
             last_end,
             ..
         } = self;
-        let (commands, gone, inbox) = match outside {
+        let (commands, gone, inbox) = match &mut outside {
             Some(o) => (Some(&mut o.commands), Some(&mut o.gone), Some(&o.inbox)),
             None => (None, None, None),
         };
@@ -703,13 +715,35 @@ impl Driver {
         if let Some(command) = asked {
             command(&mut self.hub);
         }
-        // Before anything is waited for, so that what the application just left is not
-        // handed to it.
-        if let Some(inbox) = inbox {
-            self.deliver(inbox);
+        if let Some(o) = outside {
+            self.answer(&mut o.commands);
+            // Before anything is waited for, so that what the application just left is not
+            // handed to it.
+            self.deliver(&o.inbox);
         }
         self.act().await?;
         Ok(true)
+    }
+
+    /// Run what else the application has asked for. Taking one request a turn starves
+    /// them when turns are long. Not for a client, which looks at the congestion of its
+    /// session between two of them.
+    fn answer(&mut self, commands: &mut mpsc::Receiver<Command>) {
+        if self.role != Role::Server {
+            return;
+        }
+        let before = self.hub.waiting_to_go();
+        // Not for ever, or a busy application would keep the network waiting.
+        for _ in 0..COMMANDS {
+            // Much to send goes first, so that no queue of the engine overflows.
+            if self.hub.much_to_send(before) {
+                break;
+            }
+            let Ok(command) = commands.try_recv() else {
+                break;
+            };
+            command(&mut self.hub);
+        }
     }
 
     /// Hand over what happened. A peer that caused more than the application keeps up with
@@ -747,8 +781,11 @@ impl Driver {
         let Some(socket) = socket else {
             return Ok(());
         };
-        let mut taken = 0;
-        while taken < AT_ONCE && socket.try_recv(|event| hear(hub, last_end, event))? {
+        let (mut taken, since) = (0, Instant::now());
+        while taken < AT_ONCE
+            && since.elapsed() < AT_MOST
+            && socket.try_recv(|event| hear(hub, last_end, event))?
+        {
             taken += 1;
         }
         #[cfg(test)]
@@ -1056,6 +1093,27 @@ mod tests {
         soon(async { while all.join_next().await.transpose().unwrap().is_some() {} }).await;
         let gathered = GATHERED.load(std::sync::atomic::Ordering::Relaxed) - before;
         assert!(gathered > 0, "it was never busy, so this showed nothing");
+    }
+
+    #[tokio::test]
+    async fn a_server_runs_what_waits_until_there_is_much_to_send() {
+        let limits = Limits::default();
+        let local = "127.0.0.1:0".parse().unwrap();
+        let config = config(Identity::generate().unwrap(), &limits);
+        let socket = AsyncSocket::listen(local, config).await.unwrap();
+        let hub = Hub::new(Role::Server, &limits);
+        let mut driver = Driver::new(Role::Server, socket, hub);
+        let (handle, mut commands) = Handle::new();
+        let ran = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        for _ in 0..200 {
+            let ran = ran.clone();
+            let command = handle.try_with(move |_, _, _| {
+                ran.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            });
+            command.unwrap();
+        }
+        driver.answer(&mut commands);
+        assert_eq!(ran.load(std::sync::atomic::Ordering::Relaxed), 200);
     }
 
     #[test]
