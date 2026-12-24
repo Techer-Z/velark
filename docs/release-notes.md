@@ -6,13 +6,13 @@ Ready-made programs. No Rust needed.
 
 If in doubt, wear headphones. The README in the package says more.
 
-## New in 0.4.0
+## New in 0.5.0
 
-* **Friends elsewhere can join even if your router refuses to let them in.** Their window shows a short code, they send it to you, you paste it under "Let a friend in". A few company and mobile networks still make it impossible, and the window says so. For this, both programs ask public servers of Google, Cloudflare and Nextcloud for your address.
-* **Test your microphone** before you enter a room: see how loud you are, or hear yourself the way your friends would.
-* **Push to talk.** On Windows it also works while a game is in front. On macOS and Linux only while the Velark window is.
-* Links in the chat open in your browser, a message that nobody got comes back to be sent again, and the title of the window counts what you missed.
+* **End-to-end encryption.** Chat and voice can only be read and heard by who has the invite, not by the computer that passes them on. The window says so at the top. It uses the Noise protocol, with fresh keys for every visit.
+* A room shown to everybody in your network, and one of `velark-voice serve`, are encrypted up to the computer with the room, as before. `velark-voice private <invite>` makes the latter private.
 
-0.2.0 and later can talk to each other, except that the new way in needs 0.4.0 on both sides.
+**Everybody needs 0.5.0 for a private room, and a new invite.** Older programs refuse the new invites. With an old invite they get in, but hear nothing.
 
-**Experimental.** Nobody independent has checked the security, so do not use it for anything sensitive. The computer that runs the room can hear everything. The sound has been measured in simulated rooms and never been listened to, no real router was tried, no two homes were connected, push to talk was never tried beside a real game, and the window has only been seen on Windows. The programs are not signed, so Windows and macOS warn before the first start. The `.sha256` files let you check a download.
+No program can keep the people in a call from recording it.
+
+**Experimental.** Nobody independent has checked the security, so do not use it for anything sensitive. The sound has been measured in simulated rooms and never been listened to, no real router was tried, no two homes were connected, push to talk was never tried beside a real game, and the window has only been seen on Windows. The programs are not signed, so Windows and macOS warn before the first start. The `.sha256` files let you check a download.

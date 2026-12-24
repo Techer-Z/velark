@@ -117,7 +117,20 @@ Clocks of two sound cards 100 parts per million apart cost little: in half an ho
 
 ## Who can listen
 
-Traffic is encrypted between each person and the room. Whoever runs the room can hear everything. Anyone with an invite, or the address and the key, may enter, and everybody is told about it.
+A room of `host` is **end-to-end encrypted**: chat and voice can only be read and heard by who has the invite.
+
+* The invite holds a secret of 128 bits that the room is not told. With it, every two people do a Noise handshake (`NNpsk0`, X25519, ChaCha20-Poly1305, BLAKE2s) through the room, and give each other the keys of what they send. Both add fresh keys, so an invite that leaks later does not open what was recorded before.
+* The keys are renewed one way when somebody comes, so newcomers cannot read what was said before. They are not renewed when somebody leaves, since that person still has the invite.
+* The room cannot change, repeat or swap anything. If it holds back a chat message, the next one shows that.
+* The room still learns the names, who sends when, and how much.
+* **Not private:** a room with `--nearby`, since who finds it that way gets no secret, and one of `serve`, which prints its invite on the computer that is not to listen. For that one, somebody runs `velark-voice private <invite>` on their own computer and sends the new invite to everybody.
+* Nothing goes out unencrypted in place of that: who lacks the secret hears nothing, and both sides are told.
+* Who has the invite and also runs the room can pose as somebody else in it. To shut somebody out for good, delete `velark-voice.key.secret` beside the key of the room, and send the new invite to the others.
+* **No program can keep the people in a call from recording it**, be it with another program or with a phone beside the speakers. Talk to people you trust.
+
+None of this has been checked by anybody independent.
+
+Anyone with an invite, or the address and the key, may enter, and everybody is told about it.
 
 ## How it works
 
