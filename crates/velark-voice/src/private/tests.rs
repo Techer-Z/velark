@@ -64,7 +64,7 @@ fn everybody_understands_everybody_whoever_came_first() {
     let people = [(5, "ann"), (2, "ben"), (9, "mia"), (1, "leo"), (7, "kim")];
     for (n, (id, name)) in people.into_iter().enumerate() {
         room.enter(person(id, name));
-        assert!(room.here.values().all(|p| !p.settling()));
+        assert!(room.here.values().all(|p| p.strangers().next().is_none()));
         for (from, name) in &people[..=n] {
             let heard = room.say(*from, "hello");
             assert_eq!(heard.len(), n);
@@ -309,4 +309,20 @@ fn a_count_is_never_used_twice() {
     let length = out.len();
     assert!(chain.seal(&mut out, b"one too many").is_none());
     assert_eq!(out.len(), length);
+}
+
+#[test]
+fn a_number_made_up_far_ahead_is_cheap_the_second_time() {
+    let mut room = pair();
+    let good = room.here.get_mut(&1).unwrap().say(b"x").unwrap();
+    let ben = room.here.get_mut(&2).unwrap();
+    let mut bad = good.clone();
+    bad[2..6].copy_from_slice(&MOST_STEPS.to_be_bytes());
+    let start = std::time::Instant::now();
+    for _ in 0..1000 {
+        assert_eq!(ben.receive(1, &bad), Got::Refused);
+    }
+    // Hashed anew each time, this takes many seconds in a test build.
+    assert!(start.elapsed().as_secs() < 3, "{:?}", start.elapsed());
+    assert!(matches!(ben.receive(1, &good), Got::Said { missed: 0, .. }));
 }
