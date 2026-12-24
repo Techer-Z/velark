@@ -83,13 +83,10 @@ impl InRoom {
     }
 
     /// Returns whether it is worth calling the user to the window.
-    fn news(&mut self, news: News, volumes: &HashMap<String, f32>) -> bool {
+    fn news(&mut self, news: News) -> bool {
         match news {
             News::Entered(_) => self.entered = true,
             News::Here(name) => {
-                if let Some(&volume) = volumes.get(&name) {
-                    self.call.wish(Wish::Volume(name.clone(), volume));
-                }
                 if name != self.me {
                     self.say(None, format!("{name} is here."));
                 }
@@ -211,8 +208,10 @@ impl App {
         self.save();
         let me = self.settings.name.clone();
         let own = matches!(order, Order::Open { .. });
-        let devices = &self.settings.devices;
-        let call = self.engine.start(order, &me, devices, self.wake.clone());
+        // Known to the call from the start, or they would be heard before it is asked for.
+        let mut devices = self.settings.devices.clone();
+        devices.volumes = self.volumes.clone();
+        let call = self.engine.start(order, &me, &devices, self.wake.clone());
         self.room = Some(InRoom {
             call,
             me,
@@ -269,7 +268,7 @@ impl App {
         let mut call_user = false;
         while let Ok(update) = room.call.updates.try_recv() {
             match update {
-                Update::News(news) => call_user |= room.news(news, &self.volumes),
+                Update::News(news) => call_user |= room.news(news),
                 Update::Over(done) => {
                     self.trouble = done.err().map(|e| sentence(&e));
                     self.room = None;
@@ -976,7 +975,7 @@ mod tests {
         wait(&mut [&mut ann], "Copy invite");
         let news = |ann: &mut Harness<App>, news| {
             let app = ann.state_mut();
-            app.room.as_mut().unwrap().news(news, &app.volumes);
+            app.room.as_mut().unwrap().news(news);
             ann.step();
         };
         news(&mut ann, News::Here("ben".into()));

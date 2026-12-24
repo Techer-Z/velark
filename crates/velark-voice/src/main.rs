@@ -142,6 +142,7 @@ fn take_devices(args: &mut Vec<String>) -> Result<Devices, Failure> {
         mic: take("--mic")?,
         speakers: take("--speakers")?,
         raw,
+        ..Default::default()
     })
 }
 
