@@ -139,10 +139,26 @@ impl InRoom {
                          Send them the invite. They get a code to send back to you: paste it \
                          under \"Let a friend in\".",
                     );
+                } else if self.invite.as_ref().is_some_and(|(old, _)| *old != invite) {
+                    self.say(
+                        None,
+                        "Your address has changed, so the old invite no longer works. Send the \
+                         new one to whoever is not here.",
+                    );
                 }
                 self.invite = Some((invite, true));
             }
-            News::Knock(code) => self.knock = Some(code),
+            News::Knock(code) => {
+                // Once we are in, only the chat can show it.
+                if self.entered {
+                    let text = format!(
+                        "If you are not back in a minute, send your friend this code to paste \
+                         again: {code}"
+                    );
+                    self.say(None, text);
+                }
+                self.knock = Some(code);
+            }
             News::NoNetwork { .. } => {
                 self.say(
                     None,
@@ -1423,6 +1439,21 @@ mod tests {
         click(&mut ann, "Let in");
         wait(&mut [&mut ann], "not a whole code");
         assert_eq!(ann.state().room.as_ref().unwrap().code.as_deref(), Some(""));
+
+        // A new address makes a new invite, which has to be sent again.
+        let changed = |ann: &Harness<App>| {
+            ann.query_by_label_contains("Your address has changed")
+                .is_some()
+        };
+        let invite = "vlk0".to_owned();
+        room(&mut ann, News::Door { invite });
+        assert!(!changed(&ann));
+        let invite = "vlk1".to_owned();
+        room(&mut ann, News::Door { invite });
+        assert!(changed(&ann));
+        // A guest who lost the room sees the code in the chat.
+        room(&mut ann, News::Knock(code.clone()));
+        assert!(ann.query_by_label_contains(&code).is_some());
 
         // The friend, who is not in yet.
         ann.state_mut().room.as_mut().unwrap().entered = false;

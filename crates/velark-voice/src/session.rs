@@ -15,14 +15,14 @@ use std::{
     path::Path,
     pin::pin,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
 };
 use tokio::{
     net::UdpSocket,
-    sync::mpsc::{self, Receiver},
+    sync::mpsc::{self, Receiver, error::TrySendError},
     task::JoinHandle,
     time::sleep,
 };
@@ -141,10 +141,14 @@ fn take_codes(
             };
             let text = match code.filter(|at| door::can_be_a_friend(*at)) {
                 None => "* that is not a whole code. Ask your friend to copy it again",
-                Some(at) if knocks.send(at).await.is_ok() => {
-                    "* letting them in. That takes a few seconds"
-                }
-                Some(_) => "* that code is not needed, or this room is not open to the internet",
+                // Never wait: chat and leaving come after this.
+                Some(at) => match knocks.try_send(at) {
+                    Ok(()) => "* letting them in. That takes a few seconds",
+                    Err(TrySendError::Full(_)) => "* too many codes at once, paste it again soon",
+                    Err(TrySendError::Closed(_)) => {
+                        "* that code is not needed, or this room is not open to the internet"
+                    }
+                },
             };
             note(&tell, text);
         }
@@ -346,6 +350,8 @@ async fn with_room<W: Future<Output = Result<(), Failure>>>(
         Some(name) => show_nearby(port, key, name, &tell).await,
         None => None,
     });
+    // Nobody lets anybody in to a room that is not open to the internet.
+    let knocks = knocks.filter(|_| internet);
     let work = work(node, key, here);
     if internet {
         with_internet(port, &own, key, knocks, tell, work).await
@@ -449,33 +455,25 @@ pub async fn enter(
     wishes: Receiver<Wish>,
     tell: Tell,
 ) -> Result<(), Failure> {
-    let outside = Arc::new(AtomicBool::new(true));
-    let knock: Tell = {
-        let (outside, tell) = (outside.clone(), tell.clone());
-        Arc::new(move |news| {
-            if outside.load(Ordering::Relaxed) {
-                tell(news);
-            }
-        })
-    };
+    let knocking = Arc::new(Knocking::new(tell.clone()));
     let (mut way, mut why) = (None, None);
     if let Some(room) = invite.door {
         note(
             &tell,
             "* asking public servers which address you have, so that your friend can let you in ...",
         );
-        let moved = knock.clone();
-        let moved = move |at| moved(News::Knock(invite::code(at)));
-        match Way::to(room, moved).await {
+        let moved = knocking.clone();
+        match Way::to(room, move |at| moved.moved(at)).await {
             Ok(open) => way = Some(open),
             Err(e) => why = Some(e),
         }
     }
     let _telling = Until(way.as_ref().map(|way| {
-        let code = invite::code(way.public);
+        let (knocking, at) = (knocking.clone(), way.public);
+        knocking.set(at);
         tokio::spawn(async move {
             sleep(BEFORE_KNOCKING).await;
-            knock(News::Knock(code));
+            knocking.show();
         })
     }));
     let visit = Visit {
@@ -487,8 +485,8 @@ pub async fn enter(
         push_to_talk: devices.push_to_talk,
         volumes: devices.volumes.clone(),
     };
-    let entered = || outside.store(false, Ordering::Relaxed);
-    let done = talk(visit, devices, wishes, tell, entered).await;
+    let entered = || knocking.outside.store(false, Ordering::Relaxed);
+    let done = talk(visit, devices, wishes, knocking.clone().listen(), entered).await;
     match (done, why) {
         (Err(e), Some(why)) => Err(format!(
             "{e}\nYour friend cannot let you in from elsewhere either: {why}. Try another \
@@ -496,6 +494,49 @@ pub async fn enter(
         )
         .into()),
         (done, _) => done,
+    }
+}
+
+/// The code of a guest at a door, shown while the host may need it: before we are in, and
+/// again when we have lost the room, since our address may be another one by then.
+struct Knocking {
+    tell: Tell,
+    outside: AtomicBool,
+    code: Mutex<Option<SocketAddr>>,
+}
+impl Knocking {
+    fn new(tell: Tell) -> Self {
+        Self {
+            tell,
+            outside: AtomicBool::new(true),
+            code: Mutex::default(),
+        }
+    }
+    fn set(&self, at: SocketAddr) {
+        *self.code.lock().unwrap_or_else(|e| e.into_inner()) = Some(at);
+    }
+    fn show(&self) {
+        let at = *self.code.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(at) = at.filter(|_| self.outside.load(Ordering::Relaxed)) {
+            (self.tell)(News::Knock(invite::code(at)));
+        }
+    }
+    fn moved(&self, at: SocketAddr) {
+        self.set(at);
+        self.show();
+    }
+    /// The news of the room, watched for losing it.
+    fn listen(self: Arc<Self>) -> Tell {
+        Arc::new(move |news| {
+            let lost = matches!(news, News::Lost { again: true });
+            if lost || news == News::Back {
+                self.outside.store(lost, Ordering::Relaxed);
+            }
+            (self.tell)(news);
+            if lost {
+                self.show();
+            }
+        })
     }
 }
 
@@ -585,6 +626,68 @@ mod tests {
             None,
             "the room ends when the typing does"
         );
+    }
+
+    #[tokio::test]
+    async fn a_room_without_internet_takes_no_codes() {
+        let key_file = std::env::temp_dir().join(format!("velark-codes-{}", std::process::id()));
+        let opening = Opening {
+            addr: "127.0.0.1:0".parse().unwrap(),
+            key_file: &key_file,
+            internet: false,
+            nearby: None,
+        };
+        let (knocks, knocked) = mpsc::channel(8);
+        let tell: Tell = Arc::new(|_| {});
+        let done = with_room(opening, Some(knocked), tell, async |_, _, _| {
+            // Otherwise a code is said to let them in, and the ninth stops all typing.
+            assert!(knocks.is_closed());
+            Ok(())
+        })
+        .await;
+        let _ = std::fs::remove_file(&key_file);
+        done.unwrap();
+    }
+
+    #[tokio::test]
+    async fn codes_that_nobody_takes_do_not_stop_the_typing() {
+        let (typed, wishes) = mpsc::channel(8);
+        let (knocks, _knocked) = mpsc::channel(1);
+        let (said, mut notes) = mpsc::unbounded_channel();
+        let tell: Tell = Arc::new(move |news| drop(said.send(news.to_string())));
+        let mut rest = take_codes(wishes, knocks, tell);
+        let code = invite::code("93.184.7.1:7001".parse().unwrap());
+        for wish in [Wish::LetIn(code.clone()), Wish::LetIn(code), Wish::Mute] {
+            typed.send(wish).await.unwrap();
+        }
+        let muted = tokio::time::timeout(Duration::from_secs(2), rest.recv()).await;
+        assert_eq!(muted.ok().flatten(), Some(Wish::Mute));
+        notes.recv().await.unwrap();
+        assert!(notes.recv().await.unwrap().contains("paste it again"));
+    }
+
+    #[test]
+    fn a_guest_who_loses_the_room_is_shown_the_code_of_now() {
+        let (said, mut news) = mpsc::unbounded_channel();
+        let tell: Tell = Arc::new(move |news| drop(said.send(news)));
+        let knocking = Arc::new(Knocking::new(tell));
+        let [old, new]: [SocketAddr; 2] =
+            ["93.184.7.1:7001", "93.184.6.1:7001"].map(|at| at.parse().unwrap());
+        knocking.set(old);
+        knocking.outside.store(false, Ordering::Relaxed);
+        let room = knocking.clone().listen();
+        // While all is well, a new address is nothing to bother anybody with.
+        knocking.moved(new);
+        assert!(news.try_recv().is_err());
+        room(News::Lost { again: true });
+        assert_eq!(news.try_recv(), Ok(News::Lost { again: true }));
+        assert_eq!(news.try_recv(), Ok(News::Knock(invite::code(new))));
+        knocking.moved(old);
+        assert_eq!(news.try_recv(), Ok(News::Knock(invite::code(old))));
+        room(News::Back);
+        knocking.moved(new);
+        assert_eq!(news.try_recv(), Ok(News::Back));
+        assert!(news.try_recv().is_err());
     }
 
     #[test]

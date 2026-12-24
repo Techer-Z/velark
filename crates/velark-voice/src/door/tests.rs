@@ -4,9 +4,14 @@ use crate::{
     chat::{listen, serve},
     reach,
 };
-use std::{net::IpAddr, sync::Mutex, time::Instant};
+use std::{
+    collections::VecDeque,
+    net::IpAddr,
+    sync::{Mutex, atomic::Ordering},
+    time::Instant,
+};
 use tokio::{sync::Mutex as Slow, time::sleep};
-use velark_kit::{Node, PublicKey};
+use velark_kit::{Limits, Node, PublicKey};
 
 /// Whom a router lets in.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -249,15 +254,136 @@ async fn strangers_take_no_place_and_no_more_than_there_are() {
     let mut inside = HashMap::new();
     let now = Instant::now();
     for n in 0..MOST_INSIDE {
-        assert!(make_room(&mut inside, now));
+        assert!(make_room(&mut inside, now, false));
         let way = Inside::new(to, from(n), wire.clone()).await.unwrap();
         inside.insert(from(n), way);
     }
-    // All of them are busy, so there is no place, until one has been quiet.
-    assert!(!make_room(&mut inside, now));
+    // All of them are friends and busy, so there is no place, until one has been quiet.
+    for way in inside.values() {
+        way.proven.store(true, Ordering::Relaxed);
+    }
+    assert!(!make_room(&mut inside, now, true));
     inside.get_mut(&from(5)).unwrap().seen = now - QUIET;
-    assert!(make_room(&mut inside, now));
+    assert!(make_room(&mut inside, now, false));
     assert!(inside.len() == MOST_INSIDE - 1 && !inside.contains_key(&from(5)));
+}
+
+/// `n` places taken by strangers who keep sending.
+async fn full(n: usize) -> HashMap<SocketAddr, Inside> {
+    let net = Shared::default();
+    let wire = Arc::new(home(&net, Kind::Open));
+    let to = "127.0.0.1:9".parse().unwrap();
+    let mut inside = HashMap::new();
+    for i in 0..n {
+        let from = SocketAddr::from(([93, 1, 1, i as u8], 9));
+        inside.insert(from, Inside::new(to, from, wire.clone()).await.unwrap());
+    }
+    inside
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn strangers_who_keep_sending_do_not_keep_friends_out() {
+    let mut inside = full(MOST_INSIDE).await;
+    let now = Instant::now();
+    // Time for a handshake first, unless the host has pasted the code of who comes.
+    assert!(!make_room(&mut inside, now, false));
+    assert!(make_room(&mut inside, now, true));
+    let mut inside = full(MOST_INSIDE).await;
+    assert!(make_room(&mut inside, Instant::now() + HANDSHAKE, false));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_friend_who_is_only_quiet_keeps_the_place() {
+    let mut inside = full(MOST_INSIDE).await;
+    let friend = SocketAddr::from(([93, 1, 1, 0], 9));
+    inside[&friend].proven.store(true, Ordering::Relaxed);
+    let later = Instant::now() + QUIET * 2;
+    for _ in 0..MOST_INSIDE - 1 {
+        assert!(make_room(&mut inside, later, false));
+        assert!(inside.contains_key(&friend));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_friend_who_falls_silent_is_sent_to_at_once() {
+    let inside = full(2).await;
+    let friend = SocketAddr::from(([93, 1, 1, 0], 9));
+    inside[&friend].proven.store(true, Ordering::Relaxed);
+    let now = Instant::now();
+    assert_eq!(silent(&inside, now).count(), 0);
+    let later: Vec<_> = silent(&inside, now + SILENT).collect();
+    assert_eq!(later, [friend], "and not to a made-up address");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_friends_who_are_gone_are_sent_to_again_and_long_enough() {
+    let mut inside = full(2).await;
+    let friend = SocketAddr::from(([93, 1, 1, 0], 9));
+    inside[&friend].proven.store(true, Ordering::Relaxed);
+    let pasted = ([93, 2, 2, 2], 5).into();
+    let later = Instant::now() + GONE;
+    let mut knocking = VecDeque::from([(pasted, later)]);
+    forget_gone(&mut inside, &mut knocking, later);
+    assert!(inside.is_empty());
+    let sent: Vec<_> = knocking.iter().map(|(at, _)| *at).collect();
+    assert_eq!(sent, [pasted, friend], "a made-up address is not sent to");
+    // As long as their program tries, which is 5 minutes from when it noticed.
+    assert!(GONE + (knocking[1].1 - later) >= Limits::default().reconnect);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_computer_cannot_use_up_what_the_room_gives_all_at_the_door() {
+    let net = Shared::default();
+    let room = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let host = door(home(&net, Kind::Open)).await.unwrap();
+    let public = host.public;
+    let (_knocks, knocked) = mpsc::channel(8);
+    let at = room.local_addr().unwrap();
+    let _open = Until(Some(tokio::spawn(host.host(at, knocked, |_| {}))));
+    let stranger = home(&net, Kind::Open);
+    for _ in 0..100 {
+        stranger.put(&[FIRST; FIRST_LONG], public).await;
+    }
+    let (mut got, mut buf) = (0, [0; LONGEST]);
+    while timeout(Duration::from_millis(300), room.recv_from(&mut buf))
+        .await
+        .is_ok()
+    {
+        got += 1;
+    }
+    // Twice as many if a new second began meanwhile.
+    assert!((1..=2 * MOST_FIRST).contains(&got), "{got}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_wrong_answer_does_not_change_the_address() {
+    let net = Shared::default();
+    let mut door = door(home(&net, Kind::Open)).await.unwrap();
+    let real = door.public;
+    let other = SocketAddr::from(([93, 184, 6, 6], 7001));
+    let number = door.asked.number;
+    let told = Mutex::new(vec![]);
+    let moved = |at| told.lock().unwrap().push(at);
+    let mut hear = |n, at| door.heard(&binding(&number, at), server(n), &moved);
+    for _ in 0..3 {
+        hear(1, other);
+        hear(2, real);
+    }
+    assert!(told.lock().unwrap().is_empty(), "servers that disagree");
+    hear(1, other);
+    hear(2, other);
+    hear(1, other);
+    assert_eq!(*told.lock().unwrap(), [other]);
+}
+
+#[test]
+fn the_room_calls_data_what_the_door_takes_for_it() {
+    // The engine does not say what its first bytes are, so see that they are as we think.
+    let wire = include_str!("../../../velark-native/src/wire.rs");
+    for (name, value) in [("INIT", "1"), ("DATA", "0x40"), ("DATA_SHORT", "0x41")] {
+        let line = format!("const PKT_{name}: u8 = {value};");
+        assert!(wire.contains(&line), "{line}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
