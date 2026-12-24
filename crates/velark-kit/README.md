@@ -14,7 +14,7 @@ cargo run -p velark-kit --example room -- selftest               # all of it on 
 
 [The example](examples/room.rs) has chat, a position in shared state, a call, voice and reconnecting. The voice is a generated tone. No audio device is used. `selftest` includes a server that stops and starts again.
 
-With a key file, `room.key` above, the server makes a key on the first start, stores it there and uses it again, so clients find it after a restart. Whoever has that file can pose as the server. Without one the key is new with every start. Your server has to keep its key too: store `Identity::private` and restore it with `Identity::from_private`.
+With a key file, `room.key` above, the server makes a key on the first start, stores it there and uses it again, so clients find it after a restart. Whoever has that file can pose as the server. Without one the key is new with every start. Your server has to keep its key too: `stored_identity` does that with a file. `key_to_text` and `key_from_text` turn the public key into 64 hex digits and back.
 
 ## A short example
 
@@ -156,7 +156,7 @@ Defaults are in `Limits`. Fixed sizes are not configurable.
 * **No end-to-end encryption between members.** Traffic is encrypted between each client and the server. The server sees everything, including all voice.
 * **No direct connections** between clients. Everything goes through the server.
 * No reopening of streams after a lost connection, see [Losing the connection](#losing-the-connection).
-* No audio or video capture, codecs or playback. Frames are bytes.
+* No audio or video capture, codecs or playback. Frames are bytes. [`velark-voice`](../velark-voice/README.md) shows how to add sound.
 * No browsers.
 
 ## For those who build the parts

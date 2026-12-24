@@ -23,8 +23,6 @@
 use std::{
     collections::{BTreeMap, HashMap},
     error::Error,
-    fs::{File, OpenOptions},
-    io::{self, Read, Write},
     net::SocketAddr,
     path::Path,
     sync::{Arc, Mutex},
@@ -33,7 +31,8 @@ use std::{
 use tokio::{sync::mpsc, task::JoinHandle, time::timeout};
 use velark_kit::{
     CallError, Error as NodeError, Event, Identity, JoinError, Limits, MemberId, Node, PeerId,
-    PublicKey, Room, StreamError, StreamId, StreamKind,
+    PublicKey, Room, StreamError, StreamId, StreamKind, key_from_text, key_to_text,
+    stored_identity,
 };
 
 type Failure = Box<dyn Error + Send + Sync>;
@@ -54,21 +53,6 @@ const SAMPLES: usize = 160;
 const FRAME: Duration = Duration::from_millis(20);
 const FRAMES: u32 = 150;
 
-fn hex(key: &PublicKey) -> String {
-    key.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-fn unhex(text: &str) -> Option<PublicKey> {
-    if text.len() != 64 || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
-    let mut key = [0; 32];
-    for (i, byte) in key.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&text[2 * i..2 * i + 2], 16).ok()?;
-    }
-    Some(key)
-}
-
 fn good_name(name: &str) -> bool {
     !name.is_empty() && name.len() <= 32 && !name.chars().any(|c| c.is_control() || c == ' ')
 }
@@ -87,37 +71,6 @@ fn read_place(value: &[u8]) -> Option<(i32, i32, String)> {
 }
 
 // ---- server ----
-
-/// The identity whose private key is in `path`. Makes one and stores it there if there is no
-/// such file, and never writes over one.
-fn stored_identity(path: &Path) -> Result<Identity, Failure> {
-    let file = match File::open(path) {
-        Ok(file) => file,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return new_identity(path),
-        Err(e) => return Err(format!("cannot read {}: {e}", path.display()).into()),
-    };
-    let mut bytes = Vec::new();
-    // One more than a key, to tell a longer file from a key.
-    file.take(33).read_to_end(&mut bytes)?;
-    let private = <[u8; 32]>::try_from(bytes)
-        .map_err(|_| format!("{} is not a key file: it must be 32 bytes", path.display()))?;
-    Ok(Identity::from_private(private))
-}
-
-fn new_identity(path: &Path) -> Result<Identity, Failure> {
-    let identity = Identity::generate()?;
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    // Elsewhere the file has the permissions of its folder.
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let written = options.open(path).and_then(|mut file| {
-        file.write_all(identity.private())?;
-        file.sync_all()
-    });
-    written.map_err(|e| format!("cannot store the key in {}: {e}", path.display()))?;
-    Ok(identity)
-}
 
 struct Guest {
     name: String,
@@ -665,17 +618,19 @@ async fn main() -> Result<(), Failure> {
         ["serve"] | ["serve", _] | ["serve", _, _] => {
             let addr = args.get(1).copied().unwrap_or("0.0.0.0:7000");
             let identity = match args.get(2) {
-                Some(path) => stored_identity(Path::new(path))?,
+                Some(path) => {
+                    stored_identity(Path::new(path)).map_err(|e| format!("{path}: {e}"))?
+                }
                 None => Identity::generate()?,
             };
             let key = identity.public();
             let node = listen(addr.parse()?, identity).await?;
             println!("listening on {}", node.local_addr());
-            println!("server key {}", hex(&key));
+            println!("server key {}", key_to_text(&key));
             serve(node, print).await
         }
         ["join", addr, key, name] => {
-            let key = unhex(key).ok_or("a server key is 64 hex digits")?;
+            let key = key_from_text(key).ok_or("a server key is 64 hex digits")?;
             if !good_name(name) {
                 return Err("a name is 1 to 32 bytes without spaces".into());
             }
