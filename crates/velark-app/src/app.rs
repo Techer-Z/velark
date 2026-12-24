@@ -1,7 +1,9 @@
 //! The window.
 use crate::{
     engine::{Call, Engine, Order, Update, Wake},
+    ptt::{self, Chosen, Ptt, TalkKey},
     settings::Settings,
+    sound_check::SoundCheck,
 };
 use eframe::egui::{
     self, Align, Button, CentralPanel, Color32, ComboBox, Context, CornerRadius, Frame, Key,
@@ -17,15 +19,16 @@ use velark_voice::{
     chat::{News, Wish, good_name},
     invite::{self, Invite},
     nearby::{self, Known, Room},
+    session::Devices,
     sound::LOUDEST,
 };
 
-const GREEN: Color32 = Color32::from_rgb(0x3d, 0xd6, 0x8c);
+pub const GREEN: Color32 = Color32::from_rgb(0x3d, 0xd6, 0x8c);
 const DEEP_GREEN: Color32 = Color32::from_rgb(0x1f, 0x7a, 0x52);
-const RED: Color32 = Color32::from_rgb(0xff, 0x7b, 0x72);
+pub const RED: Color32 = Color32::from_rgb(0xff, 0x7b, 0x72);
 const DEEP_RED: Color32 = Color32::from_rgb(0x9c, 0x2f, 0x2f);
-const AMBER: Color32 = Color32::from_rgb(0xf2, 0xc1, 0x4e);
-const QUIET: Color32 = Color32::from_rgb(0x9a, 0xa4, 0xb2);
+pub const AMBER: Color32 = Color32::from_rgb(0xf2, 0xc1, 0x4e);
+pub const QUIET: Color32 = Color32::from_rgb(0x9a, 0xa4, 0xb2);
 const CARD: Color32 = Color32::from_rgb(0x20, 0x25, 0x2d);
 const GROUND: Color32 = Color32::from_rgb(0x16, 0x1a, 0x20);
 
@@ -68,6 +71,10 @@ struct InRoom {
     came_with: Option<String>,
     findable: Option<(String, String)>,
     copied: Option<Instant>,
+    /// The key to hold, with push to talk.
+    talk_key: Option<&'static TalkKey>,
+    /// From when we are in.
+    ptt: Option<Ptt>,
 }
 impl InRoom {
     fn say(&mut self, from: Option<String>, text: impl Into<String>) {
@@ -111,6 +118,7 @@ impl InRoom {
                 self.say(Some(from), text);
                 return true;
             }
+            News::Unsent { text, why } => self.take_back(&text, &why),
             News::Microphone(on) => self.microphone = Some(on),
             News::Lost { again } => {
                 self.lost = true;
@@ -131,10 +139,26 @@ impl InRoom {
                          Send them the invite. They get a code to send back to you: paste it \
                          under \"Let a friend in\".",
                     );
+                } else if self.invite.as_ref().is_some_and(|(old, _)| *old != invite) {
+                    self.say(
+                        None,
+                        "Your address has changed, so the old invite no longer works. Send the \
+                         new one to whoever is not here.",
+                    );
                 }
                 self.invite = Some((invite, true));
             }
-            News::Knock(code) => self.knock = Some(code),
+            News::Knock(code) => {
+                // Once we are in, only the chat can show it.
+                if self.entered {
+                    let text = format!(
+                        "If you are not back in a minute, send your friend this code to paste \
+                         again: {code}"
+                    );
+                    self.say(None, text);
+                }
+                self.knock = Some(code);
+            }
             News::NoNetwork { .. } => {
                 self.say(
                     None,
@@ -146,6 +170,24 @@ impl InRoom {
             News::Who(_) => {}
         }
         false
+    }
+
+    /// What nobody got goes back to where it was typed, unless something else is there by now.
+    fn take_back(&mut self, text: &str, why: &str) {
+        let ours = |line: &Line| line.from.as_ref() == Some(&self.me) && line.text == text;
+        let at = self.lines.iter().rposition(ours);
+        if self.draft.trim().is_empty() {
+            self.draft = text.to_owned();
+            if let Some(line) = at.and_then(|at| self.lines.remove(at)) {
+                self.kept -= line.text.len();
+            }
+            self.say(
+                None,
+                format!("Not sent: {why}. Your message is back below."),
+            );
+        } else {
+            self.say(None, format!("Not sent: {why}. That was: {text}"));
+        }
     }
 
     fn leave(&mut self) {
@@ -194,8 +236,17 @@ pub struct App {
     /// A room whose code is to be compared, and whether it had another key before.
     doubt: Option<(Room, bool)>,
     names: Names,
+    sound_check: SoundCheck,
+    /// How far the Sound card is unfolded, from 0 to 1.
+    unfolded: f32,
+    /// Waiting for the key to be pressed that is to be used.
+    choosing_key: bool,
+    /// How a key is seen while another window is in front.
+    keys: fn(&'static TalkKey) -> Option<Box<dyn ptt::Keys>>,
     /// How loud to play whom, also if they come back.
     volumes: HashMap<String, f32>,
+    /// Messages that came while the user looked elsewhere.
+    unread: usize,
     /// The window goes as soon as we are out of the room.
     closing: bool,
 }
@@ -217,7 +268,12 @@ impl App {
             search: Search::Idle,
             doubt: None,
             names: Names::Unasked,
+            sound_check: SoundCheck::default(),
+            unfolded: 0.0,
+            choosing_key: false,
+            keys: ptt::system,
             volumes: HashMap::new(),
+            unread: 0,
             closing: false,
         }
     }
@@ -231,6 +287,9 @@ impl App {
     fn go(&mut self, order: Order) {
         self.trouble = None;
         self.doubt = None;
+        // No microphone is left open beside the call.
+        self.sound_check.stop();
+        self.choosing_key = false;
         self.save();
         let me = self.settings.name.clone();
         let own = matches!(order, Order::Open { .. });
@@ -238,6 +297,8 @@ impl App {
         let mut devices = self.settings.devices.clone();
         devices.volumes = self.volumes.clone();
         let call = self.engine.start(order, &me, &devices, self.wake.clone());
+        let chosen = self.settings.talk_key.as_deref().unwrap_or_default();
+        let talk_key = devices.push_to_talk.then(|| TalkKey::named(chosen));
         self.room = Some(InRoom {
             call,
             me,
@@ -256,6 +317,8 @@ impl App {
             came_with: None,
             findable: None,
             copied: None,
+            talk_key,
+            ptt: None,
         });
     }
 
@@ -298,10 +361,10 @@ impl App {
             self.names = Names::Here(names);
         }
         let Some(room) = &mut self.room else { return };
-        let mut call_user = false;
+        let mut messages = 0;
         while let Ok(update) = room.call.updates.try_recv() {
             match update {
-                Update::News(news) => call_user |= room.news(news),
+                Update::News(news) => messages += usize::from(room.news(news)),
                 Update::Over(done) => {
                     self.trouble = done.err().map(|e| sentence(&e));
                     self.room = None;
@@ -315,9 +378,25 @@ impl App {
             self.save();
         }
         // The raw input is current also while nothing is drawn.
-        if call_user && !ctx.input(|i| i.raw.focused) {
+        if messages > 0 && !ctx.input(|i| i.raw.focused) {
+            self.unread += messages;
+            ctx.send_viewport_cmd(ViewportCommand::Title(title(self.unread)));
             let attention = UserAttentionType::Informational;
             ctx.send_viewport_cmd(ViewportCommand::RequestUserAttention(attention));
+        }
+    }
+
+    fn push_to_talk(&mut self, ctx: &Context) {
+        let Some(room) = &mut self.room else { return };
+        if !room.entered || room.leaving {
+            room.ptt = None;
+            return;
+        }
+        if let Some(key) = room.talk_key {
+            let ptt = room.ptt.get_or_insert_with(|| {
+                Ptt::new(key, (self.keys)(key), room.call.talker(), self.wake.clone())
+            });
+            ptt.update(ctx);
         }
     }
 
@@ -465,7 +544,7 @@ impl App {
     fn sound(&mut self, ui: &mut Ui) {
         let mut changed = false;
         card(ui, |ui| {
-            ui.collapsing("Sound", |ui| {
+            let shown = ui.collapsing("Sound", |ui| {
                 if matches!(self.names, Names::Unasked) {
                     self.names = Names::Asked(self.engine.devices(self.wake.clone()));
                 }
@@ -481,7 +560,25 @@ impl App {
                 let text = "Remove echo and noise from my microphone";
                 changed |= ui.checkbox(&mut clean, text).changed();
                 devices.raw = !clean;
+                if changed {
+                    self.sound_check.stop();
+                }
+                let key = &mut self.settings.talk_key;
+                changed |= how_to_talk(ui, devices, key, &mut self.choosing_key, self.keys);
+                self.sound_check.show(ui, devices, &self.wake);
             });
+            // It is the last card, and would unfold below the edge.
+            if shown.openness > self.unfolded
+                && let Some(body) = &shown.body_response
+            {
+                body.scroll_to_me(None);
+            }
+            self.unfolded = shown.openness;
+            // What cannot be seen does not go on.
+            if shown.body_returned.is_none() {
+                self.sound_check.stop();
+                self.choosing_key = false;
+            }
         });
         if changed {
             self.save();
@@ -581,7 +678,10 @@ impl App {
                     .fill(CARD)
                     .inner_margin(Margin::symmetric(14, 10)),
             )
-            .show(ui, |ui| leave = bar(ui, room));
+            .show(ui, |ui| {
+                leave = bar(ui, room);
+                talk_hint(ui, room);
+            });
         Panel::left("people")
             .exact_size(250.0)
             .resizable(false)
@@ -597,6 +697,9 @@ impl App {
     /// it a second time does not want to wait.
     fn close(&mut self, ctx: &Context) {
         let asked = ctx.input(|i| i.viewport().close_requested());
+        if asked {
+            self.sound_check.stop();
+        }
         if let Some(room) = &mut self.room
             && asked
             && !self.closing
@@ -616,6 +719,11 @@ impl eframe::App for App {
     fn logic(&mut self, ctx: &Context, _: &mut eframe::Frame) {
         self.catch_up(ctx);
         self.close(ctx);
+        if self.unread > 0 && ctx.input(|i| i.raw.focused) {
+            self.unread = 0;
+            ctx.send_viewport_cmd(ViewportCommand::Title(title(0)));
+        }
+        self.push_to_talk(ctx);
     }
 
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
@@ -629,6 +737,7 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self) {
+        self.sound_check.stop();
         let _ = self.settings.save(&self.engine.folder);
         // On the way into another's room there is nothing to tidy up, and nobody listens for
         // a wish to leave yet: waiting for that would hang the closing window.
@@ -713,6 +822,22 @@ fn bar(ui: &mut Ui, room: &mut InRoom) -> bool {
 }
 
 fn people(ui: &mut Ui, room: &mut InRoom, volumes: &mut HashMap<String, f32>) {
+    // Above the people, so that nobody who comes pushes the button away from the mouse.
+    if let Some(code) = &mut room.code {
+        let label = ui.label(RichText::new("Let a friend in").strong());
+        let edit = TextEdit::singleline(code)
+            .hint_text("Paste the code they sent you")
+            .desired_width(f32::INFINITY);
+        let edit = ui.add(edit).labelled_by(label.id);
+        let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+        let ready = !code.trim().is_empty();
+        if (main_button(ui, ready, "Let in") || (enter && ready))
+            && room.call.wish(Wish::LetIn(code.clone()))
+        {
+            code.clear();
+        }
+        ui.separator();
+    }
     let title = format!("In the room: {}", room.people.len());
     ui.label(RichText::new(title).strong());
     ui.add_space(6.0);
@@ -754,21 +879,6 @@ fn people(ui: &mut Ui, room: &mut InRoom, volumes: &mut HashMap<String, f32>) {
                 }
                 ui.add_space(8.0);
             });
-        }
-        if let Some(code) = &mut room.code {
-            ui.separator();
-            let label = ui.label(RichText::new("Let a friend in").strong());
-            let edit = TextEdit::singleline(code)
-                .hint_text("Paste the code they sent you")
-                .desired_width(f32::INFINITY);
-            let edit = ui.add(edit).labelled_by(label.id);
-            let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-            let ready = !code.trim().is_empty();
-            if (main_button(ui, ready, "Let in") || (enter && ready))
-                && room.call.wish(Wish::LetIn(code.clone()))
-            {
-                code.clear();
-            }
         }
         if let Some((name, code)) = &room.findable {
             ui.separator();
@@ -815,7 +925,7 @@ fn chat(ui: &mut Ui, room: &mut InRoom) {
                         };
                         ui.horizontal_wrapped(|ui| {
                             ui.label(RichText::new(from).strong().color(color));
-                            ui.label(&line.text);
+                            words(ui, &line.text);
                         });
                     }
                 }
@@ -832,6 +942,82 @@ fn chat(ui: &mut Ui, room: &mut InRoom) {
                 ui.label(RichText::new(text).color(AMBER));
             }
         });
+}
+
+/// With push to talk, whether we are heard right now and what to hold.
+fn talk_hint(ui: &mut Ui, room: &InRoom) {
+    let (Some(ptt), Some(on)) = (&room.ptt, room.microphone) else {
+        return;
+    };
+    let key = ptt.key.name;
+    let (color, text) = if !on {
+        (
+            AMBER,
+            format!("Muted: holding {key} does nothing until you unmute."),
+        )
+    } else if room.lost {
+        (AMBER, "Nobody hears you while connecting.".into())
+    } else if ptt.held() {
+        (GREEN, format!("{key} is held: your microphone is on."))
+    } else if ptt.key.types() && ui.ctx().text_edit_focused() && ui.input(|i| i.focused) {
+        let text = format!("While you write here, {key} does not turn your microphone on.");
+        (QUIET, text)
+    } else {
+        let place = if ptt.anywhere() {
+            "Works in other windows too."
+        } else {
+            "Works only while this window is in front."
+        };
+        (
+            QUIET,
+            format!("Your microphone is off. Hold {key} to talk. {place}"),
+        )
+    };
+    ui.label(RichText::new(text).color(color));
+}
+
+/// Always on, or only while a key is held. Returns whether that changed.
+fn how_to_talk(
+    ui: &mut Ui,
+    devices: &mut Devices,
+    key: &mut Option<String>,
+    choosing: &mut bool,
+    keys: fn(&'static TalkKey) -> Option<Box<dyn ptt::Keys>>,
+) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        let hold = &mut devices.push_to_talk;
+        changed |= ui.radio_value(hold, false, "Always on").changed();
+        changed |= ui.radio_value(hold, true, "Hold a key to talk").changed();
+    });
+    if !devices.push_to_talk {
+        *choosing = false;
+        return changed;
+    }
+    let now = TalkKey::named(key.as_deref().unwrap_or_default());
+    ui.horizontal(|ui| {
+        if *choosing {
+            ui.label(RichText::new("Press the key now (Esc keeps the old one).").color(AMBER));
+            match ptt::chosen(ui.ctx()) {
+                Some(Chosen::Key(new)) => {
+                    *key = Some(new.name.into());
+                    (changed, *choosing) = (true, false);
+                }
+                Some(Chosen::Cancel) => *choosing = false,
+                Some(Chosen::Refused) | None => {}
+            }
+        } else {
+            ui.label(format!("Key: {}", now.name));
+            *choosing = ui.button("Change key").clicked();
+        }
+    });
+    let text = if keys(now).is_some() {
+        "Also works while a game is in front, and the game gets the key too."
+    } else {
+        "On this system it works only while the Velark window is in front."
+    };
+    ui.label(RichText::new(text).color(QUIET));
+    changed
 }
 
 // ---- small things ----
@@ -946,6 +1132,57 @@ fn read_invite(text: &str) -> Result<Invite, String> {
     Invite::from_text(word.unwrap_or(text.trim())).map_err(|e| sentence(&e.to_string()))
 }
 
+/// The title of the window, which is all that shows of it in the bar of the system.
+fn title(unread: usize) -> String {
+    match unread {
+        0 => "Velark".into(),
+        n => format!("({n}) Velark"),
+    }
+}
+
+/// The text in parts, and which of them are links. Only to websites: whatever else a computer
+/// can open is not for others to offer.
+fn parts(text: &str) -> Vec<(&str, bool)> {
+    let (mut all, mut plain, mut at) = (vec![], 0, 0);
+    for word in text.split_inclusive(char::is_whitespace) {
+        let start = at;
+        at += word.len();
+        let is_site = |scheme: &str| {
+            let head = word.get(..scheme.len());
+            head.is_some_and(|h| h.eq_ignore_ascii_case(scheme))
+                && word[scheme.len()..].starts_with(char::is_alphanumeric)
+        };
+        if !is_site("https://") && !is_site("http://") {
+            continue;
+        }
+        // What ends a sentence is no part of the link.
+        let link = word
+            .trim_end()
+            .trim_end_matches(['.', ',', ';', ':', '!', '?', ')', '"', '\'']);
+        all.push((&text[plain..start], false));
+        all.push((link, true));
+        plain = start + link.len();
+    }
+    all.push((&text[plain..], false));
+    all.retain(|(part, _)| !part.is_empty());
+    all
+}
+
+/// What somebody wrote. A link shows where it leads, since it is its own text.
+fn words(ui: &mut Ui, text: &str) {
+    let parts = parts(text);
+    if parts.len() > 1 {
+        ui.spacing_mut().item_spacing.x = 0.0;
+    }
+    for (part, is_link) in parts {
+        if is_link {
+            ui.hyperlink(part);
+        } else {
+            ui.label(part);
+        }
+    }
+}
+
 /// What the core says, as a sentence of its own.
 fn sentence(text: &str) -> String {
     let text = text.trim_start_matches("* ");
@@ -962,12 +1199,21 @@ fn sentence(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::tests::fresh_folder;
+    use crate::{engine::tests::fresh_folder, ptt::tests::Finger};
     use egui_kittest::{
         Harness,
         kittest::{NodeT, Queryable},
     };
-    use std::thread::sleep;
+    use std::{
+        any::Any,
+        sync::atomic::{AtomicUsize, Ordering},
+        thread::{self, sleep},
+    };
+    use velark_voice::{
+        chat::Tell,
+        check::{Check, Hardware, Playback},
+        device::Captured,
+    };
 
     /// A window on loopback, with devices that do not exist so that it opens none.
     fn window(name: &str) -> Harness<'static, App> {
@@ -1054,6 +1300,119 @@ mod tests {
     }
 
     #[test]
+    fn the_sound_card_unfolds_into_view() {
+        let mut ann = window("small");
+        ann.set_size(vec2(860.0, 620.0));
+        click(&mut ann, "Sound");
+        ann.run_steps(120);
+        let test = ann.get_by_label("Test my microphone").rect();
+        assert!(test.max.y <= 620.0, "{test}");
+        // It stays where the user scrolls to afterwards.
+        ann.input_mut()
+            .events
+            .push(egui::Event::PointerMoved(egui::pos2(430.0, 300.0)));
+        ann.input_mut().events.push(egui::Event::MouseWheel {
+            source: egui::MouseWheelSource::Wheel,
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0.0, 1000.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: Modifiers::NONE,
+        });
+        ann.run_steps(120);
+        assert!(ann.get_by_label("Your name").rect().min.y >= 0.0);
+    }
+
+    #[test]
+    fn only_websites_become_links() {
+        let site = "https://example.org/a?b=(c)";
+        let text = format!("see {site}x, or HTTP://b.example. bye");
+        let expected = [
+            ("see ", false),
+            ("https://example.org/a?b=(c)x", true),
+            (", or ", false),
+            ("HTTP://b.example", true),
+            (". bye", false),
+        ];
+        assert_eq!(parts(&text), expected);
+        for plain in [
+            "",
+            "hello  you ",
+            "file:///c:/x.exe",
+            "javascript:alert(1)",
+            "https://",
+            "https://.",
+            "ms-settings:x",
+            "https://\u{202e}x",
+            "日本http://a.example",
+        ] {
+            assert!(parts(plain).iter().all(|(_, link)| !link), "{plain}");
+            let whole: String = parts(plain).iter().map(|(part, _)| *part).collect();
+            assert_eq!(whole, plain);
+        }
+    }
+
+    #[test]
+    fn a_message_that_nobody_got_comes_back() {
+        let mut ann = window("sender");
+        click(&mut ann, "Start");
+        wait(&mut [&mut ann], "Copy invite");
+        let unsent = || News::Unsent {
+            text: "hello".into(),
+            why: "gone".into(),
+        };
+        let room = ann.state_mut().room.as_mut().unwrap();
+        room.say(Some("sender".into()), "hello");
+        let kept = room.kept;
+        room.news(unsent());
+        let said = |room: &InRoom| room.lines.iter().filter(|l| l.from.is_some()).count();
+        assert_eq!((room.draft.as_str(), said(room)), ("hello", 0));
+        assert_eq!(room.kept, kept - 5 + room.lines.back().unwrap().text.len());
+        // Something else is being typed by now, which stays.
+        room.say(Some("sender".into()), "hello");
+        room.draft = "and now".into();
+        room.news(unsent());
+        assert_eq!((room.draft.as_str(), said(room)), ("and now", 1));
+        assert!(room.lines.back().unwrap().text.ends_with("hello"));
+    }
+
+    #[test]
+    fn the_title_counts_what_was_missed() {
+        let titles = |ann: &Harness<App>| -> Vec<String> {
+            let output = &ann.output().viewport_output[&egui::ViewportId::ROOT];
+            let title = |c: &ViewportCommand| match c {
+                ViewportCommand::Title(title) => Some(title.clone()),
+                _ => None,
+            };
+            output.commands.iter().filter_map(title).collect()
+        };
+        let mut ann = window("away");
+        click(&mut ann, "Start");
+        wait(&mut [&mut ann], "Copy invite");
+        ann.input_mut().focused = false;
+        ann.step();
+        for n in 1..=2 {
+            let call = &ann.state().room.as_ref().unwrap().call;
+            assert!(call.wish(Wish::Say("psst".into())));
+            // The server passes it on to the others only, so it is said by hand.
+            let (update, updates) = std::sync::mpsc::channel();
+            let from = "ben".into();
+            let text = "psst".into();
+            update
+                .send(Update::News(News::Said { from, text }))
+                .unwrap();
+            let call = &mut ann.state_mut().room.as_mut().unwrap().call;
+            let real = std::mem::replace(&mut call.updates, updates);
+            ann.step();
+            assert_eq!(titles(&ann), [format!("({n}) Velark")]);
+            ann.state_mut().room.as_mut().unwrap().call.updates = real;
+            drop(update);
+        }
+        ann.input_mut().focused = true;
+        ann.step();
+        assert_eq!(titles(&ann), ["Velark"]);
+    }
+
+    #[test]
     fn a_friend_at_the_door_is_let_in_with_a_code() {
         let code = invite::code("93.184.7.1:7001".parse().unwrap());
         let mut ann = window("doorkeeper");
@@ -1081,6 +1440,21 @@ mod tests {
         click(&mut ann, "Let in");
         wait(&mut [&mut ann], "not a whole code");
         assert_eq!(ann.state().room.as_ref().unwrap().code.as_deref(), Some(""));
+
+        // A new address makes a new invite, which has to be sent again.
+        let changed = |ann: &Harness<App>| {
+            ann.query_by_label_contains("Your address has changed")
+                .is_some()
+        };
+        let invite = "vlk0".to_owned();
+        room(&mut ann, News::Door { invite });
+        assert!(!changed(&ann));
+        let invite = "vlk1".to_owned();
+        room(&mut ann, News::Door { invite });
+        assert!(changed(&ann));
+        // A guest who lost the room sees the code in the chat.
+        room(&mut ann, News::Knock(code.clone()));
+        assert!(ann.query_by_label_contains(&code).is_some());
 
         // The friend, who is not in yet.
         ann.state_mut().room.as_mut().unwrap().entered = false;
@@ -1305,5 +1679,239 @@ mod tests {
         assert!(ann.state().closing);
         assert!(ann.state().room.as_ref().is_none_or(|r| r.leaving));
         wait(&mut [&mut ann], "Start a room");
+    }
+
+    // ---- the sound check ----
+
+    /// Devices of a test that are made up: they hear a voice-sized tone, and count how many
+    /// are open.
+    #[derive(Clone, Default)]
+    struct FakeSound(Arc<AtomicUsize>);
+    struct Held(Arc<AtomicUsize>);
+    impl Drop for Held {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+    impl Hardware for FakeSound {
+        fn record(
+            &mut self,
+            frames: tokio::sync::mpsc::Sender<Captured>,
+            _: &Tell,
+        ) -> Result<Box<dyn Any>, String> {
+            thread::spawn(move || {
+                let frame = std::array::from_fn(|i| if i % 2 == 0 { 3000 } else { -3000 });
+                while frames.blocking_send((Instant::now(), frame)).is_ok() {
+                    sleep(Duration::from_millis(5));
+                }
+            });
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::new(Held(self.0.clone())))
+        }
+        fn play(&mut self, _: Playback, _: &Tell) -> Result<Box<dyn Any>, String> {
+            Err("not in this test".into())
+        }
+    }
+
+    /// A window whose sound card is open, with made-up devices for the test.
+    fn testing(name: &str) -> (Harness<'static, App>, FakeSound) {
+        let mut ann = window(name);
+        let fake = FakeSound::default();
+        let theirs = fake.clone();
+        ann.state_mut().sound_check = SoundCheck::with(Box::new(move |_, _, wake| {
+            Check::listen(theirs.clone(), wake)
+        }));
+        click(&mut ann, "Sound");
+        ann.run_steps(30);
+        assert_eq!(fake.0.load(Ordering::SeqCst), 0, "opened without a click");
+        click(&mut ann, "Test my microphone");
+        wait(&mut [&mut ann], "We hear you.");
+        assert_eq!(fake.0.load(Ordering::SeqCst), 1);
+        (ann, fake)
+    }
+    fn all_closed(fake: &FakeSound) {
+        for _ in 0..500 {
+            if fake.0.load(Ordering::SeqCst) == 0 {
+                return;
+            }
+            sleep(Duration::from_millis(10));
+        }
+        panic!("the microphone stayed open");
+    }
+
+    #[test]
+    fn the_microphone_test_stops_when_asked() {
+        let (mut ann, fake) = testing("tester");
+        click(&mut ann, "Stop");
+        all_closed(&fake);
+        assert!(ann.query_by_label("Test my microphone").is_some());
+    }
+
+    #[test]
+    fn the_microphone_test_stops_when_a_room_is_started() {
+        let (mut ann, fake) = testing("starter");
+        click(&mut ann, "Start");
+        all_closed(&fake);
+    }
+
+    #[test]
+    fn the_microphone_test_stops_when_the_card_or_the_window_closes() {
+        let (mut ann, fake) = testing("folder");
+        click(&mut ann, "Sound");
+        ann.run_steps(30);
+        all_closed(&fake);
+
+        let (mut ben, fake) = testing("leaver");
+        let root = egui::ViewportId::ROOT;
+        let viewport = ben.input_mut().viewports.entry(root).or_default();
+        viewport.events.push(egui::ViewportEvent::Close);
+        ben.step();
+        all_closed(&fake);
+    }
+
+    #[test]
+    fn a_microphone_that_cannot_be_opened_is_said() {
+        let mut ann = window("deaf");
+        click(&mut ann, "Sound");
+        ann.run_steps(30);
+        // The real devices, asked for one that does not exist.
+        click(&mut ann, "Test my microphone");
+        wait(&mut [&mut ann], "The microphone cannot be used");
+    }
+
+    // ---- push to talk ----
+
+    /// A window in a room of its own with push to talk on `key`, and a microphone as far as
+    /// the window knows.
+    fn talking(name: &str, key: &str) -> Harness<'static, App> {
+        let mut ann = window(name);
+        ann.state_mut().settings.devices.push_to_talk = true;
+        ann.state_mut().settings.talk_key = Some(key.into());
+        ann.input_mut().focused = true;
+        click(&mut ann, "Start");
+        wait(&mut [&mut ann], "Copy invite");
+        ann.state_mut().room.as_mut().unwrap().microphone = Some(true);
+        ann.run_steps(2);
+        ann
+    }
+    fn press(ann: &mut Harness<App>, key: Key, pressed: bool) {
+        ann.input_mut().events.push(egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        });
+        ann.run_steps(2);
+    }
+    fn held(ann: &Harness<App>) -> bool {
+        let shown = ann.query_by_label_contains("is held").is_some();
+        let room = ann.state().room.as_ref().unwrap();
+        assert_eq!(shown, room.ptt.as_ref().unwrap().held(), "shown wrong");
+        shown
+    }
+
+    #[test]
+    fn in_the_window_the_key_is_held_only_while_the_window_has_it() {
+        let mut ann = talking("talker", "V");
+        assert!(ann.query_by_label_contains("Hold V to talk").is_some());
+        assert!(
+            ann.query_by_label_contains("only while this window")
+                .is_some()
+        );
+        press(&mut ann, Key::V, true);
+        assert!(held(&ann));
+        press(&mut ann, Key::V, false);
+        assert!(!held(&ann));
+
+        // Another window takes over and the release never comes.
+        press(&mut ann, Key::V, true);
+        ann.input_mut().focused = false;
+        ann.run_steps(2);
+        assert!(!held(&ann));
+        ann.input_mut().focused = true;
+        ann.run_steps(2);
+        assert!(!held(&ann), "it came back by itself");
+
+        // Minimized, only `logic` is called.
+        press(&mut ann, Key::V, true);
+        let ctx = ann.ctx.clone();
+        ann.input_mut().focused = false;
+        ann.step();
+        let mut frame = eframe::Frame::_new_kittest();
+        eframe::App::logic(ann.state_mut(), &ctx, &mut frame);
+        assert!(!held(&ann));
+    }
+
+    #[test]
+    fn writing_the_key_in_the_chat_box_does_not_turn_the_microphone_on() {
+        let mut ann = talking("writer", "V");
+        let field = ann.get_by_role(egui::accesskit::Role::TextInput);
+        field.focus();
+        ann.run_steps(2);
+        press(&mut ann, Key::V, true);
+        assert!(!held(&ann));
+        assert!(
+            ann.query_by_label_contains("While you write here")
+                .is_some()
+        );
+
+        // A key that writes nothing does count there.
+        let mut ben = talking("presser", "Right Ctrl");
+        ben.get_by_role(egui::accesskit::Role::TextInput).focus();
+        ben.run_steps(2);
+        press(&mut ben, Key::ControlRight, true);
+        assert!(held(&ben));
+    }
+
+    #[test]
+    fn a_muted_person_is_told_that_the_key_does_nothing() {
+        let mut ann = talking("muted", "V");
+        ann.state_mut().room.as_mut().unwrap().microphone = Some(false);
+        press(&mut ann, Key::V, true);
+        assert!(ann.query_by_label_contains("Muted: holding V").is_some());
+        assert!(ann.query_by_label_contains("microphone is on").is_none());
+    }
+
+    #[test]
+    fn a_key_seen_by_the_system_is_followed_while_the_window_is_elsewhere() {
+        static DOWN: std::sync::LazyLock<Finger> = std::sync::LazyLock::new(Finger::default);
+        let mut ann = window("gamer");
+        ann.state_mut().keys = |_| Some(Box::new(DOWN.clone()));
+        ann.state_mut().settings.devices.push_to_talk = true;
+        click(&mut ann, "Start");
+        wait(&mut [&mut ann], "Copy invite");
+        ann.state_mut().room.as_mut().unwrap().microphone = Some(true);
+        ann.input_mut().focused = false;
+        DOWN.0.store(true, Ordering::SeqCst);
+        wait(&mut [&mut ann], "is held");
+        DOWN.0.store(false, Ordering::SeqCst);
+        wait(&mut [&mut ann], "Hold V to talk");
+        assert!(ann.query_by_label_contains("other windows too").is_some());
+
+        click(&mut ann, "End the room");
+        wait(&mut [&mut ann], "Start a room");
+    }
+
+    #[test]
+    fn the_key_is_chosen_by_pressing_it_and_kept() {
+        let mut ann = window("chooser");
+        click(&mut ann, "Sound");
+        ann.run_steps(30);
+        click(&mut ann, "Hold a key to talk");
+        assert!(ann.query_by_label("Key: V").is_some());
+        click(&mut ann, "Change key");
+        // Space presses buttons, so it cannot be it.
+        press(&mut ann, Key::Space, true);
+        assert!(ann.state().choosing_key);
+        press(&mut ann, Key::CapsLock, true);
+        assert!(ann.query_by_label("Key: Caps Lock").is_some());
+        click(&mut ann, "Change key");
+        press(&mut ann, Key::Escape, true);
+        let kept = Settings::load(&ann.state().engine.folder);
+        assert!(kept.devices.push_to_talk);
+        assert_eq!(kept.talk_key.as_deref(), Some("Caps Lock"));
+        click(&mut ann, "Always on");
+        assert!(ann.query_by_label_contains("Key:").is_none());
     }
 }

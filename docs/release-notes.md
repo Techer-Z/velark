@@ -6,15 +6,13 @@ Ready-made programs. No Rust needed.
 
 If in doubt, wear headphones. The README in the package says more.
 
-## New in 0.3.0
+## New in 0.4.0
 
-* **A window.** Start or join a room, see who is talking, chat, mute with Ctrl+M, choose the microphone and speakers, and set the volume of each person.
-* "Join the last room again" brings you back to a friend's room with one press.
-* "Friends outside my home can join" asks your router to let them in, and closes the port again when you leave. Not every router allows it.
-* A server with 64 talking clients no longer delivers some of the voice late, and one that hangs for a second gets over it in place of falling behind.
-* A port is no longer left open when the router's answer to the usual two protocols gets lost.
-* The licences of everything built into the programs are in the package, which 0.1.0 and 0.2.0 lacked.
+* **Friends elsewhere can join even if your router refuses to let them in.** Their window shows a short code, they send it to you, you paste it under "Let a friend in". A few company and mobile networks still make it impossible, and the window says so. For this, both programs ask public servers of Google, Cloudflare and Nextcloud for your address.
+* **Test your microphone** before you enter a room: see how loud you are, or hear yourself the way your friends would.
+* **Push to talk.** On Windows it also works while a game is in front. On macOS and Linux only while the Velark window is.
+* Links in the chat open in your browser, a message that nobody got comes back to be sent again, and the title of the window counts what you missed.
 
-0.2.0 and 0.3.0 can talk to each other.
+0.2.0 and later can talk to each other, except that the new way in needs 0.4.0 on both sides.
 
-**Experimental.** Nobody independent has checked the security, so do not use it for anything sensitive. The computer that runs the room can hear everything. The sound has been measured in simulated rooms and never been listened to, no real router was tried, and the window has only been seen on Windows. The programs are not signed, so Windows and macOS warn before the first start. The `.sha256` files let you check a download.
+**Experimental.** Nobody independent has checked the security, so do not use it for anything sensitive. The computer that runs the room can hear everything. The sound has been measured in simulated rooms and never been listened to, no real router was tried, no two homes were connected, push to talk was never tried beside a real game, and the window has only been seen on Windows. The programs are not signed, so Windows and macOS warn before the first start. The `.sha256` files let you check a download.
