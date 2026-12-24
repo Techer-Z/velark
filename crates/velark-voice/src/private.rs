@@ -4,7 +4,9 @@
 //! (`NNpsk0`) over the room with it: only who has the secret can take part, and since both add
 //! fresh keys, the secret alone does not open what was recorded. In it they give each other
 //! the keys of what they send. Those are renewed one way when somebody comes, so newcomers
-//! cannot read what was said before them.
+//! cannot read what was said before them. When somebody leaves, the others draw new ones, and
+//! hand them over in what is left of the handshake: who left cannot read what follows, not
+//! even together with the room.
 //!
 //! What the room still learns: the names, who sends when, and how much. What it can still do:
 //! hold things back. Who has the invite can pose as somebody else who has it, if they are also
@@ -15,7 +17,11 @@ use ring::{
     rand::{SecureRandom, SystemRandom},
 };
 use snow::{Builder, HandshakeState, TransportState};
-use std::{collections::BTreeMap, fmt};
+use std::{
+    collections::BTreeMap,
+    fmt,
+    time::{Duration, Instant},
+};
 use velark_kit::PublicKey;
 use zeroize::Zeroizing;
 
@@ -29,6 +35,8 @@ const HELLO: u8 = 1;
 const ANSWER: u8 = 2;
 const KEYS: u8 = 3;
 const SAID: u8 = 4;
+/// New keys, sealed for each of those who are still here.
+const FRESH: u8 = 5;
 /// Epoch and count before what is sealed, and the tag behind it.
 const HEAD: usize = 8;
 const TAG: usize = 16;
@@ -39,6 +47,10 @@ pub const EXTRA: usize = HEAD + TAG;
 const MOST_STEPS: u32 = 4096;
 /// Key, epoch and count of a chain.
 const CHAIN: usize = 32 + HEAD;
+/// New keys for one person.
+const RENEWAL: usize = 2 * CHAIN + TAG;
+/// How long voice with the keys of before is still taken, since it waits to be played.
+const LAST_WORDS: Duration = Duration::from_secs(1);
 
 /// What only the people of a room know. 128 bits, as strong as the key exchange.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -184,16 +196,34 @@ struct Chains {
 }
 impl Chains {
     fn new() -> Option<Self> {
-        let random = SystemRandom::new();
-        let chain = || {
-            let mut root = Key::default();
-            random.fill(&mut *root).ok()?;
-            Some(Chain::new(root, 0, 0))
-        };
         Some(Self {
-            chat: chain()?,
-            voice: chain()?,
+            chat: Self::random(0, 0)?,
+            voice: Self::random(0, 0)?,
         })
+    }
+    fn random(epoch: u32, count: u32) -> Option<Chain> {
+        let mut root = Key::default();
+        SystemRandom::new().fill(&mut *root).ok()?;
+        Some(Chain::new(root, epoch, count))
+    }
+    /// Keys that do not follow from those of before. The counts go on, so that it still shows
+    /// if something is held back. Without random numbers nothing can be sealed any more.
+    fn renew(&mut self) {
+        for chain in [&mut self.chat, &mut self.voice] {
+            match Self::random(chain.epoch.wrapping_add(1), chain.count) {
+                Some(new) => *chain = new,
+                None => chain.count = u32::MAX,
+            }
+        }
+    }
+    fn read(bytes: &[u8]) -> Option<(Self, &[u8])> {
+        let (chat, rest) = bytes.split_first_chunk::<CHAIN>()?;
+        let (voice, rest) = rest.split_first_chunk::<CHAIN>()?;
+        let chains = Self {
+            chat: Chain::read(chat),
+            voice: Chain::read(voice),
+        };
+        Some((chains, rest))
     }
     fn next(&mut self) {
         self.chat = self.chat.later(1);
@@ -214,20 +244,49 @@ impl Chains {
 struct Friend {
     name: String,
     chains: Chains,
+    /// The voice of before the last new keys, and until when it is taken.
+    before: Option<(Chain, Instant)>,
+    /// For new keys, both ways.
+    noise: Box<TransportState>,
 }
 impl Friend {
-    fn read(bytes: &[u8]) -> Option<Self> {
-        let (chat, rest) = bytes.split_first_chunk::<CHAIN>()?;
-        let (voice, name) = rest.split_first_chunk::<CHAIN>()?;
-        let name = String::from_utf8(name.to_vec()).ok()?;
-        crate::chat::good_name(&name).then(|| Self {
+    fn new((name, chains): (String, Chains), noise: Box<TransportState>) -> Self {
+        Self {
             name,
-            chains: Chains {
-                chat: Chain::read(chat),
-                voice: Chain::read(voice),
-            },
-        })
+            chains,
+            before: None,
+            noise,
+        }
     }
+    fn renew(&mut self, sealed: &[u8]) -> Option<()> {
+        let mut keys = Zeroizing::new(vec![0; sealed.len()]);
+        let n = self.noise.read_message(sealed, &mut keys).ok()?;
+        let (mut new, _) = Chains::read(&keys[..n])?;
+        // What was held back before the new keys shows with the next message.
+        new.chat.count = new.chat.count.min(self.chains.chat.count);
+        let old = std::mem::replace(&mut self.chains, new);
+        self.before = Some((old.voice, Instant::now() + LAST_WORDS));
+        Some(())
+    }
+    fn hear(&mut self, frame: &[u8]) -> Option<Vec<u8>> {
+        if let Some((body, _)) = self.chains.voice.open(frame) {
+            self.before = None;
+            return Some(body);
+        }
+        let (old, until) = self.before.as_mut()?;
+        if *until < Instant::now() {
+            self.before = None;
+            return None;
+        }
+        old.open(frame).map(|(body, _)| body)
+    }
+}
+
+/// The keys of somebody and the name that belongs to them.
+fn introduction(bytes: &[u8]) -> Option<(String, Chains)> {
+    let (chains, name) = Chains::read(bytes)?;
+    let name = String::from_utf8(name.to_vec()).ok()?;
+    crate::chat::good_name(&name).then_some((name, chains))
 }
 
 enum Peer {
@@ -311,8 +370,43 @@ impl Private {
         Some(message(HELLO, member, &out[..n]))
     }
 
-    pub fn left(&mut self, member: u32) {
+    /// Somebody is gone. Returns what to send: if they had our keys, new ones for the others.
+    pub fn left(&mut self, member: u32) -> Option<Vec<u8>> {
+        let had_keys = self.has_ours(member);
         self.peers.remove(&member);
+        if !had_keys {
+            return None;
+        }
+        self.ours.renew();
+        let ours = self.ours.write("");
+        let mut out = vec![MARK, FRESH];
+        for (member, peer) in &mut self.peers {
+            let noise = match peer {
+                Peer::Answered(noise) => noise,
+                Peer::Met(friend) => &mut friend.noise,
+                // They get them with ours.
+                Peer::Awaited | Peer::Greeted(_) => continue,
+            };
+            let mut sealed = [0; RENEWAL];
+            // Who cannot be given them does not hear us, which is on the safe side.
+            if noise.write_message(&ours, &mut sealed).is_ok() {
+                out.extend(member.to_be_bytes());
+                out.extend(sealed);
+            }
+        }
+        (out.len() > 2).then_some(out)
+    }
+
+    /// Whether this member was given our keys, and so can read and hear us.
+    pub fn has_ours(&self, member: u32) -> bool {
+        matches!(
+            self.peers.get(&member),
+            Some(Peer::Answered(_) | Peer::Met(_))
+        )
+    }
+    /// Everybody who was given our keys.
+    pub fn holders(&self) -> impl Iterator<Item = u32> {
+        self.peers.keys().copied().filter(|m| self.has_ours(*m))
     }
 
     /// Who is here without having shown that they have the secret.
@@ -338,6 +432,10 @@ impl Private {
         };
         if kind == SAID {
             return self.said(from, rest).unwrap_or(Got::Refused);
+        }
+        if kind == FRESH {
+            let step = self.take_fresh(from, rest);
+            return step.map_or(Got::Refused, |()| Got::Handshake(None));
         }
         let Some((to, rest)) = rest.split_first_chunk::<4>() else {
             return Got::Refused;
@@ -392,16 +490,17 @@ impl Private {
         let mut theirs = Zeroizing::new(vec![0; answer.len()]);
         // It stays as it was if this is not genuine, and the genuine one may follow.
         let n = noise.read_message(answer, &mut theirs).ok()?;
-        let friend = Friend::read(&theirs[..n])?;
-        let Some(Peer::Greeted(noise)) = self.peers.insert(from, Peer::Met(Box::new(friend)))
-        else {
+        let theirs = introduction(&theirs[..n])?;
+        let Some(Peer::Greeted(noise)) = self.peers.remove(&from) else {
             return None;
         };
         self.ours.next();
         let ours = self.ours.write(&self.name);
         let mut out = vec![0; ours.len() + TAG];
-        let mut noise = noise.into_transport_mode().ok()?;
+        let mut noise = Box::new(noise.into_transport_mode().ok()?);
         let n = noise.write_message(&ours, &mut out).ok()?;
+        let friend = Friend::new(theirs, noise);
+        self.peers.insert(from, Peer::Met(Box::new(friend)));
         Some(message(KEYS, from, &out[..n]))
     }
 
@@ -411,9 +510,23 @@ impl Private {
         };
         let mut theirs = Zeroizing::new(vec![0; keys.len()]);
         let n = noise.read_message(keys, &mut theirs).ok()?;
-        let friend = Friend::read(&theirs[..n])?;
+        let theirs = introduction(&theirs[..n])?;
+        let Some(Peer::Answered(noise)) = self.peers.remove(&from) else {
+            return None;
+        };
+        let friend = Friend::new(theirs, noise);
         self.peers.insert(from, Peer::Met(Box::new(friend)));
         Some(())
+    }
+
+    fn take_fresh(&mut self, from: u32, all: &[u8]) -> Option<()> {
+        let Some(Peer::Met(friend)) = self.peers.get_mut(&from) else {
+            return None;
+        };
+        let me = self.me.to_be_bytes();
+        let (each, _) = all.as_chunks::<{ 4 + RENEWAL }>();
+        let sealed = each.iter().find_map(|one| one.strip_prefix(&me))?;
+        friend.renew(sealed)
     }
 
     /// A message for everybody here.
@@ -431,7 +544,7 @@ impl Private {
     /// A frame of voice of somebody.
     pub fn hear(&mut self, from: u32, frame: &[u8]) -> Option<Vec<u8>> {
         match self.peers.get_mut(&from)? {
-            Peer::Met(friend) => friend.chains.voice.open(frame).map(|(body, _)| body),
+            Peer::Met(friend) => friend.hear(frame),
             _ => None,
         }
     }

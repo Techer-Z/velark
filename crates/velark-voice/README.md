@@ -120,9 +120,9 @@ Clocks of two sound cards 100 parts per million apart cost little: in half an ho
 A room of `host` is **end-to-end encrypted**: chat and voice can only be read and heard by who has the invite.
 
 * The invite holds a secret of 128 bits that the room is not told. With it, every two people do a Noise handshake (`NNpsk0`, X25519, ChaCha20-Poly1305, BLAKE2s) through the room, and give each other the keys of what they send. Both add fresh keys, so an invite that leaks later does not open what was recorded before.
-* The keys are renewed one way when somebody comes, so newcomers cannot read what was said before. They are not renewed when somebody leaves, since that person still has the invite. **Who left and works together with whoever runs the room can go on reading and hearing those who stayed**, unseen, until each of them enters anew.
+* The keys are renewed one way when somebody comes, so newcomers cannot read what was said before. When somebody leaves, everybody else draws new ones at random, so who left cannot go on reading or hearing, not even together with whoever runs the room. They still have the invite and can come back, but then you are told.
 * The room cannot change or repeat what is said, or pass it off as somebody else's. It can hold anything back; a chat message held back shows when a later one of that person arrives.
-* The room still learns the names, who sends when, and how much. It also writes the list of who is here: a dishonest one can let somebody who has the invite listen without showing them.
+* The room still learns the names, who sends when, and how much. It also writes the list of who is here: a dishonest one can leave out somebody who has the invite and listens. Your program notices that within a few seconds, and warns you.
 * Somebody with the invite who gives the others another name than the room has for them is shown as "member" and a number, and everybody is told.
 * **Not private:** a room with `--nearby`, since who finds it that way gets no secret, and one of `serve`, which prints its invite on the computer that is not to listen. For that one, somebody runs `velark-voice private <invite>` on their own computer and sends the new invite to everybody.
 * Nothing goes out unencrypted in place of that: who lacks the secret hears none of you, and both sides are told after a few seconds.

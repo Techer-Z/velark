@@ -29,6 +29,15 @@ impl Room {
         }
         self.pass_on(out);
     }
+    fn leave(&mut self, gone: u32) -> Private {
+        let gone_one = self.here.remove(&gone).unwrap();
+        let mut out = VecDeque::new();
+        for (&me, person) in &mut self.here {
+            out.extend(person.left(gone).map(|body| (me, body)));
+        }
+        self.pass_on(out);
+        gone_one
+    }
     fn pass_on(&mut self, mut out: VecDeque<(u32, Vec<u8>)>) {
         while let Some((from, body)) = out.pop_front() {
             for (&me, person) in self.here.iter_mut().filter(|(m, _)| **m != from) {
@@ -143,6 +152,115 @@ fn who_comes_later_cannot_read_what_was_said_before() {
     };
     (ann.chains.chat.count, ann.chains.voice.count) = (chat, voices);
     assert_eq!(room.say(1, "after").len(), 2);
+}
+
+#[test]
+fn who_left_cannot_read_on_not_even_with_the_room() {
+    let mut room = pair();
+    room.enter(person(3, "mia"));
+    let start = room.seen.len();
+    let mut mia = room.leave(3);
+    assert!(room.seen.len() > start, "nobody gave out new keys");
+    for round in ["after", "and later"] {
+        assert_eq!(room.say(1, round), [(2, "ann".into(), round.into())]);
+        assert_eq!(room.say(2, round), [(1, "ben".into(), round.into())]);
+    }
+    let voice = room.here.get_mut(&1).unwrap().talk(b"voice").unwrap();
+    for (from, body) in room.seen[start..].to_vec() {
+        assert!(!matches!(mia.receive(from, &body), Got::Said { .. }));
+    }
+    assert_eq!(mia.hear(1, &voice), None);
+    assert_eq!(
+        room.here.get_mut(&2).unwrap().hear(1, &voice).unwrap(),
+        b"voice"
+    );
+    // Nor speak for those whose keys they had.
+    let Some(Peer::Met(ann)) = mia.peers.get_mut(&1) else {
+        panic!()
+    };
+    let mut forged = vec![MARK, SAID];
+    ann.chains.chat.count += 9;
+    ann.chains.chat.seal(&mut forged, b"send money").unwrap();
+    let ben = room.here.get_mut(&2).unwrap();
+    assert_eq!(ben.receive(1, &forged), Got::Refused);
+    // Whoever comes then understands all.
+    room.enter(person(4, "leo"));
+    for from in [1, 2, 4] {
+        assert_eq!(room.say(from, "hello").len(), 2);
+    }
+}
+
+#[test]
+fn many_coming_and_going_still_understand_each_other() {
+    let mut room = Room::default();
+    for id in 1..=12 {
+        room.enter(person(id, &format!("p{id}")));
+        if id % 3 == 0 {
+            room.leave(id - 1);
+        }
+    }
+    let here: Vec<u32> = room.here.keys().copied().collect();
+    assert_eq!(here.len(), 8);
+    for from in here {
+        assert_eq!(room.say(from, "hello").len(), 7);
+    }
+}
+
+#[test]
+fn new_keys_cost_no_word_that_was_on_its_way() {
+    let mut room = pair();
+    room.enter(person(3, "mia"));
+    let talk = |room: &mut Room, what: &[u8]| {
+        let ann = room.here.get_mut(&1).unwrap();
+        ann.talk(what).unwrap()
+    };
+    let (first, second) = (talk(&mut room, b"1"), talk(&mut room, b"2"));
+    let held_back = room.here.get_mut(&1).unwrap().say(b"lost");
+    assert!(held_back.is_some());
+    room.leave(3);
+    let third = talk(&mut room, b"3");
+    let next = room.here.get_mut(&1).unwrap().say(b"next").unwrap();
+    let ben = room.here.get_mut(&2).unwrap();
+    assert_eq!(ben.hear(1, &first).unwrap(), b"1");
+    assert_eq!(ben.hear(1, &first), None, "again");
+    assert_eq!(ben.hear(1, &third).unwrap(), b"3");
+    assert_eq!(ben.hear(1, &second), None, "the old key is gone by now");
+    // And it still shows that the room kept something.
+    let Got::Said { missed, .. } = ben.receive(1, &next) else {
+        panic!()
+    };
+    assert_eq!(missed, 1);
+}
+
+#[test]
+fn forged_new_keys_change_nothing() {
+    let mut room = pair();
+    room.enter(person(3, "mia"));
+    let start = room.seen.len();
+    let ann = room.here.get_mut(&1).unwrap();
+    let genuine = ann.left(3).unwrap();
+    let ben = room.here.get_mut(&2).unwrap();
+    for at in [6, 40, genuine.len() - 1] {
+        let mut bad = genuine.clone();
+        bad[at] ^= 1;
+        assert_eq!(ben.receive(1, &bad), Got::Refused);
+    }
+    for length in 0..genuine.len() {
+        assert_eq!(ben.receive(1, &genuine[..length]), Got::Refused);
+    }
+    assert_eq!(ben.receive(3, &genuine), Got::Refused, "of another");
+    assert_eq!(ben.receive(1, &genuine), Got::Handshake(None));
+    assert_eq!(ben.receive(1, &genuine), Got::Refused, "again");
+    assert_eq!(room.seen.len(), start);
+}
+
+#[test]
+fn a_stranger_who_leaves_changes_no_keys() {
+    let mut room = pair();
+    let ann = room.here.get_mut(&1).unwrap();
+    ann.joined(9);
+    assert_eq!(ann.left(9), None);
+    assert_eq!(ann.left(8), None);
 }
 
 #[test]
