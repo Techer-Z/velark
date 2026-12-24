@@ -1,5 +1,7 @@
 # velark-app
 
+![The start screen: your name, start a room, or join with an invite](https://raw.githubusercontent.com/Techer-Z/velark/main/docs/app-start.png)
+
 [`velark-voice`](../velark-voice/README.md) with a window: talk and write with friends, without an account and without a company in between. One of you opens the room, on their own computer.
 
 It is experimental. It has had no security audit, and nobody has used it with a real microphone yet.
