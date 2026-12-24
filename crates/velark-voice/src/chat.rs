@@ -361,12 +361,16 @@ impl Client {
                 ..
             } => {
                 if let Some(sound) = unpack(&frame.data) {
-                    // Without a name yet, there is nobody to show or to turn down.
                     let name = self.names.get(&from.get()).cloned();
-                    let volume = name.as_ref().and_then(|n| self.volumes.get(n)).copied();
+                    let volume = match &name {
+                        Some(name) => self.volumes.get(name).copied().unwrap_or(1.0),
+                        // The name is still on its way. It could be anybody's, also of
+                        // somebody who is turned down.
+                        None => self.volumes.values().copied().fold(1.0, f32::min),
+                    };
                     let mut voices = self.voices();
                     voices.add((from, stream), frame.number, sound);
-                    voices.set_volume(&(from, stream), volume.unwrap_or(1.0));
+                    voices.set_volume(&(from, stream), volume);
                     drop(voices);
                     if let Some(name) = name {
                         self.heard(&name);
@@ -385,7 +389,8 @@ impl Client {
                 value: Some(name),
                 ..
             } => {
-                let name = clean(&name);
+                // A server that keeps to the rules has none that is longer.
+                let name: String = clean(&name).chars().take(32).collect();
                 // Who comes back has the old place for a moment longer.
                 if !self.names.values().any(|n| *n == name) {
                     (self.tell)(News::Here(name.clone()));
