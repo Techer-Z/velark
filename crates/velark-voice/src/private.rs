@@ -302,11 +302,6 @@ impl Private {
         self.peers.remove(&member);
     }
 
-    /// Whether somebody is here whose keys are still to come.
-    pub fn settling(&self) -> bool {
-        self.strangers().next().is_some()
-    }
-
     /// Who is here without having shown that they have the secret.
     pub fn strangers(&self) -> impl Iterator<Item = u32> {
         let unmet = |peer: &Peer| !matches!(peer, Peer::Met(_));
@@ -427,6 +422,11 @@ impl Private {
             _ => None,
         }
     }
+}
+
+/// Says nothing, but shows who lacks the secret that the room is private.
+pub(crate) fn notice() -> [u8; 2] {
+    [MARK, 0]
 }
 
 /// Whether this comes from somebody in a private room, for who is there without the secret.
