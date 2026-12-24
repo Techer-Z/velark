@@ -183,10 +183,13 @@ async fn be_in(
 #[cfg(test)]
 pub mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    /// An empty folder of its own for a test.
+    /// An empty folder that no other call gets, whatever it is called.
     pub fn fresh_folder(what: &str) -> PathBuf {
-        let name = format!("velark-app-{what}-{}", std::process::id());
+        static MADE: AtomicUsize = AtomicUsize::new(0);
+        let nth = MADE.fetch_add(1, Ordering::Relaxed);
+        let name = format!("velark-app-{what}-{}-{nth}", std::process::id());
         let folder = std::env::temp_dir().join(name);
         let _ = fs::remove_dir_all(&folder);
         fs::create_dir_all(&folder).unwrap();
