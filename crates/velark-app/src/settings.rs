@@ -1,6 +1,7 @@
 //! What is kept between two runs.
 use std::{
-    env, fs, io,
+    env, fs,
+    io::{self, Write},
     path::{Path, PathBuf},
 };
 use velark_voice::session::Devices;
@@ -28,6 +29,8 @@ pub fn folder() -> PathBuf {
 pub struct Settings {
     pub name: String,
     pub devices: Devices,
+    /// The invite of the last room of a friend that let us in.
+    pub last: Option<String>,
 }
 impl Settings {
     /// Starts afresh if there is no file, and skips lines that make no sense.
@@ -40,6 +43,7 @@ impl Settings {
                 "name" => settings.name = value,
                 "microphone" => settings.devices.mic = Some(value),
                 "speakers" => settings.devices.speakers = Some(value),
+                "last" => settings.last = Some(value),
                 "raw" => settings.devices.raw = value == "yes",
                 _ => {}
             }
@@ -51,13 +55,19 @@ impl Settings {
         let mut lines = vec![("name", self.name.as_str())];
         lines.extend(self.devices.mic.as_deref().map(|m| ("microphone", m)));
         lines.extend(self.devices.speakers.as_deref().map(|s| ("speakers", s)));
+        lines.extend(self.last.as_deref().map(|l| ("last", l)));
         lines.push(("raw", if self.devices.raw { "yes" } else { "no" }));
         let text: String = lines
             .iter()
             // The name of a device could be anything.
             .map(|(what, value)| format!("{what}={}\n", value.replace(['\r', '\n'], " ")))
             .collect();
-        fs::write(folder.join(FILE), text)
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        // Whoever reads the invite can enter that room.
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        options.open(folder.join(FILE))?.write_all(text.as_bytes())
     }
 }
 
@@ -74,9 +84,11 @@ mod tests {
             ..Default::default()
         };
         settings.devices.mic = Some("USB = good\nname=eve".into());
+        settings.last = Some("vlk0".into());
         settings.save(&folder).unwrap();
         let back = Settings::load(&folder);
         assert_eq!(back.name, "ann");
+        assert_eq!(back.last.as_deref(), Some("vlk0"));
         assert_eq!(back.devices.mic.unwrap(), "USB = good name=eve");
         assert!(back.devices.speakers.is_none() && !back.devices.raw);
         fs::write(folder.join(FILE), b"\xff\xfe nonsense").unwrap();
