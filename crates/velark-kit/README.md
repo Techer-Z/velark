@@ -71,6 +71,34 @@ loop {
 
 For voice, a client calls `room.open_stream(StreamKind::Voice)` and then `push` for every frame. The others get `Event::Stream`.
 
+## Video and how good the connection is
+
+```rust,no_run
+use std::time::Duration;
+use velark_kit::{Event, FrameKind, Node, Room, StreamKind};
+
+# async fn example(mut node: Node, room: Room) -> Result<(), Box<dyn std::error::Error>> {
+let camera = room.open_stream(StreamKind::Video).await?;
+let mut key = true;
+loop {
+    let kind = if std::mem::take(&mut key) { FrameKind::Key } else { FrameKind::Delta };
+    // Encode for `camera.bitrate()` bits a second.
+    camera.push_video(Duration::from_millis(0), kind, &[0; 1000])?;
+    match node.next().await? {
+        Event::Bitrate { bits_per_second, .. } => println!("encode at {bits_per_second}"),
+        Event::KeyFrameWanted { .. } => key = true,
+        Event::Quality { quality, .. } => println!("connection is {:?}", quality.grade),
+        _ => {}
+    }
+}
+# }
+```
+
+* **Bit rate.** `Stream::bitrate` is what the way to the server and on to the listeners can carry, between `Limits::video_floor` and `video_ceiling` (0.1 and 8 Mbit/s; it starts at 1 Mbit/s). It falls fast and rises slowly, about 8 % a second. The slowest fifth of the listeners is left out, see [the design](../../docs/framework.md#bit-rate). The server has to be new enough, else only the way to the server counts.
+* **Frames that build on others.** Send them with `push_video` and nobody is shown a delta frame whose reference is missing. Answer `KeyFrameWanted` with a key frame. Plain `push` works as before.
+* **Quality.** `Node::quality(peer)`, or `server_quality` on a client, gives round trip, its variation, loss and drops of the last five seconds, and a grade: good, fair or poor. `Event::Quality` says when the grade changes. Loss is of what this side sends, so a client that only watches learns little from it.
+* **Incoming streams.** `room.stream_stats(member, stream)` counts frames played, late, lost and held back, and gives the delay of the jitter buffer.
+
 Every event about a room carries a `Room`, which you can act on at once. `room.members()` says who is in it. On a server, `JoinRequest::key` is the public key of the client that asks. `MemberId::get` and `MemberId::from` turn an id into a number and back, to use as a state key or in a message. `join` and `call` return futures that do not borrow the node, so `next` can run beside them.
 
 A `Room` stops working when what it named has ended: on a server the room, on a client the session. It then fails with `Gone`, or `Closed` for streams.
@@ -143,7 +171,7 @@ Defaults are in `Limits`. Fixed sizes are not configurable.
 | Members per room | 256, at most 1024 |
 | State per room | 4096 keys, 1 MiB, 1024 bytes per value, sent 20 times a second |
 | Open streams per client | 8 |
-| Voice frame, video frame | 2027 bytes, 256 KiB less 21 bytes |
+| Voice frame, video frame | 2027 bytes, 256 KiB less 21 bytes (26 with `push_video`) |
 | Room messages waiting to be sent to one peer | 1 MiB |
 
 * **`send` returns before delivery.** On a client it waits while a lot is on its way. On a server it never waits, since one slow member would hold up all others: a member that falls 1 MiB behind is disconnected with `Reason::Slow`.
@@ -156,6 +184,7 @@ Defaults are in `Limits`. Fixed sizes are not configurable.
 * **No end-to-end encryption between members.** Traffic is encrypted between each client and the server. The server sees everything, including all voice.
 * **No direct connections** between clients. Everything goes through the server.
 * No reopening of streams after a lost connection, see [Losing the connection](#losing-the-connection).
+* No layers of video. A listener whose connection cannot take even the key frames of the rate that the others get sees nothing.
 * No audio or video capture, codecs or playback. Frames are bytes. [`velark-voice`](../velark-voice/README.md) shows how to add sound.
 * No browsers.
 
@@ -166,4 +195,5 @@ Defaults are in `Limits`. Fixed sizes are not configurable.
 | `part.rs` | The `Part` trait that every part implements, and `Out`, which collects what it wants to send and report |
 | `wire.rs` | Channels, message kinds, reading and writing |
 | `hub.rs` | Sessions, the hello, and handing messages to the parts. No I/O and no clock |
+| `bitrate.rs`, `quality.rs`, `video.rs` | The advised bit rate, the grade of a connection, and frames that build on each other |
 | `handle.rs` | `Handle`, which runs code in the task of the node, and `Room`, to which every part adds its own methods |

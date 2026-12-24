@@ -169,6 +169,13 @@ impl Waiting {
     /// Returns a peer that has to go because it filled its share, or because it holds the
     /// most when all together is too much. What it sent goes with it.
     fn push(&mut self, cause: Option<PeerId>, event: Event) -> Option<PeerId> {
+        // Only the newest word of its kind is of use. Most kinds need no look at the rest.
+        if event.only_newest_counts()
+            && let Some(i) = (self.events.iter()).position(|q| event.replaces(&q.event))
+            && let Some(old) = self.events.remove(i)
+        {
+            self.forget(&old);
+        }
         match event {
             // Not everything of this session has been told, so it is not current.
             Event::Resynced { .. } if cause.is_some() && cause == self.deaf_to => return None,
@@ -366,7 +373,6 @@ impl Node {
         })
     }
 
-    #[cfg(test)]
     pub(crate) fn handle(&self) -> Handle {
         self.handle.clone()
     }
@@ -563,7 +569,12 @@ impl Driver {
             let behind = o.inbox.lock().losses > 0;
             self.hub.hold(behind);
         }
-        let wake = self.hub.tick(Instant::now());
+        let now = Instant::now();
+        if let Some(socket) = &mut self.socket {
+            let endpoint = socket.endpoint();
+            self.hub.measure(now, |conn| endpoint.stats(conn));
+        }
+        let wake = self.hub.tick(now);
         self.act().await?;
         // What became due in `tick` must not wait for the next thing to happen.
         if let Some(o) = &outside {
