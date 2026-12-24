@@ -19,7 +19,7 @@ mapping.close().await?;
 
 It makes one forward: an external UDP port to `local_port` of this computer. That opens your program to the whole internet, so only do it when the user asks, and the program has to cope with strangers.
 
-It asks by PCP (RFC 6887), then NAT-PMP (RFC 6886), then UPnP IGD. The external port may differ from the wanted one. With UPnP, a port that another computer holds is left alone and up to 8 ports are tried. UPnP forwards are described as `velark`.
+It asks by PCP (RFC 6887), then NAT-PMP (RFC 6886), then UPnP IGD. The external port may differ from the wanted one. With UPnP, a port that another computer holds is left alone and up to 8 ports are tried. UPnP forwards are described as `velark`. A router that keeps no description is still asked to renew and remove the forward at the port where we made it.
 
 ## How it is undone
 

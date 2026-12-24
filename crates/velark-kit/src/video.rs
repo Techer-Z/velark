@@ -272,6 +272,68 @@ mod tests {
     }
 
     #[test]
+    fn whatever_is_lost_or_overtakes_nothing_is_shown_without_its_reference() {
+        for seed in 1..500u64 {
+            let mut state = seed * 0x9e37_79b9;
+            let mut random = |below: u64| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state % below
+            };
+            // Numbers may wrap around in the middle.
+            let start = u32::MAX - random(400) as u32;
+            let mut reference = start;
+            let sent: Vec<_> = (0..300)
+                .map(|i| {
+                    let number = start.wrapping_add(i);
+                    let kind = match random(10) {
+                        _ if i == 0 => Key,
+                        0 => Key,
+                        1 | 2 => Disposable,
+                        _ => Delta,
+                    };
+                    let needs = if kind == Key { number } else { reference };
+                    if kind != Disposable {
+                        reference = number;
+                    }
+                    (number, needs, kind)
+                })
+                .collect();
+            let loss = random(20);
+            let mut arriving = vec![];
+            for (i, &frame) in sent.iter().enumerate() {
+                if random(100) >= loss {
+                    arriving.push((i as u64 * 33 + random(300), frame));
+                }
+            }
+            arriving.sort_by_key(|a| a.0);
+            let mut s = Screen::new();
+            let (mut at, mut shown, mut last) = (0, vec![], None);
+            for (came, &(when, (number, needs, kind))) in (1..).zip(&arriving) {
+                s.tick(when - at);
+                at = when;
+                for n in s.push(number, needs, kind) {
+                    let (_, needs, kind) = sent[n.wrapping_sub(start) as usize];
+                    assert!(last.is_none_or(|l| newer(n, l)), "seed {seed}: order");
+                    assert!(kind == Key || shown.contains(&needs), "seed {seed}: {n}");
+                    last = Some(n);
+                    shown.push(n);
+                }
+                assert!(s.chain.waiting.len() <= MAX_WAITING);
+                let counted = s.chain.counts.late + s.chain.counts.skipped;
+                let held = s.chain.waiting.len();
+                let told = shown.len() + counted as usize + held;
+                assert_eq!(told, came, "seed {seed}: the counts do not add up");
+            }
+            s.tick(1000);
+            assert!(s.chain.waiting.is_empty() && s.chain.wake().is_none());
+            let next = start.wrapping_add(300);
+            assert_eq!(s.push(next, next, Key), [next], "seed {seed}");
+        }
+    }
+
+    #[test]
     fn what_waits_is_bounded() {
         let mut s = Screen::new();
         s.push(0, 0, Key);

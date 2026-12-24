@@ -54,12 +54,6 @@ pub fn code(key: &PublicKey) -> String {
     parts.join("-")
 }
 
-/// A name that can be shown: no spaces, nothing that steers a terminal or turns text around.
-fn shown(name: &str) -> bool {
-    let hidden = |c| matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}');
-    good_name(name) && !name.chars().any(hidden)
-}
-
 /// Whether an address belongs to a local network. Questions from elsewhere get no answer.
 fn is_local(ip: IpAddr) -> bool {
     match ip {
@@ -98,7 +92,7 @@ fn read_reply(packet: &[u8], nonce: [u8; 8], from: IpAddr) -> Option<Room> {
     let port = u16::from_be_bytes(*port);
     let name = std::str::from_utf8(name).ok()?;
     let whole = name.len() == usize::from(length);
-    (whole && port != 0 && shown(name)).then(|| Room {
+    (whole && port != 0 && good_name(name)).then(|| Room {
         name: name.into(),
         key: *key,
         addrs: vec![SocketAddr::new(from, port)],
@@ -245,7 +239,7 @@ pub fn recall(path: &Path) -> io::Result<Known> {
 pub fn remember(path: &Path, name: &str, key: &PublicKey) -> io::Result<()> {
     let known = recall(path)?;
     let name = name.to_lowercase();
-    if known.contains_key(&name) || known.len() >= MOST_KNOWN || !shown(&name) {
+    if known.contains_key(&name) || known.len() >= MOST_KNOWN || !good_name(&name) {
         return Ok(());
     }
     let mut file = std::fs::OpenOptions::new()

@@ -1872,6 +1872,99 @@ mod tests {
         assert!(call.with(2, |s, _, _| s.incoming.is_empty()));
     }
 
+    /// Every client has heard of exactly the streams that the others have open.
+    fn check_who_hears_what(call: &mut Call, open: &[Vec<(StreamId, Over)>], inside: &[bool]) {
+        for i in 1..inside.len() {
+            let has: Vec<Key> = call.with(i, |s, _, _| s.incoming.keys().copied().collect());
+            let mut wanted: Vec<Key> = (1..inside.len())
+                .filter(|&j| j != i && inside[i] && inside[j])
+                .flat_map(|j| open[j].iter().map(move |s| (ROOM, member(j), s.0.0)))
+                .collect();
+            wanted.sort();
+            assert_eq!(has, wanted, "client {i}");
+            // Opened and closed take turns, and frames only come in between.
+            let mut told = BTreeSet::new();
+            for (_, event) in &call.heard[i] {
+                match event {
+                    Event::StreamOpened { from, stream, .. } => {
+                        assert!(told.insert((*from, *stream)), "opened twice");
+                    }
+                    Event::StreamClosed { from, stream, .. } => {
+                        assert!(told.remove(&(*from, *stream)), "closed unopened");
+                    }
+                    Event::Stream { from, stream, .. } => {
+                        assert!(told.contains(&(*from, *stream)), "a frame of no stream");
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn however_streams_come_and_go_all_agree_once_it_is_quiet() {
+        for seed in 1..=10u64 {
+            let mut state = seed * 0x9e37_79b9;
+            let mut random = |below: u64| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state % below) as usize
+            };
+            let link = if seed % 2 == 0 {
+                Link::bad(15)
+            } else {
+                Link::good()
+            };
+            let mut call = Call::new(seed, 3, link);
+            let mut open = vec![vec![]; 4];
+            let mut inside = [false, true, true, true];
+            let mut number = 0;
+            for _ in 0..12 {
+                for _ in 0..25 {
+                    let i = 1 + random(3);
+                    match random(8) {
+                        0 | 1 => {
+                            let kind = [StreamKind::Voice, StreamKind::Video][random(2)];
+                            let made = call.with(i, |s, now, out| s.open(now, ROOM, kind, out));
+                            if let Ok((id, over, _)) = made {
+                                open[i].push((id, over));
+                            }
+                        }
+                        2 if !open[i].is_empty() => {
+                            let at = random(open[i].len() as u64);
+                            let (id, over) = open[i].swap_remove(at);
+                            call.with(i, |s, _, out| s.close(id, &over, out));
+                        }
+                        _ if !open[i].is_empty() => {
+                            let at = random(open[i].len() as u64);
+                            number += 1;
+                            call.push(
+                                i,
+                                &open[i][at],
+                                number,
+                                Duration::from_millis(number.into()),
+                            );
+                        }
+                        _ => {}
+                    }
+                    call.run(random(40) as u32 * MS);
+                }
+                call.run(Duration::from_secs(3));
+                check_who_hears_what(&mut call, &open, &inside);
+                // Somebody leaves or comes back, which ends the streams it had.
+                let i = 1 + random(3);
+                inside[i] = !inside[i];
+                call.moved(i, inside[i]);
+                if !inside[i] {
+                    open[i].clear();
+                }
+                call.run(Duration::from_secs(3));
+                check_who_hears_what(&mut call, &open, &inside);
+            }
+        }
+    }
+
     // ---- the part alone ----
 
     const PEER: PeerId = PeerId(1);

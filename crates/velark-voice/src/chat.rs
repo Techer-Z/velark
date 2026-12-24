@@ -32,13 +32,36 @@ const NAME_TAKEN: u8 = 2;
 const REPLACED: u8 = 3;
 
 pub fn good_name(name: &str) -> bool {
-    !name.is_empty() && name.len() <= 32 && !name.chars().any(|c| c.is_control() || c == ' ')
+    let bad = |c: char| c.is_control() || c.is_whitespace() || unseen(c);
+    !name.is_empty() && name.len() <= 32 && !name.chars().any(bad)
+}
+
+/// Marks that change the direction or the line of what follows.
+fn turns(c: char) -> bool {
+    matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
+/// Characters that show as nothing, with which two names would look the same.
+fn unseen(c: char) -> bool {
+    turns(c)
+        || matches!(
+            c,
+            '\u{ad}' | '\u{34f}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}'
+        )
+        || matches!(c, '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200d}' | '\u{2060}'..='\u{206f}')
+        || matches!(
+            c,
+            '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        )
+        || matches!(c, '\u{fff0}'..='\u{fffb}' | '\u{e0000}'..='\u{e0fff}')
 }
 
 /// Text from another computer, without what could steer a terminal.
 fn clean(text: &[u8]) -> String {
     let text = String::from_utf8_lossy(text);
-    text.chars().filter(|c| !c.is_control()).collect()
+    text.chars()
+        .filter(|c| !c.is_control() && !turns(*c))
+        .collect()
 }
 
 // ---- server ----
@@ -120,7 +143,8 @@ struct Client {
     say: Say,
     names: BTreeMap<u32, String>,
     voices: Voices,
-    /// Nothing while muted, without a session or without a microphone.
+    /// Nothing without a session or without a microphone. It stays open while muted, since
+    /// the kit rations how often streams are opened.
     voice: Option<Stream>,
     packer: Packer,
     /// What cleans the microphone, unless that is switched off.
@@ -140,7 +164,9 @@ impl Client {
             .unwrap_or_else(|| format!("member {}", member.get()))
     }
     fn who(&self) -> String {
-        let names: Vec<_> = self.names.values().cloned().collect();
+        let mut names: Vec<_> = self.names.values().cloned().collect();
+        let mut seen = std::collections::BTreeSet::new();
+        names.retain(|n| seen.insert(n.clone()));
         names.join(", ")
     }
 
@@ -170,7 +196,7 @@ impl Client {
             .unwrap_or_else(|e| e.into_inner())
             .take_played(wanted);
         let (frame, speech) = processor.process(&frame, &far);
-        if self.voice.is_none() {
+        if self.voice.is_none() || self.muted {
             // Nothing recorded while muted may follow later.
             *gate = Gate::default();
             return;
@@ -186,7 +212,7 @@ impl Client {
     }
 
     fn send(&mut self, at: Duration, frame: &[i16; FRAME]) {
-        let Some(voice) = &self.voice else {
+        let Some(voice) = self.voice.as_ref().filter(|_| !self.muted) else {
             return;
         };
         let packed = self.packer.pack(frame);
@@ -218,11 +244,16 @@ impl Client {
                 ..
             } => {
                 let name = clean(&name);
-                (self.say)(format!("* {name} is here"));
+                // Who comes back has the old place for a moment longer.
+                if !self.names.values().any(|n| *n == name) {
+                    (self.say)(format!("* {name} is here"));
+                }
                 self.names.insert(key, name);
             }
             Event::State { key, .. } => {
-                if let Some(name) = self.names.remove(&key) {
+                if let Some(name) = self.names.remove(&key)
+                    && !self.names.values().any(|n| *n == name)
+                {
                     (self.say)(format!("* {name} left"));
                 }
             }
@@ -258,8 +289,9 @@ impl Client {
             "/mute" if !self.has_mic => (self.say)("* you have no microphone".into()),
             "/mute" => {
                 self.muted = !self.muted;
-                self.voice = None;
-                self.unmute().await;
+                if self.voice.is_none() {
+                    self.unmute().await;
+                }
                 let now = if self.muted { "off" } else { "on" };
                 (self.say)(format!("* your microphone is {now}"));
             }
@@ -497,6 +529,8 @@ mod tests {
         ann.typed.send("only typing now".into()).await.unwrap();
         ben.log.wait("ann: only typing now").await;
         sleep(Duration::from_millis(500)).await;
+        // What was on its way when she muted still waits, as nothing played meanwhile.
+        ben.listen(tones).await;
         let quiet = ben.listen(tones).await;
         assert!(quiet.1 < 0.01, "ben still hears {quiet:?}");
         ann.typed.send("/mute".into()).await.unwrap();
@@ -577,6 +611,82 @@ mod tests {
         assert!(!said.iter().any(|l| l == "ann left"), "{said:?}");
         back.close().await;
         log.wait("ann left").await;
+    }
+
+    #[tokio::test]
+    async fn the_others_are_not_told_that_who_came_back_has_left() {
+        let identity = Identity::generate().unwrap();
+        let key = identity.public();
+        let node = listen("127.0.0.1:0".parse().unwrap(), identity)
+            .await
+            .unwrap();
+        let addr = node.local_addr();
+        tokio::spawn(serve(node, Log::default().say()));
+        let ben = enter(addr, key, "ben", None);
+        ben.log.wait("* ben is here").await;
+        let ann = *Identity::generate().unwrap().private();
+        let come = async || {
+            let ann = Identity::from_private(ann);
+            let node = Node::connect(addr, key, ann, Limits::default()).await;
+            let node = node.unwrap();
+            node.join(ROOM, b"ann").await.unwrap();
+            node
+        };
+        let _lost = come().await;
+        ben.log.wait("* ann is here").await;
+        let back = come().await;
+        sleep(Duration::from_millis(500)).await;
+        ben.typed.send("/who".into()).await.unwrap();
+        ben.log.wait("* here: ").await;
+        let said = ben.log.0.lock().unwrap().clone();
+        assert!(!said.iter().any(|l| l == "* ann left"), "{said:?}");
+        assert_eq!(said.last().unwrap(), "* here: ben, ann");
+        back.close().await;
+        ben.log.wait("* ann left").await;
+    }
+
+    #[tokio::test]
+    async fn mute_pressed_over_and_over_leaves_the_microphone_working() {
+        let identity = Identity::generate().unwrap();
+        let key = identity.public();
+        let node = listen("127.0.0.1:0".parse().unwrap(), identity)
+            .await
+            .unwrap();
+        let addr = node.local_addr();
+        tokio::spawn(serve(node, Log::default().say()));
+        let ann = enter(addr, key, "ann", Some(400.0));
+        let ben = enter(addr, key, "ben", None);
+        ben.log.wait("* ann is here").await;
+        ann.log.wait("* ben is here").await;
+        for _ in 0..40 {
+            ann.typed.send("/mute".into()).await.unwrap();
+        }
+        ann.typed.send("done".into()).await.unwrap();
+        ben.log.wait("ann: done").await;
+        sleep(Duration::from_millis(500)).await;
+        let heard = ben.listen([400.0, 1000.0]).await;
+        assert!(
+            heard.0[0] > 0.17,
+            "{heard:?} {:?}",
+            ann.log.0.lock().unwrap()
+        );
+    }
+
+    #[test]
+    fn a_name_cannot_hide_what_tells_it_apart() {
+        assert!(good_name("Zoë_2") && good_name("日本"));
+        // Zero width, turning the line around, and spaces that are not ' '.
+        for c in [
+            '\u{200b}', '\u{202e}', '\u{2066}', '\u{feff}', '\u{3164}', '\u{a0}', '\u{2028}',
+        ] {
+            assert!(!good_name(&format!("ann{c}")), "{c:?}");
+        }
+    }
+
+    #[test]
+    fn text_of_others_cannot_turn_a_line_around() {
+        let text = "a\u{202e}b\u{2028}c\u{2067}d \u{1f469}\u{200d}\u{1f4bb}";
+        assert_eq!(clean(text.as_bytes()), "abcd \u{1f469}\u{200d}\u{1f4bb}");
     }
 
     #[test]
