@@ -53,6 +53,11 @@ pub enum News {
         invite: String,
         anywhere: bool,
     },
+    /// This computer seems to be in no network, so there is no invite.
+    NoNetwork {
+        port: u16,
+        key: String,
+    },
     /// Others in this network find the room under this name, and can compare the code.
     Findable {
         name: String,
@@ -84,6 +89,11 @@ impl fmt::Display for News {
                 } else {
                     "in your network"
                 }
+            ),
+            Self::NoNetwork { port, key } => write!(
+                f,
+                "This computer seems to be in no network. The others would type:\n\n  \
+                 velark-voice join <address>:{port} {key} <name>\n"
             ),
             Self::Findable { name, code } => write!(
                 f,
