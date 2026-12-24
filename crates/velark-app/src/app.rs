@@ -60,6 +60,10 @@ struct InRoom {
     /// Nothing without a microphone.
     microphone: Option<bool>,
     invite: Option<(String, bool)>,
+    /// The codes that friends elsewhere send us, being typed. Only if they need one.
+    code: Option<String>,
+    /// What we have to send to the host to be let in.
+    knock: Option<String>,
     /// The invite that we came with, until it is remembered.
     came_with: Option<String>,
     findable: Option<(String, String)>,
@@ -118,6 +122,19 @@ impl InRoom {
                 self.say(None, "Back in the room.");
             }
             News::Invite { invite, anywhere } => self.invite = Some((invite, anywhere)),
+            News::Door { invite } => {
+                if self.code.is_none() {
+                    self.code = Some(String::new());
+                    self.say(
+                        None,
+                        "Your router keeps friends elsewhere out, but there is another way. \
+                         Send them the invite. They get a code to send back to you: paste it \
+                         under \"Let a friend in\".",
+                    );
+                }
+                self.invite = Some((invite, true));
+            }
+            News::Knock(code) => self.knock = Some(code),
             News::NoNetwork { .. } => {
                 self.say(
                     None,
@@ -234,6 +251,8 @@ impl App {
             draft: String::new(),
             microphone: None,
             invite: None,
+            code: None,
+            knock: None,
             came_with: None,
             findable: None,
             copied: None,
@@ -352,7 +371,11 @@ impl App {
         card(ui, |ui| {
             ui.label(RichText::new("Start a room").strong());
             ui.checkbox(&mut self.internet, "Friends outside my home can join")
-                .on_hover_text("Asks your router to let them in, until you leave.");
+                .on_hover_text(
+                    "Asks your router to let them in, until you leave. If it refuses, asks \
+                     servers of Google, Cloudflare and Nextcloud which address you have, and \
+                     you let each friend in with a code.",
+                );
             ui.checkbox(&mut self.nearby, "Show it to everybody in this network")
                 .on_hover_text("They see your name and can enter without an invite.");
             go = main_button(ui, ready, "Start");
@@ -508,6 +531,7 @@ impl App {
         let Some(room) = &mut self.room else { return };
         if !room.entered || room.leaving {
             let mut give_up = false;
+            let knock = room.knock.as_ref().filter(|_| !room.leaving);
             CentralPanel::default().show(ui, |ui| {
                 ui.vertical_centered(|ui| {
                     ui.add_space(ui.available_height() * 0.35);
@@ -519,6 +543,24 @@ impl App {
                         "Connecting"
                     });
                     ui.add_space(8.0);
+                    if let Some(code) = knock {
+                        ui.label("Your friend has to let you in. Send them this code:");
+                        ui.label(RichText::new(code).monospace().size(18.0).color(GREEN));
+                        let copied = room.copied.is_some_and(|at| at.elapsed().as_secs() < 2);
+                        if ui
+                            .button(if copied { "Copied" } else { "Copy code" })
+                            .clicked()
+                        {
+                            ui.ctx().copy_text(code.clone());
+                            room.copied = Some(Instant::now());
+                        }
+                        ui.label(
+                            RichText::new("Keep this window open until they have pasted it.")
+                                .color(QUIET),
+                        );
+                        ui.add_space(8.0);
+                        ui.ctx().request_repaint_after(Duration::from_millis(500));
+                    }
                     give_up = !room.leaving && ui.button("Cancel").clicked();
                 });
             });
@@ -713,6 +755,21 @@ fn people(ui: &mut Ui, room: &mut InRoom, volumes: &mut HashMap<String, f32>) {
                 ui.add_space(8.0);
             });
         }
+        if let Some(code) = &mut room.code {
+            ui.separator();
+            let label = ui.label(RichText::new("Let a friend in").strong());
+            let edit = TextEdit::singleline(code)
+                .hint_text("Paste the code they sent you")
+                .desired_width(f32::INFINITY);
+            let edit = ui.add(edit).labelled_by(label.id);
+            let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+            let ready = !code.trim().is_empty();
+            if (main_button(ui, ready, "Let in") || (enter && ready))
+                && room.call.wish(Wish::LetIn(code.clone()))
+            {
+                code.clear();
+            }
+        }
         if let Some((name, code)) = &room.findable {
             ui.separator();
             ui.label(RichText::new(format!("Found in this network as {name}. Code:")).color(QUIET));
@@ -881,6 +938,10 @@ fn choice(ui: &mut Ui, what: &str, chosen: &mut Option<String>, all: &[String]) 
 
 /// The invite in what was pasted, which may be a whole message.
 fn read_invite(text: &str) -> Result<Invite, String> {
+    if invite::read_code(text).is_some() {
+        let text = "This is a friend's code. Start your room first, then paste it there.";
+        return Err(text.into());
+    }
     let word = text.split_whitespace().find(|w| invite::looks_like_one(w));
     Invite::from_text(word.unwrap_or(text.trim())).map_err(|e| sentence(&e.to_string()))
 }
@@ -990,6 +1051,42 @@ mod tests {
 
         click(&mut ann, "End the room");
         wait(&mut [&mut ann], "Start a room");
+    }
+
+    #[test]
+    fn a_friend_at_the_door_is_let_in_with_a_code() {
+        let code = invite::code("93.184.7.1:7001".parse().unwrap());
+        let mut ann = window("doorkeeper");
+        assert!(ann.query_by_label("Let a friend in").is_none());
+        // Pasted in the wrong place, it says where it goes.
+        ann.state_mut().pasted = code.clone();
+        ann.run_steps(2);
+        click(&mut ann, "Join");
+        assert!(
+            ann.query_by_label_contains("Start your room first")
+                .is_some()
+        );
+        ann.state_mut().pasted.clear();
+        click(&mut ann, "Start");
+        wait(&mut [&mut ann], "Copy invite");
+        let room = |ann: &mut Harness<App>, news| {
+            ann.state_mut().room.as_mut().unwrap().news(news);
+            ann.run_steps(2);
+        };
+        let invite = "vlk0".to_owned();
+        room(&mut ann, News::Door { invite });
+        let field = ann.state_mut().room.as_mut().unwrap().code.as_mut();
+        *field.unwrap() = "hello".into();
+        ann.run_steps(2);
+        click(&mut ann, "Let in");
+        wait(&mut [&mut ann], "not a whole code");
+        assert_eq!(ann.state().room.as_ref().unwrap().code.as_deref(), Some(""));
+
+        // The friend, who is not in yet.
+        ann.state_mut().room.as_mut().unwrap().entered = false;
+        room(&mut ann, News::Knock(code.clone()));
+        assert!(ann.query_by_label(&code).is_some());
+        assert!(ann.query_by_label("Copy code").is_some());
     }
 
     #[test]
@@ -1103,6 +1200,7 @@ mod tests {
         ann.state_mut().go(Order::Join(Invite {
             addrs: vec![silent.local_addr().unwrap()],
             key: [9; 32],
+            door: None,
         }));
         ann.run_steps(2);
         let before = Instant::now();

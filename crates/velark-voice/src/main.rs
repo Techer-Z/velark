@@ -31,7 +31,10 @@ It uses the usual devices of your computer. To choose others, add a part of thei
 is sent too.
 
 With --internet, host and serve ask your router to forward the port, print a second invite
-for friends elsewhere, and remove the forward when you leave.
+for friends elsewhere, and remove the forward when you leave. If the router refuses, host
+asks public servers (of Google, Cloudflare and Nextcloud) for your address, and prints an
+invite with which each friend gets a code to send back to you. Type the code into the room to
+let them in.
 
 With --nearby, host and serve answer `find` in the local network, so nobody has to send
 anything. EVERYBODY in that network can then see your room and enter it: use it at home, not
@@ -184,11 +187,16 @@ async fn run() -> Result<(), Failure> {
         ["join", addr, key, name] => {
             let key = key_from_text(key).ok_or("a key is 64 hex digits")?;
             let (addr, name) = (addr.parse()?, named(name)?);
-            session::enter(&[addr], key, name, &devices, typed(), print).await
+            let invite = Invite {
+                addrs: vec![addr],
+                key,
+                door: None,
+            };
+            session::enter(&invite, name, &devices, typed(), print).await
         }
         ["join", invite, name] if invite::looks_like_one(invite) => {
-            let Invite { addrs, key } = Invite::from_text(invite)?;
-            session::enter(&addrs, key, named(name)?, &devices, typed(), print).await
+            let invite = Invite::from_text(invite)?;
+            session::enter(&invite, named(name)?, &devices, typed(), print).await
         }
         ["join", addr, _] if addr.parse::<SocketAddr>().is_ok() => {
             Err("an address needs the key of its room too. Paste the whole invite instead".into())

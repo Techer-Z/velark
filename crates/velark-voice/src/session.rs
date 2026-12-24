@@ -3,18 +3,28 @@
 use crate::{
     chat::{Failure, News, Tell, Visit, Voices, Wish, join, listen, serve},
     device,
+    door::{self, Door, NoDoor, Way},
     invite::{self, Invite},
     nearby::{self, Known, Room},
     reach,
 };
 use std::{
-    collections::HashMap, future::Future, net::SocketAddr, path::Path, pin::pin, sync::Arc,
+    collections::HashMap,
+    future::Future,
+    net::{Ipv4Addr, SocketAddr},
+    path::Path,
+    pin::pin,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 use tokio::{
     net::UdpSocket,
     sync::mpsc::{self, Receiver},
     task::JoinHandle,
+    time::sleep,
 };
 use velark_kit::{Node, PublicKey, key_to_text, stored_identity};
 use velark_portmap::{Error, Event, Mapping};
@@ -23,6 +33,8 @@ use velark_portmap::{Error, Event, Mapping};
 const SEARCH: Duration = Duration::from_millis(1500);
 /// How long the router keeps the port if we crash. Renewed while we run.
 const LEASE: Duration = Duration::from_secs(20 * 60);
+/// Some routers let us in at once. Only if not, the user has to do something.
+const BEFORE_KNOCKING: Duration = Duration::from_secs(3);
 
 /// Parts of the names of the devices to use, or nothing for the usual ones.
 #[derive(Debug, Clone, Default)]
@@ -74,7 +86,12 @@ fn note(tell: &Tell, text: impl Into<String>) {
 }
 
 fn invite(addrs: Vec<SocketAddr>, key: &PublicKey, anywhere: bool) -> News {
-    let invite = Invite { addrs, key: *key }.to_text();
+    let invite = Invite {
+        addrs,
+        key: *key,
+        door: None,
+    }
+    .to_text();
     News::Invite { invite, anywhere }
 }
 
@@ -86,12 +103,88 @@ fn invite_for_all(own: &[SocketAddr], at: SocketAddr, key: &PublicKey) -> News {
     invite(addrs, key, true)
 }
 
+/// For friends elsewhere who have to be let in one by one.
+fn invite_to_door(own: &[SocketAddr], at: SocketAddr, key: &PublicKey) -> News {
+    let invite = Invite {
+        addrs: own.to_vec(),
+        key: *key,
+        door: Some(at),
+    };
+    News::Door {
+        invite: invite.to_text(),
+    }
+}
+
+/// Take the codes of friends out of the wishes, also if one is typed as if to say it.
+fn take_codes(
+    mut wishes: Receiver<Wish>,
+    knocks: mpsc::Sender<SocketAddr>,
+    tell: Tell,
+) -> Receiver<Wish> {
+    let (others, rest) = mpsc::channel(8);
+    tokio::spawn(async move {
+        while let Some(wish) = wishes.recv().await {
+            let code = match &wish {
+                Wish::LetIn(text) => Some(invite::read_code(text)),
+                Wish::Say(text) if !text.trim().contains(char::is_whitespace) => {
+                    invite::read_code(text).map(Some)
+                }
+                _ => None,
+            };
+            let Some(code) = code else {
+                if others.send(wish).await.is_err() {
+                    break;
+                }
+                continue;
+            };
+            let text = match code.filter(|at| door::can_be_a_friend(*at)) {
+                None => "* that is not a whole code. Ask your friend to copy it again",
+                Some(at) if knocks.send(at).await.is_ok() => {
+                    "* letting them in. That takes a few seconds"
+                }
+                Some(_) => "* that code is not needed, or this room is not open to the internet",
+            };
+            note(&tell, text);
+        }
+    });
+    rest
+}
+
+/// Run `work` with a door for friends elsewhere, since the router did not forward the port
+/// for the reason `why`.
+async fn with_door(
+    port: u16,
+    own: &[SocketAddr],
+    key: PublicKey,
+    why: &Error,
+    knocks: Receiver<SocketAddr>,
+    tell: &Tell,
+) -> NoDoor {
+    note(
+        tell,
+        format!(
+            "* your router did not forward the port ({why}). Trying another way: asking \
+             public servers which address you have ..."
+        ),
+    );
+    let door = match Door::open(port.saturating_add(1)).await {
+        Ok(door) => door,
+        Err(e) => return e,
+    };
+    tell(invite_to_door(own, door.public, &key));
+    let room = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    let moved = |at| tell(invite_to_door(own, at, &key));
+    door.host(room, knocks, moved).await;
+    NoDoor::Silent
+}
+
 /// Run `work` with `port` forwarded on the router. It starts at once, and the forward goes
 /// when it ends or on Ctrl+C. If there can be none, `work` runs without it.
 async fn with_internet(
     port: u16,
     own: &[SocketAddr],
     key: PublicKey,
+    knocks: Option<Receiver<SocketAddr>>,
     tell: Tell,
     work: impl Future<Output = Result<(), Failure>>,
 ) -> Result<(), Failure> {
@@ -112,14 +205,24 @@ async fn with_internet(
         }
         (Err(_), Some(done)) => return done,
         (Err(e), None) => {
-            note(&tell, why_not(&e, port));
+            let other_way = async {
+                if let Some(knocks) = knocks {
+                    let no = with_door(port, own, key, &e, knocks, &tell).await;
+                    note(&tell, format!("* that did not work either: {no}."));
+                }
+                note(&tell, why_not(&e, port));
+                std::future::pending::<()>().await;
+            };
             // Having listened for Ctrl+C once, it no longer ends the program by itself.
             return tokio::select! {
                 done = work => done,
                 _ = &mut stop => Ok(()),
+                () = other_way => Ok(()),
             };
         }
     };
+    // Nobody needs a code now.
+    drop(knocks);
     note(
         &tell,
         format!(
@@ -194,7 +297,7 @@ async fn show_nearby(
 }
 
 /// Stops the task when the room ends, however it ends.
-struct Until(Option<JoinHandle<()>>);
+pub(crate) struct Until(pub(crate) Option<JoinHandle<()>>);
 impl Drop for Until {
     fn drop(&mut self) {
         if let Some(task) = &self.0 {
@@ -206,6 +309,7 @@ impl Drop for Until {
 /// Open a room and run `work` in it, which gets the server, its key and its address here.
 async fn with_room<W: Future<Output = Result<(), Failure>>>(
     opening: Opening<'_>,
+    knocks: Option<Receiver<SocketAddr>>,
     tell: Tell,
     work: impl FnOnce(Node, PublicKey, SocketAddr) -> W,
 ) -> Result<(), Failure> {
@@ -242,7 +346,7 @@ async fn with_room<W: Future<Output = Result<(), Failure>>>(
     });
     let work = work(node, key, here);
     if internet {
-        with_internet(port, &own, key, tell, work).await
+        with_internet(port, &own, key, knocks, tell, work).await
     } else {
         work.await
     }
@@ -257,21 +361,29 @@ pub async fn host(
     tell: Tell,
 ) -> Result<(), Failure> {
     let news = tell.clone();
-    with_room(opening, tell, async move |node, key, here| {
-        // The client tells who comes and goes.
-        let _room = Until(Some(tokio::spawn(async move {
-            let _ = serve(node, Arc::new(|_| {})).await;
-        })));
-        let here = [SocketAddr::from(([127, 0, 0, 1], here.port()))];
-        let visit = Visit {
-            addrs: &here,
-            key,
-            name,
-            raw: devices.raw,
-            volumes: devices.volumes.clone(),
-        };
-        talk(visit, devices, wishes, news, || {}).await
-    })
+    let (knocks, knocked) = mpsc::channel(8);
+    let wishes = take_codes(wishes, knocks, tell.clone());
+    with_room(
+        opening,
+        Some(knocked),
+        tell,
+        async move |node, key, here| {
+            // The client tells who comes and goes.
+            let _room = Until(Some(tokio::spawn(async move {
+                let _ = serve(node, Arc::new(|_| {})).await;
+            })));
+            let here = [SocketAddr::from(([127, 0, 0, 1], here.port()))];
+            let visit = Visit {
+                addrs: &here,
+                door: None,
+                key,
+                name,
+                raw: devices.raw,
+                volumes: devices.volumes.clone(),
+            };
+            talk(visit, devices, wishes, news, || {}).await
+        },
+    )
     .await
 }
 
@@ -279,7 +391,7 @@ pub async fn host(
 pub async fn run(opening: Opening<'_>, tell: Tell) -> Result<(), Failure> {
     let news = tell.clone();
     let say = Arc::new(move |line| news(News::Note(line)));
-    with_room(opening, tell, |node, _, _| serve(node, say)).await
+    with_room(opening, None, tell, |node, _, _| serve(node, say)).await
 }
 
 /// The rooms in this network that want to be found.
@@ -307,6 +419,7 @@ pub async fn enter_nearby(
 ) -> Result<(), Failure> {
     let visit = Visit {
         addrs: &room.addrs,
+        door: None,
         key: room.key,
         name,
         raw: devices.raw,
@@ -324,23 +437,61 @@ pub async fn enter_nearby(
     talk(visit, devices, wishes, tell, entered).await
 }
 
-/// Enter the room at one of `addrs` that has this key.
+/// Enter the room of this invite.
 pub async fn enter(
-    addrs: &[SocketAddr],
-    key: PublicKey,
+    invite: &Invite,
     name: &str,
     devices: &Devices,
     wishes: Receiver<Wish>,
     tell: Tell,
 ) -> Result<(), Failure> {
+    let outside = Arc::new(AtomicBool::new(true));
+    let knock: Tell = {
+        let (outside, tell) = (outside.clone(), tell.clone());
+        Arc::new(move |news| {
+            if outside.load(Ordering::Relaxed) {
+                tell(news);
+            }
+        })
+    };
+    let (mut way, mut why) = (None, None);
+    if let Some(room) = invite.door {
+        note(
+            &tell,
+            "* asking public servers which address you have, so that your friend can let you in ...",
+        );
+        let moved = knock.clone();
+        let moved = move |at| moved(News::Knock(invite::code(at)));
+        match Way::to(room, moved).await {
+            Ok(open) => way = Some(open),
+            Err(e) => why = Some(e),
+        }
+    }
+    let _telling = Until(way.as_ref().map(|way| {
+        let code = invite::code(way.public);
+        tokio::spawn(async move {
+            sleep(BEFORE_KNOCKING).await;
+            knock(News::Knock(code));
+        })
+    }));
     let visit = Visit {
-        addrs,
-        key,
+        addrs: &invite.addrs,
+        door: way.as_ref().map(|way| way.dial),
+        key: invite.key,
         name,
         raw: devices.raw,
         volumes: devices.volumes.clone(),
     };
-    talk(visit, devices, wishes, tell, || {}).await
+    let entered = || outside.store(false, Ordering::Relaxed);
+    let done = talk(visit, devices, wishes, tell, entered).await;
+    match (done, why) {
+        (Err(e), Some(why)) => Err(format!(
+            "{e}\nYour friend cannot let you in from elsewhere either: {why}. Try another \
+             network, or open the room yourself."
+        )
+        .into()),
+        (done, _) => done,
+    }
 }
 
 /// Join with the devices of this computer. Works without either of them. `entered` is called
@@ -391,6 +542,44 @@ mod tests {
         let invite = Invite::from_text(&invite).unwrap();
         assert!(anywhere);
         assert_eq!(invite.addrs, [own[0], own[1], own[2], public]);
+    }
+
+    #[tokio::test]
+    async fn codes_go_to_the_door_and_everything_else_to_the_room() {
+        let (typed, wishes) = mpsc::channel(8);
+        let (knocks, mut knocked) = mpsc::channel(8);
+        let (said, mut notes) = mpsc::unbounded_channel();
+        let tell: Tell = Arc::new(move |news| drop(said.send(news.to_string())));
+        let mut rest = take_codes(wishes, knocks, tell);
+        let at: SocketAddr = "93.184.7.1:7001".parse().unwrap();
+        let code = invite::code(at);
+
+        // As the window sends it, and as it is typed in a terminal.
+        for wish in [Wish::LetIn(code.clone()), Wish::Say(code.clone())] {
+            typed.send(wish).await.unwrap();
+            assert_eq!(knocked.recv().await, Some(at));
+            assert!(notes.recv().await.unwrap().contains("letting them in"));
+        }
+        // Nobody can have the room send to somebody in our own network.
+        for wrong in ["192.168.1.1:80", "127.0.0.1:7000"] {
+            let wish = Wish::LetIn(invite::code(wrong.parse().unwrap()));
+            typed.send(wish).await.unwrap();
+            assert!(notes.recv().await.unwrap().contains("not a whole code"));
+        }
+        // Talking about a code is talking.
+        for wish in [Wish::Say(format!("is it {code}?")), Wish::Mute] {
+            typed.send(wish.clone()).await.unwrap();
+            assert_eq!(rest.recv().await, Some(wish));
+        }
+        drop(knocked);
+        typed.send(Wish::LetIn(code)).await.unwrap();
+        assert!(notes.recv().await.unwrap().contains("not needed"));
+        drop(typed);
+        assert_eq!(
+            rest.recv().await,
+            None,
+            "the room ends when the typing does"
+        );
     }
 
     #[test]
