@@ -75,16 +75,17 @@ jobs:
       - name: Need nothing else on Windows
         if: runner.os == 'Windows'
         run: echo "RUSTFLAGS=-C target-feature=+crt-static" >> "$GITHUB_ENV"
-      - run: cargo +stable build --locked --release -p velark-voice
+      - run: cargo +stable build --locked --release -p velark-app -p velark-voice
       - run: cargo +stable build --locked --release -p velark-kit --example room
       - name: See that they run
         run: |
+          target/release/velark-app --version | grep -q "velark-app"
           target/release/velark-voice | grep -q "velark-voice host"
           target/release/examples/room selftest
       - name: See that they need no runtime
         if: runner.os == 'Windows'
         run: |
-          for file in target/release/velark-voice.exe target/release/examples/room.exe; do
+          for file in target/release/velark-{app,voice}.exe target/release/examples/room.exe; do
             if grep -aqi "vcruntime140" "$file"; then echo "$file needs VCRUNTIME140.dll"; exit 1; fi
           done
       - name: Pack
@@ -93,10 +94,22 @@ jobs:
           mkdir "$pack"
           exe=""
           if [ "$RUNNER_OS" = Windows ]; then exe=.exe; fi
+          if [ "$RUNNER_OS" = macOS ]; then
+            # Only a bundle that says why gets to use the microphone.
+            app="$pack/Velark.app/Contents"
+            mkdir -p "$app/MacOS"
+            cp target/release/velark-app "$app/MacOS/"
+            cp crates/velark-app/Info.plist "$app/"
+            plutil -lint "$app/Info.plist"
+            codesign --force --sign - "$pack/Velark.app"
+          else
+            cp "target/release/velark-app$exe" "$pack/"
+          fi
           cp "target/release/velark-voice$exe" "$pack/"
           cp "target/release/examples/room$exe" "$pack/velark-room$exe"
           cp LICENSE "$pack/"
-          cp crates/velark-voice/README.md "$pack/README.md"
+          cp crates/velark-app/README.md "$pack/README.md"
+          cp crates/velark-voice/README.md "$pack/README-terminal.md"
           if [ "$RUNNER_OS" = Windows ]; then
             7z a "$pack.zip" "$pack" > /dev/null
           else
