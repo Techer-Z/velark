@@ -4,6 +4,7 @@ use crate::{
     process::{Gate, Processor},
     reach,
     sound::{FRAME, Mixer, Packer, unpack},
+    talk::Switch,
 };
 use std::{
     collections::{BTreeMap, HashMap},
@@ -38,6 +39,11 @@ pub enum News {
     Said {
         from: String,
         text: String,
+    },
+    /// What we said and nobody got.
+    Unsent {
+        text: String,
+        why: String,
     },
     /// Who is in the room, asked for by `Wish::Who`.
     Who(Vec<String>),
@@ -81,6 +87,7 @@ impl fmt::Display for News {
             Self::Left(name) => write!(f, "* {name} left"),
             Self::Heard(name) => write!(f, "* {name} is talking"),
             Self::Said { from, text } => write!(f, "{from}: {text}"),
+            Self::Unsent { text, why } => write!(f, "* not sent ({why}): {text}"),
             Self::Who(names) => write!(f, "* here: {}", names.join(", ")),
             Self::Microphone(true) => f.write_str("* your microphone is on"),
             Self::Microphone(false) => f.write_str("* your microphone is off"),
@@ -129,6 +136,9 @@ pub enum Wish {
     Say(String),
     /// Turn the microphone on or off, whichever it is not.
     Mute,
+    /// Push to talk: whether the key is held. `true` counts for half a second and is to be
+    /// said again while it lasts. Muted stays muted. Without push to talk it does nothing.
+    Talk(bool),
     Who,
     /// How loud to play a person: 0 is silence, 1 as it comes, 2 the most.
     Volume(String, f32),
@@ -288,7 +298,8 @@ struct Client {
     clean: Option<(Processor, Gate)>,
     started: Instant,
     has_mic: bool,
-    muted: bool,
+    /// Mute and push to talk.
+    switch: Switch,
 }
 impl Client {
     fn voices(&self) -> MutexGuard<'_, Mixer<(MemberId, StreamId)>> {
@@ -319,7 +330,7 @@ impl Client {
     }
 
     async fn unmute(&mut self) {
-        if !self.has_mic || self.muted {
+        if !self.has_mic || self.switch.muted() {
             return;
         }
         match self.room.open_stream(StreamKind::Voice).await {
@@ -330,13 +341,16 @@ impl Client {
         }
     }
 
-    fn talk(&mut self, (at, frame): Captured) {
-        let at = at.saturating_duration_since(self.started);
+    fn talk(&mut self, (captured, frame): Captured) {
+        let open = self.switch.lets_through(captured);
+        let at = captured.saturating_duration_since(self.started);
         let Some((processor, gate)) = &mut self.clean else {
-            self.send(at, &frame);
+            if open {
+                self.send(at, &frame);
+            }
             return;
         };
-        // Also while muted, so that it keeps learning the echo.
+        // Also while closed, so that it keeps learning the echo.
         let wanted = processor.wanted();
         let far = self
             .voices
@@ -344,8 +358,8 @@ impl Client {
             .unwrap_or_else(|e| e.into_inner())
             .take_played(wanted);
         let (frame, speech) = processor.process(&frame, &far);
-        if self.voice.is_none() || self.muted {
-            // Nothing recorded while muted may follow later.
+        if self.voice.is_none() || !open {
+            // Nothing recorded while closed may follow later.
             *gate = Gate::default();
             return;
         }
@@ -360,7 +374,7 @@ impl Client {
     }
 
     fn send(&mut self, at: Duration, frame: &[i16; FRAME]) {
-        let Some(voice) = self.voice.as_ref().filter(|_| !self.muted) else {
+        let Some(voice) = self.voice.as_ref() else {
             return;
         };
         let packed = self.packer.pack(frame);
@@ -456,12 +470,14 @@ impl Client {
             Wish::Who => (self.tell)(News::Who(self.who())),
             Wish::Mute if !self.has_mic => self.note("* you have no microphone"),
             Wish::Mute => {
-                self.muted = !self.muted;
+                self.switch.toggle_mute(Instant::now());
                 if self.voice.is_none() {
                     self.unmute().await;
                 }
-                (self.tell)(News::Microphone(!self.muted));
+                (self.tell)(News::Microphone(!self.switch.muted()));
             }
+            Wish::Talk(true) => self.switch.hold(Instant::now()),
+            Wish::Talk(false) => self.switch.release(Instant::now()),
             Wish::Volume(name, volume) => {
                 // The next frame of theirs brings it to the mixer. As many as can be here.
                 if self.volumes.contains_key(&name) || self.names.values().any(|n| *n == name) {
@@ -473,7 +489,8 @@ impl Client {
             Wish::Say(text) if text.trim().is_empty() => {}
             Wish::Say(text) => {
                 if let Err(e) = self.room.send(text.trim().as_bytes()).await {
-                    self.note(format!("* not sent: {e}"));
+                    let why = e.to_string();
+                    (self.tell)(News::Unsent { text, why });
                 }
             }
         }
@@ -491,6 +508,8 @@ pub struct Visit<'a> {
     pub name: &'a str,
     /// Send what the microphone hears as it is, without cleaning it.
     pub raw: bool,
+    /// Send only while `Wish::Talk` says so.
+    pub push_to_talk: bool,
     /// How loud to play whom from the first frame on, by name. `Wish::Volume` changes it.
     pub volumes: HashMap<String, f32>,
 }
@@ -528,7 +547,7 @@ pub async fn join(
         clean: (!visit.raw).then(Default::default),
         started,
         has_mic: mic.is_some(),
-        muted: false,
+        switch: Switch::new(visit.push_to_talk, Instant::now()),
     };
     client.unmute().await;
     loop {
@@ -568,7 +587,12 @@ pub async fn join(
 mod tests {
     use super::*;
     use crate::sound::RATE;
-    use tokio::time::{MissedTickBehavior, interval, sleep, timeout};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::{
+        net::UdpSocket,
+        task::JoinHandle,
+        time::{MissedTickBehavior, interval, sleep, timeout},
+    };
 
     #[derive(Clone, Default)]
     struct Log(Arc<Mutex<Vec<String>>>);
@@ -616,6 +640,16 @@ mod tests {
         hertz: Option<f32>,
         raw: bool,
     ) -> Person {
+        enter_with(addr, key, name, hertz, raw, false)
+    }
+    fn enter_with(
+        addr: SocketAddr,
+        key: PublicKey,
+        name: &'static str,
+        hertz: Option<f32>,
+        raw: bool,
+        push_to_talk: bool,
+    ) -> Person {
         let (log, voices) = (Log::default(), Voices::default());
         let (typed, lines) = mpsc::channel(8);
         let ready = move || {
@@ -649,6 +683,7 @@ mod tests {
                 key,
                 name,
                 raw,
+                push_to_talk,
                 volumes: HashMap::new(),
             };
             join(visit, ears, ready, lines, tell).await
@@ -936,6 +971,7 @@ mod tests {
                 key,
                 name: "ben",
                 raw: true,
+                push_to_talk: false,
                 volumes: HashMap::from([("ann".to_owned(), 0.0)]),
             };
             let tell: Tell = Arc::new(|_| {});
@@ -980,6 +1016,7 @@ mod tests {
                 key,
                 name: "ben",
                 raw: true,
+                push_to_talk: false,
                 volumes: HashMap::new(),
             };
             join(visit, Voices::default(), || None, wishes, tell).await
@@ -995,5 +1032,123 @@ mod tests {
         sleep(Duration::from_millis(500)).await;
         assert!(heard.lock().unwrap().is_empty(), "she is muted");
         drop(typed);
+    }
+
+    async fn a_room() -> (SocketAddr, PublicKey, JoinHandle<Result<(), Failure>>) {
+        let identity = Identity::generate().unwrap();
+        let key = identity.public();
+        let node = listen("127.0.0.1:0".parse().unwrap(), identity)
+            .await
+            .unwrap();
+        let addr = node.local_addr();
+        (addr, key, tokio::spawn(serve(node, Log::default().say())))
+    }
+
+    /// Say that the key is held, as a program does, until the task is aborted.
+    fn hold(person: &Person) -> JoinHandle<()> {
+        let typed = person.typed.clone();
+        tokio::spawn(async move {
+            while typed.send(Wish::Talk(true)).await.is_ok() {
+                sleep(Duration::from_millis(100)).await;
+            }
+        })
+    }
+
+    /// How loud the tone of 400 Hz arrives, after what was on its way is through.
+    async fn loudness(listener: &Person) -> f32 {
+        sleep(Duration::from_millis(700)).await;
+        listener.listen([400.0, 1000.0]).await;
+        listener.listen([400.0, 1000.0]).await.0[0]
+    }
+
+    #[tokio::test]
+    async fn with_push_to_talk_nothing_goes_out_unless_the_key_is_held() {
+        let (addr, key, _server) = a_room().await;
+        let ann = enter_with(addr, key, "ann", Some(400.0), true, true);
+        let ben = enter(addr, key, "ben", None);
+        ben.log.wait("* ann is here").await;
+        ann.log.wait("* ben is here").await;
+        assert!(loudness(&ben).await < 0.01, "heard without the key");
+
+        let held = hold(&ann);
+        assert!(loudness(&ben).await > 0.17, "not heard with the key");
+
+        // Muted, the key does nothing; unmuted while still held, it works again.
+        ann.typed.send(Wish::Mute).await.unwrap();
+        ann.log.wait("microphone is off").await;
+        assert!(loudness(&ben).await < 0.01, "heard while muted");
+        ann.typed.send(Wish::Mute).await.unwrap();
+        assert!(loudness(&ben).await > 0.17, "not heard after unmuting");
+
+        held.abort();
+        ann.typed.send(Wish::Talk(false)).await.unwrap();
+        assert!(loudness(&ben).await < 0.01, "heard after letting go");
+
+        // Muting and unmuting with the key up opens nothing.
+        ann.typed.send(Wish::Mute).await.unwrap();
+        ann.typed.send(Wish::Mute).await.unwrap();
+        assert!(loudness(&ben).await < 0.01, "unmute opened it");
+
+        // Pressed, and the release never comes.
+        ann.typed.send(Wish::Talk(true)).await.unwrap();
+        assert!(loudness(&ben).await < 0.01, "stuck open");
+    }
+
+    /// Passes packets between one client and the server, until it is cut.
+    async fn relay(server: SocketAddr) -> (SocketAddr, Arc<AtomicBool>) {
+        let near = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let far = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = near.local_addr().unwrap();
+        let cut = Arc::new(AtomicBool::new(false));
+        let is_cut = cut.clone();
+        tokio::spawn(async move {
+            let mut client = None;
+            let (mut up, mut down) = ([0; 2048], [0; 2048]);
+            loop {
+                tokio::select! {
+                    Ok((n, from)) = near.recv_from(&mut up) => {
+                        client = Some(from);
+                        if !is_cut.load(Ordering::Relaxed) {
+                            let _ = far.send_to(&up[..n], server).await;
+                        }
+                    }
+                    Ok((n, _)) = far.recv_from(&mut down) => {
+                        if let Some(client) = client
+                            && !is_cut.load(Ordering::Relaxed)
+                        {
+                            let _ = near.send_to(&down[..n], client).await;
+                        }
+                    }
+                }
+            }
+        });
+        (addr, cut)
+    }
+
+    #[tokio::test]
+    async fn coming_back_after_a_lost_connection_opens_no_microphone() {
+        let (addr, key, _server) = a_room().await;
+        let (through, cut) = relay(addr).await;
+        let ann = enter_with(through, key, "ann", Some(400.0), true, true);
+        let ben = enter(addr, key, "ben", None);
+        ann.log.wait("* ben is here").await;
+        let held = hold(&ann);
+        assert!(loudness(&ben).await > 0.17);
+
+        // Let go while the connection is down.
+        cut.store(true, Ordering::Relaxed);
+        ann.log.wait("lost the server").await;
+        held.abort();
+        ann.typed.send(Wish::Talk(false)).await.unwrap();
+        cut.store(false, Ordering::Relaxed);
+        ann.log.wait("back in the room").await;
+        assert!(loudness(&ben).await < 0.01, "heard after coming back");
+
+        let held = hold(&ann);
+        assert!(
+            loudness(&ben).await > 0.17,
+            "the key is dead after coming back"
+        );
+        held.abort();
     }
 }

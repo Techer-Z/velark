@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 pub mod chat;
+pub mod check;
 mod conceal;
 pub mod device;
 pub mod door;
@@ -19,3 +20,4 @@ pub mod session;
 mod simulation;
 pub mod sound;
 mod suppress;
+mod talk;
