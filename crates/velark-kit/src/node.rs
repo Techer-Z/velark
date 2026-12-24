@@ -45,7 +45,6 @@ const FRAMES_WAITING: usize = 256;
 /// made happen. Whoever adds to more than that is disconnected as `Reason::Slow`.
 const MOST_WAITING: usize = 256 << 20;
 const MOST_BY_PEER: usize = 4 << 20;
-/// How often to look through all that waits for calls whose time ran out.
 /// A busy server takes up to this many datagrams that are already waiting before it
 /// sends, so that what they make it send to one peer shares datagrams. Nothing is ever
 /// waited for.
@@ -83,6 +82,8 @@ impl Load {
         self.busy
     }
 }
+
+/// How often to look through all that waits for calls whose time ran out.
 const PRUNE_EVERY: Duration = Duration::from_millis(100);
 
 #[derive(Debug)]
@@ -750,6 +751,8 @@ impl Driver {
         while taken < AT_ONCE && socket.try_recv(|event| hear(hub, last_end, event))? {
             taken += 1;
         }
+        #[cfg(test)]
+        tests::GATHERED.fetch_add(taken, std::sync::atomic::Ordering::Relaxed);
         self.unflushed |= taken > 0;
         self.load.busy(Instant::now(), taken as u32);
         Ok(())
@@ -995,6 +998,64 @@ mod tests {
                 assert!(matches!(soon(node.next()).await, Err(Error::Closed)));
             }
         }
+    }
+
+    /// Reads of the socket beyond the first in a turn, by all servers of this process.
+    pub(super) static GATHERED: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_flooded_server_loses_nothing_and_keeps_the_order() {
+        const CLIENTS: usize = 6;
+        const EACH: u32 = 3000;
+        let ids: Vec<_> = (0..CLIENTS)
+            .map(|_| Identity::generate().unwrap())
+            .collect();
+        let keys: Vec<_> = ids.iter().map(Identity::public).collect();
+        let (host, limits) = (Identity::generate().unwrap(), Limits::default());
+        let key = host.public();
+        let local = "127.0.0.1:0".parse().unwrap();
+        let mut server = Node::listen(local, host, keys, limits).await.unwrap();
+        let addr = server.local_addr();
+        tokio::spawn(async move {
+            loop {
+                match server.next().await.unwrap() {
+                    Event::JoinRequest(ask) => drop(ask.accept().await.unwrap()),
+                    Event::Message { room, from, body } => {
+                        room.send_to(from, &body).await.unwrap();
+                    }
+                    _ => {}
+                }
+            }
+        });
+        let before = GATHERED.load(std::sync::atomic::Ordering::Relaxed);
+        let mut all = tokio::task::JoinSet::new();
+        for id in ids {
+            all.spawn(async move {
+                let mut client = Node::connect(addr, key, id, Limits::default())
+                    .await
+                    .unwrap();
+                let room = client.join("a", b"").await.unwrap();
+                let send = async {
+                    for n in 0..EACH {
+                        room.send(&n.to_be_bytes()).await.unwrap();
+                    }
+                };
+                let hear = async {
+                    let mut next = 0;
+                    while next < EACH {
+                        if let Event::Message { body, .. } = client.next().await.unwrap() {
+                            assert_eq!(body[..], next.to_be_bytes());
+                            next += 1;
+                        }
+                    }
+                };
+                tokio::join!(send, hear);
+            });
+        }
+        soon(async { while all.join_next().await.transpose().unwrap().is_some() {} }).await;
+        let gathered = GATHERED.load(std::sync::atomic::Ordering::Relaxed) - before;
+        assert!(gathered > 0, "it was never busy, so this showed nothing");
     }
 
     #[test]
