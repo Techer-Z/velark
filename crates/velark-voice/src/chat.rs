@@ -97,7 +97,10 @@ pub async fn serve(mut node: Node, say: Say) -> Result<(), Failure> {
                 if let Some(guest) = peer.and_then(|p| guests.remove(&p)) {
                     // The state goes with the last member.
                     let _ = guest.room.remove(guest.member.get()).await;
-                    say(format!("{} left", guest.name));
+                    // Not if it is back already with a new session.
+                    if !guests.values().any(|g| g.name == guest.name) {
+                        say(format!("{} left", guest.name));
+                    }
                 }
             }
             Event::Message { room, from, body } => {
@@ -541,6 +544,38 @@ mod tests {
         ann.log.wait("* ann is here").await;
         let second = enter(addr, key, "ann", None).task.await.unwrap();
         assert_eq!(second.unwrap_err().to_string(), "that name is taken");
+    }
+
+    #[tokio::test]
+    async fn who_comes_back_has_not_left() {
+        let identity = Identity::generate().unwrap();
+        let key = identity.public();
+        let node = listen("127.0.0.1:0".parse().unwrap(), identity)
+            .await
+            .unwrap();
+        let addr = node.local_addr();
+        let log = Log::default();
+        tokio::spawn(serve(node, log.say()));
+        let ann = *Identity::generate().unwrap().private();
+        let come = async || {
+            let ann = Identity::from_private(ann);
+            let node = Node::connect(addr, key, ann, Limits::default()).await;
+            let node = node.unwrap();
+            node.join(ROOM, b"ann").await.unwrap();
+            node
+        };
+        let _lost = come().await;
+        let back = come().await;
+        // Somebody else, to know that the server is through with it.
+        enter(addr, key, "ben", None)
+            .log
+            .wait("* ben is here")
+            .await;
+        sleep(Duration::from_millis(300)).await;
+        let said = log.0.lock().unwrap().clone();
+        assert!(!said.iter().any(|l| l == "ann left"), "{said:?}");
+        back.close().await;
+        log.wait("ann left").await;
     }
 
     #[test]
