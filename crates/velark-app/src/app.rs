@@ -822,6 +822,22 @@ fn bar(ui: &mut Ui, room: &mut InRoom) -> bool {
 }
 
 fn people(ui: &mut Ui, room: &mut InRoom, volumes: &mut HashMap<String, f32>) {
+    // Above the people, so that nobody who comes pushes the button away from the mouse.
+    if let Some(code) = &mut room.code {
+        let label = ui.label(RichText::new("Let a friend in").strong());
+        let edit = TextEdit::singleline(code)
+            .hint_text("Paste the code they sent you")
+            .desired_width(f32::INFINITY);
+        let edit = ui.add(edit).labelled_by(label.id);
+        let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+        let ready = !code.trim().is_empty();
+        if (main_button(ui, ready, "Let in") || (enter && ready))
+            && room.call.wish(Wish::LetIn(code.clone()))
+        {
+            code.clear();
+        }
+        ui.separator();
+    }
     let title = format!("In the room: {}", room.people.len());
     ui.label(RichText::new(title).strong());
     ui.add_space(6.0);
@@ -863,21 +879,6 @@ fn people(ui: &mut Ui, room: &mut InRoom, volumes: &mut HashMap<String, f32>) {
                 }
                 ui.add_space(8.0);
             });
-        }
-        if let Some(code) = &mut room.code {
-            ui.separator();
-            let label = ui.label(RichText::new("Let a friend in").strong());
-            let edit = TextEdit::singleline(code)
-                .hint_text("Paste the code they sent you")
-                .desired_width(f32::INFINITY);
-            let edit = ui.add(edit).labelled_by(label.id);
-            let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-            let ready = !code.trim().is_empty();
-            if (main_button(ui, ready, "Let in") || (enter && ready))
-                && room.call.wish(Wish::LetIn(code.clone()))
-            {
-                code.clear();
-            }
         }
         if let Some((name, code)) = &room.findable {
             ui.separator();
