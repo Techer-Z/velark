@@ -71,12 +71,22 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libasound2-dev
       - run: rustup toolchain install stable --profile minimal
+      # Many Windows computers lack the C runtime of Visual Studio, so it is built in.
+      - name: Need nothing else on Windows
+        if: runner.os == 'Windows'
+        run: echo "RUSTFLAGS=-C target-feature=+crt-static" >> "$GITHUB_ENV"
       - run: cargo +stable build --locked --release -p velark-voice
       - run: cargo +stable build --locked --release -p velark-kit --example room
       - name: See that they run
         run: |
           target/release/velark-voice | grep -q "velark-voice host"
           target/release/examples/room selftest
+      - name: See that they need no runtime
+        if: runner.os == 'Windows'
+        run: |
+          for file in target/release/velark-voice.exe target/release/examples/room.exe; do
+            if grep -aqi "vcruntime140" "$file"; then echo "$file needs VCRUNTIME140.dll"; exit 1; fi
+          done
       - name: Pack
         run: |
           pack="velark-${{ matrix.name }}"
