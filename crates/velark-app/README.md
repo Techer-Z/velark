@@ -20,6 +20,7 @@ If your friends are not in your home, tick **Friends outside my home can join** 
   * On **macOS and Linux** it works only while the Velark window is in front.
   * A letter you write in Velark's own chat box does not count.
 * The slider under a name sets how loud *you* hear that person, from silent to twice as loud. It is remembered until you close the program.
+* A link in the chat opens in your browser, but only one to a website, and it always shows where it leads. While you look elsewhere, the title of the window counts the new messages. A message that nobody got comes back to where you typed it.
 * **Join the last room again** brings you back to the last friend's room that let you in, as long as its host opens it again on the same computer and its address has not changed. **Forget it** deletes the invite from your computer.
 * **Show it to everybody in this network** lets others at home press **Search** and enter without an invite. The first time, they are asked to compare a code with yours, since anybody in a network can give a room your name.
 * **Sound** chooses the microphone and the speakers, before you enter a room.
