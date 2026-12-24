@@ -189,7 +189,7 @@ struct Granted {
 /// The way to one router, kept for renewing and removing.
 enum Hole {
     Pcp(pmp::Pcp),
-    NatPmp(SocketAddrV4),
+    NatPmp(pmp::NatPmp),
     Upnp(upnp::Router),
 }
 impl Hole {
@@ -205,7 +205,7 @@ impl Hole {
     async fn map(&mut self, net: &Net, wish: Wish, port: u16) -> Result<Granted, Error> {
         match self {
             Self::Pcp(pcp) => pcp.map(net, wish, port).await,
-            Self::NatPmp(gateway) => pmp::natpmp_map(net, *gateway, wish, port).await,
+            Self::NatPmp(natpmp) => natpmp.map(net, wish, port).await,
             Self::Upnp(router) => router.map(net, wish, port).await,
         }
     }
@@ -213,7 +213,7 @@ impl Hole {
     async fn unmap(&self, net: &Net, wish: Wish, port: u16) -> Result<(), Error> {
         match self {
             Self::Pcp(pcp) => pcp.unmap(net, wish).await,
-            Self::NatPmp(gateway) => pmp::natpmp_unmap(net, *gateway, wish).await,
+            Self::NatPmp(natpmp) => natpmp.unmap(net, wish).await,
             Self::Upnp(router) => router.unmap(net, wish, port).await,
         }
     }
@@ -362,7 +362,7 @@ async fn find(net: &Net, wish: Wish, wanted: u16) -> Result<(Hole, Granted), Err
         let mut result = hole.map(net, wish, wanted).await;
         if let Err(e) = result {
             note(e);
-            hole = Hole::NatPmp(gateway);
+            hole = Hole::NatPmp(pmp::NatPmp::new(gateway));
             result = hole.map(net, wish, wanted).await;
         }
         match result {
