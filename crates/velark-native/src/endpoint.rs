@@ -508,16 +508,19 @@ impl Endpoint {
         payload: &[u8],
         out: &mut [u8; MAX_DATAGRAM],
     ) -> Result<(Sent, SocketAddr), SendError> {
-        self.send_at(self.clock.read(now), id, channel, payload, out, |_, _| {})
+        let now = self.clock.read(now);
+        self.send_at(now, id, channel, payload, false, out, |_, _| {})
     }
     /// Also calls `emit` with the datagram, if there is one, as soon as it is complete.
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn send_at(
         &mut self,
         now: Instant,
         id: ConnId,
         channel: u8,
         payload: &[u8],
+        later: bool,
         out: &mut [u8; MAX_DATAGRAM],
         emit: impl FnOnce(&[u8], SocketAddr),
     ) -> Result<(Sent, SocketAddr), SendError> {
@@ -531,7 +534,7 @@ impl Endpoint {
         }
         let sent = s
             .conn
-            .send(now, channel, payload, out, |data| emit(data, addr))?;
+            .send(now, channel, payload, later, out, |data| emit(data, addr))?;
         let due = s.conn.due();
         if sent == Sent::Queued {
             self.touch(id);

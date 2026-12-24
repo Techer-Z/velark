@@ -230,6 +230,8 @@ struct Counts {
     pushed: Mutex<BTreeMap<usize, u64>>,
     members: Mutex<BTreeMap<usize, u64>>,
     heard: AtomicU64,
+    /// Microseconds from pushing a frame to hearing it.
+    voice: Mutex<Vec<u64>>,
     calls: Mutex<Vec<u64>>,
     calls_failed: AtomicUsize,
     state: Mutex<Vec<u64>>,
@@ -304,7 +306,10 @@ async fn client(
             event = node.next() => match event {
                 Ok(Event::Stream { frame, .. }) => {
                     let at = frame.captured_at.as_micros() as u64;
-                    counts.heard.fetch_add(u64::from(counts.within(at)), Relaxed);
+                    if counts.within(at) {
+                        counts.heard.fetch_add(1, Relaxed);
+                        lock(&counts.voice).push(now().saturating_sub(at));
+                    }
                 }
                 Ok(Event::State { value: Some(value), .. }) => {
                     let Ok(set) = <[u8; 8]>::try_from(value.as_slice()) else {
@@ -392,6 +397,7 @@ async fn measure(clients: usize, seconds: u64) -> Result<(), Failure> {
         (joined * u64::from(KEYS) * seconds * 1000).max(1) / STATE_EVERY.as_millis() as u64;
     let mut calls = lock(&counts.calls);
     let mut state = lock(&counts.state);
+    let mut voice = lock(&counts.voice);
     let (server_cpu, memory) = match after.0 {
         Ok(after) => (
             format!("{:.0}", after.percent(before.0)),
@@ -401,8 +407,10 @@ async fn measure(clients: usize, seconds: u64) -> Result<(), Failure> {
     };
     let got_state = 100.0 * state.len() as f64 / due_state as f64;
     println!(
-        "| {clients} | {} | {missing:.2} | {} / {} | {} | {} / {} | {got_state:.0} | {server_cpu} | {memory} | {:.0} | {:.0} |",
+        "| {clients} | {} | {missing:.2} | {} / {} | {} / {} | {} | {} / {} | {got_state:.0} | {server_cpu} | {memory} | {:.0} | {:.0} |",
         counts.failed.load(Relaxed) + counts.lost.load(Relaxed),
+        percentile(&mut voice, 50),
+        percentile(&mut voice, 99),
         percentile(&mut calls, 50),
         percentile(&mut calls, 99),
         counts.calls_failed.load(Relaxed),
@@ -442,10 +450,10 @@ async fn main() -> Result<(), Failure> {
         sizes = vec![8, 64, 256, 512];
     }
     println!(
-        "| clients | lost | voice missing % | call ms p50 / p99 | calls failed | state ms p50 / p99 \
+        "| clients | lost | voice missing % | voice ms p50 / p99 | call ms p50 / p99 | calls failed | state ms p50 / p99 \
          | sets seen % | server CPU % | server MB | frames sent % | clients CPU % |"
     );
-    println!("|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|");
+    println!("|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|");
     for clients in sizes {
         measure(clients, SECONDS).await?;
     }
