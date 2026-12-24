@@ -26,7 +26,7 @@ Browsers are out of reach, because they do not offer raw UDP.
 
 ## Talk to somebody
 
-Build it and start a room:
+Take a ready-made program from the [releases](https://github.com/Techer-Z/velark/releases), or build it:
 
 ```sh
 cargo run --release -p velark-voice -- host ann   # starts a room and prints what the others type
