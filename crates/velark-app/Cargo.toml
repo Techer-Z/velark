@@ -7,7 +7,8 @@ publish = false
 description = "Velark's voice chat with a window"
 
 [dependencies]
-eframe = { version = "0.38", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "system_fonts", "wayland", "x11"] }
+# Not `glow`: its window stayed white on Windows 11 with an RTX 2080.
+eframe = { version = "0.38", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "system_fonts", "wayland", "wgpu", "x11"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync"] }
 velark-voice = { path = "../velark-voice" }
 
