@@ -12,10 +12,13 @@ Each kind of data gets the delivery it needs. A player position only matters whi
 | --- | --- | --- |
 | `velark` | QUIC, through Quinn, with mutual TLS | The original library: channels, control streams, media, reconnecting |
 | [`velark-native`](crates/velark-native/README.md) | Its own protocol directly on UDP | The newer engine: lower latency, repair of lost data, moving between networks |
+| [`velark-kit`](crates/velark-kit/README.md) | `velark-native` | The framework on top: rooms, shared state, calls, voice and video streams, reconnecting |
 | [`velark-compare`](crates/velark-compare/README.md) | – | Sends the same traffic over `velark-native`, Quinn, ENet and plain UDP |
 | [`velark-timer`](crates/velark-timer/src/lib.rs) | winmm, Winsock | Precise waiting on Windows, for `velark-native` |
 
-The two libraries have separate APIs and cannot talk to each other. The plan is a framework on top with **rooms, shared state, remote calls, and direct connections through home routers**. None of these exist yet. The [framework design](docs/framework.md) describes them.
+The two libraries, `velark` and `velark-native`, have separate APIs and cannot talk to each other. `velark-kit` is built on the second. A server owns **rooms**. Their members send messages, see **shared state**, make **calls** to the server and send **streams** of voice or video frames. A client that loses the server dials again and joins its rooms again. The server sees everything, there is no end-to-end encryption between members. The [framework design](docs/framework.md) describes it.
+
+Not done: direct connections between clients through home routers, capturing and encoding audio or video, and any test between real devices.
 
 Browsers are out of reach, because they do not offer raw UDP.
 
@@ -34,6 +37,16 @@ cargo run --locked --release --example adaptive
 ```
 
 The [real-time example](examples/realtime.rs) sends position snapshots, synthetic mono audio, two-way video payloads and desktop controls. Its final exercise queues audio, video and a cursor update together. The cursor goes first. The example never captures media or injects OS input.
+
+## Try `velark-kit`
+
+```sh
+cargo run --locked -p velark-kit --example room -- selftest               # all of it on one machine
+cargo run --locked -p velark-kit --example room -- serve 0.0.0.0:7000 room.key  # prints the server key
+cargo run --locked -p velark-kit --example room -- join <addr> <key> ann  # on each other device
+```
+
+In the room, a line is chat. `/move x y` moves you, `/who` lists who is there, `/talk` sends a generated tone and `/quit` leaves. No audio device is used. The server keeps its key in `room.key`: whoever has that file can pose as it. The [kit's README](crates/velark-kit/README.md) has a short example in code and the limits.
 
 ## Choose delivery per channel
 

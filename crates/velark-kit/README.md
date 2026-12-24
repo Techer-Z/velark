@@ -1,0 +1,169 @@
+# velark-kit
+
+A framework on top of [`velark-native`](../velark-native/README.md) for applications in which several people share something live. A server owns rooms. Clients join them. In a room they send messages, see shared state, call the server and talk. The [design](../../docs/framework.md) describes the whole plan.
+
+It is experimental. It has had no security audit and no test on a real network. The API and the wire format can still change.
+
+## Try it
+
+```sh
+cargo run -p velark-kit --example room -- serve 0.0.0.0:7000 room.key  # prints the server key
+cargo run -p velark-kit --example room -- join <addr> <key> ann  # on each other device
+cargo run -p velark-kit --example room -- selftest               # all of it on one machine
+```
+
+[The example](examples/room.rs) has chat, a position in shared state, a call, voice and reconnecting. The voice is a generated tone. No audio device is used. `selftest` includes a server that stops and starts again.
+
+With a key file, `room.key` above, the server makes a key on the first start, stores it there and uses it again, so clients find it after a restart. Whoever has that file can pose as the server. Without one the key is new with every start. Your server has to keep its key too: store `Identity::private` and restore it with `Identity::from_private`.
+
+## A short example
+
+```rust,no_run
+use std::time::Duration;
+use velark_kit::{Event, Identity, Limits, Node};
+
+const ECHO: u16 = 1;
+
+# async fn example() -> Result<(), Box<dyn std::error::Error>> {
+let identity = Identity::generate()?;
+let server_key = identity.public(); // hand this to the clients
+
+// Admit 32 clients whose keys we do not know in advance.
+let mut limits = Limits::default();
+limits.strangers = 32;
+let mut server = Node::listen("127.0.0.1:0".parse()?, identity, [], limits).await?;
+let addr = server.local_addr();
+
+tokio::spawn(async move {
+    while let Ok(event) = server.next().await {
+        // Errors here mean that somebody has left, so they are ignored.
+        match event {
+            Event::JoinRequest(ask) if ask.ticket() == b"secret" => {
+                if let Ok((room, _member)) = ask.accept().await {
+                    let _ = room.set(1, b"open").await; // shared state
+                }
+            }
+            Event::JoinRequest(ask) => drop(ask.refuse(1).await),
+            Event::Message { room, from, body } => {
+                drop(room.send_to_others(from, &body).await);
+            }
+            Event::Call(call) if call.method() == ECHO => {
+                let body = call.body().to_vec();
+                drop(call.answer(&body).await);
+            }
+            _ => {}
+        }
+    }
+});
+
+let mut client = Node::connect(addr, server_key, Identity::generate()?, Limits::default()).await?;
+let room = client.join("lobby", b"secret").await?;
+room.send(b"hello").await?;
+let answer = client.call(ECHO, b"ping", Duration::from_secs(2)).await?;
+assert_eq!(answer, b"ping");
+loop {
+    if let Event::State { key, value, .. } = client.next().await? {
+        println!("{key} is now {value:?}");
+    }
+}
+# }
+```
+
+For voice, a client calls `room.open_stream(StreamKind::Voice)` and then `push` for every frame. The others get `Event::Stream`.
+
+Every event about a room carries a `Room`, which you can act on at once. `room.members()` says who is in it. On a server, `JoinRequest::key` is the public key of the client that asks. `MemberId::get` and `MemberId::from` turn an id into a number and back, to use as a state key or in a message. `join` and `call` return futures that do not borrow the node, so `next` can run beside them.
+
+A `Room` stops working when what it named has ended: on a server the room, on a client the session. It then fails with `Gone`, or `Closed` for streams.
+
+## Losing the connection
+
+A client that loses its session dials again by itself and joins its rooms again, with the same tickets. The application has to do little:
+
+```rust,no_run
+use velark_kit::{Error, Event, Node, Room, StreamKind};
+
+# async fn example(mut node: Node, mut room: Room) -> Result<(), Box<dyn std::error::Error>> {
+let mut mic = Some(room.open_stream(StreamKind::Voice).await?);
+loop {
+    match node.next().await {
+        // Calls in flight end as `Unknown`. Until `Rejoined`, the old `Room` fails.
+        Ok(Event::Disconnected { .. }) => mic = None,
+        Ok(Event::Rejoined { room: new, .. }) => {
+            room = new; // We are a new member. `room.me()` has the new id.
+            mic = Some(room.open_stream(StreamKind::Voice).await?);
+        }
+        // The state is current again. What changed was reported before this.
+        Ok(Event::Resynced { .. }) => {}
+        // The server did not let us back in.
+        Ok(Event::RejoinFailed { error, .. }) => return Err(error.into()),
+        // No more dialing: ended on purpose, or `Limits::reconnect` ran out.
+        Err(Error::Ended(reason)) => return Err(format!("over: {reason:?}").into()),
+        Err(error) => return Err(error.into()),
+        Ok(_) => {}
+    }
+}
+# }
+```
+
+* It dials again after a lost or slow session, one replaced by a newer one with the same key, and a server that stopped. It does not if either application disconnected the other, the versions differ or the protocol was broken.
+* `Disconnected` says which it is: `reconnecting` is true on a client that is going to dial again. It may still give up later.
+* It gives up after `Limits::reconnect`: 5 minutes by default. Zero never dials again: `reconnecting` is false and there is no `Error::Ended`.
+* Room messages that were on their way may or may not have arrived. Nothing is sent again.
+* The server sees a newcomer and decides again. If it has not noticed the loss yet, the old member is still there for a while. [The example](examples/room.rs) puts it out when the same key comes back.
+* Streams are not opened again.
+
+## Promises
+
+These hold while the session lasts.
+
+| What | Promise | Not promised |
+| --- | --- | --- |
+| Room message | Arrives once and in order per sender, or the session ends | Order between senders |
+| State | Every member ends up with the newest value of every key | Seeing every value in between |
+| Call | Runs at most once. The caller gets an answer, an error or `Unknown` | A retry |
+| Stream frame | Arrives in time or is dropped | Arriving at all |
+
+`Unknown` means that nobody can know whether the call ran. Do not simply call again.
+
+Different kinds of data do not wait for each other. A message can arrive before or after a state change that the server made first.
+
+## Limits
+
+Defaults are in `Limits`. Fixed sizes are not configurable.
+
+| What | Limit |
+| --- | --- |
+| Sessions | 1024, of which 4 with one key |
+| Clients with unknown keys | 0 unless `strangers` says otherwise, of which 8 from one address, see `strangers_per_address` |
+| Room name, join ticket | 64 bytes, 1024 bytes |
+| Room message | 64,000 bytes |
+| Call body and answer | 60,000 bytes |
+| Calls in flight per peer | 64 |
+| Rooms per session | 8 |
+| Members per room | 256, at most 1024 |
+| State per room | 4096 keys, 1 MiB, 1024 bytes per value, sent 20 times a second |
+| Open streams per client | 8 |
+| Voice frame, video frame | 2027 bytes, 256 KiB less 21 bytes |
+| Room messages waiting to be sent to one peer | 1 MiB |
+
+* **`send` returns before delivery.** On a client it waits while a lot is on its way. On a server it never waits, since one slow member would hold up all others: a member that falls 1 MiB behind is disconnected with `Reason::Slow`.
+* **One server uses one thread.** With everybody talking in rooms of 8, 20 changing values per room and a call a second, a server on one Windows PC carried 160 clients without missing a voice frame, was unsteady at 192 and overloaded at 256: a quarter or more of the frames were missing and calls timed out. Clients ran on the same PC over loopback, so a real network will give other numbers. Nearly all of the time goes to sending datagrams. `cargo run --release -p velark-kit --example load` measures yours.
+* An application that stops calling `next` does not stall voice or other sessions. A client that keeps sending to it is cut off.
+* A peer that disappears without a word is noticed after `Limits::idle_timeout`: 15 seconds by default, held to 1 to 60.
+
+## What it does not do
+
+* **No end-to-end encryption between members.** Traffic is encrypted between each client and the server. The server sees everything, including all voice.
+* **No direct connections** between clients. Everything goes through the server.
+* No reopening of streams after a lost connection, see [Losing the connection](#losing-the-connection).
+* No audio or video capture, codecs or playback. Frames are bytes.
+* No browsers.
+
+## For those who build the parts
+
+| File | Holds |
+|---|---|
+| `part.rs` | The `Part` trait that every part implements, and `Out`, which collects what it wants to send and report |
+| `wire.rs` | Channels, message kinds, reading and writing |
+| `hub.rs` | Sessions, the hello, and handing messages to the parts. No I/O and no clock |
+| `handle.rs` | `Handle`, which runs code in the task of the node, and `Room`, to which every part adds its own methods |

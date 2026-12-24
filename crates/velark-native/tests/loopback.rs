@@ -326,3 +326,31 @@ async fn bulk_grows_its_datagrams() {
         assert_eq!(receiver.await.unwrap(), sent);
     }
 }
+
+#[tokio::test]
+async fn the_end_of_a_session_does_not_wait_for_the_network() {
+    let (c, s) = configs();
+    let key = s.identity.public();
+    let mut server = AsyncSocket::listen(any(), s).await.unwrap();
+    let to = server.local_addr().unwrap();
+    let serve = tokio::spawn(async move {
+        loop {
+            server.recv(|_| {}).await.unwrap();
+        }
+    });
+    let (mut client, id) = AsyncSocket::connect(any(), to, key, c).await.unwrap();
+    client.close(id, 3).await.unwrap();
+    // Let the timers of the session expire. Without it none is left to end the wait.
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    let mut ended = None;
+    let wait = client.recv(|e| match e {
+        Event::Closed { reason, .. } => ended = Some(reason),
+        e => panic!("{e:?}"),
+    });
+    tokio::time::timeout(Duration::from_secs(5), wait)
+        .await
+        .expect("told, but still waiting")
+        .unwrap();
+    assert_eq!(ended, Some(CloseReason::Local));
+    serve.abort();
+}
