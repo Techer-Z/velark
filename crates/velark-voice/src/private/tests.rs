@@ -166,7 +166,7 @@ fn who_left_cannot_read_on_not_even_with_the_room() {
         assert_eq!(room.say(2, round), [(1, "ben".into(), round.into())]);
     }
     let voice = room.here.get_mut(&1).unwrap().talk(b"voice").unwrap();
-    for (from, body) in room.seen[start..].to_vec() {
+    for (from, body) in room.seen[start..].iter().cloned() {
         assert!(!matches!(mia.receive(from, &body), Got::Said { .. }));
     }
     assert_eq!(mia.hear(1, &voice), None);
