@@ -1423,7 +1423,11 @@ mod tests {
         // Holding the inbox stands for a driver that is slow to get to it. `next` on
         // another thread may take it first just as well.
         let inbox = client.inbox.lock();
-        if let Ok(left) = timeout(Duration::from_secs(1), room.leave()).await {
+        // Waited for without the timers of the runtime: a driver that waits for the lock
+        // can be the thread that would have to fire them.
+        let (done, leaving) = std::sync::mpsc::channel();
+        tokio::spawn(async move { done.send(room.leave().await) });
+        if let Ok(left) = leaving.recv_timeout(Duration::from_secs(1)) {
             left.unwrap();
             let still = inbox.events.iter().filter(|q| q.event.room().is_some());
             assert_eq!(
