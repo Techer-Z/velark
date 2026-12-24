@@ -2,6 +2,7 @@
 use crate::{
     engine::{Call, Engine, Order, Update, Wake},
     settings::Settings,
+    sound_check::SoundCheck,
 };
 use eframe::egui::{
     self, Align, Button, CentralPanel, Color32, ComboBox, Context, CornerRadius, Frame, Key,
@@ -20,12 +21,12 @@ use velark_voice::{
     sound::LOUDEST,
 };
 
-const GREEN: Color32 = Color32::from_rgb(0x3d, 0xd6, 0x8c);
+pub const GREEN: Color32 = Color32::from_rgb(0x3d, 0xd6, 0x8c);
 const DEEP_GREEN: Color32 = Color32::from_rgb(0x1f, 0x7a, 0x52);
-const RED: Color32 = Color32::from_rgb(0xff, 0x7b, 0x72);
+pub const RED: Color32 = Color32::from_rgb(0xff, 0x7b, 0x72);
 const DEEP_RED: Color32 = Color32::from_rgb(0x9c, 0x2f, 0x2f);
-const AMBER: Color32 = Color32::from_rgb(0xf2, 0xc1, 0x4e);
-const QUIET: Color32 = Color32::from_rgb(0x9a, 0xa4, 0xb2);
+pub const AMBER: Color32 = Color32::from_rgb(0xf2, 0xc1, 0x4e);
+pub const QUIET: Color32 = Color32::from_rgb(0x9a, 0xa4, 0xb2);
 const CARD: Color32 = Color32::from_rgb(0x20, 0x25, 0x2d);
 const GROUND: Color32 = Color32::from_rgb(0x16, 0x1a, 0x20);
 
@@ -177,6 +178,7 @@ pub struct App {
     /// A room whose code is to be compared, and whether it had another key before.
     doubt: Option<(Room, bool)>,
     names: Names,
+    sound_check: SoundCheck,
     /// How loud to play whom, also if they come back.
     volumes: HashMap<String, f32>,
     /// The window goes as soon as we are out of the room.
@@ -200,6 +202,7 @@ impl App {
             search: Search::Idle,
             doubt: None,
             names: Names::Unasked,
+            sound_check: SoundCheck::default(),
             volumes: HashMap::new(),
             closing: false,
         }
@@ -214,6 +217,8 @@ impl App {
     fn go(&mut self, order: Order) {
         self.trouble = None;
         self.doubt = None;
+        // No microphone is left open beside the call.
+        self.sound_check.stop();
         self.save();
         let me = self.settings.name.clone();
         let own = matches!(order, Order::Open { .. });
@@ -442,7 +447,7 @@ impl App {
     fn sound(&mut self, ui: &mut Ui) {
         let mut changed = false;
         card(ui, |ui| {
-            ui.collapsing("Sound", |ui| {
+            let shown = ui.collapsing("Sound", |ui| {
                 if matches!(self.names, Names::Unasked) {
                     self.names = Names::Asked(self.engine.devices(self.wake.clone()));
                 }
@@ -458,7 +463,15 @@ impl App {
                 let text = "Remove echo and noise from my microphone";
                 changed |= ui.checkbox(&mut clean, text).changed();
                 devices.raw = !clean;
+                if changed {
+                    self.sound_check.stop();
+                }
+                self.sound_check.show(ui, devices, &self.wake);
             });
+            // What cannot be seen does not go on.
+            if shown.body_returned.is_none() {
+                self.sound_check.stop();
+            }
         });
         if changed {
             self.save();
@@ -555,6 +568,9 @@ impl App {
     /// it a second time does not want to wait.
     fn close(&mut self, ctx: &Context) {
         let asked = ctx.input(|i| i.viewport().close_requested());
+        if asked {
+            self.sound_check.stop();
+        }
         if let Some(room) = &mut self.room
             && asked
             && !self.closing
@@ -587,6 +603,7 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self) {
+        self.sound_check.stop();
         let _ = self.settings.save(&self.engine.folder);
         // On the way into another's room there is nothing to tidy up, and nobody listens for
         // a wish to leave yet: waiting for that would hang the closing window.
@@ -906,7 +923,16 @@ mod tests {
         Harness,
         kittest::{NodeT, Queryable},
     };
-    use std::thread::sleep;
+    use std::{
+        any::Any,
+        sync::atomic::{AtomicUsize, Ordering},
+        thread::{self, sleep},
+    };
+    use velark_voice::{
+        chat::Tell,
+        check::{Check, Hardware, Playback},
+        device::Captured,
+    };
 
     /// A window on loopback, with devices that do not exist so that it opens none.
     fn window(name: &str) -> Harness<'static, App> {
@@ -1207,5 +1233,103 @@ mod tests {
         assert!(ann.state().closing);
         assert!(ann.state().room.as_ref().is_none_or(|r| r.leaving));
         wait(&mut [&mut ann], "Start a room");
+    }
+
+    // ---- the sound check ----
+
+    /// Devices of a test that are made up: they hear a voice-sized tone, and count how many
+    /// are open.
+    #[derive(Clone, Default)]
+    struct FakeSound(Arc<AtomicUsize>);
+    struct Held(Arc<AtomicUsize>);
+    impl Drop for Held {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+    impl Hardware for FakeSound {
+        fn record(
+            &mut self,
+            frames: tokio::sync::mpsc::Sender<Captured>,
+            _: &Tell,
+        ) -> Result<Box<dyn Any>, String> {
+            thread::spawn(move || {
+                let frame = std::array::from_fn(|i| if i % 2 == 0 { 3000 } else { -3000 });
+                while frames.blocking_send((Instant::now(), frame)).is_ok() {
+                    sleep(Duration::from_millis(5));
+                }
+            });
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::new(Held(self.0.clone())))
+        }
+        fn play(&mut self, _: Playback, _: &Tell) -> Result<Box<dyn Any>, String> {
+            Err("not in this test".into())
+        }
+    }
+
+    /// A window whose sound card is open, with made-up devices for the test.
+    fn testing(name: &str) -> (Harness<'static, App>, FakeSound) {
+        let mut ann = window(name);
+        let fake = FakeSound::default();
+        let theirs = fake.clone();
+        ann.state_mut().sound_check = SoundCheck::with(Box::new(move |_, _, wake| {
+            Check::listen(theirs.clone(), wake)
+        }));
+        click(&mut ann, "Sound");
+        ann.run_steps(30);
+        assert_eq!(fake.0.load(Ordering::SeqCst), 0, "opened without a click");
+        click(&mut ann, "Test my microphone");
+        wait(&mut [&mut ann], "We hear you.");
+        assert_eq!(fake.0.load(Ordering::SeqCst), 1);
+        (ann, fake)
+    }
+    fn all_closed(fake: &FakeSound) {
+        for _ in 0..500 {
+            if fake.0.load(Ordering::SeqCst) == 0 {
+                return;
+            }
+            sleep(Duration::from_millis(10));
+        }
+        panic!("the microphone stayed open");
+    }
+
+    #[test]
+    fn the_microphone_test_stops_when_asked() {
+        let (mut ann, fake) = testing("tester");
+        click(&mut ann, "Stop");
+        all_closed(&fake);
+        assert!(ann.query_by_label("Test my microphone").is_some());
+    }
+
+    #[test]
+    fn the_microphone_test_stops_when_a_room_is_started() {
+        let (mut ann, fake) = testing("starter");
+        click(&mut ann, "Start");
+        all_closed(&fake);
+    }
+
+    #[test]
+    fn the_microphone_test_stops_when_the_card_or_the_window_closes() {
+        let (mut ann, fake) = testing("folder");
+        click(&mut ann, "Sound");
+        ann.run_steps(30);
+        all_closed(&fake);
+
+        let (mut ben, fake) = testing("leaver");
+        let root = egui::ViewportId::ROOT;
+        let viewport = ben.input_mut().viewports.entry(root).or_default();
+        viewport.events.push(egui::ViewportEvent::Close);
+        ben.step();
+        all_closed(&fake);
+    }
+
+    #[test]
+    fn a_microphone_that_cannot_be_opened_is_said() {
+        let mut ann = window("deaf");
+        click(&mut ann, "Sound");
+        ann.run_steps(30);
+        // The real devices, asked for one that does not exist.
+        click(&mut ann, "Test my microphone");
+        wait(&mut [&mut ann], "The microphone cannot be used");
     }
 }
