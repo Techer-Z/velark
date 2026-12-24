@@ -224,14 +224,10 @@ async fn with_room<W: Future<Output = Result<(), Failure>>>(
     let port = here.port();
     let own: Vec<_> = ips.iter().map(|&ip| SocketAddr::new(ip, port)).collect();
     if own.is_empty() {
-        note(
-            &tell,
-            format!(
-                "This computer seems to be in no network. The others would type:\n\n  \
-                 velark-voice join <address>:{port} {} <name>\n",
-                key_to_text(&key)
-            ),
-        );
+        tell(News::NoNetwork {
+            port,
+            key: key_to_text(&key),
+        });
     } else {
         tell(invite(own.clone(), &key, false));
     }

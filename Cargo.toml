@@ -23,7 +23,7 @@ name = "replay"
 test = true
 
 [workspace]
-members = ["crates/velark-compare", "crates/velark-interop", "crates/velark-kit", "crates/velark-native", "crates/velark-portmap", "crates/velark-timer", "crates/velark-voice"]
+members = ["crates/velark-app", "crates/velark-compare", "crates/velark-interop", "crates/velark-kit", "crates/velark-native", "crates/velark-portmap", "crates/velark-timer", "crates/velark-voice"]
 
 # Handshakes are many times slower unoptimised, too slow for tests with thousands.
 [profile.dev.package.curve25519-dalek]
