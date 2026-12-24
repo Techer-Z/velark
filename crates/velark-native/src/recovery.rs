@@ -1036,6 +1036,13 @@ impl Recovery {
         let delay = if lazy { LAZY_ACK_DELAY } else { MAX_ACK_DELAY };
         self.srtt.unwrap_or(INITIAL_RTT) + (self.rttvar * 4).max(GRANULARITY) + delay
     }
+    /// The wait before silence counts against a packet. On a path that jitters less than a
+    /// peer's timer, that is more than the wait before asking again. Elsewhere they are one.
+    fn patience(&self, lazy: bool) -> Duration {
+        let delay = if lazy { LAZY_ACK_DELAY } else { MAX_ACK_DELAY };
+        let late = self.srtt.unwrap_or(INITIAL_RTT) + delay + PEER_TIMER;
+        self.base_timeout(lazy).max(late)
+    }
     fn timeout(&self, lazy: bool) -> Duration {
         let base = self.base_timeout(lazy);
         // The first probes repair a lost tail. Later ones back off.
@@ -1079,10 +1086,9 @@ impl Recovery {
         self.probes = 2;
         let due_a_verdict = |p: &Packet| {
             p.status == Status::Flying
-                && now.saturating_duration_since(p.at) >= self.base_timeout(p.lazy) + PEER_TIMER
+                && now.saturating_duration_since(p.at) >= self.patience(p.lazy)
         };
-        // Before the first round trip is known, the wait is far longer than any timer.
-        if self.timeouts == 0 && self.srtt.is_some() && !self.sent.iter().any(due_a_verdict) {
+        if self.timeouts == 0 && !self.sent.iter().any(due_a_verdict) {
             // Asking again costs little, and the peer may only be waiting for its timer.
             self.probed_at = Some(now);
             return;
