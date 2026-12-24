@@ -3,7 +3,14 @@
 
 mod chat;
 mod device;
+mod drift;
+mod echo;
+mod fft;
+mod process;
+#[cfg(test)]
+mod simulation;
 mod sound;
+mod suppress;
 
 use chat::{Failure, Say, Visit, Voices, good_name, join, listen, serve};
 use std::{
@@ -19,7 +26,8 @@ use velark_kit::{Node, PublicKey, key_from_text, key_to_text, stored_identity};
 use velark_portmap::{Error, Event, Mapping};
 
 const HELP: &str = "\
-Talk to each other. Wear headphones: there is no echo cancelling.
+Talk to each other. Echo cancelling and noise suppression are new: if in doubt, wear
+headphones.
 
   velark-voice host <name> [port]        start a room and talk in it. Prints what the
                                          others have to type
@@ -29,6 +37,8 @@ Talk to each other. Wear headphones: there is no echo cancelling.
 
 It uses the usual devices of your computer. To choose others, add a part of their name:
 --mic headset --speakers \"line out\"
+--raw sends the microphone as it is: no echo cancelling, no noise suppression, and silence
+is sent too.
 
 With --internet, host and serve ask your router to forward the port, print a second line
 for friends elsewhere, and remove the forward when you leave.
@@ -183,6 +193,7 @@ async fn open_room(addr: SocketAddr, key_file: &str) -> Result<(Node, PublicKey)
 struct Devices {
     mic: Option<String>,
     speakers: Option<String>,
+    raw: bool,
 }
 
 /// Join with the devices of this computer. Works without either of them.
@@ -226,6 +237,8 @@ fn named(name: &str) -> Result<&str, Failure> {
 
 /// Takes `--mic` and `--speakers` with their values out of the arguments.
 fn take_devices(args: &mut Vec<String>) -> Result<Devices, Failure> {
+    let raw = args.iter().any(|a| a == "--raw");
+    args.retain(|a| a != "--raw");
     let mut take = |option: &str| {
         let Some(at) = args.iter().position(|a| a == option) else {
             return Ok(None);
@@ -239,6 +252,7 @@ fn take_devices(args: &mut Vec<String>) -> Result<Devices, Failure> {
     Ok(Devices {
         mic: take("--mic")?,
         speakers: take("--speakers")?,
+        raw,
     })
 }
 
@@ -258,7 +272,13 @@ async fn main() -> Result<(), Failure> {
             let addr = ([127, 0, 0, 1], port).into();
             // The client says who comes and goes.
             let room = tokio::spawn(serve(node, Arc::new(|_| {})));
-            let work = talk(Visit { addr, key, name }, &devices, print.clone());
+            let visit = Visit {
+                addr,
+                key,
+                name,
+                raw: devices.raw,
+            };
+            let work = talk(visit, &devices, print.clone());
             let done = if internet {
                 with_internet(port, key, print, work).await
             } else {
@@ -270,7 +290,13 @@ async fn main() -> Result<(), Failure> {
         ["join", addr, key, name] => {
             let key = key_from_text(key).ok_or("a key is 64 hex digits")?;
             let (addr, name) = (addr.parse()?, named(name)?);
-            talk(Visit { addr, key, name }, &devices, print).await
+            let visit = Visit {
+                addr,
+                key,
+                name,
+                raw: devices.raw,
+            };
+            talk(visit, &devices, print).await
         }
         ["serve"] | ["serve", _] | ["serve", _, _] => {
             let addr: SocketAddr = args.get(1).copied().unwrap_or("0.0.0.0:7000").parse()?;
@@ -314,6 +340,8 @@ mod tests {
         assert_eq!(devices.mic.as_deref(), Some("usb"));
         assert_eq!(devices.speakers.as_deref(), Some("hdmi"));
         assert_eq!(line, ["host", "ann", "7001"]);
+        assert!(!devices.raw);
+        assert!(take_devices(&mut args("host ann --raw")).unwrap().raw);
         assert!(take_devices(&mut args("host ann --mic")).is_err());
     }
 

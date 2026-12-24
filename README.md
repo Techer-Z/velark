@@ -30,7 +30,7 @@ Browsers are out of reach, because they do not offer raw UDP.
 cargo run --release -p velark-voice -- host ann   # starts a room and prints what the others type
 ```
 
-Wear headphones. See [velark-voice](crates/velark-voice/README.md). On Linux it needs `libasound2-dev` to build, and so does anything with `--workspace`.
+It cancels echo and noise, which is new: if in doubt, wear headphones. See [velark-voice](crates/velark-voice/README.md). On Linux it needs `libasound2-dev` to build, and so does anything with `--workspace`.
 
 ## Try `velark`
 
