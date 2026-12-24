@@ -1,0 +1,1169 @@
+//! The window.
+use crate::{
+    engine::{Call, Engine, Order, Update, Wake},
+    settings::Settings,
+};
+use eframe::egui::{
+    self, Align, Button, CentralPanel, Color32, ComboBox, Context, CornerRadius, Frame, Key,
+    Layout, Margin, Modal, Modifiers, Panel, RichText, ScrollArea, Sense, Slider, Stroke, TextEdit,
+    Ui, UserAttentionType, ViewportCommand, vec2,
+};
+use std::{
+    collections::{BTreeMap, HashMap, VecDeque},
+    sync::{Arc, mpsc::Receiver},
+    time::{Duration, Instant},
+};
+use velark_voice::{
+    chat::{News, Wish, good_name},
+    invite::{self, Invite},
+    nearby::{self, Known, Room},
+    sound::LOUDEST,
+};
+
+const GREEN: Color32 = Color32::from_rgb(0x3d, 0xd6, 0x8c);
+const DEEP_GREEN: Color32 = Color32::from_rgb(0x1f, 0x7a, 0x52);
+const RED: Color32 = Color32::from_rgb(0xff, 0x7b, 0x72);
+const DEEP_RED: Color32 = Color32::from_rgb(0x9c, 0x2f, 0x2f);
+const AMBER: Color32 = Color32::from_rgb(0xf2, 0xc1, 0x4e);
+const QUIET: Color32 = Color32::from_rgb(0x9a, 0xa4, 0xb2);
+const CARD: Color32 = Color32::from_rgb(0x20, 0x25, 0x2d);
+const GROUND: Color32 = Color32::from_rgb(0x16, 0x1a, 0x20);
+
+/// Somebody counts as talking for this long after we last heard them.
+const TALKING: Duration = Duration::from_millis(300);
+/// The most lines of chat kept, and the most bytes in them.
+const LINES: usize = 1000;
+const KEPT: usize = 100_000;
+/// The most characters of one message. What is longer is cut.
+const LONGEST: usize = 2000;
+
+struct Line {
+    /// Nobody for what the program has to say.
+    from: Option<String>,
+    text: String,
+}
+
+/// The room we are in, or on the way to.
+struct InRoom {
+    call: Call,
+    me: String,
+    own: bool,
+    entered: bool,
+    leaving: bool,
+    lost: bool,
+    /// Who is here, and when we last heard them.
+    people: BTreeMap<String, Option<Instant>>,
+    lines: VecDeque<Line>,
+    /// Bytes of text in `lines`.
+    kept: usize,
+    draft: String,
+    /// Nothing without a microphone.
+    microphone: Option<bool>,
+    invite: Option<(String, bool)>,
+    findable: Option<(String, String)>,
+    copied: Option<Instant>,
+}
+impl InRoom {
+    fn say(&mut self, from: Option<String>, text: impl Into<String>) {
+        let mut text = text.into();
+        // Every line is laid out for every picture, and others decide how long they are.
+        if let Some((end, _)) = text.char_indices().nth(LONGEST) {
+            text.truncate(end);
+            text.shrink_to_fit();
+            text.push('…');
+        }
+        self.kept += text.len();
+        while self.lines.len() == LINES || self.kept > KEPT {
+            let Some(old) = self.lines.pop_front() else {
+                break;
+            };
+            self.kept -= old.text.len();
+        }
+        self.lines.push_back(Line { from, text });
+    }
+
+    /// Returns whether it is worth calling the user to the window.
+    fn news(&mut self, news: News) -> bool {
+        match news {
+            News::Entered(_) => self.entered = true,
+            News::Here(name) => {
+                if name != self.me {
+                    self.say(None, format!("{name} is here."));
+                }
+                self.people.insert(name, None);
+            }
+            News::Left(name) => {
+                self.people.remove(&name);
+                self.say(None, format!("{name} left."));
+            }
+            News::Heard(name) => {
+                if let Some(last) = self.people.get_mut(&name) {
+                    *last = Some(Instant::now());
+                }
+            }
+            News::Said { from, text } => {
+                self.say(Some(from), text);
+                return true;
+            }
+            News::Microphone(on) => self.microphone = Some(on),
+            News::Lost { again } => {
+                self.lost = true;
+                let next = if again { ", trying again" } else { "" };
+                self.say(None, format!("The connection is gone{next}."));
+            }
+            News::Back => {
+                self.lost = false;
+                self.say(None, "Back in the room.");
+            }
+            News::Invite { invite, anywhere } => self.invite = Some((invite, anywhere)),
+            News::NoNetwork { .. } => {
+                self.say(
+                    None,
+                    "This computer is in no network, so nobody can join yet.",
+                );
+            }
+            News::Findable { name, code } => self.findable = Some((name, code)),
+            News::Note(text) => self.say(None, sentence(&text)),
+            News::Who(_) => {}
+        }
+        false
+    }
+
+    fn leave(&mut self) {
+        self.leaving |= self.call.wish(Wish::Leave);
+    }
+
+    fn send(&mut self) {
+        let text = self.draft.trim().to_owned();
+        // While it cannot be sent, it stays where it was typed.
+        if !text.is_empty() && !self.lost && self.call.wish(Wish::Say(text.clone())) {
+            self.say(Some(self.me.clone()), text);
+            self.draft.clear();
+        }
+    }
+}
+
+/// What a search came back with.
+#[derive(Default)]
+enum Search {
+    #[default]
+    Idle,
+    Running(Receiver<Result<(Vec<Room>, Known), String>>),
+    Done(Vec<Room>, Known),
+    Failed(String),
+}
+
+#[derive(Default)]
+enum Names {
+    #[default]
+    Unasked,
+    Asked(Receiver<[Vec<String>; 2]>),
+    Here([Vec<String>; 2]),
+}
+
+pub struct App {
+    engine: Engine,
+    settings: Settings,
+    wake: Wake,
+    room: Option<InRoom>,
+    /// Why the last room ended or could not be entered.
+    trouble: Option<String>,
+    pasted: String,
+    internet: bool,
+    nearby: bool,
+    search: Search,
+    /// A room whose code is to be compared, and whether it had another key before.
+    doubt: Option<(Room, bool)>,
+    names: Names,
+    /// How loud to play whom, also if they come back.
+    volumes: HashMap<String, f32>,
+    /// The window goes as soon as we are out of the room.
+    closing: bool,
+}
+
+impl App {
+    pub fn new(ctx: &Context, engine: Engine) -> Self {
+        dress(ctx);
+        let settings = Settings::load(&engine.folder);
+        let ctx = ctx.clone();
+        Self {
+            engine,
+            settings,
+            wake: Arc::new(move || ctx.request_repaint()),
+            room: None,
+            trouble: None,
+            pasted: String::new(),
+            internet: false,
+            nearby: false,
+            search: Search::Idle,
+            doubt: None,
+            names: Names::Unasked,
+            volumes: HashMap::new(),
+            closing: false,
+        }
+    }
+
+    fn save(&mut self) {
+        if let Err(e) = self.settings.save(&self.engine.folder) {
+            self.trouble = Some(format!("Your settings could not be saved: {e}"));
+        }
+    }
+
+    fn go(&mut self, order: Order) {
+        self.trouble = None;
+        self.doubt = None;
+        self.save();
+        let me = self.settings.name.clone();
+        let own = matches!(order, Order::Open { .. });
+        // Known to the call from the start, or they would be heard before it is asked for.
+        let mut devices = self.settings.devices.clone();
+        devices.volumes = self.volumes.clone();
+        let call = self.engine.start(order, &me, &devices, self.wake.clone());
+        self.room = Some(InRoom {
+            call,
+            me,
+            own,
+            entered: false,
+            leaving: false,
+            lost: false,
+            people: BTreeMap::new(),
+            lines: VecDeque::new(),
+            kept: 0,
+            draft: String::new(),
+            microphone: None,
+            invite: None,
+            findable: None,
+            copied: None,
+        });
+    }
+
+    fn join_pasted(&mut self) {
+        match read_invite(&self.pasted) {
+            Ok(invite) => {
+                self.pasted.clear();
+                self.go(Order::Join(invite));
+            }
+            Err(e) => self.trouble = Some(e),
+        }
+    }
+
+    /// Rooms we have been in open at once. Of others, anybody may have made up the name.
+    fn pick(&mut self, room: Room, known: &Known) {
+        if nearby::vouched(&room, &room.name, known) {
+            self.go(Order::Enter(room));
+        } else {
+            let changed = known.contains_key(&room.name.to_lowercase());
+            self.doubt = Some((room, changed));
+        }
+    }
+
+    fn catch_up(&mut self, ctx: &Context) {
+        if let Search::Running(found) = &self.search
+            && let Ok(found) = found.try_recv()
+        {
+            self.search = match found {
+                Ok((rooms, known)) => Search::Done(rooms, known),
+                Err(e) => Search::Failed(e),
+            };
+        }
+        if let Names::Asked(names) = &self.names
+            && let Ok(names) = names.try_recv()
+        {
+            self.names = Names::Here(names);
+        }
+        let Some(room) = &mut self.room else { return };
+        let mut call_user = false;
+        while let Ok(update) = room.call.updates.try_recv() {
+            match update {
+                Update::News(news) => call_user |= room.news(news),
+                Update::Over(done) => {
+                    self.trouble = done.err().map(|e| sentence(&e));
+                    self.room = None;
+                    return;
+                }
+            }
+        }
+        // The raw input is current also while nothing is drawn.
+        if call_user && !ctx.input(|i| i.raw.focused) {
+            let attention = UserAttentionType::Informational;
+            ctx.send_viewport_cmd(ViewportCommand::RequestUserAttention(attention));
+        }
+    }
+
+    // ---- the first screen ----
+
+    fn start_screen(&mut self, ui: &mut Ui) {
+        CentralPanel::default().show(ui, |ui| {
+            ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                let width = ui.available_width().min(560.0);
+                ui.vertical_centered(|ui| {
+                    ui.set_max_width(width);
+                    ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                        ui.add_space(12.0);
+                        ui.label(RichText::new("Velark").size(30.0).strong());
+                        ui.label(
+                            RichText::new("Talk with friends. No account needed.").color(QUIET),
+                        );
+                        ui.add_space(8.0);
+                        if let Some(trouble) = &self.trouble {
+                            card(ui, |ui| ui.colored_label(RED, trouble));
+                        }
+                        self.who_you_are(ui);
+                        let ready = good_name(&self.settings.name);
+                        self.open_a_room(ui, ready);
+                        self.join_a_room(ui, ready);
+                        self.rooms_nearby(ui, ready);
+                        self.sound(ui);
+                        ui.add_space(12.0);
+                    });
+                });
+            });
+        });
+    }
+
+    fn who_you_are(&mut self, ui: &mut Ui) {
+        card(ui, |ui| {
+            let label = ui.label("Your name");
+            let name = &mut self.settings.name;
+            let edit = TextEdit::singleline(name).desired_width(f32::INFINITY);
+            ui.add(edit).labelled_by(label.id);
+            if !name.is_empty() && !good_name(name) {
+                ui.colored_label(AMBER, "A name has up to 32 letters and no spaces.");
+            } else if name.is_empty() {
+                ui.label(RichText::new("Pick a name to begin.").color(QUIET));
+            }
+        });
+    }
+
+    fn open_a_room(&mut self, ui: &mut Ui, ready: bool) {
+        let mut go = false;
+        card(ui, |ui| {
+            ui.label(RichText::new("Start a room").strong());
+            ui.checkbox(&mut self.internet, "Friends outside my home can join")
+                .on_hover_text("Asks your router to let them in, until you leave.");
+            ui.checkbox(&mut self.nearby, "Show it to everybody in this network")
+                .on_hover_text("They see your name and can enter without an invite.");
+            go = main_button(ui, ready, "Start");
+        });
+        if go {
+            self.go(Order::Open {
+                internet: self.internet,
+                nearby: self.nearby,
+            });
+        }
+    }
+
+    fn join_a_room(&mut self, ui: &mut Ui, ready: bool) {
+        let mut go = false;
+        card(ui, |ui| {
+            let label = ui.label(RichText::new("Join with an invite").strong());
+            let edit = TextEdit::singleline(&mut self.pasted)
+                .hint_text("Paste what your friend sent you")
+                .desired_width(f32::INFINITY);
+            let edit = ui.add(edit).labelled_by(label.id);
+            let ready = ready && !self.pasted.trim().is_empty();
+            let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+            go = main_button(ui, ready, "Join") || (enter && ready);
+        });
+        if go {
+            self.join_pasted();
+        }
+    }
+
+    fn rooms_nearby(&mut self, ui: &mut Ui, ready: bool) {
+        let mut picked = None;
+        card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Rooms in this network").strong());
+                let running = matches!(self.search, Search::Running(_));
+                if ui.add_enabled(!running, Button::new("Search")).clicked() {
+                    self.search = Search::Running(self.engine.find(self.wake.clone()));
+                }
+                if running {
+                    ui.spinner();
+                }
+            });
+            match &self.search {
+                Search::Done(rooms, _) if rooms.is_empty() => {
+                    let text = "None found. The host has to choose to show the room.";
+                    ui.label(RichText::new(text).color(QUIET));
+                }
+                Search::Done(rooms, known) => {
+                    for room in rooms {
+                        ui.horizontal(|ui| {
+                            let enter = Button::new(format!("Enter {}", room.name));
+                            if ui.add_enabled(ready, enter).clicked() {
+                                picked = Some((room.clone(), known.clone()));
+                            }
+                            let code = format!("code {}", nearby::code(&room.key));
+                            ui.label(RichText::new(code).color(QUIET));
+                        });
+                    }
+                }
+                Search::Failed(e) => {
+                    ui.colored_label(RED, format!("The search failed: {e}"));
+                }
+                Search::Idle | Search::Running(_) => {}
+            }
+        });
+        if let Some((room, known)) = picked {
+            self.pick(room, &known);
+        }
+    }
+
+    fn sound(&mut self, ui: &mut Ui) {
+        let mut changed = false;
+        card(ui, |ui| {
+            ui.collapsing("Sound", |ui| {
+                if matches!(self.names, Names::Unasked) {
+                    self.names = Names::Asked(self.engine.devices(self.wake.clone()));
+                }
+                let none = [vec![], vec![]];
+                let [mics, speakers] = match &self.names {
+                    Names::Here(names) => names,
+                    _ => &none,
+                };
+                let devices = &mut self.settings.devices;
+                changed |= choice(ui, "Microphone", &mut devices.mic, mics);
+                changed |= choice(ui, "Speakers", &mut devices.speakers, speakers);
+                let mut clean = !devices.raw;
+                let text = "Remove echo and noise from my microphone";
+                changed |= ui.checkbox(&mut clean, text).changed();
+                devices.raw = !clean;
+            });
+        });
+        if changed {
+            self.save();
+        }
+    }
+
+    fn doubt_dialog(&mut self, ctx: &Context) {
+        let Some((room, changed)) = &self.doubt else {
+            return;
+        };
+        let (mut yes, mut no) = (false, false);
+        let shown = Modal::new(egui::Id::unique("doubt")).show(ctx, |ui| {
+            ui.set_max_width(400.0);
+            ui.label(RichText::new(format!("Is this really {}?", room.name)).size(20.0));
+            ui.add_space(6.0);
+            if *changed {
+                ui.colored_label(
+                    RED,
+                    "Careful: this is not the room you entered under this name before. \
+                     Somebody may be posing as it.",
+                );
+            } else {
+                ui.label("Anybody in this network can give a room this name.");
+            }
+            ui.label("Ask your friend which code their window shows. It has to be:");
+            ui.add_space(6.0);
+            let code = nearby::code(&room.key);
+            ui.label(RichText::new(code).monospace().size(22.0).color(GREEN));
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                yes = main_button(ui, true, "The code is the same");
+                no = ui.button("Cancel").clicked();
+            });
+        });
+        if yes {
+            if let Some((room, _)) = self.doubt.take() {
+                self.go(Order::Enter(room));
+            }
+        } else if no || shown.should_close() {
+            self.doubt = None;
+        }
+    }
+
+    // ---- in a room ----
+
+    fn room_screen(&mut self, ui: &mut Ui) {
+        let Some(room) = &mut self.room else { return };
+        if !room.entered || room.leaving {
+            let mut give_up = false;
+            CentralPanel::default().show(ui, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(ui.available_height() * 0.35);
+                    ui.add(egui::Spinner::new().size(32.0));
+                    ui.add_space(8.0);
+                    ui.label(if room.leaving {
+                        "Leaving"
+                    } else {
+                        "Connecting"
+                    });
+                    ui.add_space(8.0);
+                    give_up = !room.leaving && ui.button("Cancel").clicked();
+                });
+            });
+            if give_up {
+                if room.own {
+                    // The router may have been asked already.
+                    room.leave();
+                } else {
+                    self.room = None;
+                }
+            }
+            return;
+        }
+        let mut leave = false;
+        Panel::top("bar")
+            .frame(
+                Frame::new()
+                    .fill(CARD)
+                    .inner_margin(Margin::symmetric(14, 10)),
+            )
+            .show(ui, |ui| leave = bar(ui, room));
+        Panel::left("people")
+            .exact_size(250.0)
+            .resizable(false)
+            .frame(Frame::new().fill(GROUND).inner_margin(12))
+            .show(ui, |ui| people(ui, room, &mut self.volumes));
+        CentralPanel::default().show(ui, |ui| chat(ui, room));
+        if leave {
+            room.leave();
+        }
+    }
+
+    /// Leaving can take the router a moment, and the window stays to say so. Whoever closes
+    /// it a second time does not want to wait.
+    fn close(&mut self, ctx: &Context) {
+        let asked = ctx.input(|i| i.viewport().close_requested());
+        if let Some(room) = &mut self.room
+            && asked
+            && !self.closing
+            && (room.own || room.entered)
+        {
+            room.leave();
+            self.closing = true;
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+        } else if self.closing && self.room.is_none() {
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+        }
+    }
+}
+
+impl eframe::App for App {
+    /// Also called while the window is minimized, when `ui` is not.
+    fn logic(&mut self, ctx: &Context, _: &mut eframe::Frame) {
+        self.catch_up(ctx);
+        self.close(ctx);
+    }
+
+    fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        if self.room.is_some() {
+            self.room_screen(ui);
+        } else {
+            self.start_screen(ui);
+            self.doubt_dialog(&ctx);
+        }
+    }
+
+    fn on_exit(&mut self) {
+        let _ = self.settings.save(&self.engine.folder);
+        // On the way into another's room there is nothing to tidy up, and nobody listens for
+        // a wish to leave yet: waiting for that would hang the closing window.
+        if let Some(room) = self.room.take()
+            && (room.own || room.entered)
+            && !self.closing
+        {
+            room.call.finish();
+        }
+    }
+}
+
+/// The bar at the top. Returns whether to leave.
+fn bar(ui: &mut Ui, room: &mut InRoom) -> bool {
+    let mut leave = false;
+    ui.horizontal(|ui| {
+        let (color, text) = match room.lost {
+            true => (AMBER, "Connecting again"),
+            false => (GREEN, "Connected"),
+        };
+        dot(ui, color);
+        ui.label(RichText::new(text).strong());
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let (text, hint) = if room.own {
+                ("End the room", "You opened it, so it ends for everybody.")
+            } else {
+                ("Leave", "")
+            };
+            let button = Button::new(RichText::new(text).color(Color32::WHITE)).fill(DEEP_RED);
+            let button = ui.add(button);
+            leave = button.clicked();
+            if !hint.is_empty() {
+                button.on_hover_text(hint);
+            }
+            // Held down, the key repeats, which would turn it on and off again and again.
+            let shortcut = ui.input(|i| {
+                i.events.iter().any(|e| {
+                    matches!(e, egui::Event::Key { key: Key::M, pressed: true, repeat: false, modifiers, .. }
+                        if modifiers.matches_logically(Modifiers::COMMAND))
+                })
+            });
+            match room.microphone {
+                Some(on) => {
+                    let text = if on { "Mute" } else { "Unmute" };
+                    let button = if on {
+                        Button::new(text)
+                    } else {
+                        Button::new(RichText::new(text).color(Color32::BLACK)).fill(AMBER)
+                    };
+                    let hint = if cfg!(target_os = "macos") {
+                        "Cmd+M"
+                    } else {
+                        "Ctrl+M"
+                    };
+                    if ui.add(button).on_hover_text(hint).clicked() || shortcut {
+                        room.call.wish(Wish::Mute);
+                    }
+                }
+                None => {
+                    ui.label(RichText::new("No microphone").color(AMBER));
+                }
+            }
+            if let Some((invite, anywhere)) = &room.invite {
+                let copied = room.copied.is_some_and(|at| at.elapsed().as_secs() < 2);
+                let text = if copied { "Copied" } else { "Copy invite" };
+                let hint = if *anywhere {
+                    "Works for friends anywhere."
+                } else {
+                    "Works for friends in the same network."
+                };
+                if ui.button(text).on_hover_text(hint).clicked() {
+                    ui.ctx().copy_text(invite.clone());
+                    room.copied = Some(Instant::now());
+                }
+                if copied {
+                    ui.ctx().request_repaint_after(Duration::from_millis(500));
+                }
+            }
+        });
+    });
+    leave
+}
+
+fn people(ui: &mut Ui, room: &mut InRoom, volumes: &mut HashMap<String, f32>) {
+    let title = format!("In the room: {}", room.people.len());
+    ui.label(RichText::new(title).strong());
+    ui.add_space(6.0);
+    ScrollArea::vertical().show(ui, |ui| {
+        for (name, heard) in &room.people {
+            // By name, not by place: the list moves while a slider is held.
+            ui.push_id(name, |ui| {
+                let me = *name == room.me;
+                let left = heard.and_then(|at| TALKING.checked_sub(at.elapsed()));
+                if let Some(left) = left {
+                    ui.ctx().request_repaint_after(left);
+                }
+                let muted = me && room.microphone == Some(false);
+                ui.horizontal(|ui| {
+                    face(ui, name, left.is_some());
+                    let shown = if me {
+                        format!("{name} (you)")
+                    } else {
+                        name.clone()
+                    };
+                    ui.add(egui::Label::new(shown).truncate());
+                    if muted {
+                        ui.label(RichText::new("muted").color(AMBER));
+                    }
+                });
+                if !me {
+                    let mut percent = volumes.get(name).copied().unwrap_or(1.0) * 100.0;
+                    let slider = Slider::new(&mut percent, 0.0..=LOUDEST * 100.0)
+                        .step_by(5.0)
+                        .suffix(" %")
+                        .show_value(true);
+                    let slider = ui
+                        .add(slider)
+                        .on_hover_text(format!("How loud you hear {name}"));
+                    if slider.changed() {
+                        volumes.insert(name.clone(), percent / 100.0);
+                        room.call.wish(Wish::Volume(name.clone(), percent / 100.0));
+                    }
+                }
+                ui.add_space(8.0);
+            });
+        }
+        if let Some((name, code)) = &room.findable {
+            ui.separator();
+            ui.label(RichText::new(format!("Found in this network as {name}. Code:")).color(QUIET));
+            ui.label(RichText::new(code).monospace().color(GREEN));
+        }
+    });
+}
+
+fn chat(ui: &mut Ui, room: &mut InRoom) {
+    Panel::bottom("typing")
+        .frame(Frame::new().inner_margin(Margin::symmetric(0, 8)))
+        .show_separator_line(false)
+        .show(ui, |ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let ready = !room.lost && !room.draft.trim().is_empty();
+                let clicked = main_button(ui, ready, "Send");
+                let edit = TextEdit::singleline(&mut room.draft)
+                    .hint_text("Write to the room")
+                    .char_limit(LONGEST)
+                    .desired_width(f32::INFINITY);
+                let edit = ui.add(edit);
+                let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                if clicked || enter {
+                    room.send();
+                    edit.request_focus();
+                }
+            });
+        });
+    ScrollArea::vertical()
+        .auto_shrink(false)
+        .stick_to_bottom(true)
+        .show(ui, |ui| {
+            for line in &room.lines {
+                match &line.from {
+                    None => {
+                        ui.label(RichText::new(&line.text).color(QUIET).italics());
+                    }
+                    Some(from) => {
+                        let color = if *from == room.me {
+                            GREEN
+                        } else {
+                            Color32::WHITE
+                        };
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new(from).strong().color(color));
+                            ui.label(&line.text);
+                        });
+                    }
+                }
+            }
+            if room.people.len() < 2
+                && let Some((_, anywhere)) = &room.invite
+            {
+                let friends = if *anywhere {
+                    "friends"
+                } else {
+                    "friends in your network"
+                };
+                let text = format!("You are alone here. Copy the invite and send it to {friends}.");
+                ui.label(RichText::new(text).color(AMBER));
+            }
+        });
+}
+
+// ---- small things ----
+
+fn dress(ctx: &Context) {
+    ctx.set_theme(egui::Theme::Dark);
+    ctx.all_styles_mut(|style| {
+        style.spacing.item_spacing = vec2(8.0, 8.0);
+        style.spacing.button_padding = vec2(12.0, 6.0);
+        for font in style.text_styles.values_mut() {
+            font.size *= 1.15;
+        }
+        let looks = &mut style.visuals;
+        looks.panel_fill = GROUND;
+        looks.window_fill = CARD;
+        looks.extreme_bg_color = Color32::from_rgb(0x0f, 0x12, 0x16);
+        looks.selection.bg_fill = DEEP_GREEN;
+        looks.override_text_color = Some(Color32::from_rgb(0xe6, 0xea, 0xf0));
+        let round = CornerRadius::same(7);
+        for state in [
+            &mut looks.widgets.noninteractive,
+            &mut looks.widgets.inactive,
+            &mut looks.widgets.hovered,
+            &mut looks.widgets.active,
+            &mut looks.widgets.open,
+        ] {
+            state.corner_radius = round;
+        }
+        // Buttons and the boxes to tick stand out from the cards.
+        let edge = Stroke::new(1.0, Color32::from_rgb(0x4b, 0x55, 0x63));
+        looks.widgets.inactive.bg_stroke = edge;
+        looks.widgets.inactive.bg_fill = Color32::from_rgb(0x2d, 0x34, 0x3e);
+        looks.widgets.inactive.weak_bg_fill = Color32::from_rgb(0x2d, 0x34, 0x3e);
+        looks.widgets.hovered.weak_bg_fill = Color32::from_rgb(0x3a, 0x43, 0x50);
+        style.spacing.window_margin = Margin::same(18);
+    });
+}
+
+fn card<R>(ui: &mut Ui, content: impl FnOnce(&mut Ui) -> R) {
+    Frame::new()
+        .fill(CARD)
+        .corner_radius(10)
+        .inner_margin(14)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            content(ui)
+        });
+    ui.add_space(4.0);
+}
+
+fn main_button(ui: &mut Ui, ready: bool, text: &str) -> bool {
+    let text = RichText::new(text).color(Color32::WHITE).strong();
+    let button = Button::new(text).fill(DEEP_GREEN);
+    ui.add_enabled(ready, button).clicked()
+}
+
+fn dot(ui: &mut Ui, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(vec2(12.0, 12.0), Sense::hover());
+    ui.painter().circle_filled(rect.center(), 5.0, color);
+}
+
+/// The first letter of a name, with a ring while they talk.
+fn face(ui: &mut Ui, name: &str, talking: bool) {
+    let (rect, response) = ui.allocate_exact_size(vec2(30.0, 30.0), Sense::hover());
+    let painter = ui.painter();
+    painter.circle_filled(rect.center(), 12.0, CARD);
+    let ring = if talking {
+        GREEN
+    } else {
+        Color32::from_rgb(0x3a, 0x42, 0x4e)
+    };
+    painter.circle_stroke(rect.center(), 13.0, Stroke::new(2.0, ring));
+    let letter: String = name.chars().take(1).flat_map(char::to_uppercase).collect();
+    painter.text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        letter,
+        egui::FontId::proportional(14.0),
+        Color32::WHITE,
+    );
+    // Not by color alone, and for screen readers too.
+    let state = if talking { "is talking" } else { "is quiet" };
+    let text = format!("{name} {state}");
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, &text));
+    response.on_hover_text(text);
+}
+
+/// A device out of `all`, or the usual one. Returns whether that changed.
+fn choice(ui: &mut Ui, what: &str, chosen: &mut Option<String>, all: &[String]) -> bool {
+    const USUAL: &str = "The usual one";
+    let before = chosen.clone();
+    ComboBox::from_label(what)
+        .width(300.0)
+        .truncate()
+        .selected_text(chosen.as_deref().unwrap_or(USUAL))
+        .show_ui(ui, |ui| {
+            ui.selectable_value(chosen, None, USUAL);
+            for name in all {
+                ui.selectable_value(chosen, Some(name.clone()), name);
+            }
+        });
+    *chosen != before
+}
+
+/// The invite in what was pasted, which may be a whole message.
+fn read_invite(text: &str) -> Result<Invite, String> {
+    let word = text.split_whitespace().find(|w| invite::looks_like_one(w));
+    Invite::from_text(word.unwrap_or(text.trim())).map_err(|e| sentence(&e.to_string()))
+}
+
+/// What the core says, as a sentence of its own.
+fn sentence(text: &str) -> String {
+    let text = text.trim_start_matches("* ");
+    let mut chars = text.chars();
+    let first = chars.next().into_iter().flat_map(char::to_uppercase);
+    let end = if text.ends_with(['.', '!', '?']) {
+        ""
+    } else {
+        "."
+    };
+    first.chain(chars).collect::<String>() + end
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::tests::fresh_folder;
+    use egui_kittest::{
+        Harness,
+        kittest::{NodeT, Queryable},
+    };
+    use std::thread::sleep;
+
+    /// A window on loopback, with devices that do not exist so that it opens none.
+    fn window(name: &str) -> Harness<'static, App> {
+        let folder = fresh_folder(&format!("window-{name}"));
+        let mut settings = Settings {
+            name: name.into(),
+            ..Default::default()
+        };
+        settings.devices.mic = Some("no such device".into());
+        settings.devices.speakers = Some("no such device".into());
+        settings.save(&folder).unwrap();
+        let mut engine = Engine::new(folder).unwrap();
+        engine.addr = "127.0.0.1:0".parse().unwrap();
+        Harness::builder()
+            .with_size([860.0, 900.0])
+            .allow_missing_glyphs()
+            .build_eframe(|cc| App::new(&cc.egui_ctx, engine))
+    }
+    /// Draw all windows until something shows in the first.
+    fn wait(windows: &mut [&mut Harness<App>], what: &str) {
+        for _ in 0..1000 {
+            for window in &mut *windows {
+                window.step();
+            }
+            if windows[0]
+                .query_all_by_label_contains(what)
+                .next()
+                .is_some()
+            {
+                return;
+            }
+            sleep(Duration::from_millis(10));
+        }
+        let trouble = &windows[0].state().trouble;
+        panic!("no {what:?} in the window, trouble: {trouble:?}");
+    }
+    fn click(window: &mut Harness<App>, what: &str) {
+        window.get_by_label(what).click();
+        window.run_steps(2);
+    }
+
+    #[test]
+    fn two_windows_meet_in_a_room() {
+        let (mut ann, mut ben) = (window("ann"), window("ben"));
+        click(&mut ann, "Start");
+        wait(&mut [&mut ann], "Copy invite");
+        let invite = ann.state().room.as_ref().unwrap().invite.clone();
+        // With the words around it that a message would have.
+        let message = format!("velark-voice join {} <name>", invite.unwrap().0);
+        ben.state_mut().pasted = message;
+        ben.run_steps(2);
+        click(&mut ben, "Join");
+        wait(&mut [&mut ben, &mut ann], "ann is quiet");
+        wait(&mut [&mut ann, &mut ben], "ben is here");
+        wait(&mut [&mut ann, &mut ben], "In the room: 2");
+
+        ben.state_mut().room.as_mut().unwrap().draft = "hello ann".into();
+        ben.run_steps(2);
+        click(&mut ben, "Send");
+        wait(&mut [&mut ann, &mut ben], "hello ann");
+        wait(&mut [&mut ben, &mut ann], "hello ann");
+        assert_eq!(ben.state().room.as_ref().unwrap().draft, "");
+
+        click(&mut ben, "Leave");
+        wait(&mut [&mut ben, &mut ann], "Start a room");
+        assert_eq!(ben.state().trouble, None);
+        wait(&mut [&mut ann, &mut ben], "ben left");
+        wait(&mut [&mut ann, &mut ben], "In the room: 1");
+        click(&mut ann, "End the room");
+        wait(&mut [&mut ann], "Start a room");
+    }
+
+    #[test]
+    fn a_window_says_why_it_is_not_let_in() {
+        let (mut ann, mut other) = (window("eva"), window("eva"));
+        click(&mut ann, "Start");
+        wait(&mut [&mut ann], "Copy invite");
+        let invite = ann.state().room.as_ref().unwrap().invite.clone();
+        other.state_mut().pasted = invite.unwrap().0;
+        other.run_steps(2);
+        click(&mut other, "Join");
+        wait(&mut [&mut other, &mut ann], "That name is taken.");
+        other.state_mut().pasted = "hello".into();
+        other.run_steps(2);
+        click(&mut other, "Join");
+        assert!(other.state().room.is_none() && other.state().trouble.is_some());
+    }
+
+    #[test]
+    fn nobody_enters_without_a_good_name() {
+        let mut ann = window("two words");
+        ann.run_steps(2);
+        assert!(ann.get_by_label("Start").accesskit_node().is_disabled());
+        assert!(ann.query_by_label_contains("no spaces").is_some());
+        ann.state_mut().settings.name = "ann".into();
+        ann.run_steps(2);
+        assert!(!ann.get_by_label("Start").accesskit_node().is_disabled());
+    }
+
+    #[test]
+    fn a_room_that_is_not_known_has_to_be_compared_first() {
+        let mut ann = window("doubter");
+        let room = |key| Room {
+            name: "ben".into(),
+            key: [key; 32],
+            addrs: vec!["127.0.0.1:9".parse().unwrap()],
+        };
+        ann.state_mut().pick(room(1), &Known::new());
+        ann.run_steps(2);
+        assert!(ann.state().room.is_none(), "it went in unasked");
+        assert!(ann.query_by_label(&nearby::code(&[1; 32])).is_some());
+        assert!(ann.query_by_label_contains("Careful").is_none());
+        click(&mut ann, "Cancel");
+        assert!(ann.state().doubt.is_none() && ann.state().room.is_none());
+
+        let known = Known::from([("ben".to_owned(), [1; 32])]);
+        ann.state_mut().pick(room(2), &known);
+        ann.run_steps(2);
+        assert!(ann.state().room.is_none(), "it took another key");
+        assert!(ann.query_by_label_contains("Careful").is_some());
+        click(&mut ann, "The code is the same");
+        assert!(ann.state().room.is_some());
+        click(&mut ann, "Cancel");
+        assert!(ann.state().room.is_none());
+
+        ann.state_mut().pick(room(1), &known);
+        assert!(ann.state().room.is_some(), "asked again");
+    }
+
+    #[test]
+    fn talking_shows_and_the_volume_of_a_person_is_kept() {
+        let mut ann = window("listener");
+        click(&mut ann, "Start");
+        wait(&mut [&mut ann], "Copy invite");
+        let news = |ann: &mut Harness<App>, news| {
+            let app = ann.state_mut();
+            app.room.as_mut().unwrap().news(news);
+            ann.step();
+        };
+        news(&mut ann, News::Here("ben".into()));
+        assert!(ann.query_by_label("ben is quiet").is_some());
+        news(&mut ann, News::Heard("ben".into()));
+        assert!(ann.query_by_label("ben is talking").is_some());
+        sleep(TALKING);
+        ann.run_steps(2);
+        assert!(ann.query_by_label("ben is quiet").is_some());
+        // Whom we never saw does not appear by being heard.
+        news(&mut ann, News::Heard("ghost".into()));
+        assert!(ann.query_by_label_contains("ghost").is_none());
+        for n in 0..LINES + 50 {
+            let app = ann.state_mut();
+            app.room.as_mut().unwrap().say(None, n.to_string());
+        }
+        assert_eq!(ann.state().room.as_ref().unwrap().lines.len(), LINES);
+    }
+
+    /// While minimized nothing is drawn, only `logic` is called. What waits for `ui` piles up
+    /// without end, and nobody is told that there is a message.
+    #[test]
+    fn news_is_taken_while_the_window_is_minimized() {
+        let mut ann = window("hidden");
+        click(&mut ann, "Start");
+        wait(&mut [&mut ann], "Copy invite");
+        let ctx = ann.ctx.clone();
+        let call = &ann.state().room.as_ref().unwrap().call;
+        assert!(call.wish(Wish::Say("while minimized".into())));
+        assert!(call.wish(Wish::Who));
+        sleep(Duration::from_millis(300));
+        let mut frame = eframe::Frame::_new_kittest();
+        eframe::App::logic(ann.state_mut(), &ctx, &mut frame);
+        let room = ann.state().room.as_ref().unwrap();
+        assert!(room.call.updates.try_recv().is_err(), "left waiting");
+    }
+
+    #[test]
+    fn closing_the_window_while_connecting_does_not_hang() {
+        // Takes what comes and says nothing.
+        let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut ann = window("closer");
+        ann.state_mut().go(Order::Join(Invite {
+            addrs: vec![silent.local_addr().unwrap()],
+            key: [9; 32],
+        }));
+        ann.run_steps(2);
+        let before = Instant::now();
+        eframe::App::on_exit(ann.state_mut());
+        let took = before.elapsed();
+        assert!(took < Duration::from_secs(1), "took {took:?}");
+    }
+
+    /// Anybody in the room can send 64 KiB at once, and again. Laid out in full, a few
+    /// dozen such messages froze the window for seconds.
+    #[test]
+    fn huge_messages_do_not_fill_the_window() {
+        let mut ann = window("flooded");
+        click(&mut ann, "Start");
+        wait(&mut [&mut ann], "Copy invite");
+        let room = ann.state_mut().room.as_mut().unwrap();
+        for _ in 0..LINES {
+            room.say(Some("eve".into()), "ü ".repeat(30_000));
+        }
+        let kept: usize = room.lines.iter().map(|line| line.text.len()).sum();
+        assert!(kept <= KEPT, "{kept} bytes kept");
+        let last = &room.lines.back().unwrap().text;
+        assert!(last.starts_with("ü ü") && last.ends_with('…'), "not cut");
+        // What we write ourselves has to fit, or it would look sent and not be all there.
+        room.draft.clear();
+        let field = ann.get_by_role(egui::accesskit::Role::TextInput);
+        field.focus();
+        field.type_text(&"a".repeat(LONGEST + 100));
+        ann.run_steps(2);
+        assert_eq!(ann.state().room.as_ref().unwrap().draft.len(), LONGEST);
+        let before = Instant::now();
+        ann.step();
+        ann.step();
+        println!("two steps took {:?}", before.elapsed());
+    }
+
+    /// The list is sorted by name, so who joins may push the others down while a slider is
+    /// held. The hand must not take hold of the newcomer's.
+    #[test]
+    fn a_slider_held_stays_with_its_person_when_others_join() {
+        let mut ann = window("mixer");
+        click(&mut ann, "Start");
+        wait(&mut [&mut ann], "Copy invite");
+        let news = |ann: &mut Harness<App>, news| {
+            ann.state_mut().room.as_mut().unwrap().news(news);
+            ann.run_steps(2);
+        };
+        news(&mut ann, News::Here("zed".into()));
+        let held = ann
+            .get_by_role(egui::accesskit::Role::Slider)
+            .rect()
+            .center();
+        ann.hover_at(held);
+        ann.drag_at(held);
+        ann.run_steps(2);
+        news(&mut ann, News::Here("bob".into()));
+        ann.hover_at(held + vec2(20.0, 0.0));
+        ann.run_steps(2);
+        ann.drop_at(held + vec2(20.0, 0.0));
+        ann.run_steps(2);
+        let volumes = &ann.state().volumes;
+        assert_eq!(volumes.get("bob"), None, "{volumes:?}");
+    }
+
+    #[test]
+    fn a_held_key_mutes_only_once() {
+        let mut ann = window("holder");
+        click(&mut ann, "Start");
+        wait(&mut [&mut ann], "Copy invite");
+        // The core would answer a wish with this note, as there is no microphone.
+        let count = |ann: &Harness<App>| {
+            let lines = &ann.state().room.as_ref().unwrap().lines;
+            let asked = |l: &&Line| l.text.contains("You have no microphone");
+            lines.iter().filter(asked).count()
+        };
+        ann.state_mut().room.as_mut().unwrap().microphone = Some(true);
+        for repeat in [false, true, true, true] {
+            ann.input_mut().events.push(egui::Event::Key {
+                key: Key::M,
+                physical_key: None,
+                pressed: true,
+                repeat,
+                modifiers: Modifiers::COMMAND,
+            });
+            ann.step();
+        }
+        wait(&mut [&mut ann], "You have no microphone");
+        sleep(Duration::from_millis(100));
+        ann.run_steps(2);
+        assert_eq!(count(&ann), 1);
+    }
+
+    #[test]
+    fn closing_the_window_leaves_the_room_first() {
+        let mut ann = window("closer");
+        click(&mut ann, "Start");
+        wait(&mut [&mut ann], "Copy invite");
+        let root = egui::ViewportId::ROOT;
+        let viewport = ann.input_mut().viewports.entry(root).or_default();
+        viewport.events.push(egui::ViewportEvent::Close);
+        ann.step();
+        assert!(ann.state().closing);
+        assert!(ann.state().room.as_ref().is_none_or(|r| r.leaving));
+        wait(&mut [&mut ann], "Start a room");
+    }
+}
