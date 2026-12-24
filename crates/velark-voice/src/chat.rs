@@ -485,10 +485,7 @@ impl Client {
             self.named.insert(member);
             let name = self.names.get(&member).map_or("somebody", String::as_str);
             self.note(if holders.contains(&member) {
-                format!(
-                    "* {name} has the secret of this room and can hear and read you, but has not \
-                     let you hear or read them."
-                )
+                format!("* you cannot hear or read {name} yet, but they can hear and read you.")
             } else {
                 format!(
                     "* {name} is here without the secret of this room, so you cannot hear or \
