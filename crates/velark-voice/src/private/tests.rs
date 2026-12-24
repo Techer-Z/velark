@@ -64,7 +64,7 @@ fn everybody_understands_everybody_whoever_came_first() {
     let people = [(5, "ann"), (2, "ben"), (9, "mia"), (1, "leo"), (7, "kim")];
     for (n, (id, name)) in people.into_iter().enumerate() {
         room.enter(person(id, name));
-        assert!(room.here.values().all(|p| !p.settling()));
+        assert!(room.here.values().all(|p| p.strangers().next().is_none()));
         for (from, name) in &people[..=n] {
             let heard = room.say(*from, "hello");
             assert_eq!(heard.len(), n);
