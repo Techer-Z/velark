@@ -2,6 +2,7 @@
 use crate::{
     device::Captured,
     process::{Gate, Processor},
+    reach,
     sound::{FRAME, Mixer, Packer, unpack},
 };
 use std::{
@@ -309,7 +310,8 @@ impl Client {
 
 /// Where the server is and who we are.
 pub struct Visit<'a> {
-    pub addr: SocketAddr,
+    /// Where the server may be. The first that answers with its key is taken.
+    pub addrs: &'a [SocketAddr],
     pub key: PublicKey,
     pub name: &'a str,
     /// Send what the microphone hears as it is, without cleaning it.
@@ -327,8 +329,7 @@ pub async fn join(
     say: Say,
 ) -> Result<(), Failure> {
     let started = Instant::now();
-    let identity = Identity::generate()?;
-    let mut node = Node::connect(visit.addr, visit.key, identity, Limits::default()).await?;
+    let mut node = reach::connect(visit.addrs, visit.key).await?;
     let room = match node.join(ROOM, visit.name.as_bytes()).await {
         Ok(room) => room,
         Err(JoinError::Refused(NAME_TAKEN)) => return Err("that name is taken".into()),
@@ -453,7 +454,7 @@ mod tests {
         let (say, ears) = (log.say(), voices.clone());
         let task = tokio::spawn(async move {
             let visit = Visit {
-                addr,
+                addrs: &[addr],
                 key,
                 name,
                 raw,
