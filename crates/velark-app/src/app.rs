@@ -60,6 +60,8 @@ struct InRoom {
     /// Nothing without a microphone.
     microphone: Option<bool>,
     invite: Option<(String, bool)>,
+    /// The invite that we came with, until it is remembered.
+    came_with: Option<String>,
     findable: Option<(String, String)>,
     copied: Option<Instant>,
 }
@@ -232,16 +234,21 @@ impl App {
             draft: String::new(),
             microphone: None,
             invite: None,
+            came_with: None,
             findable: None,
             copied: None,
         });
     }
 
-    fn join_pasted(&mut self) {
-        match read_invite(&self.pasted) {
+    fn join(&mut self, text: &str) {
+        match read_invite(text) {
             Ok(invite) => {
                 self.pasted.clear();
+                let text = invite.to_text();
                 self.go(Order::Join(invite));
+                if let Some(room) = &mut self.room {
+                    room.came_with = Some(text);
+                }
             }
             Err(e) => self.trouble = Some(e),
         }
@@ -282,6 +289,11 @@ impl App {
                     return;
                 }
             }
+        }
+        let came_with = room.came_with.take_if(|_| room.entered);
+        if came_with.is_some() && came_with != self.settings.last {
+            self.settings.last = came_with;
+            self.save();
         }
         // The raw input is current also while nothing is drawn.
         if call_user && !ctx.input(|i| i.raw.focused) {
@@ -353,20 +365,36 @@ impl App {
         }
     }
 
-    fn join_a_room(&mut self, ui: &mut Ui, ready: bool) {
-        let mut go = false;
+    fn join_a_room(&mut self, ui: &mut Ui, named: bool) {
+        let (mut go, mut again, mut forget) = (false, false, false);
         card(ui, |ui| {
             let label = ui.label(RichText::new("Join with an invite").strong());
             let edit = TextEdit::singleline(&mut self.pasted)
                 .hint_text("Paste what your friend sent you")
                 .desired_width(f32::INFINITY);
             let edit = ui.add(edit).labelled_by(label.id);
-            let ready = ready && !self.pasted.trim().is_empty();
+            let ready = named && !self.pasted.trim().is_empty();
             let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-            go = main_button(ui, ready, "Join") || (enter && ready);
+            ui.horizontal(|ui| {
+                go = main_button(ui, ready, "Join") || (enter && ready);
+                if self.settings.last.is_some() {
+                    let button = Button::new("Join the last room again");
+                    again = ui.add_enabled(named, button).clicked();
+                    forget = ui
+                        .button("Forget it")
+                        .on_hover_text("Deletes its invite from this computer.")
+                        .clicked();
+                }
+            });
         });
         if go {
-            self.join_pasted();
+            let pasted = self.pasted.clone();
+            self.join(&pasted);
+        } else if again && let Some(last) = self.settings.last.clone() {
+            self.join(&last);
+        } else if forget {
+            self.settings.last = None;
+            self.save();
         }
     }
 
@@ -947,6 +975,19 @@ mod tests {
         assert_eq!(ben.state().trouble, None);
         wait(&mut [&mut ann, &mut ben], "ben left");
         wait(&mut [&mut ann, &mut ben], "In the room: 1");
+
+        // Also after the program was closed, the way back is one press.
+        let kept = |ben: &Harness<App>| Settings::load(&ben.state().engine.folder).last;
+        assert!(kept(&ben).is_some());
+        click(&mut ben, "Join the last room again");
+        wait(&mut [&mut ann, &mut ben], "In the room: 2");
+        wait(&mut [&mut ben, &mut ann], "ann is quiet");
+        click(&mut ben, "Leave");
+        wait(&mut [&mut ben, &mut ann], "Start a room");
+        click(&mut ben, "Forget it");
+        assert_eq!(kept(&ben), None);
+        assert!(ben.query_by_label("Join the last room again").is_none());
+
         click(&mut ann, "End the room");
         wait(&mut [&mut ann], "Start a room");
     }
@@ -961,6 +1002,7 @@ mod tests {
         other.run_steps(2);
         click(&mut other, "Join");
         wait(&mut [&mut other, &mut ann], "That name is taken.");
+        assert_eq!(other.state().settings.last, None, "it never let us in");
         other.state_mut().pasted = "hello".into();
         other.run_steps(2);
         click(&mut other, "Join");

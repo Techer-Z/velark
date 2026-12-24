@@ -14,6 +14,7 @@ If your friends are not in your home, tick **Friends outside my home can join** 
 
 * **Mute** is also Ctrl+M (Cmd+M on a Mac). A green ring shows who is talking.
 * The slider under a name sets how loud *you* hear that person, from silent to twice as loud. It is remembered until you close the program.
+* **Join the last room again** brings you back to the last friend's room that let you in, as long as its host opens it again on the same computer and its address has not changed. **Forget it** deletes the invite from your computer.
 * **Show it to everybody in this network** lets others at home press **Search** and enter without an invite. The first time, they are asked to compare a code with yours, since anybody in a network can give a room your name.
 * **Sound** chooses the microphone and the speakers, before you enter a room.
 * Whoever opened the room ends it for everybody by leaving.
@@ -28,7 +29,7 @@ The programs are not signed, so your system warns about them.
 * **macOS**: allow it in System Settings, under Privacy & Security. It then asks for the microphone.
 * **Linux**: it needs Vulkan or OpenGL, and X11 or Wayland.
 
-It keeps the name, the choice of devices, the key of your room and the keys of rooms found nearby in `%APPDATA%\velark` on Windows, `~/Library/Application Support/velark` on macOS and `~/.config/velark` on Linux.
+It keeps the name, the choice of devices, the invite of the last room you joined, the key of your room and the keys of rooms found nearby in `%APPDATA%\velark` on Windows, `~/Library/Application Support/velark` on macOS and `~/.config/velark` on Linux.
 
 ## Build it
 

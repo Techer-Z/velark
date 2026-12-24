@@ -9,6 +9,7 @@ If in doubt, wear headphones. The README in the package says more.
 ## New in 0.3.0
 
 * **A window.** Start or join a room, see who is talking, chat, mute with Ctrl+M, choose the microphone and speakers, and set the volume of each person.
+* "Join the last room again" brings you back to a friend's room with one press.
 * "Friends outside my home can join" asks your router to let them in, and closes the port again when you leave. Not every router allows it.
 * A server with 64 talking clients no longer delivers some of the voice late, and one that hangs for a second gets over it in place of falling behind.
 * A port is no longer left open when the router's answer to the usual two protocols gets lost.
