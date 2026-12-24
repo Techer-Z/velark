@@ -215,8 +215,11 @@ impl Waiting {
             self.forget(&old);
         }
         match event {
-            // Not everything of this session has been told, so it is not current.
-            Event::Resynced { .. } if cause.is_some() && cause == self.deaf_to => return None,
+            // Not everything of this session has been told. So it is not current, and what
+            // was still on its way would follow a gap.
+            _ if cause.is_some() && cause == self.deaf_to && !outlives_overrun(&event) => {
+                return None;
+            }
             // A client always hears that it lost the server.
             Event::Connected { peer, .. } if self.role == Role::Server => {
                 self.unseen.insert(peer);
@@ -1122,6 +1125,23 @@ mod tests {
         check(&waiting);
         assert_eq!(waiting.events.len(), 1000 + FRAMES_WAITING);
         assert_eq!(waiting.events.back().map(|q| &q.event), Some(&frame(9999)));
+    }
+
+    #[test]
+    fn nothing_follows_what_was_thrown_away() {
+        let mut waiting = waiting();
+        waiting.most_by_peer = 100_000;
+        let mut push = |peer| {
+            let (cause, event) = message(peer, 60_000);
+            waiting.push(cause, event)
+        };
+        assert_eq!((push(1), push(2)), (None, None));
+        assert_eq!(push(1), Some(PeerId(1)));
+        // Already on its way when the session was given up.
+        assert_eq!(push(1), None);
+        check(&waiting);
+        let from: Vec<_> = waiting.events.iter().map(|q| q.cause).collect();
+        assert_eq!(from, [Some(PeerId(2))]);
     }
 
     #[test]
