@@ -13,6 +13,7 @@ Each kind of data gets the delivery it needs. A player position only matters whi
 | `velark` | QUIC, through Quinn, with mutual TLS | The original library: channels, control streams, media, reconnecting |
 | [`velark-native`](crates/velark-native/README.md) | Its own protocol directly on UDP | The newer engine: lower latency, repair of lost data, moving between networks |
 | [`velark-compare`](crates/velark-compare/README.md) | – | Sends the same traffic over `velark-native`, Quinn, ENet and plain UDP |
+| [`velark-timer`](crates/velark-timer/src/lib.rs) | winmm, Winsock | Precise waiting on Windows, for `velark-native` |
 
 The two libraries have separate APIs and cannot talk to each other. The plan is a framework on top with **rooms, shared state, remote calls, and direct connections through home routers**. None of these exist yet. The [framework design](docs/framework.md) describes them.
 

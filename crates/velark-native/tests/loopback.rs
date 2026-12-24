@@ -311,6 +311,15 @@ async fn bulk_grows_its_datagrams() {
                 each > average && each <= largest as u64,
                 "{each} of {largest}"
             );
+            // Loopback loses next to nothing. More means that late timers made delivered
+            // packets look lost, which used to take a quarter of the large ones on Windows.
+            let stats = client.endpoint().stats(id).unwrap();
+            assert!(
+                stats.packets_lost * 10 < stats.packets_sent,
+                "{} of {} packets of up to {largest} bytes lost",
+                stats.packets_lost,
+                stats.packets_sent
+            );
             client.rebind(any()).await.unwrap();
         }
         client.close(id, 0).await.unwrap();
