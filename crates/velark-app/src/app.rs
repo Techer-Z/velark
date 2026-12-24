@@ -31,8 +31,11 @@ const GROUND: Color32 = Color32::from_rgb(0x16, 0x1a, 0x20);
 
 /// Somebody counts as talking for this long after we last heard them.
 const TALKING: Duration = Duration::from_millis(300);
-/// The most lines of chat kept.
+/// The most lines of chat kept, and the most bytes in them.
 const LINES: usize = 1000;
+const KEPT: usize = 100_000;
+/// The most characters of one message. What is longer is cut.
+const LONGEST: usize = 2000;
 
 struct Line {
     /// Nobody for what the program has to say.
@@ -51,6 +54,8 @@ struct InRoom {
     /// Who is here, and when we last heard them.
     people: BTreeMap<String, Option<Instant>>,
     lines: VecDeque<Line>,
+    /// Bytes of text in `lines`.
+    kept: usize,
     draft: String,
     /// Nothing without a microphone.
     microphone: Option<bool>,
@@ -60,10 +65,20 @@ struct InRoom {
 }
 impl InRoom {
     fn say(&mut self, from: Option<String>, text: impl Into<String>) {
-        if self.lines.len() == LINES {
-            self.lines.pop_front();
+        let mut text = text.into();
+        // Every line is laid out for every picture, and others decide how long they are.
+        if let Some((end, _)) = text.char_indices().nth(LONGEST) {
+            text.truncate(end);
+            text.shrink_to_fit();
+            text.push('…');
         }
-        let text = text.into();
+        self.kept += text.len();
+        while self.lines.len() == LINES || self.kept > KEPT {
+            let Some(old) = self.lines.pop_front() else {
+                break;
+            };
+            self.kept -= old.text.len();
+        }
         self.lines.push_back(Line { from, text });
     }
 
@@ -207,6 +222,7 @@ impl App {
             lost: false,
             people: BTreeMap::new(),
             lines: VecDeque::new(),
+            kept: 0,
             draft: String::new(),
             microphone: None,
             invite: None,
@@ -648,6 +664,7 @@ fn chat(ui: &mut Ui, room: &mut InRoom) {
                 let clicked = main_button(ui, ready, "Send");
                 let edit = TextEdit::singleline(&mut room.draft)
                     .hint_text("Write to the room")
+                    .char_limit(LONGEST)
                     .desired_width(f32::INFINITY);
                 let edit = ui.add(edit);
                 let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
@@ -1011,5 +1028,33 @@ mod tests {
         eframe::App::on_exit(ann.state_mut(), None);
         let took = before.elapsed();
         assert!(took < Duration::from_secs(1), "took {took:?}");
+    }
+
+    /// Anybody in the room can send 64 KiB at once, and again. Laid out in full, a few
+    /// dozen such messages froze the window for seconds.
+    #[test]
+    fn huge_messages_do_not_fill_the_window() {
+        let mut ann = window("flooded");
+        click(&mut ann, "Start");
+        wait(&mut [&mut ann], "Copy invite");
+        let room = ann.state_mut().room.as_mut().unwrap();
+        for _ in 0..LINES {
+            room.say(Some("eve".into()), "ü ".repeat(30_000));
+        }
+        let kept: usize = room.lines.iter().map(|line| line.text.len()).sum();
+        assert!(kept <= KEPT, "{kept} bytes kept");
+        let last = &room.lines.back().unwrap().text;
+        assert!(last.starts_with("ü ü") && last.ends_with('…'), "not cut");
+        // What we write ourselves has to fit, or it would look sent and not be all there.
+        room.draft.clear();
+        let field = ann.get_by_role(egui::accesskit::Role::TextInput);
+        field.focus();
+        field.type_text(&"a".repeat(LONGEST + 100));
+        ann.run_steps(2);
+        assert_eq!(ann.state().room.as_ref().unwrap().draft.len(), LONGEST);
+        let before = Instant::now();
+        ann.step();
+        ann.step();
+        println!("two steps took {:?}", before.elapsed());
     }
 }
