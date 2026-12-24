@@ -5,6 +5,7 @@
 pub mod chat;
 mod conceal;
 pub mod device;
+pub mod door;
 mod drift;
 mod echo;
 mod fft;

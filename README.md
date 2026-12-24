@@ -21,7 +21,7 @@ Each kind of data gets the delivery it needs. A player position only matters whi
 
 The two libraries, `velark` and `velark-native`, have separate APIs and cannot talk to each other. `velark-kit` is built on the second. A server owns **rooms**. Their members send messages, see **shared state**, make **calls** to the server and send **streams** of voice or video frames. A client that loses the server dials again and joins its rooms again. The server sees everything, there is no end-to-end encryption between members. The [framework design](docs/framework.md) describes it.
 
-Not done: direct connections between clients through home routers, video capture, and any test between real devices.
+Not done: a relay for the few networks that let nobody in, video capture, and any test between real devices.
 
 Browsers are out of reach, because they do not offer raw UDP.
 
