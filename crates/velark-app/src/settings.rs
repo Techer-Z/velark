@@ -31,6 +31,8 @@ pub struct Settings {
     pub devices: Devices,
     /// The invite of the last room of a friend that let us in.
     pub last: Option<String>,
+    /// The name of the key for push to talk. Whether it is used is in `devices`.
+    pub talk_key: Option<String>,
 }
 impl Settings {
     /// Starts afresh if there is no file, and skips lines that make no sense.
@@ -45,6 +47,8 @@ impl Settings {
                 "speakers" => settings.devices.speakers = Some(value),
                 "last" => settings.last = Some(value),
                 "raw" => settings.devices.raw = value == "yes",
+                "talk" => settings.devices.push_to_talk = value == "hold",
+                "key" => settings.talk_key = Some(value),
                 _ => {}
             }
         }
@@ -57,6 +61,13 @@ impl Settings {
         lines.extend(self.devices.speakers.as_deref().map(|s| ("speakers", s)));
         lines.extend(self.last.as_deref().map(|l| ("last", l)));
         lines.push(("raw", if self.devices.raw { "yes" } else { "no" }));
+        let talk = if self.devices.push_to_talk {
+            "hold"
+        } else {
+            "always"
+        };
+        lines.push(("talk", talk));
+        lines.extend(self.talk_key.as_deref().map(|k| ("key", k)));
         let text: String = lines
             .iter()
             // The name of a device could be anything.
@@ -85,12 +96,16 @@ mod tests {
         };
         settings.devices.mic = Some("USB = good\nname=eve".into());
         settings.last = Some("vlk0".into());
+        settings.devices.push_to_talk = true;
+        settings.talk_key = Some("Caps Lock".into());
         settings.save(&folder).unwrap();
         let back = Settings::load(&folder);
         assert_eq!(back.name, "ann");
         assert_eq!(back.last.as_deref(), Some("vlk0"));
         assert_eq!(back.devices.mic.unwrap(), "USB = good name=eve");
         assert!(back.devices.speakers.is_none() && !back.devices.raw);
+        assert!(back.devices.push_to_talk);
+        assert_eq!(back.talk_key.as_deref(), Some("Caps Lock"));
         fs::write(folder.join(FILE), b"\xff\xfe nonsense").unwrap();
         assert_eq!(Settings::load(&folder).name, "");
     }
