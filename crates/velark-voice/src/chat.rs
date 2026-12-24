@@ -780,6 +780,7 @@ impl Client {
                 }
                 let listed: BTreeSet<u32> = self.names.keys().copied().collect();
                 self.release(|member, _| listed.contains(&member.get()));
+                self.settle().await;
             }
             Event::RejoinFailed { error, .. } => {
                 return Err(format!("not let back in: {error}").into());

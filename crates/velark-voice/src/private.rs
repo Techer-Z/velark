@@ -466,10 +466,10 @@ impl Private {
     }
 
     fn answer(&mut self, from: u32, hello: &[u8]) -> Option<Vec<u8>> {
-        // Once for each member, so that an old hello undoes nothing. It can come before we
-        // are told of the member.
-        let fresh = matches!(self.peers.get(&from), None | Some(Peer::Awaited));
-        if from >= self.me || !fresh {
+        // Once for each member, so that an old hello undoes nothing. And only for who is here:
+        // the room can pass on what somebody said after it told that they left, and who left
+        // is given no keys.
+        if from >= self.me || !matches!(self.peers.get(&from), Some(Peer::Awaited)) {
             return None;
         }
         let mut noise = self.noise(from, self.me)?;

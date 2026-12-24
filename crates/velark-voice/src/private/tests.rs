@@ -341,6 +341,7 @@ fn an_old_visit_cannot_be_played_again() {
         fresh.joined(2).unwrap()
     };
     let mut ben = person(2, "ben");
+    ben.joined(1);
     assert!(matches!(ben.receive(1, &hello), Got::Handshake(Some(_))));
     assert_eq!(ben.receive(1, &hello), Got::Refused, "once for each member");
 }
@@ -361,6 +362,7 @@ fn a_forged_step_does_not_spoil_the_genuine_one() {
         }
     };
     let hello = ann.joined(2).unwrap();
+    ben.joined(1);
     let answer = spoil(&mut ben, 1, &hello).unwrap();
     let keys = spoil(&mut ann, 2, &answer).unwrap();
     assert_eq!(spoil(&mut ben, 1, &keys), None);
@@ -443,4 +445,209 @@ fn a_number_made_up_far_ahead_is_cheap_the_second_time() {
     // Hashed anew each time, this takes many seconds in a test build.
     assert!(start.elapsed().as_secs() < 3, "{:?}", start.elapsed());
     assert!(matches!(ben.receive(1, &good), Got::Said { missed: 0, .. }));
+}
+
+/// What waits for somebody to take it.
+enum News {
+    Joined(u32),
+    Left(u32),
+    Message(u32, Vec<u8>),
+}
+
+/// A server that keeps to the rules, with a queue to and from everybody. What somebody said
+/// can be passed on after it was told that they left, as the server of the kit does it.
+struct Server {
+    dice: u64,
+    here: BTreeMap<u32, Private>,
+    down: BTreeMap<u32, VecDeque<News>>,
+    up: BTreeMap<u32, VecDeque<Vec<u8>>>,
+    gone: Vec<Private>,
+    next: u32,
+    counts: std::collections::BTreeSet<(u32, u32)>,
+}
+impl Server {
+    fn roll(&mut self, below: usize) -> usize {
+        self.dice ^= self.dice << 13;
+        self.dice ^= self.dice >> 7;
+        self.dice ^= self.dice << 17;
+        (self.dice >> 8) as usize % below.max(1)
+    }
+    fn send(&mut self, from: u32, body: Option<Vec<u8>>) {
+        if let Some(body) = body {
+            self.up.entry(from).or_default().push_back(body);
+        }
+    }
+    fn join(&mut self) {
+        let me = self.next;
+        self.next += 1;
+        let mut new = person(me, "p");
+        let others: Vec<u32> = self.here.keys().copied().collect();
+        for &other in &others {
+            self.down
+                .get_mut(&other)
+                .unwrap()
+                .push_back(News::Joined(me));
+            // As `meet_all` does it, before any event.
+            let hello = new.joined(other);
+            self.send(me, hello);
+        }
+        self.down
+            .insert(me, others.into_iter().map(News::Joined).collect());
+        self.here.insert(me, new);
+    }
+    fn leave(&mut self) {
+        let at = self.roll(self.here.len());
+        let Some(&who) = self.here.keys().nth(at) else {
+            return;
+        };
+        self.gone.extend(self.here.remove(&who));
+        self.down.remove(&who);
+        for queue in self.down.values_mut() {
+            queue.push_back(News::Left(who));
+        }
+    }
+    fn pass_on(&mut self) -> bool {
+        let waiting: Vec<u32> = (self.up.iter())
+            .filter(|(_, q)| !q.is_empty())
+            .map(|(m, _)| *m)
+            .collect();
+        let Some(&from) = waiting.get(self.roll(waiting.len())) else {
+            return false;
+        };
+        let body = self.up.get_mut(&from).unwrap().pop_front().unwrap();
+        for (_, queue) in self.down.iter_mut().filter(|(m, _)| **m != from) {
+            queue.push_back(News::Message(from, body.clone()));
+        }
+        true
+    }
+    fn take(&mut self) -> bool {
+        let waiting: Vec<u32> = (self.down.iter())
+            .filter(|(_, q)| !q.is_empty())
+            .map(|(m, _)| *m)
+            .collect();
+        let Some(&me) = waiting.get(self.roll(waiting.len())) else {
+            return false;
+        };
+        let news = self.down.get_mut(&me).unwrap().pop_front().unwrap();
+        let person = self.here.get_mut(&me).unwrap();
+        let out = match news {
+            News::Joined(who) => person.joined(who),
+            News::Left(who) => person.left(who),
+            News::Message(from, body) => {
+                let met = person.name(from).is_some();
+                match person.receive(from, &body) {
+                    Got::Handshake(reply) => reply,
+                    Got::Said { missed, .. } => {
+                        assert_eq!(missed, 0);
+                        None
+                    }
+                    // Keys and words of a friend are never to be refused.
+                    Got::Refused => {
+                        assert!(!met || body[1] == HELLO, "refused kind {}", body[1]);
+                        None
+                    }
+                }
+            }
+        };
+        self.send(me, out);
+        true
+    }
+    fn say(&mut self) {
+        let at = self.roll(self.here.len());
+        let Some((&me, person)) = self.here.iter_mut().nth(at) else {
+            return;
+        };
+        let said = person.say(b"words").unwrap();
+        let count = u32::from_be_bytes(said[6..10].try_into().unwrap());
+        assert!(self.counts.insert((me, count)), "a count used twice");
+        self.send(me, Some(said));
+    }
+    fn calm_down(&mut self) {
+        loop {
+            let passed = self.pass_on();
+            let taken = self.take();
+            if !passed && !taken {
+                break;
+            }
+        }
+    }
+}
+
+/// Whether `from` could still be read by who has this old key of theirs.
+fn follows(old: &Chain, now: &Chain) -> bool {
+    let mut root = old.root.clone();
+    (0..40).any(|_| {
+        let same = *root == *now.root;
+        root = derive(&root, b"next");
+        same
+    })
+}
+
+#[test]
+fn in_any_order_those_here_understand_each_other_and_nobody_else_does() {
+    for seed in 1..=150u64 {
+        let mut server = Server {
+            dice: seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1,
+            here: BTreeMap::new(),
+            down: BTreeMap::new(),
+            up: BTreeMap::new(),
+            gone: vec![],
+            next: 1,
+            counts: Default::default(),
+        };
+        let mut joins = 0;
+        for _ in 0..300 {
+            match server.roll(40) {
+                0 | 1 if joins < 12 => {
+                    server.join();
+                    joins += 1;
+                }
+                2 => server.leave(),
+                3..=6 => server.say(),
+                7..=20 => {
+                    server.pass_on();
+                }
+                _ => {
+                    server.take();
+                }
+            }
+        }
+        server.calm_down();
+        let present: Vec<u32> = server.here.keys().copied().collect();
+        for (&me, person) in &server.here {
+            let holders: Vec<u32> = person.holders().collect();
+            let others: Vec<u32> = present.iter().copied().filter(|m| *m != me).collect();
+            assert_eq!(holders, others, "seed {seed}: who has the keys of {me}");
+            assert!(person.strangers().next().is_none(), "seed {seed}");
+        }
+        for &from in &present {
+            let person = server.here.get_mut(&from).unwrap();
+            let said = person.say(b"at last").unwrap();
+            let frame = person.talk(b"frame").unwrap();
+            for (_, other) in server.here.iter_mut().filter(|(m, _)| **m != from) {
+                let got = other.receive(from, &said);
+                assert!(matches!(got, Got::Said { .. }), "seed {seed}");
+                assert!(other.hear(from, &frame).is_some(), "seed {seed}");
+            }
+            for old in &mut server.gone {
+                assert!(!matches!(old.receive(from, &said), Got::Said { .. }));
+                assert!(old.hear(from, &frame).is_none(), "seed {seed}");
+                if let Some(Peer::Met(friend)) = old.peers.get(&from) {
+                    let now = &server.here[&from].ours;
+                    assert!(!follows(&friend.chains.chat, &now.chat), "seed {seed}");
+                    assert!(!follows(&friend.chains.voice, &now.voice), "seed {seed}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_hello_passed_on_after_its_sender_left_gets_no_keys() {
+    let (mut ann, mut ben) = (person(1, "ann"), person(2, "ben"));
+    let hello = ann.joined(2).unwrap();
+    ben.joined(1);
+    ben.left(1);
+    assert_eq!(ben.receive(1, &hello), Got::Refused);
+    assert_eq!(ben.holders().count(), 0);
 }
