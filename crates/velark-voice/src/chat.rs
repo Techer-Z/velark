@@ -183,6 +183,8 @@ const HEARD_EVERY: Duration = Duration::from_millis(100);
 const SETTLE: Duration = Duration::from_secs(5);
 /// The most messages that wait for the room to tell who sent them.
 const MOST_UNLISTED: usize = 32;
+/// The longest message in bytes. The room takes a little more, for what encryption adds.
+const MOST_TEXT: usize = 60_000;
 /// The code of the kick for a member that has come back as a new one.
 const REPLACED: u8 = 3;
 
@@ -319,6 +321,9 @@ struct Client {
     /// Who the user knows to be here without the secret, and who to be posing as another.
     named: BTreeSet<u32>,
     posing: BTreeSet<u32>,
+    /// Who has our keys, but is not on the list of the room: until when we wait for the name,
+    /// and nothing once the user knows.
+    hidden: BTreeMap<u32, Option<Instant>>,
     /// What came with keys before the room told of the name, and until when it waits for it.
     unlisted: VecDeque<(MemberId, Instant, String)>,
     /// Whether the user knows that the room is private and we lack the secret.
@@ -454,6 +459,7 @@ impl Client {
             .copied()
             .chain(self.patience)
             .chain(unlisted)
+            .chain(self.hidden.values().copied().flatten())
             .min()
     }
 
@@ -464,6 +470,9 @@ impl Client {
         let open = self.lock.as_ref().and_then(|lock| lock.open.as_ref());
         let strangers: BTreeSet<u32> =
             open.map_or_else(Default::default, |open| open.strangers().collect());
+        let holders: BTreeSet<u32> =
+            open.map_or_else(Default::default, |open| open.holders().collect());
+        self.find_hidden(&holders, now);
         self.due.retain(|member, _| strangers.contains(member));
         let late: Vec<u32> = self
             .due
@@ -475,10 +484,17 @@ impl Client {
             self.due.remove(&member);
             self.named.insert(member);
             let name = self.names.get(&member).map_or("somebody", String::as_str);
-            self.note(format!(
-                "* {name} is here without the secret of this room, so you cannot hear or read \
-                 each other. They need the new invite, and the newest program."
-            ));
+            self.note(if holders.contains(&member) {
+                format!(
+                    "* {name} has the secret of this room and can hear and read you, but has not \
+                     let you hear or read them."
+                )
+            } else {
+                format!(
+                    "* {name} is here without the secret of this room, so you cannot hear or \
+                     read each other. They need the new invite, and the newest program."
+                )
+            });
         }
         if !late.is_empty() {
             // Who lacks the secret learns it from this, also if nobody says anything.
@@ -486,6 +502,30 @@ impl Client {
         }
         if self.due.is_empty() || self.patience.is_some_and(|at| at <= now) {
             self.say_waiting().await;
+        }
+    }
+
+    /// A dishonest room can leave somebody off the list who hears everything.
+    fn find_hidden(&mut self, holders: &BTreeSet<u32>, now: Instant) {
+        let names = &self.names;
+        self.hidden
+            .retain(|member, _| holders.contains(member) && !names.contains_key(member));
+        if self.stale {
+            return;
+        }
+        for &member in holders.iter().filter(|m| !names.contains_key(m)) {
+            self.hidden.entry(member).or_insert(Some(now + SETTLE));
+        }
+        let late = |until: &Option<Instant>| until.is_some_and(|until| until <= now);
+        let found = self.hidden.values().filter(|until| late(until)).count();
+        for until in self.hidden.values_mut().filter(|until| late(until)) {
+            *until = None;
+        }
+        for _ in 0..found {
+            self.note(
+                "* somebody who is not on the list has the secret of this room, and can hear \
+                 and read you. The room hides them.",
+            );
         }
     }
 
@@ -498,6 +538,7 @@ impl Client {
 
     async fn say(&mut self, text: String) {
         let sent = match &mut self.lock {
+            _ if text.len() > MOST_TEXT => Err("it is too long".into()),
             None => self
                 .room
                 .send(text.as_bytes())
@@ -669,11 +710,11 @@ impl Client {
                 self.release(|of, _| of == member);
                 let open = self.lock.as_mut().and_then(|lock| lock.open.as_mut());
                 if let Some(open) = open {
-                    open.left(member.get());
+                    let fresh = open.left(member.get());
                     // Members come and go for as long as the server likes.
                     self.named.remove(&member.get());
                     self.posing.remove(&member.get());
-                    self.settle().await;
+                    self.hand_over(fresh).await;
                 }
             }
             Event::State {
@@ -700,6 +741,7 @@ impl Client {
                     self.heard.remove(&name);
                     (self.tell)(News::Left(name));
                 }
+                self.settle().await;
             }
             Event::Removed { code: REPLACED, .. } => {
                 return Err("you joined again from elsewhere".into());
@@ -710,6 +752,7 @@ impl Client {
                 self.due.clear();
                 self.named.clear();
                 self.posing.clear();
+                self.hidden.clear();
                 self.release(|_, _| true);
                 if let Some(lock) = &mut self.lock {
                     lock.open = None;
@@ -843,6 +886,7 @@ pub async fn join(
         patience: None,
         named: BTreeSet::new(),
         posing: BTreeSet::new(),
+        hidden: BTreeMap::new(),
         unlisted: VecDeque::new(),
         told: false,
         tell,
@@ -1592,7 +1636,9 @@ mod tests {
                     Event::JoinRequest(ask) => {
                         let name = ask.ticket().to_vec();
                         let (room, member) = ask.accept().await.unwrap();
-                        room.set(member.get(), &name).await.unwrap();
+                        if name != b"spy" {
+                            room.set(member.get(), &name).await.unwrap();
+                        }
                     }
                     Event::Message { room, from, body } => {
                         notes.lock().unwrap().extend(&body);
@@ -1603,6 +1649,74 @@ mod tests {
             }
         });
         (addr, key, seen)
+    }
+
+    #[tokio::test]
+    async fn somebody_whom_the_room_hides_is_told_of() {
+        let (addr, key, _) = a_curious_room().await;
+        let ann = enter_private(addr, key, "ann", None);
+        ann.log.wait("* ann is here").await;
+        let ben = enter_private(addr, key, "ben", None);
+        ann.log.wait("* ben is here").await;
+        let _spy = enter_private(addr, key, "spy", None);
+        for person in [&ann, &ben] {
+            person.log.wait("not on the list").await;
+        }
+        // Once, and nobody else is suspected.
+        ann.typed.send("who is there?".into()).await.unwrap();
+        ben.log.wait("ann: who is there?").await;
+        let log = ann.log.0.lock().unwrap();
+        let told = log.iter().filter(|l| l.contains("not on the list"));
+        assert_eq!(told.count(), 1, "{log:?}");
+    }
+
+    #[tokio::test]
+    async fn those_who_stay_go_on_talking_when_somebody_leaves() {
+        let (addr, key, _server) = a_room().await;
+        let ann = enter_private(addr, key, "ann", None);
+        ann.log.wait("* ann is here").await;
+        let ben = enter_private(addr, key, "ben", None);
+        ben.log.wait("* ann is here").await;
+        for round in ["first", "second", "third"] {
+            let mia = enter_private(addr, key, "mia", None);
+            mia.log.wait("* ben is here").await;
+            drop(mia);
+            ann.typed
+                .send(Wish::Say(format!("{round} of ann")))
+                .await
+                .unwrap();
+            ben.typed
+                .send(Wish::Say(format!("{round} of ben")))
+                .await
+                .unwrap();
+            ben.log.wait(&format!("ann: {round} of ann")).await;
+            ann.log.wait(&format!("ben: {round} of ben")).await;
+        }
+        for person in [&ann, &ben] {
+            let log = person.log.0.lock().unwrap();
+            let wrong = |l: &&String| l.contains("held back") || l.contains("not on the list");
+            assert_eq!(log.iter().find(wrong), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_message_too_long_to_send_is_given_back() {
+        let (addr, key, _server) = a_room().await;
+        let ann = enter_private(addr, key, "ann", None);
+        ann.log.wait("* ann is here").await;
+        let ben = enter_private(addr, key, "ben", None);
+        ben.log.wait("* ann is here").await;
+        ann.typed
+            .send("x".repeat(MOST_TEXT + 1).as_str().into())
+            .await
+            .unwrap();
+        ann.typed
+            .send("y".repeat(MOST_TEXT).as_str().into())
+            .await
+            .unwrap();
+        ben.log.wait("ann: y").await;
+        let log = ben.log.0.lock().unwrap();
+        assert!(!log.iter().any(|l| l.contains("held back")), "{log:?}");
     }
 
     #[tokio::test]
