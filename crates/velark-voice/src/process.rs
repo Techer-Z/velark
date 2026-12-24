@@ -1,17 +1,19 @@
 //! Cleans what the microphone hears before it is sent, and holds back silence.
 use crate::{
-    echo::Canceller,
+    echo::{Canceller, Path},
     fft::{BLOCK, Fft},
+    level::Leveller,
     sound::FRAME,
     suppress::Suppressor,
 };
 use std::time::Duration;
 
-/// Echo cancelling, noise suppression and voice detection for one microphone.
+/// Echo cancelling, noise suppression, voice detection and volume for one microphone.
 pub struct Processor {
     fft: Fft,
     canceller: Canceller,
     suppressor: Suppressor,
+    leveller: Leveller,
 }
 impl Default for Processor {
     fn default() -> Self {
@@ -19,10 +21,17 @@ impl Default for Processor {
             fft: Fft::default(),
             canceller: Canceller::new(),
             suppressor: Suppressor::new(),
+            leveller: Leveller::default(),
         }
     }
 }
 impl Processor {
+    /// By how much the voice is turned up, in dB.
+    #[cfg(test)]
+    pub fn gain(&self) -> f32 {
+        self.leveller.gain()
+    }
+
     /// How many samples of what was played to hand to the next `process`. It is a frame,
     /// give or take the difference of the two clocks.
     pub fn wanted(&self) -> usize {
@@ -40,7 +49,10 @@ impl Processor {
         for (out, mic) in blocks.zip(mic.as_chunks::<BLOCK>().0) {
             let mic = mic.map(|s| f32::from(s) / 32768.0);
             let cancelled = self.canceller.process(&self.fft, &mic);
-            let (clean, talks) = self.suppressor.process(&self.fft, &cancelled);
+            let (mut clean, talks) = self.suppressor.process(&self.fft, &cancelled);
+            // While the speakers may be heard, the loudness could be theirs.
+            let ours = !cancelled.far || cancelled.path == Path::NoEcho;
+            self.leveller.process(&mut clean, talks, ours);
             *out = clean.map(|s| (s.clamp(-1.0, 1.0) * 32767.0) as i16);
             speech |= talks;
         }

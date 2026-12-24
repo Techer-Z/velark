@@ -642,8 +642,10 @@ mod with_tokio {
             Ok(())
         }
 
-        /// End a session and tell the peer.
+        /// End a session and tell the peer. What was queued is sent first, as far as
+        /// congestion control allows.
         pub async fn close(&mut self, id: ConnId, code: u16) -> io::Result<()> {
+            self.send_due(self.core.clock.now()).await;
             self.core.endpoint.close(id, code);
             self.send_due(self.core.clock.now()).await;
             Ok(())
