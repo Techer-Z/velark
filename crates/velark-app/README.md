@@ -18,6 +18,7 @@ If your friends are not in your home, tick **Friends outside my home can join** 
 * **Sound** chooses the microphone and the speakers, before you enter a room.
 * Whoever opened the room ends it for everybody by leaving.
 * If the connection breaks, it dials again by itself.
+* The window cuts a chat message at 2000 characters and keeps about the last 100 kB of chat.
 
 ## First start
 

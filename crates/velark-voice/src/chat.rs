@@ -463,6 +463,8 @@ pub struct Visit<'a> {
     pub name: &'a str,
     /// Send what the microphone hears as it is, without cleaning it.
     pub raw: bool,
+    /// How loud to play whom from the first frame on, by name. `Wish::Volume` changes it.
+    pub volumes: HashMap<String, f32>,
 }
 
 /// Talk until `Wish::Leave` or the end of `wishes`. The voices of the others go to `voices`. `ready`
@@ -490,7 +492,7 @@ pub async fn join(
         room,
         tell,
         names: BTreeMap::new(),
-        volumes: HashMap::new(),
+        volumes: visit.volumes,
         heard: HashMap::new(),
         voices,
         voice: None,
@@ -618,6 +620,7 @@ mod tests {
                 key,
                 name,
                 raw,
+                volumes: HashMap::new(),
             };
             join(visit, ears, ready, lines, tell).await
         });
@@ -884,6 +887,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_person_turned_down_before_we_enter_is_never_heard() {
+        let identity = Identity::generate().unwrap();
+        let key = identity.public();
+        let node = listen("127.0.0.1:0".parse().unwrap(), identity)
+            .await
+            .unwrap();
+        let addr = node.local_addr();
+        tokio::spawn(serve(node, Log::default().say()));
+        let ann = enter(addr, key, "ann", Some(400.0));
+        ann.log.wait("* ann is here").await;
+        let voices = Voices::default();
+        let (_typed, wishes) = mpsc::channel(8);
+        let visit_voices = voices.clone();
+        tokio::spawn(async move {
+            let visit = Visit {
+                addrs: &[addr],
+                key,
+                name: "ben",
+                raw: true,
+                volumes: HashMap::from([("ann".to_owned(), 0.0)]),
+            };
+            let tell: Tell = Arc::new(|_| {});
+            join(visit, visit_voices, || None, wishes, tell).await
+        });
+        let mut loudest = 0.0f32;
+        let mut beat = interval(Duration::from_millis(20));
+        for _ in 0..50 {
+            beat.tick().await;
+            let mut voices = voices.lock().unwrap();
+            for _ in 0..FRAME {
+                loudest = loudest.max(voices.next_sample().abs());
+            }
+        }
+        assert!(loudest < 0.001, "ann was heard at {loudest}");
+    }
+
+    #[tokio::test]
     async fn it_is_told_who_talks_and_only_while_they_do() {
         let identity = Identity::generate().unwrap();
         let key = identity.public();
@@ -909,6 +949,7 @@ mod tests {
                 key,
                 name: "ben",
                 raw: true,
+                volumes: HashMap::new(),
             };
             join(visit, Voices::default(), || None, wishes, tell).await
         });
