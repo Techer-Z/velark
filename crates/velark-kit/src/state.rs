@@ -466,7 +466,13 @@ impl Server {
             }
             table.members = members;
         }
-        self.next_tick = Some(now + self.interval);
+        // From when it was due, so that a timer that fires late does not stretch every
+        // tick. After longer than that from now, so that two ticks are never close.
+        let from = match self.next_tick {
+            Some(due) if now.duration_since(due) < self.interval / 4 => due,
+            _ => now,
+        };
+        self.next_tick = Some(from + self.interval);
         self.next_tick
     }
 }
@@ -1467,6 +1473,25 @@ mod tests {
         assert!(out.sends.is_empty());
         p.server.tick(start + Duration::from_millis(250), &mut out);
         assert!(!out.sends.is_empty());
+    }
+
+    #[test]
+    fn a_late_timer_does_not_delay_the_ticks_after_it() {
+        let mut p = Pair::new(Limits {
+            state_rate: 4,
+            ..Limits::default()
+        });
+        p.join(1);
+        let asked = p.join(2);
+        p.deliver(&asked);
+        let mut out = Out::default();
+        let start = p.now;
+        let mut tick = |ms| p.server.tick(start + Duration::from_millis(ms), &mut out);
+        let at = |ms| Some(start + Duration::from_millis(ms));
+        assert_eq!(tick(0), at(250));
+        assert_eq!(tick(253), at(500));
+        // Much later, what was missed is not made up for.
+        assert_eq!(tick(900), at(1150));
     }
 
     #[test]
