@@ -3,7 +3,7 @@
 //! A replacement session is a new authenticated connection. It inherits no
 //! sequence numbers, queued packets, readers or commands. The client sends a
 //! snapshot, the host answers with its own, and only then does either side get a
-//! [Session]. See `docs/recovery.md` for the exchange and its limits.
+//! [Session](crate::recovery::Session). See `docs/recovery.md` for the exchange and its limits.
 use crate::{
     control::{ControlPolicy, MAX_RECORD, StreamLimits, Writer},
     queue::{Admission, Pacer, Pending, Policy, Queue},
