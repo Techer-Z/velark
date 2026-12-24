@@ -271,7 +271,7 @@ impl App {
 
     fn start_screen(&mut self, ui: &mut Ui) {
         CentralPanel::default().show(ui, |ui| {
-            ScrollArea::vertical().show(ui, |ui| {
+            ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                 let width = ui.available_width().min(560.0);
                 ui.vertical_centered(|ui| {
                     ui.set_max_width(width);
@@ -508,7 +508,7 @@ impl eframe::App for App {
         }
     }
 
-    fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
+    fn on_exit(&mut self) {
         let _ = self.settings.save(&self.engine.folder);
         if let Some(room) = self.room.take() {
             room.call.finish();

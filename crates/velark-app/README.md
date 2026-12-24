@@ -25,7 +25,7 @@ The programs are not signed, so your system warns about them.
 
 * **Windows**: "More info", then "Run anyway". The firewall may ask too: whoever opens a room has to allow it.
 * **macOS**: allow it in System Settings, under Privacy & Security. It then asks for the microphone.
-* **Linux**: it needs OpenGL, and X11 or Wayland.
+* **Linux**: it needs Vulkan or OpenGL, and X11 or Wayland.
 
 It keeps the name, the choice of devices, the key of your room and the keys of rooms found nearby in `%APPDATA%\velark` on Windows, `~/Library/Application Support/velark` on macOS and `~/.config/velark` on Linux.
 
