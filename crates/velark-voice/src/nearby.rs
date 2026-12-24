@@ -186,7 +186,8 @@ pub async fn find(
             sent = socket.send_to(&question, target).await.map(drop).or(sent);
         }
         sent?;
-        loop {
+        // Asks for the time itself: `timeout_at` never ends while packets keep pouring in.
+        while Instant::now() < until {
             let Ok(received) = timeout_at(until, socket.recv_from(&mut packet)).await else {
                 break;
             };
@@ -254,6 +255,18 @@ pub fn remember(path: &Path, name: &str, key: &PublicKey) -> io::Result<()> {
     writeln!(file, "{} {name}", key_to_text(key))
 }
 
+/// Whether this can only be meant as a code. A room may call itself anything, also this.
+fn is_code(text: &str) -> bool {
+    let digits = text.replace('-', "");
+    digits.len() == 16 && digits.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Whether the user has reason to trust the key of this room: they gave its code, or were
+/// there before. Otherwise anybody in the network may have answered.
+pub fn vouched(room: &Room, wanted: &str, known: &Known) -> bool {
+    is_code(wanted) || known.get(&room.name.to_lowercase()) == Some(&room.key)
+}
+
 /// The room meant by `wanted`, which is its name or its code. Never guesses between two
 /// keys, and never takes another key for a name than the one remembered.
 pub fn choose<'a>(rooms: &'a [Room], wanted: &str, known: &Known) -> Result<&'a Room, String> {
@@ -262,6 +275,11 @@ pub fn choose<'a>(rooms: &'a [Room], wanted: &str, known: &Known) -> Result<&'a 
     let bare = |text: &str| text.replace('-', "");
     if let Some(room) = rooms.iter().find(|r| bare(&code(&r.key)) == bare(&lower)) {
         return Ok(room);
+    }
+    if is_code(wanted) {
+        return Err(format!(
+            "no room with the code {wanted} answered. `velark-voice find` lists those that do"
+        ));
     }
     let named: Vec<_> = rooms
         .iter()
@@ -324,6 +342,34 @@ mod tests {
         let (socket, addr) = socket().await;
         tokio::spawn(answer(socket, port, key(n), name.into()));
         addr
+    }
+
+    #[test]
+    fn a_name_that_looks_like_a_code_is_not_one() {
+        let posing = Room {
+            name: code(&[1; 32]),
+            key: [2; 32],
+            addrs: vec![([127, 0, 0, 1], 7000).into()],
+        };
+        let known = Known::new();
+        for wanted in [code(&[1; 32]), code(&[1; 32]).replace('-', "")] {
+            assert!(choose(std::slice::from_ref(&posing), &wanted, &known).is_err());
+        }
+    }
+
+    #[test]
+    fn a_room_is_vouched_for_by_its_code_or_an_earlier_visit() {
+        let room = Room {
+            name: "Ann".into(),
+            key: [1; 32],
+            addrs: vec![([127, 0, 0, 1], 7000).into()],
+        };
+        let (nobody, ann) = (Known::new(), Known::from([("ann".to_owned(), [1; 32])]));
+        let other = Known::from([("ann".to_owned(), [2; 32])]);
+        assert!(!vouched(&room, "ann", &nobody));
+        assert!(!vouched(&room, "ann", &other));
+        assert!(vouched(&room, "ANN", &ann));
+        assert!(vouched(&room, &code(&room.key), &nobody));
     }
 
     #[tokio::test]
