@@ -2,6 +2,7 @@
 #![doc = include_str!("../README.md")]
 #![forbid(unsafe_code)]
 
+mod bitrate;
 mod calls;
 mod event;
 mod handle;
@@ -11,10 +12,12 @@ mod jitter;
 mod keys;
 mod node;
 mod part;
+mod quality;
 mod reconnect;
 mod rooms;
 mod state;
 mod streams;
+mod video;
 mod wire;
 
 #[cfg(test)]
@@ -28,10 +31,12 @@ pub use jitter::Frame;
 pub use keys::{key_from_text, key_to_text, stored_identity};
 pub use node::{Error, Node};
 pub use part::{MemberId, PeerId, RoomId};
+pub use quality::{Grade, Quality};
 pub use rooms::{JoinError, JoinRequest, RoomError};
 pub use state::StateError;
-pub use streams::{Route, Stream, StreamError, StreamId, StreamKind};
+pub use streams::{Route, Stream, StreamError, StreamId, StreamKind, StreamStats};
 pub use velark_native::{Identity, PublicKey};
+pub use video::FrameKind;
 
 #[cfg(test)]
 mod attack;

@@ -73,9 +73,11 @@ impl Area {
             (3, 1) => Self::Calls,
             // Opens and closes keep the order of joins and leaves. Frames have a channel
             // for their kind of media.
-            (4, 2) if matches!(kind, 0x40 | 0x41 | 0x48 | 0x49) => Self::Streams,
+            (4, 2) if matches!(kind, 0x40 | 0x41 | 0x45 | 0x48 | 0x49 | 0x4d | 0x4e) => {
+                Self::Streams
+            }
             (4, 3) if matches!(kind, 0x42 | 0x4a) => Self::Streams,
-            (4, 5) if matches!(kind, 0x43 | 0x4b) => Self::Streams,
+            (4, 5) if matches!(kind, 0x43 | 0x44 | 0x4b | 0x4c) => Self::Streams,
             _ => return None,
         })
     }
@@ -133,9 +135,9 @@ mod tests {
         for kind in 0x40..=0x4f {
             let on: Vec<_> = (0..=255).filter(|&c| Area::of(kind, c).is_some()).collect();
             let expected: &[u8] = match kind {
-                0x40 | 0x41 | 0x48 | 0x49 => &[Channel::Messages as u8],
+                0x40 | 0x41 | 0x45 | 0x48 | 0x49 | 0x4d | 0x4e => &[Channel::Messages as u8],
                 0x42 | 0x4a => &[Channel::Voice as u8],
-                0x43 | 0x4b => &[Channel::Video as u8],
+                0x43 | 0x44 | 0x4b | 0x4c => &[Channel::Video as u8],
                 _ => &[],
             };
             assert_eq!(on, expected, "{kind:#x}");
