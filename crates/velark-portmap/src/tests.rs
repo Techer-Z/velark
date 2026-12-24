@@ -8,7 +8,7 @@ use std::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, UdpSocket},
-    time::{Instant, timeout},
+    time::{Instant, sleep, timeout},
 };
 
 const PUBLIC: Ipv4Addr = Ipv4Addr::new(93, 184, 7, 7);
@@ -72,8 +72,40 @@ struct Gateway {
     noise: bool,
     silent: bool,
     requests: Vec<Vec<u8>>,
+    /// Acts on a request to map, but its reply never arrives.
+    loses_map_replies: bool,
+    /// How many requests to remove do not arrive.
+    loses_removals: usize,
+    /// Whether it holds a forward.
+    holds: bool,
 }
 impl Gateway {
+    /// What it does with a datagram, and what comes back.
+    fn take(&mut self, q: &[u8]) -> Vec<Vec<u8>> {
+        self.requests.push(q.to_vec());
+        if self.silent {
+            return vec![];
+        }
+        let lifetime = match (q, self.speaks) {
+            ([2, ..], Speaks::Pcp) => &q[4..8],
+            ([0, 1, ..], Speaks::NatPmp) => &q[8..12],
+            _ => return self.reply(q),
+        };
+        if lifetime == [0; 4] {
+            if self.loses_removals > 0 {
+                self.loses_removals -= 1;
+                return vec![];
+            }
+            self.holds = false;
+        } else if self.result == 0 {
+            self.holds = true;
+            if self.loses_map_replies {
+                return vec![];
+            }
+        }
+        self.reply(q)
+    }
+
     fn reply(&self, q: &[u8]) -> Vec<Vec<u8>> {
         match (q.first(), self.speaks) {
             (Some(2), Speaks::Pcp) => {
@@ -134,6 +166,9 @@ async fn gateway(speaks: Speaks) -> (Net, UdpSocket, Arc<Mutex<Gateway>>) {
         noise: false,
         silent: false,
         requests: vec![],
+        loses_map_replies: false,
+        loses_removals: 0,
+        holds: false,
     }));
     let shared = state.clone();
     tokio::spawn(async move {
@@ -142,11 +177,7 @@ async fn gateway(speaks: Speaks) -> (Net, UdpSocket, Arc<Mutex<Gateway>>) {
             let Ok((n, from)) = socket.recv_from(&mut buf).await else {
                 continue;
             };
-            let replies = {
-                let mut g = shared.lock().unwrap();
-                g.requests.push(buf[..n].to_vec());
-                if g.silent { vec![] } else { g.reply(&buf[..n]) }
-            };
+            let replies = shared.lock().unwrap().take(&buf[..n]);
             for r in replies {
                 let _ = socket.send_to(&r, from).await;
             }
@@ -242,6 +273,76 @@ async fn it_renews_and_reports_a_new_address_and_a_lost_router() {
     state.lock().unwrap().silent = false;
     assert_eq!(event(&mut mapping).await, Event::Recovered(moved));
     mapping.close().await.unwrap();
+}
+
+/// The last datagrams of a test may still be on their way.
+async fn let_go(state: &Mutex<Gateway>) -> bool {
+    for _ in 0..100 {
+        if !state.lock().unwrap().holds {
+            return true;
+        }
+        sleep(Duration::from_millis(10)).await;
+    }
+    false
+}
+
+#[tokio::test]
+async fn a_forward_made_by_a_request_whose_reply_is_lost_is_removed() {
+    for speaks in [Speaks::Pcp, Speaks::NatPmp] {
+        let (net, _s, state) = gateway(speaks).await;
+        state.lock().unwrap().loses_map_replies = true;
+        assert_eq!(open_in(&net).await.err(), Some(Error::NoRouter));
+        assert!(let_go(&state).await);
+    }
+}
+
+#[tokio::test]
+async fn a_nat_pmp_removal_that_is_lost_is_sent_again() {
+    let (mut net, _s, state) = gateway(Speaks::NatPmp).await;
+    net.tries = vec![Duration::from_millis(60); 3];
+    {
+        let mut g = state.lock().unwrap();
+        g.loses_map_replies = true;
+        g.loses_removals = 1;
+    }
+    assert_eq!(open_in(&net).await.err(), Some(Error::NoRouter));
+    assert!(let_go(&state).await);
+}
+
+#[tokio::test]
+async fn giving_up_while_the_router_is_asked_removes_the_forward() {
+    for speaks in [Speaks::Pcp, Speaks::NatPmp] {
+        let (mut net, _s, state) = gateway(speaks).await;
+        net.tries = vec![Duration::from_secs(30); 2];
+        state.lock().unwrap().loses_map_replies = true;
+        // PCP asks first and is told no by a NAT-PMP gateway.
+        let gave_up = timeout(Duration::from_millis(300), open_in(&net)).await;
+        assert!(gave_up.is_err());
+        assert!(let_go(&state).await);
+    }
+}
+
+#[tokio::test]
+async fn nothing_is_left_at_the_gateway_when_upnp_takes_over() {
+    let (mut net, router) = router().await;
+    let (with_gateway, _s, state) = gateway(Speaks::NatPmp).await;
+    net.gateways = with_gateway.gateways;
+    state.lock().unwrap().loses_map_replies = true;
+    let mapping = open_in(&net).await.unwrap();
+    assert_eq!(mapping.protocol(), Protocol::Upnp);
+    assert!(!state.lock().unwrap().holds);
+    assert!(!router.lock().unwrap().forwards.is_empty());
+}
+
+#[tokio::test]
+async fn a_nat_pmp_renewal_without_an_answer_never_asks_for_removal() {
+    let (mut net, _s, state) = gateway(Speaks::NatPmp).await;
+    net.renew.1 = Duration::from_millis(30);
+    let mut mapping = open_in(&net).await.unwrap();
+    state.lock().unwrap().loses_map_replies = true;
+    assert_eq!(event(&mut mapping).await, Event::Failed(Error::NoRouter));
+    sleep(Duration::from_millis(300)).await;
+    assert!(state.lock().unwrap().holds);
 }
 
 #[tokio::test]
