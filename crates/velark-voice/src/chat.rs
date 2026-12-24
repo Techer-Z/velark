@@ -1,14 +1,15 @@
 //! The server and the client of the voice chat.
 use crate::{
     device::Captured,
-    sound::{Mixer, Packer, unpack},
+    process::{Gate, Processor},
+    sound::{FRAME, Mixer, Packer, unpack},
 };
 use std::{
     collections::{BTreeMap, HashMap},
     error::Error,
     net::SocketAddr,
     sync::{Arc, Mutex, MutexGuard},
-    time::Instant,
+    time::{Duration, Instant},
 };
 use tokio::sync::mpsc;
 use velark_kit::{
@@ -118,6 +119,8 @@ struct Client {
     /// Nothing while muted, without a session or without a microphone.
     voice: Option<Stream>,
     packer: Packer,
+    /// What cleans the microphone, unless that is switched off.
+    clean: Option<(Processor, Gate)>,
     started: Instant,
     has_mic: bool,
     muted: bool,
@@ -150,13 +153,41 @@ impl Client {
     }
 
     fn talk(&mut self, (at, frame): Captured) {
+        let at = at.saturating_duration_since(self.started);
+        let Some((processor, gate)) = &mut self.clean else {
+            self.send(at, &frame);
+            return;
+        };
+        // Also while muted, so that it keeps learning the echo.
+        let wanted = processor.wanted();
+        let far = self
+            .voices
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take_played(wanted);
+        let (frame, speech) = processor.process(&frame, &far);
+        if self.voice.is_none() {
+            // Nothing recorded while muted may follow later.
+            *gate = Gate::default();
+            return;
+        }
+        let mut through = [None, None];
+        gate.push(at, frame, speech, |at, frame| {
+            let free = usize::from(through[0].is_some());
+            through[free] = Some((at, *frame));
+        });
+        for (at, frame) in through.into_iter().flatten() {
+            self.send(at, &frame);
+        }
+    }
+
+    fn send(&mut self, at: Duration, frame: &[i16; FRAME]) {
         let Some(voice) = &self.voice else {
             return;
         };
-        let packed = self.packer.pack(&frame);
+        let packed = self.packer.pack(frame);
         // A frame that is not taken is a frame lost, which the listeners bridge.
-        let sent = voice.push(at.saturating_duration_since(self.started), &packed);
-        if sent == Err(StreamError::Closed) {
+        if voice.push(at, &packed) == Err(StreamError::Closed) {
             self.voice = None;
         }
     }
@@ -246,6 +277,8 @@ pub struct Visit<'a> {
     pub addr: SocketAddr,
     pub key: PublicKey,
     pub name: &'a str,
+    /// Send what the microphone hears as it is, without cleaning it.
+    pub raw: bool,
 }
 
 /// Talk until `/quit` or the end of `lines`. The voices of the others go to `voices`. `ready`
@@ -276,6 +309,7 @@ pub async fn join(
         voices,
         voice: None,
         packer: Packer::default(),
+        clean: (!visit.raw).then(Default::default),
         started,
         has_mic: mic.is_some(),
         muted: false,
@@ -315,8 +349,7 @@ pub async fn join(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sound::{FRAME, RATE};
-    use std::time::Duration;
+    use crate::sound::RATE;
     use tokio::time::{MissedTickBehavior, interval, sleep, timeout};
 
     #[derive(Clone, Default)]
@@ -345,6 +378,18 @@ mod tests {
     }
     /// `hertz` is what this person says all the time.
     fn enter(addr: SocketAddr, key: PublicKey, name: &'static str, hertz: Option<f32>) -> Person {
+        // A steady tone is noise to the cleaning, so it is off.
+        enter_as(addr, key, name, hertz, true)
+    }
+    /// Without `raw` the microphone is cleaned, and the tone comes in bursts of half a
+    /// second every two, as words would.
+    fn enter_as(
+        addr: SocketAddr,
+        key: PublicKey,
+        name: &'static str,
+        hertz: Option<f32>,
+        raw: bool,
+    ) -> Person {
         let (log, voices) = (Log::default(), Voices::default());
         let (typed, lines) = mpsc::channel(8);
         let ready = move || {
@@ -357,7 +402,12 @@ mod tests {
                 for n in 0.. {
                     beat.tick().await;
                     let at = |i| (turn * ((n * FRAME + i) % RATE as usize) as f32).sin();
-                    let frame = std::array::from_fn(|i| (at(i) * 8000.0) as i16);
+                    let loud = if raw || (50..75).contains(&(n % 100)) {
+                        8000.0
+                    } else {
+                        0.0
+                    };
+                    let frame = std::array::from_fn(|i| (at(i) * loud) as i16);
                     if frames.send((Instant::now(), frame)).await.is_err() {
                         break;
                     }
@@ -367,7 +417,12 @@ mod tests {
         };
         let (say, ears) = (log.say(), voices.clone());
         let task = tokio::spawn(async move {
-            let visit = Visit { addr, key, name };
+            let visit = Visit {
+                addr,
+                key,
+                name,
+                raw,
+            };
             join(visit, ears, ready, lines, say).await
         });
         Person {
@@ -450,6 +505,27 @@ mod tests {
         ann.task.await.unwrap().unwrap();
         ben.log.wait("* ann left").await;
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_cleaned_voice_arrives_through_the_room() {
+        let identity = Identity::generate().unwrap();
+        let key = identity.public();
+        let node = listen("127.0.0.1:0".parse().unwrap(), identity)
+            .await
+            .unwrap();
+        let addr = node.local_addr();
+        tokio::spawn(serve(node, Log::default().say()));
+        let ann = enter_as(addr, key, "ann", Some(400.0), false);
+        let ben = enter(addr, key, "ben", None);
+        ben.log.wait("* ann is here").await;
+        ann.log.wait("* ben is here").await;
+        // The first burst comes after a second: 8000 of 32768 over a quarter of the time.
+        let mut heard = 0.0;
+        for _ in 0..2 {
+            heard += ben.listen([400.0, 1000.0]).await.0[0] / 2.0;
+        }
+        assert!((0.02..0.12).contains(&heard), "{heard}");
     }
 
     #[tokio::test]

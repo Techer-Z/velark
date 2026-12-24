@@ -12,6 +12,11 @@ pub const PACKED: usize = 3 + FRAME / 2;
 const START: usize = 2 * FRAME;
 /// The clocks of two sound cards differ. More than `MOST` is cut back to `START`.
 const MOST: usize = 6 * FRAME;
+/// Samples that were played and are remembered for the echo canceller.
+const REMEMBERED: usize = 5 * FRAME;
+/// Fewer frames than `START` are played anyway after waiting this long, as a single frame
+/// before a pause would otherwise wait for the next word.
+const PATIENCE: usize = 4 * FRAME;
 /// Frames in a row that are made up when they are missing.
 const MADE_UP: u32 = 3;
 
@@ -175,16 +180,25 @@ struct Voice {
     level: f32,
     last: [i16; FRAME],
     number: u32,
+    /// Samples that passed since a frame came while not playing.
+    waited: usize,
 }
 
 /// Mixes everybody who talks. `K` names a voice.
 pub struct Mixer<K> {
     voices: HashMap<K, Voice>,
+    /// The newest samples that were played, not yet taken.
+    played: VecDeque<f32>,
+    taken: bool,
 }
 impl<K> Default for Mixer<K> {
     fn default() -> Self {
-        let voices = HashMap::new();
-        Self { voices }
+        Self {
+            voices: HashMap::new(),
+            // So that the audio callback never has to grow it.
+            played: VecDeque::with_capacity(REMEMBERED),
+            taken: false,
+        }
     }
 }
 impl<K: std::hash::Hash + Eq> Mixer<K> {
@@ -195,7 +209,9 @@ impl<K: std::hash::Hash + Eq> Mixer<K> {
             level: 0.0,
             last: [0; FRAME],
             number: number.wrapping_sub(1),
+            waited: 0,
         });
+        voice.waited = 0;
         let missing = number.wrapping_sub(voice.number).wrapping_sub(1);
         // After a longer gap it has run dry, and there is nothing to bridge.
         if voice.playing && missing <= MADE_UP {
@@ -228,17 +244,40 @@ impl<K: std::hash::Hash + Eq> Mixer<K> {
     pub fn next(&mut self) -> f32 {
         let mut sum = 0.0;
         for voice in self.voices.values_mut() {
-            voice.playing |= voice.waiting.len() >= START;
+            if !voice.playing && !voice.waiting.is_empty() {
+                voice.waited += 1;
+            }
+            voice.playing |= voice.waiting.len() >= START || voice.waited > PATIENCE;
             let next = if voice.playing {
                 voice.waiting.pop_front()
             } else {
                 None
             };
             voice.playing = next.is_some();
-            voice.level = next.unwrap_or(voice.level * 0.98);
+            // Cut to zero: a fade that goes on for ever ends in very slow numbers.
+            let faded = voice.level * 0.98;
+            voice.level = next.unwrap_or(if faded.abs() < 1e-6 { 0.0 } else { faded });
             sum += voice.level;
         }
-        sum.clamp(-1.0, 1.0)
+        let sum = sum.clamp(-1.0, 1.0);
+        if self.played.len() == REMEMBERED {
+            self.played.pop_front();
+        }
+        self.played.push_back(sum);
+        sum
+    }
+    /// The oldest `samples` of what was played and not yet taken, about as many as the
+    /// microphone has recorded meanwhile. Silence where nothing was.
+    pub fn take_played(&mut self, samples: usize) -> Vec<f32> {
+        // The speakers may have started long before the microphone.
+        if !self.taken && !self.played.is_empty() {
+            self.taken = true;
+            self.played
+                .drain(..self.played.len().saturating_sub(samples));
+        }
+        (0..samples.min(REMEMBERED))
+            .map(|_| self.played.pop_front().unwrap_or(0.0))
+            .collect()
     }
 }
 
@@ -362,6 +401,34 @@ mod tests {
             mixer.add(1, n, [16384; FRAME]);
         }
         assert_eq!(mixer.next(), 0.5);
+    }
+
+    #[test]
+    fn a_single_frame_is_played_after_a_while() {
+        let mut mixer = Mixer::default();
+        mixer.add(1, 0, [16384; FRAME]);
+        let all: Vec<f32> = (0..6 * FRAME).map(|_| mixer.next()).collect();
+        let first = all.iter().position(|s| *s > 0.4).unwrap();
+        assert_eq!(first, PATIENCE);
+        assert!(mixer.is_dry());
+    }
+
+    #[test]
+    fn what_was_played_can_be_taken_and_is_bounded() {
+        let mut mixer = Mixer::default();
+        mixer.add(1, 0, [16384; FRAME]);
+        mixer.add(1, 1, [16384; FRAME]);
+        for _ in 0..100 * FRAME {
+            mixer.next();
+        }
+        assert_eq!(mixer.played.len(), REMEMBERED);
+        mixer.add(1, 2, [16384; FRAME]);
+        mixer.add(1, 3, [16384; FRAME]);
+        for _ in 0..FRAME {
+            mixer.next();
+        }
+        assert_eq!(mixer.take_played(FRAME), [0.5; FRAME]);
+        assert_eq!(mixer.take_played(FRAME), [0.0; FRAME]);
     }
 
     #[test]
