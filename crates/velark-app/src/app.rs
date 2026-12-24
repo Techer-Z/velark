@@ -611,39 +611,42 @@ fn people(ui: &mut Ui, room: &mut InRoom, volumes: &mut HashMap<String, f32>) {
     ui.add_space(6.0);
     ScrollArea::vertical().show(ui, |ui| {
         for (name, heard) in &room.people {
-            let me = *name == room.me;
-            let left = heard.and_then(|at| TALKING.checked_sub(at.elapsed()));
-            if let Some(left) = left {
-                ui.ctx().request_repaint_after(left);
-            }
-            let muted = me && room.microphone == Some(false);
-            ui.horizontal(|ui| {
-                face(ui, name, left.is_some());
-                let shown = if me {
-                    format!("{name} (you)")
-                } else {
-                    name.clone()
-                };
-                ui.add(egui::Label::new(shown).truncate());
-                if muted {
-                    ui.label(RichText::new("muted").color(AMBER));
+            // By name, not by place: the list moves while a slider is held.
+            ui.push_id(name, |ui| {
+                let me = *name == room.me;
+                let left = heard.and_then(|at| TALKING.checked_sub(at.elapsed()));
+                if let Some(left) = left {
+                    ui.ctx().request_repaint_after(left);
                 }
+                let muted = me && room.microphone == Some(false);
+                ui.horizontal(|ui| {
+                    face(ui, name, left.is_some());
+                    let shown = if me {
+                        format!("{name} (you)")
+                    } else {
+                        name.clone()
+                    };
+                    ui.add(egui::Label::new(shown).truncate());
+                    if muted {
+                        ui.label(RichText::new("muted").color(AMBER));
+                    }
+                });
+                if !me {
+                    let mut percent = volumes.get(name).copied().unwrap_or(1.0) * 100.0;
+                    let slider = Slider::new(&mut percent, 0.0..=LOUDEST * 100.0)
+                        .step_by(5.0)
+                        .suffix(" %")
+                        .show_value(true);
+                    let slider = ui
+                        .add(slider)
+                        .on_hover_text(format!("How loud you hear {name}"));
+                    if slider.changed() {
+                        volumes.insert(name.clone(), percent / 100.0);
+                        room.call.wish(Wish::Volume(name.clone(), percent / 100.0));
+                    }
+                }
+                ui.add_space(8.0);
             });
-            if !me {
-                let mut percent = volumes.get(name).copied().unwrap_or(1.0) * 100.0;
-                let slider = Slider::new(&mut percent, 0.0..=LOUDEST * 100.0)
-                    .step_by(5.0)
-                    .suffix(" %")
-                    .show_value(true);
-                let slider = ui
-                    .add(slider)
-                    .on_hover_text(format!("How loud you hear {name}"));
-                if slider.changed() {
-                    volumes.insert(name.clone(), percent / 100.0);
-                    room.call.wish(Wish::Volume(name.clone(), percent / 100.0));
-                }
-            }
-            ui.add_space(8.0);
         }
         if let Some((name, code)) = &room.findable {
             ui.separator();
@@ -1055,5 +1058,33 @@ mod tests {
         ann.step();
         ann.step();
         println!("two steps took {:?}", before.elapsed());
+    }
+
+    /// The list is sorted by name, so who joins may push the others down while a slider is
+    /// held. The hand must not take hold of the newcomer's.
+    #[test]
+    fn a_slider_held_stays_with_its_person_when_others_join() {
+        let mut ann = window("mixer");
+        click(&mut ann, "Start");
+        wait(&mut [&mut ann], "Copy invite");
+        let news = |ann: &mut Harness<App>, news| {
+            ann.state_mut().room.as_mut().unwrap().news(news);
+            ann.run_steps(2);
+        };
+        news(&mut ann, News::Here("zed".into()));
+        let held = ann
+            .get_by_role(egui::accesskit::Role::Slider)
+            .rect()
+            .center();
+        ann.hover_at(held);
+        ann.drag_at(held);
+        ann.run_steps(2);
+        news(&mut ann, News::Here("bob".into()));
+        ann.hover_at(held + vec2(20.0, 0.0));
+        ann.run_steps(2);
+        ann.drop_at(held + vec2(20.0, 0.0));
+        ann.run_steps(2);
+        let volumes = &ann.state().volumes;
+        assert_eq!(volumes.get("bob"), None, "{volumes:?}");
     }
 }
