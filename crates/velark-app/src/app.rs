@@ -76,13 +76,13 @@ impl InRoom {
                     self.call.wish(Wish::Volume(name.clone(), volume));
                 }
                 if name != self.me {
-                    self.say(None, format!("{name} is here"));
+                    self.say(None, format!("{name} is here."));
                 }
                 self.people.insert(name, None);
             }
             News::Left(name) => {
                 self.people.remove(&name);
-                self.say(None, format!("{name} left"));
+                self.say(None, format!("{name} left."));
             }
             News::Heard(name) => {
                 if let Some(last) = self.people.get_mut(&name) {
@@ -97,21 +97,21 @@ impl InRoom {
             News::Lost { again } => {
                 self.lost = true;
                 let next = if again { ", trying again" } else { "" };
-                self.say(None, format!("the connection is gone{next}"));
+                self.say(None, format!("The connection is gone{next}."));
             }
             News::Back => {
                 self.lost = false;
-                self.say(None, "back in the room");
+                self.say(None, "Back in the room.");
             }
             News::Invite { invite, anywhere } => self.invite = Some((invite, anywhere)),
             News::NoNetwork { .. } => {
                 self.say(
                     None,
-                    "this computer is in no network, so nobody can join yet",
+                    "This computer is in no network, so nobody can join yet.",
                 );
             }
             News::Findable { name, code } => self.findable = Some((name, code)),
-            News::Note(text) => self.say(None, text.trim_start_matches("* ")),
+            News::Note(text) => self.say(None, sentence(&text)),
             News::Who(_) => {}
         }
         false
@@ -485,7 +485,8 @@ impl App {
             )
             .show(ui, |ui| leave = bar(ui, room));
         Panel::left("people")
-            .default_size(230.0)
+            .exact_size(250.0)
+            .resizable(false)
             .frame(Frame::new().fill(GROUND).inner_margin(12))
             .show(ui, |ui| people(ui, room, &mut self.volumes));
         CentralPanel::default().show(ui, |ui| chat(ui, room));
@@ -651,14 +652,6 @@ fn chat(ui: &mut Ui, room: &mut InRoom) {
         .auto_shrink(false)
         .stick_to_bottom(true)
         .show(ui, |ui| {
-            if room.people.len() < 2 && room.lines.is_empty() {
-                let text = if room.invite.is_some() {
-                    "You are the first one here. Copy the invite and send it to your friends."
-                } else {
-                    "Nobody has written anything yet."
-                };
-                ui.label(RichText::new(text).color(QUIET));
-            }
             for line in &room.lines {
                 match &line.from {
                     None => {
@@ -676,6 +669,17 @@ fn chat(ui: &mut Ui, room: &mut InRoom) {
                         });
                     }
                 }
+            }
+            if room.people.len() < 2
+                && let Some((_, anywhere)) = &room.invite
+            {
+                let friends = if *anywhere {
+                    "friends"
+                } else {
+                    "friends in your network"
+                };
+                let text = format!("You are alone here. Copy the invite and send it to {friends}.");
+                ui.label(RichText::new(text).color(AMBER));
             }
         });
 }
@@ -706,6 +710,13 @@ fn dress(ctx: &Context) {
         ] {
             state.corner_radius = round;
         }
+        // Buttons and the boxes to tick stand out from the cards.
+        let edge = Stroke::new(1.0, Color32::from_rgb(0x4b, 0x55, 0x63));
+        looks.widgets.inactive.bg_stroke = edge;
+        looks.widgets.inactive.bg_fill = Color32::from_rgb(0x2d, 0x34, 0x3e);
+        looks.widgets.inactive.weak_bg_fill = Color32::from_rgb(0x2d, 0x34, 0x3e);
+        looks.widgets.hovered.weak_bg_fill = Color32::from_rgb(0x3a, 0x43, 0x50);
+        style.spacing.window_margin = Margin::same(18);
     });
 }
 
@@ -818,6 +829,7 @@ mod tests {
         engine.addr = "127.0.0.1:0".parse().unwrap();
         Harness::builder()
             .with_size([860.0, 900.0])
+            .allow_missing_glyphs()
             .build_eframe(|cc| App::new(&cc.egui_ctx, engine))
     }
     /// Draw all windows until something shows in the first.
