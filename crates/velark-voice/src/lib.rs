@@ -1,0 +1,20 @@
+//! A voice chat over `velark-kit`: the rooms, the sound, and the devices. The programs
+//! `velark-voice` for the terminal and `velark-app` with a window are built on it.
+#![forbid(unsafe_code)]
+
+pub mod chat;
+mod conceal;
+pub mod device;
+mod drift;
+mod echo;
+mod fft;
+pub mod invite;
+mod level;
+pub mod nearby;
+mod process;
+mod reach;
+pub mod session;
+#[cfg(test)]
+mod simulation;
+pub mod sound;
+mod suppress;
