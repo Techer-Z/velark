@@ -1,7 +1,9 @@
 //! Sans-I/O endpoint: session table, handshakes and packet demultiplexing.
 use crate::{
     channel::ChannelConfig,
-    connection::{CloseReason, Connection, Fatal, MAX_CHANNELS, SendError, Sent, Stats, Tuning},
+    connection::{
+        Budget, CloseReason, Connection, Fatal, MAX_CHANNELS, SendError, Sent, Stats, Tuning,
+    },
     handshake::{
         COOKIE_REPLY, CookieJar, Extension, Identity, Init, Initiator, MAX_EARLY, PublicKey,
         Response, ResumeToken, Spent, TokenJar, token_id,
@@ -44,7 +46,7 @@ impl ConnId {
 #[derive(Clone, Debug)]
 pub struct Config {
     pub identity: Identity,
-    /// Client keys allowed to connect. Empty means no inbound sessions.
+    /// Client keys that may connect. [`Endpoint::allow`] adds more later.
     pub allowed_peers: HashSet<PublicKey>,
     pub channels: Vec<ChannelConfig>,
     /// Sessions of every kind, including unfinished handshakes. At most 65535.
@@ -52,6 +54,15 @@ pub struct Config {
     /// Inbound sessions whose client has not yet proved possession of the keys.
     pub max_half_open: usize,
     pub max_sessions_per_peer: usize,
+    /// Inbound sessions with keys that are not in `allowed_peers`, including unfinished
+    /// ones. They connect like others, except that their early messages are ignored, and the
+    /// application decides what they may do: see [`Endpoint::allow`]. 0, the default,
+    /// admits none. Keep it well below `max_sessions`, so that known clients find room.
+    pub max_strangers: usize,
+    /// The same from one address, or from one /64 network of IPv6. New keys cost nothing,
+    /// so `max_sessions_per_peer` does not hold strangers back.
+    /// Unfinished ones that have not proved their address do not count.
+    pub max_strangers_per_host: usize,
     /// Inbound handshakes that may reach public-key cryptography each second.
     pub handshakes_per_second: u32,
     /// How many of these may skip the proof that the client receives at its address, which
@@ -68,6 +79,16 @@ pub struct Config {
     /// suits ordinary networks. More helps where every link has jumbo frames. Only the
     /// Tokio driver goes beyond 1200, see [`Endpoint::allow_large_datagrams`].
     pub max_datagram: usize,
+    /// Payload bytes that all channels of one session may hold together for sending, on top
+    /// of each channel's own [`ChannelConfig::queue_bytes`]: waiting messages, and sent ones
+    /// until they are acknowledged or given up. `None`, the default, sets no such limit.
+    ///
+    /// Each channel has 4 KiB of this to itself, or an equal share if the limit is smaller
+    /// than that for every channel, so that bulk data cannot shut out urgent channels. The
+    /// rest is first come, first served. Beyond it a send returns [`SendError::Full`],
+    /// except that an unordered or latest channel first drops its own older messages.
+    /// Every channel's `max_message` must fit an idle session.
+    pub session_queue_bytes: Option<usize>,
 }
 impl Config {
     pub fn new(identity: Identity, channels: Vec<ChannelConfig>) -> Self {
@@ -78,11 +99,14 @@ impl Config {
             max_sessions: 1024,
             max_half_open: 64,
             max_sessions_per_peer: 4,
+            max_strangers: 0,
+            max_strangers_per_host: 8,
             handshakes_per_second: 200,
             quick_handshakes_per_second: 50,
             idle_timeout: time::Duration::from_secs(15),
             keepalive: Some(time::Duration::from_secs(5)),
             max_datagram: 1452,
+            session_queue_bytes: None,
         }
     }
     pub fn allow(mut self, peer: PublicKey) -> Self {
@@ -111,6 +135,10 @@ impl Config {
                 .keepalive
                 .is_some_and(|k| k < time::Duration::from_millis(1) || k > MAX_IDLE)
         {
+            return Err(ConfigError::Limits);
+        }
+        let room = Budget::new(self.session_queue_bytes, self.channels.len()).room(0);
+        if self.channels.iter().any(|c| c.max_message > room) {
             return Err(ConfigError::Limits);
         }
         Ok(())
@@ -534,7 +562,17 @@ impl Endpoint {
         }
     }
 
+    /// Accept `peer` from now on. A session that it has as a stranger continues and no
+    /// longer counts as one. Every key takes memory until it is revoked.
+    pub fn allow(&mut self, peer: PublicKey) {
+        self.config.allowed_peers.insert(peer);
+    }
+    /// Whether `peer` is known. If not, its sessions are those of a stranger.
+    pub fn is_allowed(&self, peer: &PublicKey) -> bool {
+        self.config.allowed_peers.contains(peer)
+    }
     /// Stop accepting `peer` and end its inbound and outbound sessions.
+    /// If strangers are admitted it can return as one.
     pub fn revoke(&mut self, peer: &PublicKey) {
         self.config.allowed_peers.remove(peer);
         let ids: Vec<_> = self
@@ -758,6 +796,7 @@ impl Endpoint {
             idle: self.config.idle_timeout.into(),
             keepalive: self.config.keepalive.map(Into::into),
             max_datagram: self.config.max_datagram,
+            queue_bytes: self.config.session_queue_bytes,
         }
     }
 
@@ -813,7 +852,7 @@ impl Endpoint {
         out: &mut [u8; MAX_DATAGRAM],
         sink: &mut impl FnMut(Event<'_>),
     ) -> Option<usize> {
-        if self.config.allowed_peers.is_empty() {
+        if self.config.allowed_peers.is_empty() && self.config.max_strangers == 0 {
             return None;
         }
         let init = Init::parse(datagram)?;
@@ -860,7 +899,8 @@ impl Endpoint {
         }
         let responder = init.respond(&self.config.identity)?;
         let peer = responder.peer;
-        if !self.config.allowed_peers.contains(&peer) {
+        let stranger = !self.is_allowed(&peer);
+        if stranger && !self.room_for_stranger(from.ip()) {
             return None;
         }
         // One dial may produce several valid INITs, with different cookies or from different
@@ -868,6 +908,9 @@ impl Endpoint {
         let early = responder
             .early()
             .filter(|(channel, data)| {
+                if stranger {
+                    return false;
+                }
                 let channels = &self.config.channels;
                 let c = channels.iter().find(|c| c.id == *channel && c.early);
                 c.is_some_and(|c| data.len() <= c.max_message)
@@ -943,6 +986,25 @@ impl Endpoint {
             self.report(sink);
         }
         Some(reply)
+    }
+
+    /// Strangers share a limited pool, and never hold more than half of the unfinished
+    /// handshakes, so that a crowd of them does not keep known clients out.
+    fn room_for_stranger(&self, ip: IpAddr) -> bool {
+        let (mut all, mut unfinished, mut near) = (0, 0, 0);
+        for e in self.entries.iter().flatten() {
+            let Kind::Open(s) = &e.kind else { continue };
+            if s.inbound && !self.is_allowed(&s.peer) {
+                all += 1;
+                unfinished += usize::from(s.half_open.is_some());
+                // Anybody can forge a request from here, which must not keep others out.
+                let proved = s.half_open.as_ref().is_none_or(|h| !h.quick);
+                near += usize::from(proved && host(e.addr.ip()) == host(ip));
+            }
+        }
+        all < self.config.max_strangers
+            && unfinished < self.config.max_half_open.div_ceil(2)
+            && near < self.config.max_strangers_per_host
     }
 
     /// Whether to answer a client that has not proved its address. Such requests may be
@@ -1185,8 +1247,24 @@ impl Entry {
 }
 
 #[cfg(test)]
+mod churn;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_session_limit_must_leave_room_for_the_largest_message() {
+        let limit = |bytes| {
+            let channels = vec![ChannelConfig::latest(1), ChannelConfig::reliable(2)];
+            let mut config = Config::new(Identity::generate().unwrap(), channels);
+            config.session_queue_bytes = Some(bytes);
+            Endpoint::new(time::Instant::now(), config).err()
+        };
+        assert_eq!(limit(68 * 1024), None);
+        assert_eq!(limit(68 * 1024 - 1), Some(ConfigError::Limits));
+        assert_eq!(limit(0), Some(ConfigError::Limits));
+    }
 
     /// More tokens are used than the server can remember. None of them may work again.
     #[test]

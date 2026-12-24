@@ -1,6 +1,7 @@
 # Framework design
 
-**Nothing described here exists yet.** This is the plan for `velark-kit`, a crate on top of
+**Only step 0 of this exists**, the skeleton in [`crates/velark-kit`](../crates/velark-kit/README.md).
+This is the plan for that crate on top of
 `velark-native`. It fixes the names, promises and boundaries, so that several people can
 build its parts at the same time and have them fit.
 
@@ -13,13 +14,16 @@ calls and streams. It does not know players, cameras or windows.
 
 ```rust,ignore
 // Server
-let mut node = Node::listen("0.0.0.0:7000".parse()?, identity, Limits::default()).await?;
-node.on_call(BUY, |ctx, request| shop.buy(ctx.peer(), request));
+let mut node = Node::listen("0.0.0.0:7000".parse()?, identity, allowed, Limits::default()).await?;
 loop {
     match node.next().await? {
-        Event::JoinRequest(ask) if may_enter(ask.peer(), ask.room()) => ask.accept(),
-        Event::JoinRequest(ask) => ask.refuse(NOT_INVITED),
-        Event::Message { room, from, body } => room.send_to_others(from, &body)?,
+        Event::JoinRequest(ask) if may_enter(ask.key(), ask.room()) => {
+            let (room, member) = ask.accept().await?;
+            room.set(member.get(), b"here").await?;
+        }
+        Event::JoinRequest(ask) => ask.refuse(NOT_INVITED).await?,
+        Event::Message { room, from, body } => room.send_to_others(from, &body).await?,
+        Event::Call(call) if call.method() == BUY => call.answer(shop.buy(call.peer(), call.body())).await?,
         _ => {}
     }
 }
@@ -27,14 +31,14 @@ loop {
 // Client
 let mut node = Node::connect(server_addr, server_key, identity, Limits::default()).await?;
 let room = node.join("lobby", ticket).await?;
-room.send(b"hello")?;                       // reliable, in order
+room.send(b"hello").await?;                 // reliable, in order
 let answer = node.call(BUY, &request, Duration::from_secs(2)).await?;
-let mic = room.open_stream(StreamKind::Voice)?;
+let mic = room.open_stream(StreamKind::Voice).await?;
 mic.push(captured_at, &opus_frame)?;        // in time or not at all
 match node.next().await? {
     Event::State { room, key, value } => world.apply(key, value),
     Event::Stream { from, frame, .. } => speakers.play(from, frame),
-    Event::Resynced { room } => world.mark_fresh(),
+    Event::Resynced { room } => world.mark_fresh(room.members().await?),
     _ => {}
 }
 ```
@@ -63,6 +67,7 @@ kit is a plain state machine without I/O, clock or task:
 ```rust,ignore
 trait Part {
     fn receive(&mut self, now: Instant, from: PeerId, body: &[u8], out: &mut Out) -> Result<(), Violation>;
+    fn moved(&mut self, now: Instant, membership: Membership, out: &mut Out);     // someone entered or left a room
     fn tick(&mut self, now: Instant, out: &mut Out) -> Option<Instant>;   // when to call again
     fn gone(&mut self, now: Instant, peer: PeerId, out: &mut Out);
 }
@@ -78,9 +83,9 @@ declares these for every session. Applications do not use the engine's channels 
 
 | Id | Mode | Priority | Carries |
 | ---: | --- | ---: | --- |
-| 0 | reliable | 0 | Hello, join, leave, errors |
+| 0 | reliable | 0 | Hello |
 | 1 | reliable | 32 | Calls and answers |
-| 2 | reliable | 64 | Room messages |
+| 2 | reliable | 64 | Joins, leaves, room messages, opening and closing of streams |
 | 3 | unordered, 150 ms | 16 | Voice frames |
 | 4 | unordered, 200 ms | 48 | State updates and their acknowledgements |
 | 5 | unordered, 250 ms | 96 | Video frames |
@@ -98,14 +103,28 @@ ids that do not belong to the sender are violations, and end the session. Applic
 bytes. A `serde` feature adds typed helpers on top and does not change the format.
 
 **Hello**, first message on channel 0 in both directions: kit version (2), feature bits (4),
-largest room message accepted (4), most calls in flight accepted (2). Peers use the lower
+largest room message accepted (4), most calls in flight accepted (2), keys (4) and bytes (4) of
+state that one room may hold. Peers use the lower
 version and the features both have. Without a common version the session closes with a code
-that says so. No other message is processed before the hello.
+that says so. Fields that a later version adds at the end are ignored.
 
-**Rooms.** A join holds a request id, a name of up to 64 bytes and a ticket of up to 1024
+**Welcome** answers a hello and is empty. A peer sends nothing else before the welcome,
+because channels do not wait for each other: a call could overtake a hello that got lost.
+This costs no extra round trip, since the welcome comes back together with the other hello.
+
+**Rooms.** A server refuses a join of a peer that accepts smaller messages or less state than
+the server is set to use. Limits are compared then and never again: afterwards the server's own
+limits count, for every member alike. A join holds a request id, a name of up to 64 bytes and a ticket of up to 1024
 bytes, which only the application understands. The answer assigns a room id (2) and a
-member id (4). Both are valid for this session only. Room messages carry the room id, and
+member id (4). A room id names the room while it exists, a member id is never used twice in a
+room. Room messages carry the room id, and
 the server stamps the sender's member id, which a client can therefore not forge.
+
+Every event about a room carries a `Room`. Only the `was` of `Rejoined` and `RejoinFailed` is a
+bare `RoomId`. A `Room` remembers which one it was, on a server the room and on a client the
+membership, and everything done with it fails once that has ended, so an id that has gone round
+never leads to another room. `RoomId` and `MemberId` convert to and from numbers for the
+application's own messages. Nothing trusts such a number without looking it up.
 
 **State.** Keys are 32-bit numbers and values up to 1024 bytes. The server is the only writer.
 Clients ask for changes through messages or calls. Each room has a tick, 20 per second by
@@ -116,24 +135,88 @@ so a lost update needs no repair: the next one contains it. A new member, or one
 behind the oldest remembered removal, gets a full snapshot on channel 6.
 
 **Calls.** A request holds an id (4), a method (2), the time the caller will still wait in
-milliseconds (4), and up to 60,000 bytes. An answer holds the id, a status and a body. The
-server drops requests whose time ran out before they started, and says so. A cancelled call
-may still have run.
+milliseconds (4), and up to 60,000 bytes (kind `0x30`). An answer (`0x31`) holds the id, a
+status (1: 0 answered, 1 refused with a code of 2 bytes, 2 not run, 3 let go of, so unknown)
+and a body. Either side may call. The callee drops requests whose time ran out before they
+started, and says so. A cancelled call may still have run, and counts until its answer left.
 
-**Streams.** A frame holds a stream id (2), a frame number (4), a capture time in
-microseconds (8) and one encoded unit. Receivers play voice through a jitter buffer that
-never waits longer than its limit.
+The engine ends a session whose channel queue overflows, so calls keep a window of their own.
+A side counts each request and answer that it sends, as 64 bytes at least, and has at most
+150,000 uncounted back. `SEEN` (`0x32`) holds the number of bytes (4) that have arrived since
+the last one, sent once that reaches 16 KiB. It is not counted itself. A request beyond the
+window is not sent. An answer beyond it waits.
+
+A callee holds at most about 4 MB for one peer. Each call that its application has not
+answered sets aside room for a full answer, for 64 calls, so no more run at once even if
+`Limits::calls` is higher. Further requests wait, unseen, in up to 256 KiB, and are otherwise
+not run.
+
+**Streams.** Only clients open them. The client gives each a stream id (2), from 1 upwards, not
+used again in the session. A kind (1) is 0 for voice and 1 for video.
+
+| Kind byte | Message | Channel | Layout after the kind byte |
+| ---: | --- | ---: | --- |
+| `0x40` | open | 2 | room (2), stream (2), kind (1) |
+| `0x41` | close | 2 | room (2), stream (2) |
+| `0x42` | voice frame | 3 | room (2), stream (2), number (4), capture time (8), data |
+| `0x43` | video frame | 5 | room (2), stream (2), number (4), capture time (8), data |
+| `0x48` | opened, from the server | 2 | room (2), member (4), stream (2), kind (1) |
+| `0x49` | closed, from the server | 2 | room (2), member (4), stream (2) |
+| `0x4a` | voice frame, from the server | 3 | room (2), member (4), stream (2), number (4), capture time (8), data |
+| `0x4b` | video frame, from the server | 5 | room (2), member (4), stream (2), number (4), capture time (8), data |
+
+The first four go from client to server. The server stamps the member id of the sender. Each
+kind is valid on its channel only. The capture time is in microseconds of the sender's clock,
+from an arbitrary start, so only differences mean anything. The frame number wraps around.
+
+Opening and closing share the channel of joins and leaves, so neither overtakes the membership
+it belongs to. Frames do not: one may arrive before its open, which creates the stream, or
+after its close. Frames for a room that the receiver is not in are ignored.
+
+* **Linger.** After a close, server and receiver each take late frames for 250 ms, then none.
+* **Frame size.** Voice data up to 2027 bytes, video data up to 256 KiB less 21 bytes.
+* **Ration.** Of each client the server relays 1000 frames a second (1000 at once) and 8 MB of
+  relayed messages a second (4 MB at once), over all its streams. The rest is dropped.
+* **Opens.** A client opens 16 at once and then one a second. The server announces 48 at once
+  and then two a second, and what is beyond that stays mute. It also ignores a stream beyond
+  its own limit of open ones. Neither is a violation.
+* **Keeping.** A client keeps 128 streams of others (`Limits::incoming_streams`) and drops the
+  one silent for longest to make room. A voice stream holds at most 64 frames and 64 KiB.
+* **Playout.** The jitter buffer covers 95 in a hundred recent frames. A frame plays at most
+  150 ms after it arrived, and at most 150 ms after the fastest recent path could have brought
+  it. Video is not delayed, and a frame older than one shown is dropped.
 
 ## Losing the connection
 
 The engine already survives a change of network and short outages. If a session does end:
 
-1. Calls without an answer finish with `Unknown`, and streams close.
-2. The client dials again with bounded, jittered delays. A refused key or ticket ends this.
-3. It joins its rooms again with the same tickets, as a new member. The application on the
-   server decides again.
-4. The client keeps showing the old state until the snapshot arrives, then reports
-   `Resynced`. Messages queued before the loss are returned to the application, not sent.
+1. Calls without an answer finish with `Unknown`, and streams close. Nothing is sent again:
+   calls and sends fail at once while there is no session.
+2. A client reports `Disconnected`, with `reconnecting` set, and dials again, after about 250 ms at first, then twice as
+   long each time up to 15 s, with jitter. Only a session that lasted 30 s starts the delays
+   over. It does not dial before the application has taken the `Disconnected`, so what waits
+   for a busy application stays bounded.
+3. It dials again after a lost or slow session and after a server that stopped. It does not
+   if the application on either side disconnected, the versions differ or the protocol was
+   broken. Then `reconnecting` is false, as it always is on a server. It gives up after
+   `Limits::reconnect` (5 minutes; zero never dials). Unless that is zero, `Node::next`
+   fails with `Error::Ended` once it dials no more. A refused key looks like a server that does
+   not answer, so it ends by giving up.
+4. It joins its rooms again with the same tickets, as a new member, and the application on
+   the server decides again. `Rejoined` names the new `Room` and the old id, before anything
+   else about that room. `RejoinFailed` says that the server refused, and the room is
+   forgotten. Until then `join` for that name gives `AlreadyJoined`, and `leave` on the old
+   `Room` stops it from being joined again. Everything else on an old `Room` gives `Gone`, streams `Closed`.
+   Rooms that were left or that the server removed us from are not joined again, and tickets
+   are kept only while in a room. Streams are not opened again.
+5. The values of a room are carried over. Only what differs is reported, removals included,
+   then `Resynced`.
+
+Room messages that were under way at the loss may or may not have arrived. The engine cannot
+tell, so they are not handed back.
+
+A server that did not notice the loss keeps the old member until its session times out, so a
+room can hold both for a few seconds.
 
 ## Limits
 
@@ -145,7 +228,8 @@ disconnected, and never slows down others.
 | Rooms joined | 8 |
 | Calls in flight | 64 |
 | Open streams | 8 |
-| Waiting to be sent | 1 MiB |
+| Room messages waiting to be sent | 1 MiB |
+| Events waiting for a busy server application | 4 MiB, 256 MiB for all sessions |
 
 | Per room | Default |
 | --- | ---: |
@@ -155,7 +239,16 @@ disconnected, and never slows down others.
 | Remembered removals | 4096 |
 
 Relaying one speaker to a full room costs 255 copies, encrypted one by one. So an application
-chooses who hears whom, for example the nearest speakers, with `room.route(stream, members)`.
+chooses who hears whom, for example the nearest speakers, with `room.route(member, route)`.
+
+When a client has 512 KiB on the way, `room.send` waits. A server never waits for a member, since
+that would slow down all others: whoever falls 1 MiB behind is disconnected as `Slow`. So is a
+client that makes more happen than the application of the server keeps up with. If all sessions
+together hold too much, the one with the most goes. `close` first tries for up to 3 seconds to
+deliver what was sent.
+
+A peer that says nothing for `Limits::idle_timeout` is gone: 15 s by default, held to 1 to 60.
+A probe goes out after a third of that in silence, at most 5 s, so a quiet session stays up.
 
 ## Trust
 
@@ -170,7 +263,7 @@ chooses who hears whom, for example the nearest speakers, with `room.route(strea
 1. **Clients unknown in advance.** `Config::allowed_peers` is fixed at the start, so a public
    server is impossible. It needs `Endpoint::allow` at run time, and an opt-in mode that
    admits any key into a small, separately limited pool until the application decides.
-2. **A queue limit across channels**, so that bulk data cannot use up a session's memory.
+2. **A queue limit across channels** exists as `Config::session_queue_bytes`, off by default.
 3. **Relaying without copies** would help large rooms. Optional.
 
 ## Building it
@@ -179,12 +272,12 @@ Step 0 comes first and alone. After it, A to D touch separate files and can run 
 
 | Step | Files | Done when |
 | --- | --- | --- |
-| 0. Skeleton | `lib.rs`, `node.rs`, `part.rs`, `wire.rs`, `hello.rs`, `sim.rs` | Two nodes say hello over real sockets and in simulation, and refuse a wrong version |
+| 0. Skeleton | `lib.rs`, `node.rs`, `hub.rs`, `part.rs`, `wire.rs`, `hello.rs`, `sim.rs` | Done. Two nodes say hello over real sockets and in simulation, and refuse a wrong version |
 | A. Rooms | `rooms.rs` | Join, refuse, leave, relay. A forged member id ends the session |
 | B. State | `state.rs` | 100 members converge at 20 % loss. A late joiner gets a snapshot |
 | C. Calls | `calls.rs` | At most once under loss, repeats and reconnects. Deadlines and `Unknown` work |
 | D. Voice | `streams.rs` | Frames play in order at 10 % loss, and none late |
-| E. Reconnect | `node.rs` | An outage of a minute ends in `Resynced`, and no call runs twice |
+| E. Reconnect | `reconnect.rs`, `node.rs` | An outage of a minute ends in `Resynced`, and no call runs twice |
 | F. Demo | `examples/room.rs` | Move, chat and talk in one room, from two devices |
 | G. Direct connections | separate crate | Two devices behind different home routers connect, or fall back to the server |
 

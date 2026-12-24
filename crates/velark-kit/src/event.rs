@@ -1,0 +1,201 @@
+//! What the application gets to see.
+use crate::{
+    calls::Call,
+    handle::{Handle, Room},
+    jitter::Frame,
+    part::{MemberId, PeerId, RoomId},
+    rooms::{JoinError, JoinRequest},
+    streams::{StreamId, StreamKind},
+};
+use velark_native::{CloseReason, PublicKey};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Event {
+    /// A peer proved that it owns `key` and speaks a version that we understand.
+    Connected { peer: PeerId, key: PublicKey },
+    /// The last event about this peer.
+    Disconnected {
+        peer: PeerId,
+        reason: Reason,
+        /// True on a client that is going to dial the server again, which it does after an
+        /// accident unless `Limits::reconnect` is zero. It may still give up later, and
+        /// `next` then returns `Error::Ended`. False means that no new session will come.
+        /// Always false on a server.
+        reconnecting: bool,
+    },
+    // ---- rooms ----
+    /// Server only: someone wants to join a room.
+    JoinRequest(JoinRequest),
+    /// On a client, `MemberId::SERVER` marks what the server says itself.
+    Message {
+        room: Room,
+        from: MemberId,
+        body: Vec<u8>,
+    },
+    /// Also reported on a client for those who were there when it joined. `peer` is only
+    /// known on the server.
+    MemberJoined {
+        room: Room,
+        member: MemberId,
+        peer: Option<PeerId>,
+    },
+    MemberLeft {
+        room: Room,
+        member: MemberId,
+        peer: Option<PeerId>,
+    },
+    /// Client only: the server put us out of the room. The end of the session is not
+    /// reported like this, `Disconnected` says it.
+    Removed { room: Room, code: u8 },
+    /// Client only: we are in a room again that we were in when the session was lost, as
+    /// a new member. `was` is the id it had then. The old `Room` fails with `Gone`.
+    Rejoined { room: Room, was: RoomId },
+    /// Client only: the server did not let us back in, so the room is forgotten.
+    RejoinFailed { was: RoomId, error: JoinError },
+    // ---- state ----
+    /// A value of a room changed. `None` means that the key was removed.
+    State {
+        room: Room,
+        key: u32,
+        value: Option<Vec<u8>>,
+    },
+    /// Client only, after `Rejoined`: the state of the room is current again. What differs
+    /// from before the loss was reported before this.
+    Resynced { room: Room },
+    // ---- calls ----
+    /// A peer asks for something. See `Call`.
+    Call(Call),
+    // ---- streams ----
+    /// A member started a stream. Always comes before its first frame.
+    StreamOpened {
+        room: Room,
+        from: MemberId,
+        stream: StreamId,
+        kind: StreamKind,
+    },
+    /// A frame to play or show now. Clients only.
+    Stream {
+        room: Room,
+        from: MemberId,
+        stream: StreamId,
+        kind: StreamKind,
+        frame: Frame,
+    },
+    StreamClosed {
+        room: Room,
+        from: MemberId,
+        stream: StreamId,
+    },
+}
+impl Event {
+    /// The room that it is about.
+    pub(crate) fn room(&self) -> Option<RoomId> {
+        match self {
+            Self::Message { room, .. }
+            | Self::MemberJoined { room, .. }
+            | Self::MemberLeft { room, .. }
+            | Self::Removed { room, .. }
+            | Self::Rejoined { room, .. }
+            | Self::State { room, .. }
+            | Self::StreamOpened { room, .. }
+            | Self::Stream { room, .. }
+            | Self::StreamClosed { room, .. }
+            | Self::Resynced { room } => Some(room.id),
+            Self::Connected { .. }
+            | Self::Disconnected { .. }
+            | Self::JoinRequest(_)
+            | Self::Call(_)
+            | Self::RejoinFailed { .. } => None,
+        }
+    }
+    /// Bytes that it holds beside itself.
+    pub(crate) fn payload(&self) -> usize {
+        match self {
+            Self::JoinRequest(ask) => 256 + ask.room().len() + ask.ticket().len(),
+            Self::Message { body, .. } => body.len(),
+            Self::State { value, .. } => value.as_ref().map_or(0, Vec::len),
+            Self::Call(call) => 128 + call.body().len(),
+            Self::Stream { frame, .. } => frame.data.len(),
+            _ => 0,
+        }
+    }
+    /// Parts know no handles. Give one to the events that the application can answer.
+    pub(crate) fn attach(&mut self, handle: &Handle) {
+        if let Self::Rejoined { room, .. } = self {
+            room.handle.take_notice();
+        }
+        // ---- rooms ----
+        match self {
+            Self::JoinRequest(ask) => ask.attach(handle),
+            Self::Rejoined { room, .. }
+            | Self::Message { room, .. }
+            | Self::MemberJoined { room, .. }
+            | Self::MemberLeft { room, .. }
+            | Self::Removed { room, .. }
+            | Self::State { room, .. }
+            | Self::StreamOpened { room, .. }
+            | Self::Stream { room, .. }
+            | Self::StreamClosed { room, .. }
+            | Self::Resynced { room } => room.handle = handle.at(room.handle.era()),
+            _ => {}
+        }
+        // ---- calls ----
+        if let Self::Call(call) = self {
+            call.attach(handle);
+        }
+    }
+}
+
+/// Why a session ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Reason {
+    /// This side ended it.
+    Local,
+    /// The application on the other side ended it with this code.
+    Remote(u8),
+    /// Nothing arrived for too long.
+    Lost,
+    /// The two sides have no version in common.
+    Version,
+    /// One side broke the protocol, or did not say hello in time.
+    Violation,
+    /// More had to be sent than the peer took.
+    Slow,
+    /// A newer session of the same key took its place.
+    Replaced,
+    /// The server stopped.
+    Shutdown,
+}
+/// The codes that the kit itself closes with. Those of the application are below 256.
+const VERSION: u16 = 0xff01;
+const VIOLATION: u16 = 0xff02;
+const SLOW: u16 = 0xff03;
+pub(crate) const SHUTDOWN: u16 = 0xff04;
+
+impl Reason {
+    /// What to tell the peer.
+    pub(crate) fn code(self) -> u16 {
+        match self {
+            Self::Version => VERSION,
+            Self::Violation => VIOLATION,
+            Self::Slow => SLOW,
+            Self::Shutdown => SHUTDOWN,
+            Self::Remote(code) => code.into(),
+            Self::Local | Self::Lost | Self::Replaced => 0,
+        }
+    }
+    pub(crate) fn from_engine(reason: CloseReason) -> Self {
+        match reason {
+            CloseReason::Local => Self::Local,
+            CloseReason::Peer(VERSION) => Self::Version,
+            CloseReason::Peer(SLOW) => Self::Slow,
+            CloseReason::Peer(SHUTDOWN) => Self::Shutdown,
+            CloseReason::Peer(code) => u8::try_from(code).map_or(Self::Violation, Self::Remote),
+            CloseReason::Idle | CloseReason::HandshakeTimeout => Self::Lost,
+            CloseReason::Protocol => Self::Violation,
+            CloseReason::Superseded => Self::Replaced,
+        }
+    }
+}

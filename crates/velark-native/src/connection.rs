@@ -26,6 +26,8 @@ const SILENCE: Duration = Duration::from_secs(1);
 const PACKET_CREDIT: usize = 256;
 /// Redundant bytes that can be saved up, about one large video frame.
 const MAX_CREDIT: usize = 64 * 1024;
+/// Bytes of [`crate::Config::session_queue_bytes`] set aside for each channel.
+const RESERVE: usize = 4096;
 const NO_CHANNEL: u8 = u8::MAX;
 /// Reserved so a slot index always differs from `NO_CHANNEL`.
 pub(crate) const MAX_CHANNELS: usize = 255;
@@ -62,7 +64,8 @@ pub enum SendError {
     NotConnected,
     UnknownChannel,
     TooLarge,
-    /// The reliable queue is full. Retry after acknowledgements arrive.
+    /// The reliable queue or the session's queue is full. Retry after acknowledgements
+    /// arrive.
     Full,
 }
 impl std::fmt::Display for SendError {
@@ -71,7 +74,7 @@ impl std::fmt::Display for SendError {
             Self::NotConnected => "session is not established",
             Self::UnknownChannel => "channel is not configured",
             Self::TooLarge => "message exceeds the channel limit",
-            Self::Full => "reliable queue is full",
+            Self::Full => "send queue is full",
         })
     }
 }
@@ -102,6 +105,10 @@ pub struct Stats {
     pub bytes_in_flight: u64,
     /// Times the peer proved a new address.
     pub migrations: u64,
+    /// Payload bytes held for sending on all channels: waiting, or sent and not yet
+    /// acknowledged or given up. An expired message is counted until the next timer
+    /// or until its room is needed. See [`crate::Config::session_queue_bytes`].
+    pub queued_bytes: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -110,6 +117,52 @@ pub(crate) struct Tuning {
     pub keepalive: Option<Duration>,
     /// Largest datagram to try, once `Connection::allow_large` says so.
     pub max_datagram: usize,
+    /// See [`crate::Config::session_queue_bytes`].
+    pub queue_bytes: Option<usize>,
+}
+
+/// What all channels of a session hold for sending, and what each may still take.
+///
+/// Every channel owns `reserve` bytes of the limit. The rest, the pool, is shared, so
+/// a channel that floods it cannot keep the others from sending.
+pub(crate) struct Budget {
+    pool: usize,
+    reserve: usize,
+    /// Held by all channels.
+    held: usize,
+    /// How much of that is beyond the channels' own reserves.
+    shared: usize,
+}
+impl Budget {
+    pub fn new(limit: Option<usize>, channels: usize) -> Self {
+        let channels = channels.max(1);
+        let reserve = limit.map_or(0, |l| RESERVE.min(l / channels));
+        Self {
+            pool: limit.map_or(usize::MAX, |l| l - reserve * channels),
+            reserve,
+            held: 0,
+            shared: 0,
+        }
+    }
+    /// The most that a channel may hold, if it holds `own` bytes now.
+    #[inline(always)]
+    pub fn room(&self, own: usize) -> usize {
+        let others = self.shared - own.saturating_sub(self.reserve);
+        self.reserve.saturating_add(self.pool - others)
+    }
+    /// Do something to a channel and account for what that took or released.
+    #[inline(always)]
+    fn track<R>(&mut self, c: &mut Channel, f: impl FnOnce(&mut Channel) -> R) -> R {
+        let before = c.held();
+        let result = f(c);
+        let after = c.held();
+        if after != before {
+            self.held = self.held - before + after;
+            self.shared = self.shared - before.saturating_sub(self.reserve)
+                + after.saturating_sub(self.reserve);
+        }
+        result
+    }
 }
 
 /// The session must end with this reason.
@@ -262,6 +315,7 @@ pub(crate) struct Connection {
     lookup: [u8; 256],
     /// Some channel may have a frame to send. Conservative, never falsely clear.
     backlog: bool,
+    pub budget: Budget,
 
     unacked: u32,
     /// An acknowledgement is owed by this time, `FAR` when nothing is owed.
@@ -318,6 +372,7 @@ impl Connection {
         for (i, c) in channels.iter().enumerate() {
             lookup[c.cfg.id as usize] = i as u8;
         }
+        let budget = Budget::new(tuning.queue_bytes, channels.len());
         let mut this = Self {
             remote_cid: keys.remote_cid,
             sealer: Sealer::new(&keys.send, &keys.transcript, now),
@@ -329,6 +384,7 @@ impl Connection {
             channels,
             lookup,
             backlog: false,
+            budget,
             unacked: 0,
             ack_by: Instant::FAR,
             hurry: false,
@@ -370,14 +426,38 @@ impl Connection {
             smoothed_rtt: self.recovery.rtt().map(Into::into),
             congestion_window: self.recovery.window(),
             bytes_in_flight: self.recovery.in_flight(),
+            queued_bytes: self.budget.held as u64,
             ..self.stats
         }
     }
     /// Queue a message that has not been sent yet. Its channel must exist.
     pub fn queue(&mut self, now: Instant, channel: u8, payload: &[u8]) {
         let i = self.lookup[channel as usize] as usize;
-        if let Some(c) = self.channels.get_mut(i) {
-            self.backlog |= c.enqueue(now, payload);
+        if let Ok(room) = self.admit(now, i, payload.len())
+            && let Some(c) = self.channels.get_mut(i)
+        {
+            self.backlog |= self.budget.track(c, |c| c.enqueue(now, payload, room));
+        }
+    }
+    /// The most channel `i` may hold, if that allows a message of `len` more bytes.
+    #[inline(always)]
+    fn admit(&mut self, now: Instant, i: usize, len: usize) -> Result<usize, SendError> {
+        let c = &self.channels[i];
+        let room = self.budget.room(c.held());
+        if c.admits(len, room) {
+            return Ok(room);
+        }
+        self.expire(now);
+        let c = &self.channels[i];
+        let room = self.budget.room(c.held());
+        c.admits(len, room).then_some(room).ok_or(SendError::Full)
+    }
+    /// Release what has aged out, on channels that may not have been visited lately.
+    fn expire(&mut self, now: Instant) {
+        for c in &mut self.channels {
+            if c.held() > 0 {
+                self.budget.track(c, |c| c.expire(now));
+            }
         }
     }
     /// Solicit an acknowledgement with the next transmission.
@@ -436,11 +516,13 @@ impl Connection {
         let i = self.lookup[channel as usize];
         let c = self
             .channels
-            .get_mut(i as usize)
+            .get(i as usize)
             .ok_or(SendError::UnknownChannel)?;
         if payload.len() > c.cfg.max_message {
             return Err(SendError::TooLarge);
         }
+        let room = self.admit(now, i as usize, payload.len())?;
+        let c = &mut self.channels[i as usize];
         // After a jump of numbers there are two acknowledgements to carry.
         let taken = if self.overtaken.is_some() { MAX_ACK } else { 0 };
         let direct = !self.backlog
@@ -448,7 +530,7 @@ impl Connection {
             && c.idle()
             && self.recovery.can_send(now);
         if !direct {
-            if !c.enqueue(now, payload) {
+            if !self.budget.track(c, |c| c.enqueue(now, payload, room)) {
                 return Err(SendError::Full);
             }
             self.backlog = true;
@@ -489,7 +571,8 @@ impl Connection {
         // The rest is bookkeeping, which the datagram need not wait for.
         emit(&out[..len]);
         self.pulse.beat(now, frame.small());
-        self.channels[i as usize].direct(now, payload);
+        let c = &mut self.channels[i as usize];
+        self.budget.track(c, |c| c.direct(now, payload, room));
         self.credit(end - extra);
         let mut segments = Segments::default();
         let segment = Segment {
@@ -681,13 +764,15 @@ impl Connection {
                     let before = w.at;
                     let allow_parity = self.credit >= redundant + MAX_FRAGMENT;
                     let mut small = false;
-                    let result = c.next_frame(now, &capacity, allow_parity, |d| {
-                        let fits = d.header_len(true) + d.payload.len() <= w.room();
-                        if fits {
-                            d.write(&mut w, true);
-                            small = d.small();
-                        }
-                        fits
+                    let result = self.budget.track(c, |c| {
+                        c.next_frame(now, &capacity, allow_parity, |d| {
+                            let fits = d.header_len(true) + d.payload.len() <= w.room();
+                            if fits {
+                                d.write(&mut w, true);
+                                small = d.small();
+                            }
+                            fits
+                        })
                     });
                     match result {
                         None => break,
@@ -1042,12 +1127,12 @@ impl Connection {
         }
         let ack = &ack;
         let next = self.sealer.next_pn();
-        let channels = &mut self.channels;
+        let (channels, budget) = (&mut self.channels, &mut self.budget);
         let mut ready = false;
         self.recovery.on_ack(now, next, ack, |s, fate| {
             let c = &mut channels[s.channel as usize];
             ready |= match fate {
-                Fate::Acked => c.acked(s.number, s.unit),
+                Fate::Acked => budget.track(c, |c| c.acked(s.number, s.unit)),
                 Fate::Lost => c.lost(s.number, s.unit),
             };
         })?;
@@ -1115,7 +1200,8 @@ impl Connection {
         for i in (0..16).filter(|i| mask >> i & 1 == 1) {
             let pn = newest.checked_sub(i)?;
             self.recovery.rebuilt(pn, |s| {
-                self.backlog |= channels[s.channel as usize].acked(s.number, s.unit);
+                let c = &mut channels[s.channel as usize];
+                self.backlog |= self.budget.track(c, |c| c.acked(s.number, s.unit));
             });
             self.shield.rebuilt(pn);
         }
@@ -1147,6 +1233,7 @@ impl Connection {
             return Err(Fatal(CloseReason::Idle));
         }
         self.opener.expire(now);
+        self.expire(now);
         let silent = |t: Instant| now.saturating_duration_since(t) >= SILENCE;
         if self.mtu.size() > BASE_DATAGRAM && self.awaiting.is_some_and(silent) {
             // Not a verdict on size, so look again as soon as anything is heard.
@@ -1171,6 +1258,17 @@ impl Connection {
 
 #[cfg(test)]
 impl Connection {
+    /// The counters against a count of every message held.
+    pub fn check_budget(&self) {
+        let each: Vec<_> = self.channels.iter().map(Channel::recount).collect();
+        for (c, &n) in self.channels.iter().zip(&each) {
+            assert_eq!(c.held(), n, "channel {}", c.cfg.id);
+        }
+        let shared = each.iter().map(|n| n.saturating_sub(self.budget.reserve));
+        assert_eq!(self.budget.held, each.iter().sum::<usize>());
+        assert_eq!(self.budget.shared, shared.sum::<usize>());
+        assert!(self.budget.shared <= self.budget.pool, "over the limit");
+    }
     /// Act on frames as if an authentic packet `pn` had brought them.
     pub fn pretend(&mut self, now: Instant, pn: u64, plain: &[u8]) -> Result<(), Fatal> {
         self.window.commit(pn);
