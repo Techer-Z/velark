@@ -32,7 +32,7 @@ async fn nowhere() -> (Net, UdpSocket) {
         ssdp: addr,
         tries: vec![Duration::from_millis(60); 2],
         ssdp_wait: Duration::from_millis(150),
-        http_wait: Duration::from_millis(500),
+        http_wait: Duration::from_secs(4),
         renew: (Duration::ZERO, Duration::from_secs(3600)),
         loopback: true,
     };
