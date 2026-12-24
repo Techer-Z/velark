@@ -60,6 +60,9 @@ struct Load {
     since: Instant,
     count: u32,
     busy: bool,
+    /// For tests, which must not depend on how fast the machine is.
+    #[cfg(test)]
+    always: bool,
 }
 impl Load {
     fn new(now: Instant) -> Self {
@@ -67,6 +70,8 @@ impl Load {
             since: now,
             count: 0,
             busy: false,
+            #[cfg(test)]
+            always: false,
         }
     }
     /// Count `datagrams` and tell whether there are many, judging by the last window.
@@ -79,6 +84,10 @@ impl Load {
             self.count = 0;
         }
         self.count = self.count.saturating_add(datagrams);
+        #[cfg(test)]
+        if self.always {
+            return true;
+        }
         self.busy
     }
 }
@@ -1018,7 +1027,12 @@ mod tests {
         let (host, limits) = (Identity::generate().unwrap(), Limits::default());
         let key = host.public();
         let local = "127.0.0.1:0".parse().unwrap();
-        let mut server = Node::listen(local, host, keys, limits).await.unwrap();
+        let mut config = config(host, &limits);
+        config.allowed_peers.extend(keys);
+        let socket = AsyncSocket::listen(local, config).await.unwrap();
+        let mut driver = Driver::new(Role::Server, socket, Hub::new(Role::Server, &limits));
+        driver.load.always = true;
+        let mut server = Node::run(driver, Inbox::new(Role::Server)).unwrap();
         let addr = server.local_addr();
         tokio::spawn(async move {
             loop {
@@ -1058,7 +1072,7 @@ mod tests {
         }
         soon(async { while all.join_next().await.transpose().unwrap().is_some() {} }).await;
         let gathered = GATHERED.load(std::sync::atomic::Ordering::Relaxed) - before;
-        assert!(gathered > 0, "it was never busy, so this showed nothing");
+        assert!(gathered > 0, "nothing was gathered, so this showed nothing");
     }
 
     #[test]
