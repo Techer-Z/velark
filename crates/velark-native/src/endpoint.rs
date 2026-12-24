@@ -15,7 +15,7 @@ use crate::{
 use ring::rand::{SecureRandom, SystemRandom};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     time,
 };
 use zeroize::Zeroizing;
@@ -27,6 +27,8 @@ const HANDSHAKE_RETRY: Duration = Duration::from_millis(250);
 const DIAL_LIFETIME: u32 = 20;
 /// An address can be probed with at most this many cookies per attempt.
 const MAX_COOKIES: u8 = 8;
+/// Half-open sessions of one dial. There is more than one only if the client moves meanwhile.
+const MAX_PER_DIAL: usize = 4;
 const MAX_IDLE: time::Duration = time::Duration::from_secs(60);
 
 /// Opaque session handle, valid until its [`Event::Closed`].
@@ -235,6 +237,16 @@ pub struct Endpoint {
     handshake_credit: u32,
     quick_credit: u32,
     credit_at: Instant,
+    /// Handshakes of this second by host, so that none uses up the credit of all.
+    by_host: HashMap<IpAddr, u32>,
+}
+/// The part of an address that one host cannot vary at will.
+fn host(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        // Networks hand out 64 bits to every subscriber.
+        IpAddr::V6(ip) => IpAddr::V6((u128::from(ip) >> 64 << 64).into()),
+        ip => ip,
+    }
 }
 
 impl Endpoint {
@@ -268,6 +280,7 @@ impl Endpoint {
             handshake_credit: config.handshakes_per_second,
             quick_credit: config.quick_handshakes_per_second,
             credit_at: now,
+            by_host: HashMap::new(),
             config,
         })
     }
@@ -836,7 +849,13 @@ impl Endpoint {
             }
             return None;
         }
-        if self.attempts.len() >= self.config.max_half_open || !self.handshake_allowed(now) {
+        // Every address can get a cookie of its own for a recorded INIT.
+        let same = self.attempts.keys();
+        let same = same.filter(|a| (a.1, a.2) == (init.cid, init.nonce));
+        if self.attempts.len() >= self.config.max_half_open
+            || same.count() >= MAX_PER_DIAL
+            || !self.handshake_allowed(now, proven.then_some(ip))
+        {
             return None;
         }
         let responder = init.respond(&self.config.identity)?;
@@ -951,15 +970,27 @@ impl Endpoint {
     fn refill(&mut self, now: Instant) {
         if now.saturating_duration_since(self.credit_at) >= Duration::from_secs(1) {
             self.credit_at = now;
+            self.by_host.clear();
             self.handshake_credit = self.config.handshakes_per_second;
             self.quick_credit = self.config.quick_handshakes_per_second;
         }
     }
-    fn handshake_allowed(&mut self, now: Instant) -> bool {
+    /// `proven` is the address of the client if it receives there. A forged request must not
+    /// count against the address it names.
+    fn handshake_allowed(&mut self, now: Instant, proven: Option<IpAddr>) -> bool {
         self.refill(now);
-        let allowed = self.handshake_credit > 0;
-        self.handshake_credit = self.handshake_credit.saturating_sub(1);
-        allowed
+        if self.handshake_credit == 0 {
+            return false;
+        }
+        if let Some(ip) = proven {
+            let used = self.by_host.entry(host(ip)).or_default();
+            if *used >= self.config.handshakes_per_second.div_ceil(4) {
+                return false;
+            }
+            *used += 1;
+        }
+        self.handshake_credit -= 1;
+        true
     }
 
     /// A newly confirmed session replaces the oldest ones above the per-peer cap.

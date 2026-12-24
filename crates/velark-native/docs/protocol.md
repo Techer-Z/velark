@@ -47,8 +47,8 @@ this holds, and otherwise asks:
 * Fewer than a quarter of `max_half_open` sessions, and of `max_sessions`, wait for
   clients that were answered this way.
 * At least a quarter of `max_sessions` is free.
-* No half-open session has the same client id and nonce. One recorded INIT cannot open
-  several.
+* No half-open session has the same client id and nonce. With a cookie, up to four may
+  have them, since a client can move while it dials. One recorded INIT cannot fill the table.
 
 An attacker can use up this allowance with forged requests. Then everybody is asked for a
 cookie, and three quarters of all slots and handshakes are left for those who return it.
@@ -142,6 +142,10 @@ sender also jumps to the next epoch boundary after 120 seconds of key use. No
 negotiation is involved. A receiver tries the next epoch's key when a packet
 number calls for it, and moves on only if that packet authenticates. It keeps the
 previous key for 3 seconds for reordered packets.
+
+A jump leaves the replay window behind, so packets that it overtakes are dropped
+whatever their key. Repairs replace what is reliable or repaired. The acknowledgement
+of what arrived before the jump goes out as a frame of its own.
 
 ## DATA packets
 
@@ -444,8 +448,9 @@ packet. Long-term private keys, the OS random source and both hosts are trusted.
   towards itself, limited by the 1024-packet window.
 * An attacker who forges source addresses can use up the requests that are answered
   without a cookie. New clients then need a round trip more.
-* The handshake rate limit is global, so an attacker with many real addresses can
-  delay new sessions. An accepted handshake also runs on the thread that serves
+* One host, or one IPv6 /64, gets at most a quarter of the handshakes allowed per second.
+  An attacker with several real addresses can still use up all of them and delay new
+  sessions. Clients behind one address share its part. An accepted handshake also runs on the thread that serves
   existing sessions and delays them by its public-key work.
 * CLOSE is sent once. If it is lost the peer waits for its idle timeout.
 * An early message has weaker protection than the rest of a session. Whoever steals the
