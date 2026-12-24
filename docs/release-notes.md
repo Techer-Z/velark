@@ -12,6 +12,7 @@ If in doubt, wear headphones. The README in the package says more.
 * "Friends outside my home can join" asks your router to let them in, and closes the port again when you leave. Not every router allows it.
 * A server with 64 talking clients no longer delivers some of the voice late, and one that hangs for a second gets over it in place of falling behind.
 * A port is no longer left open when the router's answer to the usual two protocols gets lost.
+* The licences of everything built into the programs are in the package, which 0.1.0 and 0.2.0 lacked.
 
 0.2.0 and 0.3.0 can talk to each other.
 

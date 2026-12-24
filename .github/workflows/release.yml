@@ -108,6 +108,9 @@ jobs:
           cp "target/release/velark-voice$exe" "$pack/"
           cp "target/release/examples/room$exe" "$pack/velark-room$exe"
           cp LICENSE "$pack/"
+          python=$(command -v python3 || command -v python)
+          "$python" .github/licenses.py velark-app velark-voice velark-kit > "$pack/LICENSES-OF-OTHERS.txt"
+          grep -q "SIL OPEN FONT LICENSE" "$pack/LICENSES-OF-OTHERS.txt"
           cp crates/velark-app/README.md "$pack/README.md"
           cp crates/velark-voice/README.md "$pack/README-terminal.md"
           if [ "$RUNNER_OS" = Windows ]; then
