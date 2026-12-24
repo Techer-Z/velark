@@ -1,0 +1,474 @@
+//! The server and the client of the voice chat.
+use crate::{
+    device::Captured,
+    sound::{Mixer, Packer, unpack},
+};
+use std::{
+    collections::{BTreeMap, HashMap},
+    error::Error,
+    net::SocketAddr,
+    sync::{Arc, Mutex, MutexGuard},
+    time::Instant,
+};
+use tokio::sync::mpsc;
+use velark_kit::{
+    Error as NodeError, Event, Identity, JoinError, Limits, MemberId, Node, PeerId, PublicKey,
+    Room, Stream, StreamError, StreamId, StreamKind,
+};
+
+pub type Failure = Box<dyn Error + Send + Sync>;
+/// Where lines for the user go.
+pub type Say = Arc<dyn Fn(String) + Send + Sync>;
+/// Everybody we hear.
+pub type Voices = Arc<Mutex<Mixer<(MemberId, StreamId)>>>;
+
+const ROOM: &str = "voice";
+/// Refusal codes.
+const BAD_NAME: u8 = 1;
+const NAME_TAKEN: u8 = 2;
+/// The code of the kick for a member that has come back as a new one.
+const REPLACED: u8 = 3;
+
+pub fn good_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 32 && !name.chars().any(|c| c.is_control() || c == ' ')
+}
+
+/// Text from another computer, without what could steer a terminal.
+fn clean(text: &[u8]) -> String {
+    let text = String::from_utf8_lossy(text);
+    text.chars().filter(|c| !c.is_control()).collect()
+}
+
+// ---- server ----
+
+struct Guest {
+    name: String,
+    key: PublicKey,
+    room: Room,
+    member: MemberId,
+}
+
+/// A server that anyone who has its key may enter.
+pub async fn listen(addr: SocketAddr, identity: Identity) -> Result<Node, Failure> {
+    let mut limits = Limits::default();
+    limits.strangers = 32;
+    // Everybody may sit behind the same router.
+    limits.strangers_per_address = 32;
+    Ok(Node::listen(addr, identity, [], limits).await?)
+}
+
+/// The state of the room holds the name of every member, under its member id.
+pub async fn serve(mut node: Node, say: Say) -> Result<(), Failure> {
+    let mut guests: HashMap<PeerId, Guest> = HashMap::new();
+    loop {
+        match node.next().await? {
+            Event::JoinRequest(ask) => {
+                let key = ask.key();
+                let name = String::from_utf8_lossy(ask.ticket()).into_owned();
+                // A client that lost its session may be back before we have noticed. It
+                // has the same key, and its name is still its own.
+                let taken = guests.values().any(|g| g.name == name && g.key != key);
+                if ask.room() != ROOM || !good_name(&name) || taken {
+                    let code = if taken { NAME_TAKEN } else { BAD_NAME };
+                    // It may have left already.
+                    let _ = ask.refuse(code).await;
+                    continue;
+                }
+                let Ok((room, member)) = ask.accept().await else {
+                    continue;
+                };
+                for old in guests.values().filter(|g| g.name == name) {
+                    // Gone already if the session has ended meanwhile.
+                    let _ = old.room.kick(old.member, REPLACED).await;
+                }
+                // The client may be gone again. Then `MemberLeft` follows and tidies up.
+                let _ = room.set(member.get(), name.as_bytes()).await;
+                say(format!("{name} joined"));
+                let guest = Guest {
+                    name,
+                    key,
+                    room,
+                    member,
+                };
+                guests.insert(ask.peer(), guest);
+            }
+            Event::MemberLeft { peer, .. } => {
+                if let Some(guest) = peer.and_then(|p| guests.remove(&p)) {
+                    // The state goes with the last member.
+                    let _ = guest.room.remove(guest.member.get()).await;
+                    say(format!("{} left", guest.name));
+                }
+            }
+            Event::Message { room, from, body } => {
+                // The room may have ended.
+                let _ = room.send_to_others(from, &body).await;
+            }
+            _ => {}
+        }
+    }
+}
+
+// ---- client ----
+
+struct Client {
+    room: Room,
+    say: Say,
+    names: BTreeMap<u32, String>,
+    voices: Voices,
+    /// Nothing while muted, without a session or without a microphone.
+    voice: Option<Stream>,
+    packer: Packer,
+    started: Instant,
+    has_mic: bool,
+    muted: bool,
+}
+impl Client {
+    fn voices(&self) -> MutexGuard<'_, Mixer<(MemberId, StreamId)>> {
+        self.voices.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    /// The state may still be on its way, so a number has to do sometimes.
+    fn name_of(&self, member: MemberId) -> String {
+        let name = self.names.get(&member.get());
+        name.cloned()
+            .unwrap_or_else(|| format!("member {}", member.get()))
+    }
+    fn who(&self) -> String {
+        let names: Vec<_> = self.names.values().cloned().collect();
+        names.join(", ")
+    }
+
+    async fn unmute(&mut self) {
+        if !self.has_mic || self.muted {
+            return;
+        }
+        match self.room.open_stream(StreamKind::Voice).await {
+            Ok(stream) => self.voice = Some(stream),
+            // `Rejoined` tries again.
+            Err(StreamError::Closed) => {}
+            Err(e) => (self.say)(format!("* the others cannot hear you: {e}")),
+        }
+    }
+
+    fn talk(&mut self, (at, frame): Captured) {
+        let Some(voice) = &self.voice else {
+            return;
+        };
+        let packed = self.packer.pack(&frame);
+        // A frame that is not taken is a frame lost, which the listeners bridge.
+        let sent = voice.push(at.saturating_duration_since(self.started), &packed);
+        if sent == Err(StreamError::Closed) {
+            self.voice = None;
+        }
+    }
+
+    async fn event(&mut self, event: Event) -> Result<(), Failure> {
+        match event {
+            Event::Stream {
+                from,
+                stream,
+                frame,
+                ..
+            } => {
+                if let Some(sound) = unpack(&frame.data) {
+                    self.voices().add((from, stream), frame.number, sound);
+                }
+            }
+            Event::StreamClosed { from, stream, .. } => self.voices().remove(&(from, stream)),
+            Event::Message { from, body, .. } => {
+                (self.say)(format!("{}: {}", self.name_of(from), clean(&body)));
+            }
+            Event::State {
+                key,
+                value: Some(name),
+                ..
+            } => {
+                let name = clean(&name);
+                (self.say)(format!("* {name} is here"));
+                self.names.insert(key, name);
+            }
+            Event::State { key, .. } => {
+                if let Some(name) = self.names.remove(&key) {
+                    (self.say)(format!("* {name} left"));
+                }
+            }
+            Event::Removed { code: REPLACED, .. } => {
+                return Err("you joined again from elsewhere".into());
+            }
+            Event::Disconnected { reconnecting, .. } => {
+                self.voice = None;
+                self.voices().clear();
+                let next = if reconnecting { ", dialing again" } else { "" };
+                (self.say)(format!("* lost the server{next}"));
+            }
+            // We are in again, as a new member of what may be a new server.
+            Event::Rejoined { room, .. } => {
+                self.room = room;
+                (self.say)("* back in the room".into());
+                self.unmute().await;
+            }
+            Event::RejoinFailed { error, .. } => {
+                return Err(format!("not let back in: {error}").into());
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Returns false to leave.
+    async fn line(&mut self, line: &str) -> bool {
+        match line.trim() {
+            "" => {}
+            "/quit" => return false,
+            "/who" => (self.say)(format!("* here: {}", self.who())),
+            "/mute" if !self.has_mic => (self.say)("* you have no microphone".into()),
+            "/mute" => {
+                self.muted = !self.muted;
+                self.voice = None;
+                self.unmute().await;
+                let now = if self.muted { "off" } else { "on" };
+                (self.say)(format!("* your microphone is {now}"));
+            }
+            line if line.starts_with('/') => {
+                (self.say)("* commands: /mute, /who, /quit".into());
+            }
+            line => {
+                if let Err(e) = self.room.send(line.as_bytes()).await {
+                    (self.say)(format!("* not sent: {e}"));
+                }
+            }
+        }
+        true
+    }
+}
+
+/// Where the server is and who we are.
+pub struct Visit<'a> {
+    pub addr: SocketAddr,
+    pub key: PublicKey,
+    pub name: &'a str,
+}
+
+/// Talk until `/quit` or the end of `lines`. The voices of the others go to `voices`. `ready`
+/// is called once we are in, so that no microphone is open before. It returns what comes from
+/// one, if there is one.
+pub async fn join(
+    visit: Visit<'_>,
+    voices: Voices,
+    ready: impl FnOnce() -> Option<mpsc::Receiver<Captured>>,
+    mut lines: mpsc::Receiver<String>,
+    say: Say,
+) -> Result<(), Failure> {
+    let started = Instant::now();
+    let identity = Identity::generate()?;
+    let mut node = Node::connect(visit.addr, visit.key, identity, Limits::default()).await?;
+    let room = match node.join(ROOM, visit.name.as_bytes()).await {
+        Ok(room) => room,
+        Err(JoinError::Refused(NAME_TAKEN)) => return Err("that name is taken".into()),
+        Err(JoinError::Refused(BAD_NAME)) => return Err("the server refused that name".into()),
+        Err(e) => return Err(e.into()),
+    };
+    say(format!("* you are in the room as {}", visit.name));
+    let mut mic = ready();
+    let mut client = Client {
+        room,
+        say,
+        names: BTreeMap::new(),
+        voices,
+        voice: None,
+        packer: Packer::default(),
+        started,
+        has_mic: mic.is_some(),
+        muted: false,
+    };
+    client.unmute().await;
+    loop {
+        let sound = async {
+            match &mut mic {
+                Some(mic) => mic.recv().await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            line = lines.recv() => match line {
+                Some(line) if client.line(&line).await => {}
+                _ => break,
+            },
+            frame = sound => match frame {
+                Some(frame) => client.talk(frame),
+                None => mic = None,
+            },
+            event = node.next() => match event {
+                Ok(event) => client.event(event).await?,
+                // It does not dial again.
+                Err(NodeError::Ended(reason)) => {
+                    return Err(format!("the session is over: {reason:?}").into());
+                }
+                Err(e) => return Err(e.into()),
+            },
+        }
+    }
+    drop(client);
+    node.close().await;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sound::{FRAME, RATE};
+    use std::time::Duration;
+    use tokio::time::{MissedTickBehavior, interval, sleep, timeout};
+
+    #[derive(Clone, Default)]
+    struct Log(Arc<Mutex<Vec<String>>>);
+    impl Log {
+        fn say(&self) -> Say {
+            let log = self.0.clone();
+            Arc::new(move |line| log.lock().unwrap().push(line))
+        }
+        async fn wait(&self, what: &str) {
+            let found = async {
+                while !self.0.lock().unwrap().iter().any(|l| l.contains(what)) {
+                    sleep(Duration::from_millis(5)).await;
+                }
+            };
+            let done = timeout(Duration::from_secs(20), found).await;
+            done.unwrap_or_else(|_| panic!("no {what:?} in {:?}", self.0.lock().unwrap()));
+        }
+    }
+
+    struct Person {
+        log: Log,
+        voices: Voices,
+        typed: mpsc::Sender<String>,
+        task: tokio::task::JoinHandle<Result<(), Failure>>,
+    }
+    /// `hertz` is what this person says all the time.
+    fn enter(addr: SocketAddr, key: PublicKey, name: &'static str, hertz: Option<f32>) -> Person {
+        let (log, voices) = (Log::default(), Voices::default());
+        let (typed, lines) = mpsc::channel(8);
+        let ready = move || {
+            let hertz = hertz?;
+            let (frames, mic) = mpsc::channel(8);
+            tokio::spawn(async move {
+                let mut beat = interval(Duration::from_millis(20));
+                beat.set_missed_tick_behavior(MissedTickBehavior::Burst);
+                let turn = std::f32::consts::TAU * hertz / RATE as f32;
+                for n in 0.. {
+                    beat.tick().await;
+                    let at = |i| (turn * ((n * FRAME + i) % RATE as usize) as f32).sin();
+                    let frame = std::array::from_fn(|i| (at(i) * 8000.0) as i16);
+                    if frames.send((Instant::now(), frame)).await.is_err() {
+                        break;
+                    }
+                }
+            });
+            Some(mic)
+        };
+        let (say, ears) = (log.say(), voices.clone());
+        let task = tokio::spawn(async move {
+            let visit = Visit { addr, key, name };
+            join(visit, ears, ready, lines, say).await
+        });
+        Person {
+            log,
+            voices,
+            typed,
+            task,
+        }
+    }
+    impl Person {
+        /// Listen for a second. Returns the volume of each tone and of everything.
+        async fn listen(&self, tones: [f32; 2]) -> ([f32; 2], f32) {
+            let mut heard = vec![];
+            let mut beat = interval(Duration::from_millis(20));
+            for _ in 0..50 {
+                beat.tick().await;
+                let mut voices = self.voices.lock().unwrap();
+                heard.extend((0..FRAME).map(|_| voices.next()));
+            }
+            let n = heard.len() as f32;
+            let volume = tones.map(|hertz| {
+                // In parts, since a lost frame shifts the tone.
+                let parts = heard.as_chunks::<FRAME>().0.iter().map(|part| {
+                    let turn = std::f32::consts::TAU * hertz / RATE as f32;
+                    let sum = part.iter().enumerate().fold((0.0, 0.0), |(a, b), (i, s)| {
+                        let (sin, cos) = (turn * i as f32).sin_cos();
+                        (a + s * sin, b + s * cos)
+                    });
+                    2.0 * f32::hypot(sum.0, sum.1) / FRAME as f32
+                });
+                parts.sum::<f32>() / 50.0
+            });
+            (
+                volume,
+                (heard.iter().map(|s| s * s).sum::<f32>() / n).sqrt(),
+            )
+        }
+    }
+
+    #[tokio::test]
+    async fn two_people_hear_each_other_until_one_mutes() {
+        let identity = Identity::generate().unwrap();
+        let key = identity.public();
+        let node = listen("127.0.0.1:0".parse().unwrap(), identity)
+            .await
+            .unwrap();
+        let addr = node.local_addr();
+        let server = tokio::spawn(serve(node, Log::default().say()));
+        // Whole numbers of waves in a frame, so that the tones do not leak into each other.
+        let ann = enter(addr, key, "ann", Some(400.0));
+        let ben = enter(addr, key, "ben", Some(1000.0));
+        let eve = enter(addr, key, "eve", None);
+        for person in [&ann, &ben, &eve] {
+            for name in ["ann", "ben", "eve"] {
+                person.log.wait(&format!("* {name} is here")).await;
+            }
+        }
+        sleep(Duration::from_millis(500)).await;
+        let tones = [400.0, 1000.0];
+        let (a, b, e) = tokio::join!(ann.listen(tones), ben.listen(tones), eve.listen(tones));
+        // 8000 of 32768. Nobody hears themselves.
+        assert!(a.0[0] < 0.02 && a.0[1] > 0.17, "ann {a:?}");
+        assert!(b.0[0] > 0.17 && b.0[1] < 0.02, "ben {b:?}");
+        assert!(e.0[0] > 0.17 && e.0[1] > 0.17, "eve {e:?}");
+
+        ann.typed.send("/mute".into()).await.unwrap();
+        ann.log.wait("microphone is off").await;
+        ann.typed.send("only typing now".into()).await.unwrap();
+        ben.log.wait("ann: only typing now").await;
+        sleep(Duration::from_millis(500)).await;
+        let quiet = ben.listen(tones).await;
+        assert!(quiet.1 < 0.01, "ben still hears {quiet:?}");
+        ann.typed.send("/mute".into()).await.unwrap();
+        ann.log.wait("microphone is on").await;
+        sleep(Duration::from_millis(500)).await;
+        let again = ben.listen(tones).await;
+        assert!(again.0[0] > 0.17, "ben {again:?}");
+
+        ann.typed.send("/quit".into()).await.unwrap();
+        ann.task.await.unwrap().unwrap();
+        ben.log.wait("* ann left").await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_name_belongs_to_one_person() {
+        let identity = Identity::generate().unwrap();
+        let key = identity.public();
+        let node = listen("127.0.0.1:0".parse().unwrap(), identity)
+            .await
+            .unwrap();
+        let addr = node.local_addr();
+        tokio::spawn(serve(node, Log::default().say()));
+        let ann = enter(addr, key, "ann", None);
+        ann.log.wait("* ann is here").await;
+        let second = enter(addr, key, "ann", None).task.await.unwrap();
+        assert_eq!(second.unwrap_err().to_string(), "that name is taken");
+    }
+
+    #[test]
+    fn text_of_others_cannot_steer_the_terminal() {
+        assert_eq!(clean(b"hi\x1b[2J\r\n you"), "hi[2J you");
+    }
+}

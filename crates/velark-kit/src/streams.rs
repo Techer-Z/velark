@@ -913,6 +913,9 @@ impl Streams {
                 let quiet = *quiet?.0;
                 if let Some(old) = self.incoming.remove(&quiet) {
                     out.event(closed(old.room, quiet));
+                    if old.closing.is_some() {
+                        self.remember(quiet);
+                    }
                 }
             }
             let room = self.room(key.0, era);
@@ -1457,6 +1460,28 @@ mod tests {
     fn gone(id: u16) -> Vec<u8> {
         let head = bytes(&[&[CLOSED], &ROOM.0.to_be_bytes(), &30u32.to_be_bytes()]);
         bytes(&[&head, &id.to_be_bytes()])
+    }
+
+    /// It is dropped to make room while it waits for its last frames.
+    #[test]
+    fn a_closed_stream_that_had_to_make_room_does_not_come_back() {
+        let limits = Limits {
+            incoming_streams: 1,
+            ..Limits::default()
+        };
+        let mut c = Alone::new(Role::Client, limits);
+        c.hear(&announced(1, 0)).unwrap();
+        c.hear(&gone(1)).unwrap();
+        c.hear(&announced(2, 0)).unwrap();
+        c.events();
+        c.hear(&relayed(HEARD_VOICE, 1, 0)).unwrap();
+        assert_eq!(c.events(), []);
+        // One that is still open does.
+        c.hear(&announced(3, 0)).unwrap();
+        c.events();
+        c.hear(&relayed(HEARD_VOICE, 2, 0)).unwrap();
+        let back = |e: &Event| matches!(e, Event::StreamOpened { stream, .. } if stream.0 == 2);
+        assert!(c.events().iter().any(back));
     }
 
     #[test]
