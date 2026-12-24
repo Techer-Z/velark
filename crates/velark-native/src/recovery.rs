@@ -381,6 +381,8 @@ pub(crate) struct Recovery {
     probed_at: Option<Instant>,
     loss_time: Option<Instant>,
     timeouts: u32,
+    /// A late timer was let off, and nothing was acknowledged since.
+    excused: bool,
     /// Packets allowed out regardless of the congestion window.
     pub probes: u8,
     pub lost: u64,
@@ -438,6 +440,7 @@ impl Recovery {
             probed_at: None,
             loss_time: None,
             timeouts: 0,
+            excused: false,
             probes: 0,
             lost: 0,
         }
@@ -651,7 +654,9 @@ impl Recovery {
             self.threshold = self.threshold.max(threshold);
         }
         let mut took = now.saturating_duration_since(at);
-        if pn == largest {
+        // Not after a late timer: the time that the answer waited for us says nothing of
+        // the path.
+        if pn == largest && !self.excused {
             let meant = match lazy {
                 true => LAZY_ACK_DELAY + MAX_ACK_DELAY,
                 false => MAX_ACK_DELAY,
@@ -676,6 +681,7 @@ impl Recovery {
             self.delivered = took;
         }
         self.timeouts = 0;
+        self.excused = false;
         self.probes = 0;
         if pn >= self.round_end && now >= self.round_due {
             self.end_round(now, next_pn);
@@ -1064,6 +1070,16 @@ impl Recovery {
         let Some(due) = self.deadline().filter(|&t| t <= now) else {
             return;
         };
+        let stalled = now.saturating_duration_since(due) >= STALL;
+        if stalled && !self.excused {
+            // We did not run for a while, so the answers may be waiting in the socket.
+            // Calling it all lost would collapse the window and fill the path with repeats
+            // just when there is the most to catch up on. So ask again from now.
+            self.excused = true;
+            self.probed_at = Some(now);
+            self.loss_time = None;
+            return;
+        }
         if self.loss_time.is_some() {
             return self.detect(now, lost);
         }
@@ -1088,7 +1104,6 @@ impl Recovery {
             p.segments.iter().for_each(&mut lost);
         }
         self.probed_at = Some(now);
-        let stalled = now.saturating_duration_since(due) >= STALL;
         let least = match self.timeouts >= DOUBT && !stalled {
             true => LONGEST_RTT,
             false => Duration::ZERO,
@@ -1251,6 +1266,35 @@ mod tests {
         // However late a peer says that it was, it gets only so much.
         answered(&mut r, &mut now, 52, ms(900), ms(899));
         assert_eq!(r.peer_lag, PEER_TIMER);
+    }
+
+    #[test]
+    fn a_timer_that_ran_late_loses_nothing_until_the_socket_was_read() {
+        let ms = Duration::from_millis;
+        let mut now = Instant::now();
+        let mut r = Recovery::new(now);
+        for pn in 0..20 {
+            answered(&mut r, &mut now, pn, ms(1), ms(0));
+        }
+        let window = r.window();
+        for pn in 20..24 {
+            send(&mut r, now, pn);
+        }
+        // The program hung for a second, with the answers already in its socket.
+        now += ms(1000);
+        r.on_timeout(now, |_| panic!("lost"));
+        assert!(r.deadline().unwrap() > now);
+        r.on_ack(now, 24, &ack(23, 0b1111), |_, _| {}).unwrap();
+        assert_eq!((r.lost, r.in_flight), (0, 0));
+        assert!(r.window() >= window);
+        assert!(r.rtt().unwrap() < ms(2), "{:?}", r.rtt());
+        // Silence after all is still loss, however late the timer.
+        send(&mut r, now, 24);
+        for _ in 0..2 {
+            now += ms(1000);
+            r.on_timeout(now, |_| {});
+        }
+        assert_eq!(r.lost, 1);
     }
 
     fn ack(largest: u32, bits: u64) -> Ack {
