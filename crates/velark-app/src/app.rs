@@ -221,6 +221,8 @@ pub struct App {
     doubt: Option<(Room, bool)>,
     names: Names,
     sound_check: SoundCheck,
+    /// How far the Sound card is unfolded, from 0 to 1.
+    unfolded: f32,
     /// Waiting for the key to be pressed that is to be used.
     choosing_key: bool,
     /// How a key is seen while another window is in front.
@@ -251,6 +253,7 @@ impl App {
             doubt: None,
             names: Names::Unasked,
             sound_check: SoundCheck::default(),
+            unfolded: 0.0,
             choosing_key: false,
             keys: ptt::system,
             volumes: HashMap::new(),
@@ -548,6 +551,13 @@ impl App {
                 changed |= how_to_talk(ui, devices, key, &mut self.choosing_key, self.keys);
                 self.sound_check.show(ui, devices, &self.wake);
             });
+            // It is the last card, and would unfold below the edge.
+            if shown.openness > self.unfolded
+                && let Some(body) = &shown.body_response
+            {
+                body.scroll_to_me(None);
+            }
+            self.unfolded = shown.openness;
             // What cannot be seen does not go on.
             if shown.body_returned.is_none() {
                 self.sound_check.stop();
@@ -1270,6 +1280,29 @@ mod tests {
 
         click(&mut ann, "End the room");
         wait(&mut [&mut ann], "Start a room");
+    }
+
+    #[test]
+    fn the_sound_card_unfolds_into_view() {
+        let mut ann = window("small");
+        ann.set_size(vec2(860.0, 620.0));
+        click(&mut ann, "Sound");
+        ann.run_steps(120);
+        let test = ann.get_by_label("Test my microphone").rect();
+        assert!(test.max.y <= 620.0, "{test}");
+        // It stays where the user scrolls to afterwards.
+        ann.input_mut()
+            .events
+            .push(egui::Event::PointerMoved(egui::pos2(430.0, 300.0)));
+        ann.input_mut().events.push(egui::Event::MouseWheel {
+            source: egui::MouseWheelSource::Wheel,
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0.0, 1000.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: Modifiers::NONE,
+        });
+        ann.run_steps(120);
+        assert!(ann.get_by_label("Your name").rect().min.y >= 0.0);
     }
 
     #[test]
