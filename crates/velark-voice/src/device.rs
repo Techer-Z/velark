@@ -91,9 +91,19 @@ where
     device.build_input_stream(config, heard, complain(tell), None)
 }
 
-/// Play what is in the mixer until the stream is dropped.
-pub fn play<K: Hash + Eq + Send + 'static>(
-    mixer: Arc<Mutex<Mixer<K>>>,
+/// What the speakers can play: samples at `RATE`, one at a time.
+pub trait Source: Send + 'static {
+    fn next_sample(&mut self) -> f32;
+}
+impl<K: Hash + Eq + Send + 'static> Source for Mixer<K> {
+    fn next_sample(&mut self) -> f32 {
+        self.next_sample()
+    }
+}
+
+/// Play what is in the mixer, or another source, until the stream is dropped.
+pub fn play<S: Source>(
+    mixer: Arc<Mutex<S>>,
     part: Option<&str>,
     tell: &Tell,
 ) -> Result<Stream, Error> {
@@ -112,7 +122,7 @@ pub fn play<K: Hash + Eq + Send + 'static>(
 fn play_as<T: SizedSample + FromSample<f32>>(
     device: &Device,
     config: StreamConfig,
-    mixer: Arc<Mutex<Mixer<impl Hash + Eq + Send + 'static>>>,
+    mixer: Arc<Mutex<impl Source>>,
     tell: &Tell,
 ) -> Result<Stream, Error> {
     let mut resampler = Resampler::new(RATE, config.sample_rate);

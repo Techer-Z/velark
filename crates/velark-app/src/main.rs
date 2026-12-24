@@ -6,6 +6,7 @@
 mod app;
 mod engine;
 mod settings;
+mod sound_check;
 
 use app::App;
 use eframe::egui::{IconData, ViewportBuilder};

@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 pub mod chat;
+pub mod check;
 mod conceal;
 pub mod device;
 mod drift;
