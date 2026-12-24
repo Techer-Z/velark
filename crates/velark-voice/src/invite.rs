@@ -5,11 +5,15 @@ use std::{
 };
 use velark_kit::PublicKey;
 
+use crate::private::Secret;
+
 /// What every invite starts with, to tell it from a name.
 const PREFIX: &str = "vlk";
 const VERSION: u8 = 1;
 /// With a door, which older programs could not use.
 const WITH_DOOR: u8 = 2;
+/// With a secret, and perhaps a door. Older programs would talk past the others.
+const PRIVATE: u8 = 3;
 /// What the code of a friend at the door starts with.
 const KNOCK: &str = "knock";
 /// The most addresses an invite holds.
@@ -27,6 +31,8 @@ pub struct Invite {
     pub key: PublicKey,
     /// Where the door of the room is, if friends elsewhere have to be let in one by one.
     pub door: Option<SocketAddr>,
+    /// What the people in a private room share, and the room itself does not know.
+    pub secret: Option<Secret>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -62,16 +68,17 @@ impl Invite {
     /// Addresses past the first `MOST` are left out.
     pub fn to_text(&self) -> String {
         let addrs = &self.addrs[..self.addrs.len().min(MOST)];
-        let version = if self.door.is_some() {
-            WITH_DOOR
-        } else {
-            VERSION
+        let mut bytes = match (&self.secret, &self.door) {
+            (Some(_), door) => vec![PRIVATE, u8::from(door.is_some())],
+            (None, Some(_)) => vec![WITH_DOOR],
+            (None, None) => vec![VERSION],
         };
-        let mut bytes = vec![version, addrs.len() as u8];
+        bytes.push(addrs.len() as u8);
         for addr in addrs.iter().chain(&self.door) {
             write(&mut bytes, addr);
         }
         bytes.extend(self.key);
+        bytes.extend(self.secret.iter().flat_map(|secret| secret.0));
         bytes.extend(crc32(&bytes).to_be_bytes());
         format!("{PREFIX}{}", base32(&bytes))
     }
@@ -95,15 +102,17 @@ impl Invite {
         }
         // Only now: a mistyped version is damage, not a newer program.
         match body.split_first() {
-            Some((version @ (&VERSION | &WITH_DOOR), rest)) => {
-                Self::read(rest, *version == WITH_DOOR).ok_or(Broken::Damaged)
+            Some((&VERSION, rest)) => Self::read(rest, false, false).ok_or(Broken::Damaged),
+            Some((&WITH_DOOR, rest)) => Self::read(rest, true, false).ok_or(Broken::Damaged),
+            Some((&PRIVATE, [door @ (0 | 1), rest @ ..])) => {
+                Self::read(rest, *door == 1, true).ok_or(Broken::Damaged)
             }
             Some(_) => Err(Broken::Newer),
             None => Err(Broken::Damaged),
         }
     }
 
-    fn read(mut rest: &[u8], has_door: bool) -> Option<Self> {
+    fn read(mut rest: &[u8], has_door: bool, is_private: bool) -> Option<Self> {
         let count = usize::from(take::<1>(&mut rest)?[0]);
         if !(1..=MOST).contains(&count) {
             return None;
@@ -117,7 +126,16 @@ impl Invite {
             false => None,
         };
         let key = take::<32>(&mut rest)?;
-        rest.is_empty().then_some(Self { addrs, key, door })
+        let secret = match is_private {
+            true => Some(Secret(take::<16>(&mut rest)?)),
+            false => None,
+        };
+        rest.is_empty().then_some(Self {
+            addrs,
+            key,
+            door,
+            secret,
+        })
     }
 }
 
@@ -234,6 +252,7 @@ mod tests {
             addrs: addrs.iter().map(|a| a.parse().unwrap()).collect(),
             key: std::array::from_fn(|i| (i * 7 + 3) as u8),
             door: None,
+            secret: None,
         }
     }
 
@@ -314,9 +333,24 @@ mod tests {
     fn an_invite_with_a_door_and_the_code_of_a_friend_come_back() {
         let sent = Invite {
             door: Some("203.0.113.9:7001".parse().unwrap()),
+            secret: None,
             ..invite(&["192.168.1.20:7000"])
         };
         assert_eq!(Invite::from_text(&sent.to_text()), Ok(sent));
+        // The longest there is, and one without a door.
+        let long = ["[2001:db8::7]:7000"; MOST];
+        for door in [None, Some("[2001:db8::8]:7001".parse().unwrap())] {
+            let sent = Invite {
+                door,
+                secret: Some(Secret([3; 16])),
+                ..invite(&long)
+            };
+            let text = sent.to_text();
+            assert_eq!(Invite::from_text(&text), Ok(sent));
+            for end in 0..text.len() {
+                assert_eq!(Invite::from_text(&text[..end]), Err(Broken::Damaged));
+            }
+        }
 
         for at in ["203.0.113.9:51000", "[2001:db8::7]:7000"] {
             let at: SocketAddr = at.parse().unwrap();
@@ -349,7 +383,7 @@ mod tests {
     fn a_newer_or_made_up_invite_is_refused() {
         // Known value of CRC-32.
         assert_eq!(crc32(b"123456789"), 0xcbf4_3926);
-        assert_eq!(sealed(vec![3, 9, 9]), Err(Broken::Newer));
+        assert_eq!(sealed(vec![4, 9, 9]), Err(Broken::Newer));
         let one = |kind: u8, ip: [u8; 4], port: u16| {
             let mut bytes = vec![VERSION, 1, kind];
             bytes.extend(ip);

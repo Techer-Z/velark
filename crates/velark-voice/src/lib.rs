@@ -13,6 +13,7 @@ mod fft;
 pub mod invite;
 mod level;
 pub mod nearby;
+pub mod private;
 mod process;
 mod reach;
 pub mod session;

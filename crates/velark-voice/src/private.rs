@@ -1,0 +1,445 @@
+//! Encryption from person to person. The room passes on what it cannot read.
+//!
+//! The invite holds a secret that the room is not told. Every two people do a Noise handshake
+//! (`NNpsk0`) over the room with it: only who has the secret can take part, and since both add
+//! fresh keys, the secret alone does not open what was recorded. In it they give each other
+//! the keys of what they send. Those are renewed one way when somebody comes, so newcomers
+//! cannot read what was said before them.
+//!
+//! What the room still learns: the names, who sends when, and how much. What it can still do:
+//! hold things back. Who has the invite can pose as somebody else who has it, if they are also
+//! the room.
+use ring::{
+    aead::{Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey},
+    hkdf::{HKDF_SHA256, Prk, Salt},
+    rand::{SecureRandom, SystemRandom},
+};
+use snow::{Builder, HandshakeState, TransportState};
+use std::{collections::BTreeMap, fmt};
+use velark_kit::PublicKey;
+use zeroize::Zeroizing;
+
+const PATTERN: &str = "Noise_NNpsk0_25519_ChaChaPoly_BLAKE2s";
+const LABEL: &[u8] = b"velark-voice private 1";
+/// No text starts with this byte, so it tells our messages from those of a room that is not
+/// private.
+const MARK: u8 = 0xff;
+/// What follows it: the three messages of a handshake, and what somebody said.
+const HELLO: u8 = 1;
+const ANSWER: u8 = 2;
+const KEYS: u8 = 3;
+const SAID: u8 = 4;
+/// Epoch and count before what is sealed, and the tag behind it.
+const HEAD: usize = 8;
+const TAG: usize = 16;
+/// How much longer a frame of voice gets.
+pub const EXTRA: usize = HEAD + TAG;
+/// The most people who may have come since we last heard somebody. Each costs a hash, also if
+/// the room makes the number up.
+const MOST_STEPS: u32 = 4096;
+/// Key, epoch and count of a chain.
+const CHAIN: usize = 32 + HEAD;
+
+/// What only the people of a room know. 128 bits, as strong as the key exchange.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Secret(pub(crate) [u8; 16]);
+impl Secret {
+    pub fn new() -> Option<Self> {
+        let mut secret = [0; 16];
+        SystemRandom::new().fill(&mut secret).ok()?;
+        Some(Self(secret))
+    }
+    /// The same for the same key, which nobody else may know.
+    pub(crate) fn from_key(key: &[u8; 32]) -> Self {
+        let mut secret = [0; 16];
+        secret.copy_from_slice(&derive(key, b"velark-voice secret of a room")[..16]);
+        Self(secret)
+    }
+}
+impl fmt::Debug for Secret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Secret")
+    }
+}
+
+type Key = Zeroizing<[u8; 32]>;
+
+fn expand(prk: &Prk, info: &[u8]) -> Key {
+    let mut key = Key::default();
+    let done = prk
+        .expand(&[info], HKDF_SHA256)
+        .and_then(|okm| okm.fill(&mut *key));
+    done.expect("32 bytes are not too long for HKDF");
+    key
+}
+fn derive(key: &[u8; 32], info: &[u8]) -> Key {
+    expand(&Prk::new_less_safe(HKDF_SHA256, key), info)
+}
+
+/// The keys of what one person sends, one after the other.
+struct Chain {
+    root: Key,
+    seal: LessSafeKey,
+    epoch: u32,
+    /// Of the next one. Never twice with the same key.
+    count: u32,
+}
+impl Chain {
+    fn new(root: Key, epoch: u32, count: u32) -> Self {
+        let seal = UnboundKey::new(&CHACHA20_POLY1305, &*derive(&root, b"seal"));
+        Self {
+            seal: LessSafeKey::new(seal.expect("the key has 32 bytes")),
+            root,
+            epoch,
+            count,
+        }
+    }
+    /// The key `steps` later. There is no way back from it.
+    fn later(&self, steps: u32) -> Self {
+        let mut root = self.root.clone();
+        for _ in 0..steps {
+            root = derive(&root, b"next");
+        }
+        Self::new(root, self.epoch.wrapping_add(steps), self.count)
+    }
+    fn write(&self, to: &mut Vec<u8>) {
+        to.extend(*self.root);
+        to.extend(self.epoch.to_be_bytes());
+        to.extend(self.count.to_be_bytes());
+    }
+    fn read(from: &[u8; CHAIN]) -> Self {
+        let mut root = Key::default();
+        root.copy_from_slice(&from[..32]);
+        let [epoch, count] = head(from[32..].first_chunk().expect("8 bytes are left"));
+        Self::new(root, epoch, count)
+    }
+
+    fn nonce(count: u32) -> Nonce {
+        let mut nonce = [0; 12];
+        nonce[..4].copy_from_slice(&count.to_be_bytes());
+        Nonce::assume_unique_for_key(nonce)
+    }
+    /// Adds the head and the sealed body. Nothing once all counts are used.
+    fn seal(&mut self, to: &mut Vec<u8>, body: &[u8]) -> Option<()> {
+        let count = self.count;
+        self.count = count.checked_add(1)?;
+        to.extend(self.epoch.to_be_bytes());
+        to.extend(count.to_be_bytes());
+        let start = to.len();
+        to.extend(body);
+        let sealed = &mut to[start..];
+        let tag = self
+            .seal
+            .seal_in_place_separate_tag(Self::nonce(count), Aad::empty(), sealed)
+            .ok()?;
+        to.extend(tag.as_ref());
+        Some(())
+    }
+    /// The body and how many before it never came. Nothing if it is not genuine, or old.
+    fn open(&mut self, data: &[u8]) -> Option<(Vec<u8>, u32)> {
+        let (first, sealed) = data.split_first_chunk::<HEAD>()?;
+        let [epoch, count] = head(first);
+        let missed = count.checked_sub(self.count)?;
+        let steps = epoch.checked_sub(self.epoch)?;
+        if steps > MOST_STEPS {
+            return None;
+        }
+        let later = (steps > 0).then(|| self.later(steps));
+        let seal = later.as_ref().map_or(&self.seal, |chain| &chain.seal);
+        let mut body = sealed.to_vec();
+        let opened = seal.open_in_place(Self::nonce(count), Aad::empty(), &mut body);
+        let length = opened.ok()?.len();
+        body.truncate(length);
+        // Only now is it known to be genuine.
+        if let Some(later) = later {
+            *self = later;
+        }
+        self.count = count.checked_add(1)?;
+        Some((body, missed))
+    }
+}
+
+fn head(bytes: &[u8; HEAD]) -> [u32; 2] {
+    let (epoch, count) = bytes.split_at(4);
+    [epoch, count].map(|n| u32::from_be_bytes(n.try_into().expect("half of 8 bytes")))
+}
+
+/// What somebody sends: chat and voice, which overtake each other.
+struct Chains {
+    chat: Chain,
+    voice: Chain,
+}
+impl Chains {
+    fn new() -> Option<Self> {
+        let random = SystemRandom::new();
+        let chain = || {
+            let mut root = Key::default();
+            random.fill(&mut *root).ok()?;
+            Some(Chain::new(root, 0, 0))
+        };
+        Some(Self {
+            chat: chain()?,
+            voice: chain()?,
+        })
+    }
+    fn next(&mut self) {
+        self.chat = self.chat.later(1);
+        self.voice = self.voice.later(1);
+    }
+    /// With the name they belong to.
+    fn write(&self, name: &str) -> Zeroizing<Vec<u8>> {
+        // Not to grow, which would leave copies of the keys behind.
+        let mut bytes = Zeroizing::new(Vec::with_capacity(2 * CHAIN + name.len()));
+        self.chat.write(&mut bytes);
+        self.voice.write(&mut bytes);
+        bytes.extend(name.as_bytes());
+        bytes
+    }
+}
+
+/// Somebody whose keys we have.
+struct Friend {
+    name: String,
+    chains: Chains,
+}
+impl Friend {
+    fn read(bytes: &[u8]) -> Option<Self> {
+        let (chat, rest) = bytes.split_first_chunk::<CHAIN>()?;
+        let (voice, name) = rest.split_first_chunk::<CHAIN>()?;
+        let name = String::from_utf8(name.to_vec()).ok()?;
+        crate::chat::good_name(&name).then(|| Self {
+            name,
+            chains: Chains {
+                chat: Chain::read(chat),
+                voice: Chain::read(voice),
+            },
+        })
+    }
+}
+
+enum Peer {
+    /// They have to begin.
+    Awaited,
+    /// We have begun.
+    Greeted(Box<HandshakeState>),
+    /// They have our keys, if they are who sent the hello, and we wait for theirs.
+    Answered(Box<TransportState>),
+    Met(Box<Friend>),
+}
+
+/// What a message was.
+#[derive(Debug, PartialEq)]
+pub enum Got {
+    /// To be sent to the room in return, if there is something. Nothing for the user.
+    Handshake(Option<Vec<u8>>),
+    Said {
+        name: String,
+        body: Vec<u8>,
+        /// How many messages of theirs before this one were held back.
+        missed: u32,
+    },
+    /// Not genuine, or of somebody without the secret.
+    Refused,
+}
+
+/// Our end of a private room, from entering it to leaving it.
+pub struct Private {
+    psk: Key,
+    room: PublicKey,
+    name: String,
+    me: u32,
+    ours: Chains,
+    peers: BTreeMap<u32, Peer>,
+}
+impl Private {
+    /// `me` is our number in the room. Nothing if the system gives no random numbers.
+    pub fn new(secret: Secret, room: PublicKey, name: &str, me: u32) -> Option<Self> {
+        Some(Self {
+            psk: expand(&Salt::new(HKDF_SHA256, &room).extract(&secret.0), LABEL),
+            room,
+            name: name.into(),
+            me,
+            ours: Chains::new()?,
+            peers: BTreeMap::new(),
+        })
+    }
+
+    fn noise(&self, from: u32, to: u32) -> Option<HandshakeState> {
+        // Bound to the room and to who speaks to whom, so that it cannot be used elsewhere.
+        let mut about = LABEL.to_vec();
+        about.extend(self.room);
+        about.extend(from.to_be_bytes());
+        about.extend(to.to_be_bytes());
+        let builder = Builder::new(PATTERN.parse().ok()?)
+            .prologue(&about)
+            .ok()?
+            .psk(0, &self.psk)
+            .ok()?;
+        if from == self.me {
+            builder.build_initiator().ok()
+        } else {
+            builder.build_responder().ok()
+        }
+    }
+
+    /// Somebody is in the room. Returns what to send. The one with the lower number begins.
+    pub fn joined(&mut self, member: u32) -> Option<Vec<u8>> {
+        if member == self.me || self.peers.contains_key(&member) {
+            return None;
+        }
+        if member < self.me {
+            self.peers.insert(member, Peer::Awaited);
+            return None;
+        }
+        let mut noise = self.noise(self.me, member)?;
+        let mut out = vec![0; 96];
+        let n = noise.write_message(&[], &mut out).ok()?;
+        self.peers.insert(member, Peer::Greeted(Box::new(noise)));
+        Some(message(HELLO, member, &out[..n]))
+    }
+
+    pub fn left(&mut self, member: u32) {
+        self.peers.remove(&member);
+    }
+
+    /// Whether somebody is here whose keys are still to come.
+    pub fn settling(&self) -> bool {
+        self.strangers().next().is_some()
+    }
+
+    /// Who is here without having shown that they have the secret.
+    pub fn strangers(&self) -> impl Iterator<Item = u32> {
+        let unmet = |peer: &Peer| !matches!(peer, Peer::Met(_));
+        self.peers
+            .iter()
+            .filter(move |(_, peer)| unmet(peer))
+            .map(|(member, _)| *member)
+    }
+
+    /// The name that belongs to the keys of this member.
+    pub fn name(&self, member: u32) -> Option<&str> {
+        match self.peers.get(&member)? {
+            Peer::Met(friend) => Some(&friend.name),
+            _ => None,
+        }
+    }
+
+    pub fn receive(&mut self, from: u32, body: &[u8]) -> Got {
+        let Some((&[MARK, kind], rest)) = body.split_first_chunk::<2>() else {
+            return Got::Refused;
+        };
+        if kind == SAID {
+            return self.said(from, rest).unwrap_or(Got::Refused);
+        }
+        let Some((to, rest)) = rest.split_first_chunk::<4>() else {
+            return Got::Refused;
+        };
+        // Everybody gets all of them.
+        if u32::from_be_bytes(*to) != self.me {
+            return Got::Handshake(None);
+        }
+        let step = match kind {
+            HELLO => self.answer(from, rest).map(Some),
+            ANSWER => self.give_keys(from, rest).map(Some),
+            KEYS => self.take_keys(from, rest).map(|()| None),
+            _ => None,
+        };
+        step.map_or(Got::Refused, Got::Handshake)
+    }
+
+    fn said(&mut self, from: u32, sealed: &[u8]) -> Option<Got> {
+        let Some(Peer::Met(friend)) = self.peers.get_mut(&from) else {
+            return None;
+        };
+        let (body, missed) = friend.chains.chat.open(sealed)?;
+        Some(Got::Said {
+            name: friend.name.clone(),
+            body,
+            missed,
+        })
+    }
+
+    fn answer(&mut self, from: u32, hello: &[u8]) -> Option<Vec<u8>> {
+        // Once for each member, so that an old hello undoes nothing. It can come before we
+        // are told of the member.
+        let fresh = matches!(self.peers.get(&from), None | Some(Peer::Awaited));
+        if from >= self.me || !fresh {
+            return None;
+        }
+        let mut noise = self.noise(from, self.me)?;
+        noise.read_message(hello, &mut []).ok()?;
+        self.ours.next();
+        let ours = self.ours.write(&self.name);
+        let mut out = vec![0; ours.len() + 96];
+        let n = noise.write_message(&ours, &mut out).ok()?;
+        let noise = Box::new(noise.into_transport_mode().ok()?);
+        self.peers.insert(from, Peer::Answered(noise));
+        Some(message(ANSWER, from, &out[..n]))
+    }
+
+    fn give_keys(&mut self, from: u32, answer: &[u8]) -> Option<Vec<u8>> {
+        let Some(Peer::Greeted(noise)) = self.peers.get_mut(&from) else {
+            return None;
+        };
+        let mut theirs = Zeroizing::new(vec![0; answer.len()]);
+        // It stays as it was if this is not genuine, and the genuine one may follow.
+        let n = noise.read_message(answer, &mut theirs).ok()?;
+        let friend = Friend::read(&theirs[..n])?;
+        let Some(Peer::Greeted(noise)) = self.peers.insert(from, Peer::Met(Box::new(friend)))
+        else {
+            return None;
+        };
+        self.ours.next();
+        let ours = self.ours.write(&self.name);
+        let mut out = vec![0; ours.len() + TAG];
+        let mut noise = noise.into_transport_mode().ok()?;
+        let n = noise.write_message(&ours, &mut out).ok()?;
+        Some(message(KEYS, from, &out[..n]))
+    }
+
+    fn take_keys(&mut self, from: u32, keys: &[u8]) -> Option<()> {
+        let Some(Peer::Answered(noise)) = self.peers.get_mut(&from) else {
+            return None;
+        };
+        let mut theirs = Zeroizing::new(vec![0; keys.len()]);
+        let n = noise.read_message(keys, &mut theirs).ok()?;
+        let friend = Friend::read(&theirs[..n])?;
+        self.peers.insert(from, Peer::Met(Box::new(friend)));
+        Some(())
+    }
+
+    /// A message for everybody here.
+    pub fn say(&mut self, text: &[u8]) -> Option<Vec<u8>> {
+        let mut out = vec![MARK, SAID];
+        self.ours.chat.seal(&mut out, text)?;
+        Some(out)
+    }
+    /// A frame of voice for everybody here.
+    pub fn talk(&mut self, frame: &[u8]) -> Option<Vec<u8>> {
+        let mut out = Vec::with_capacity(frame.len() + EXTRA);
+        self.ours.voice.seal(&mut out, frame)?;
+        Some(out)
+    }
+    /// A frame of voice of somebody.
+    pub fn hear(&mut self, from: u32, frame: &[u8]) -> Option<Vec<u8>> {
+        match self.peers.get_mut(&from)? {
+            Peer::Met(friend) => friend.chains.voice.open(frame).map(|(body, _)| body),
+            _ => None,
+        }
+    }
+}
+
+/// Whether this comes from somebody in a private room, for who is there without the secret.
+pub fn is_private(body: &[u8]) -> bool {
+    body.first() == Some(&MARK)
+}
+
+fn message(kind: u8, to: u32, body: &[u8]) -> Vec<u8> {
+    let mut out = vec![MARK, kind];
+    out.extend(to.to_be_bytes());
+    out.extend(body);
+    out
+}
+
+#[cfg(test)]
+mod tests;
