@@ -14,7 +14,10 @@ use std::{
     fmt,
     future::Future,
     net::{Ipv4Addr, SocketAddr},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tokio::{
@@ -46,12 +49,24 @@ const MOST_INSIDE: usize = 64;
 const GONE: Duration = Duration::from_secs(60);
 /// And this long if the place is needed.
 const QUIET: Duration = Duration::from_secs(5);
+/// A friend sends at least every 5 s. After this long without, something is wrong, and our
+/// router would soon forget them.
+const SILENT: Duration = Duration::from_secs(10);
+/// How long the room sends to a friend who is gone. Their program dials again for 5 minutes.
+const RETURNING: Duration = Duration::from_secs(5 * 60);
+/// How long somebody has to get through the handshake before the place may go to another.
+const HANDSHAKE: Duration = Duration::from_secs(1);
+/// The most first datagrams of one address that reach the room in a second. To the room all
+/// who come by the door have the same address, so one must not use up what all are given.
+const MOST_FIRST: u32 = 20;
 /// Longer than any datagram of the engine.
 const LONGEST: usize = 2048;
 /// What the engine sends first, and how long that is at least. A stranger who sends anything
 /// else gets no place.
 const FIRST: u8 = 1;
 const FIRST_LONG: usize = 1200;
+/// What the engine sends only to who has proven to have the key and to receive there.
+const DATA: [u8; 2] = [0x40, 0x41];
 /// Opens the way for the answer. The engine takes no notice of it.
 const KNOCK: [u8; 1] = [0];
 
@@ -98,6 +113,8 @@ pub struct Door<W = UdpSocket> {
     wire: Arc<W>,
     asked: Asked,
     pub public: SocketAddr,
+    /// A new address that only one answer has named so far.
+    doubt: Option<SocketAddr>,
 }
 impl Door {
     /// Uses `port` if it is free: many routers then show the same port outside, and
@@ -139,6 +156,7 @@ impl<W: Wire> Door<W> {
                 wire: Arc::new(wire),
                 asked,
                 public,
+                doubt: None,
             }),
         }
     }
@@ -152,8 +170,10 @@ impl<W: Wire> Door<W> {
         moved: impl Fn(SocketAddr),
     ) {
         let mut inside: HashMap<SocketAddr, Inside> = HashMap::new();
+        // Who is sent to, and until when.
         let mut knocking: VecDeque<(SocketAddr, Instant)> = VecDeque::new();
         let mut tick = steady(TICK);
+        let mut second = steady(Duration::from_secs(1));
         let mut keep = steady(KEEP);
         let mut buf = [0; LONGEST];
         let mut more = true;
@@ -166,20 +186,26 @@ impl<W: Wire> Door<W> {
                         continue;
                     }
                     let now = Instant::now();
+                    let first = data.first() == Some(&FIRST);
+                    if first && firsts(&inside, from) >= MOST_FIRST {
+                        continue;
+                    }
                     if !inside.contains_key(&from) {
-                        let first = data.first() == Some(&FIRST) && n >= FIRST_LONG;
-                        if !first || !make_room(&mut inside, now) {
+                        let known = knocking.iter().any(|(at, _)| *at == from);
+                        if !first || n < FIRST_LONG || !make_room(&mut inside, now, known) {
                             continue;
                         }
-                        let Ok(way) = Inside::new(room, from, self.wire.clone()).await else {
+                        let Ok(mut way) = Inside::new(room, from, self.wire.clone()).await else {
                             continue;
                         };
+                        way.known = known;
                         inside.insert(from, way);
                     }
                     // They are through, so there is no need to knock any more.
                     knocking.retain(|(at, _)| *at != from);
                     if let Some(way) = inside.get_mut(&from) {
                         way.seen = now;
+                        way.firsts += u32::from(first);
                         let _ = way.socket.send(data).await;
                     }
                 }
@@ -187,22 +213,19 @@ impl<W: Wire> Door<W> {
                     Some(at) => {
                         knocking.retain(|(old, _)| *old != at);
                         knocking.truncate(MOST_KNOCKING - 1);
-                        knocking.push_front((at, Instant::now()));
+                        knocking.push_front((at, Instant::now() + KNOCKING));
                     }
                     None => more = false,
                 },
                 _ = tick.tick() => {
-                    knocking.retain(|(_, since)| since.elapsed() < KNOCKING);
-                    for (at, _) in &knocking {
-                        self.wire.put(&KNOCK, *at).await;
-                    }
                     let now = Instant::now();
-                    for (at, _) in inside.extract_if(|_, way| now - way.seen >= GONE) {
-                        // They may be trying to come back, and our router has forgotten them.
-                        knocking.truncate(MOST_KNOCKING - 1);
-                        knocking.push_front((at, now));
+                    knocking.retain(|(_, until)| now < *until);
+                    for at in knocking.iter().map(|(at, _)| *at).chain(silent(&inside, now)) {
+                        self.wire.put(&KNOCK, at).await;
                     }
+                    forget_gone(&mut inside, &mut knocking, now);
                 }
+                _ = second.tick() => inside.values_mut().for_each(|way| way.firsts = 0),
                 _ = keep.tick() => self.asked.ask(&*self.wire).await,
             }
         }
@@ -234,10 +257,15 @@ impl<W: Wire> Door<W> {
     }
 
     fn heard(&mut self, data: &[u8], from: SocketAddr, moved: &impl Fn(SocketAddr)) {
-        if let Some(at) = self.asked.answer(data, from)
-            && at != self.public
-        {
+        let Some(at) = self.asked.answer(data, from) else {
+            return;
+        };
+        if at == self.public {
+            self.doubt = None;
+        } else if self.doubt.replace(at) == Some(at) {
+            // Twice in a row, so not one server being wrong for a moment.
             self.public = at;
+            self.doubt = None;
             moved(at);
         }
     }
@@ -253,7 +281,14 @@ fn steady(every: Duration) -> tokio::time::Interval {
 /// them apart.
 struct Inside {
     socket: Arc<UdpSocket>,
+    born: Instant,
     seen: Instant,
+    /// The host pasted the code of this address.
+    known: bool,
+    /// The room has taken them for somebody with the key.
+    proven: Arc<AtomicBool>,
+    /// First datagrams in this second.
+    firsts: u32,
     _back: Until,
 }
 impl Inside {
@@ -265,31 +300,81 @@ impl Inside {
         let socket = Arc::new(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await?);
         socket.connect(room).await?;
         let from = socket.clone();
+        let proven = Arc::new(AtomicBool::new(false));
+        let proves = proven.clone();
         let back = tokio::spawn(async move {
             let mut buf = [0; LONGEST];
             loop {
                 let (n, _) = from.take(&mut buf).await;
+                if n > 0 && DATA.contains(&buf[0]) {
+                    proves.store(true, Ordering::Relaxed);
+                }
                 wire.put(&buf[..n], friend).await;
             }
         });
         Ok(Self {
             socket,
+            born: Instant::now(),
             seen: Instant::now(),
+            known: false,
+            proven,
+            firsts: 0,
             _back: Until(Some(back)),
         })
     }
 }
 
-/// Whether there is room for one more, if need be instead of who has been quiet the longest.
-fn make_room(inside: &mut HashMap<SocketAddr, Inside>, now: Instant) -> bool {
+/// Whether there is room for one more. A place goes first from somebody who has not proven
+/// anything, however busy, so that strangers cannot sit on all of them. `known` is a friend
+/// whose code was pasted, who does not wait for that.
+fn make_room(inside: &mut HashMap<SocketAddr, Inside>, now: Instant, known: bool) -> bool {
     if inside.len() < MOST_INSIDE {
         return true;
     }
-    let oldest = inside.iter().min_by_key(|(_, way)| way.seen);
-    let quiet = oldest.filter(|(_, way)| now.duration_since(way.seen) >= QUIET);
-    match quiet.map(|(at, _)| *at) {
+    let proven = |way: &Inside| way.proven.load(Ordering::Relaxed);
+    let stranger = inside
+        .iter()
+        .filter(|(_, way)| !proven(way))
+        .filter(|(_, way)| known || !way.known && now.duration_since(way.born) >= HANDSHAKE)
+        .min_by_key(|(_, way)| (way.known, way.born));
+    let quiet = || {
+        let oldest = inside.iter().filter(|(_, way)| proven(way));
+        let oldest = oldest.min_by_key(|(_, way)| way.seen);
+        oldest.filter(|(_, way)| now.duration_since(way.seen) >= QUIET)
+    };
+    match stranger.or_else(quiet).map(|(at, _)| *at) {
         Some(at) => inside.remove(&at).is_some(),
         None => false,
+    }
+}
+
+/// How many first datagrams came from the computer at `from` in this second, by any port.
+fn firsts(inside: &HashMap<SocketAddr, Inside>, from: SocketAddr) -> u32 {
+    let same = inside.iter().filter(|(at, _)| at.ip() == from.ip());
+    same.map(|(_, way)| way.firsts).sum()
+}
+
+/// Friends who still have their place and have stopped sending.
+fn silent(inside: &HashMap<SocketAddr, Inside>, now: Instant) -> impl Iterator<Item = SocketAddr> {
+    let friends = inside.iter().filter(move |(_, way)| {
+        way.proven.load(Ordering::Relaxed) && now.duration_since(way.seen) >= SILENT
+    });
+    friends.map(|(at, _)| *at)
+}
+
+/// Free the places of who is gone. Friends among them may be trying to come back, and our
+/// router has forgotten them, so send to them again. Not to others, whose address anybody may
+/// have made up.
+fn forget_gone(
+    inside: &mut HashMap<SocketAddr, Inside>,
+    knocking: &mut VecDeque<(SocketAddr, Instant)>,
+    now: Instant,
+) {
+    for (at, way) in inside.extract_if(|_, way| now.duration_since(way.seen) >= GONE) {
+        // Behind the codes just pasted, which matter more.
+        if way.proven.load(Ordering::Relaxed) && knocking.len() < MOST_KNOCKING {
+            knocking.push_back((at, now + RETURNING));
+        }
     }
 }
 

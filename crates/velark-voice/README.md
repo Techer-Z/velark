@@ -61,7 +61,7 @@ A line you type is chat. `/mute` turns your microphone off and on, `/who` lists 
   2. The guest joins with that invite and gets a code, such as `knock04bnw0e6wcatfs0r4g`, which holds their address. They send it back.
   3. You type the code into the room. Both routers now see datagrams going out to the other side and let the answers in, usually within seconds.
 
-  This does not work if either router shows another port to everybody it talks to, as some company and mobile networks do. The program finds that out and says so. The invite is good only while the room is open, and `serve` has no door. A guest needs version 0.4.0 or newer. All of this was tested with simulated routers of four kinds, and the servers were asked from one real network, but no two real networks have been connected with it yet.
+  This does not work if either router shows another port to everybody it talks to, as some company and mobile networks do. The program finds that out and says so. A guest who loses the room is shown the code again: the program gets back by itself after a lost connection of up to 5 minutes, but with a new address (another Wi-Fi) the host has to type the new code. The invite is good only while the room is open and the host keeps the same address, and `serve` has no door. A guest needs version 0.4.0 or newer. All of this was tested with simulated routers of four kinds, and the servers were asked from one real network, but no two real networks have been connected with it yet.
 * A client that loses the room dials again by itself.
 
 On Linux it needs the ALSA headers to build: `libasound2-dev` on Debian and Ubuntu, `alsa-lib-devel` on Fedora.
