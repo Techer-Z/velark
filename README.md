@@ -13,6 +13,7 @@ Each kind of data gets the delivery it needs. A player position only matters whi
 | `velark` | QUIC, through Quinn, with mutual TLS | The original library: channels, control streams, media, reconnecting |
 | [`velark-native`](crates/velark-native/README.md) | Its own protocol directly on UDP | The newer engine: lower latency, repair of lost data, moving between networks |
 | [`velark-kit`](crates/velark-kit/README.md) | `velark-native` | The framework on top: rooms, shared state, calls, voice and video streams, reconnecting |
+| [`velark-app`](crates/velark-app/README.md) | `velark-voice` | The voice chat with a window |
 | [`velark-voice`](crates/velark-voice/README.md) | `velark-kit` | A small voice chat with microphone and speakers |
 | [`velark-portmap`](crates/velark-portmap/README.md) | – | Asks the home router to forward a UDP port: PCP, NAT-PMP, UPnP |
 | [`velark-compare`](crates/velark-compare/README.md) | – | Sends the same traffic over `velark-native`, Quinn, ENet and plain UDP |
@@ -29,10 +30,11 @@ Browsers are out of reach, because they do not offer raw UDP.
 Take a ready-made program from the [releases](https://github.com/Techer-Z/velark/releases), or build it:
 
 ```sh
-cargo run --release -p velark-voice -- host ann   # starts a room and prints what the others type
+cargo run --release -p velark-app                 # opens a window
+cargo run --release -p velark-voice -- host ann   # the same in a terminal
 ```
 
-It cancels echo and noise, which is new: if in doubt, wear headphones. See [velark-voice](crates/velark-voice/README.md). On Linux it needs `libasound2-dev` to build, and so does anything with `--workspace`.
+One person starts a room and sends the invite to the others, who paste it. See [velark-app](crates/velark-app/README.md). It cancels echo and noise, which is new: if in doubt, wear headphones. On Linux it needs `libasound2-dev` to build, and so does anything with `--workspace`.
 
 ## Try `velark`
 

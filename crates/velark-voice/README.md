@@ -4,6 +4,8 @@ A small voice chat over [`velark-kit`](../velark-kit/README.md), with your micro
 
 It is experimental. It has had no security audit.
 
+This is the program for the terminal. [`velark-app`](../velark-app/README.md) does the same with a window, and both meet in the same rooms.
+
 ## Talk to somebody
 
 The program cancels echo and noise, so speakers should work. **This has only been tried on simulated rooms, never in a real one, and nobody has listened to it.** If the others hear themselves or you sound bad, wear headphones, and try `--raw`.
