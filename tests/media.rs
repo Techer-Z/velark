@@ -93,6 +93,97 @@ fn newest() {
     assert!(r.push(new, n).is_none());
     assert!(r.push(old, n).is_none());
 }
+mod reordering {
+    use super::*;
+    const TTL: Duration = Duration::from_millis(50);
+
+    fn part(frame: u32, index: u16) -> Chunk<'static> {
+        Chunk {
+            frame,
+            index,
+            data: [b"a", b"b"][usize::from(index)],
+            ..first()
+        }
+    }
+    fn holding(frames: usize) -> Reassembler {
+        Reassembler::new(TTL).with_pending(frames).unwrap()
+    }
+
+    #[test]
+    fn bounds() {
+        for frames in [0, MAX_PENDING + 1, usize::MAX] {
+            assert!(Reassembler::new(TTL).with_pending(frames).is_none());
+        }
+        assert!(Reassembler::new(TTL).with_pending(MAX_PENDING).is_some());
+    }
+
+    #[test]
+    fn packets_swapped_across_a_boundary_cost_a_frame_only_by_default() {
+        let n = Instant::now();
+        for (frames, delivered) in [(1, vec![0]), (2, vec![u32::MAX, 0])] {
+            let mut r = holding(frames);
+            let mut out = Vec::new();
+            for p in [part(u32::MAX, 0), part(0, 0), part(u32::MAX, 1), part(0, 1)] {
+                out.extend(r.push(p, n).map(|s| {
+                    assert_eq!(s.data, b"ab");
+                    s.frame
+                }));
+            }
+            assert_eq!(out, delivered);
+        }
+    }
+
+    #[test]
+    fn a_completed_frame_drops_the_older_ones() {
+        let n = Instant::now();
+        let mut r = holding(3);
+        for frame in [1, 2, 3] {
+            assert!(r.push(part(frame, 0), n).is_none());
+        }
+        assert_eq!(r.push(part(2, 1), n).unwrap().frame, 2);
+        assert!(r.push(part(1, 1), n).is_none());
+        assert!(r.push(part(2, 1), n).is_none());
+        assert_eq!(r.push(part(3, 1), n).unwrap().frame, 3);
+    }
+
+    #[test]
+    fn the_oldest_frame_gives_way_at_the_limit() {
+        let n = Instant::now();
+        let mut r = holding(2);
+        for frame in [1, 2, 3] {
+            r.push(part(frame, 0), n);
+        }
+        assert!(r.push(part(1, 1), n).is_none());
+        assert_eq!(r.push(part(2, 1), n).unwrap().frame, 2);
+    }
+
+    #[test]
+    fn each_frame_keeps_its_own_deadline() {
+        let n = Instant::now();
+        let mut r = holding(2);
+        r.push(part(1, 0), n);
+        r.push(part(2, 0), n + TTL / 2);
+        assert!(r.push(part(1, 1), n + TTL).is_none());
+        assert_eq!(r.push(part(2, 1), n + TTL).unwrap().frame, 2);
+    }
+
+    #[test]
+    fn a_tight_budget_keeps_the_newest_frame() {
+        let n = Instant::now();
+        let cost = ReassemblyBudget::cost(2).unwrap();
+        let budget = ReassemblyBudget::new(cost * 2);
+        let mut r = Reassembler::with_budget(TTL, budget.clone())
+            .with_pending(4)
+            .unwrap();
+        for frame in [1, 2, 3] {
+            assert_eq!(r.try_push(part(frame, 0), n), Ok(None));
+        }
+        assert_eq!(budget.available(), 0);
+        assert!(r.push(part(1, 1), n).is_none());
+        assert_eq!(r.push(part(3, 1), n).unwrap().frame, 3);
+        assert_eq!(budget.available(), cost * 2);
+    }
+}
 #[test]
 fn microphone() {
     let mut c = SampleClock::new(48000, u32::MAX).unwrap();
