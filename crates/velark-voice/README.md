@@ -27,7 +27,7 @@ A line you type is chat. `/mute` turns your microphone off and on, `/who` lists 
 * `devices` lists microphones and speakers. Without a choice it takes the usual ones of your computer. `--mic headset` or `--speakers "line out"` choose by a part of the name.
 * `serve` runs only the room, for a computer on which nobody talks.
 * The key of the room is kept in `velark-voice.key`, so the same line works again tomorrow. Whoever has that file can pose as your room.
-* Over the internet, the router of the computer with the room has to forward the UDP port, 7000 by default, and the others need its public address.
+* Over the internet, add `--internet` to `host` or `serve`. It asks your router to forward the UDP port, 7000 by default, prints a second line with your public address and removes the forward on `/quit` and Ctrl+C. Without the flag the router is left alone. It fails behind carrier NAT or a router with this off, and says so; see [velark-portmap](../velark-portmap/README.md). It has not been tried on a real router.
 * A client that loses the room dials again by itself.
 
 On Linux it needs the ALSA headers to build: `libasound2-dev` on Debian and Ubuntu, `alsa-lib-devel` on Fedora.
