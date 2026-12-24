@@ -6,8 +6,8 @@ use std::{
 };
 use tokio::{sync::mpsc, task::JoinHandle, time::timeout};
 use velark_kit::{
-    CallError, Event, Identity, JoinError, Limits, MemberId, Node, PublicKey, Reason, Room,
-    RoomError, RoomId, StreamKind,
+    CallError, Event, FrameKind, Grade, Identity, JoinError, Limits, MemberId, Node, PublicKey,
+    Reason, Room, RoomError, RoomId, StreamKind,
 };
 
 const ECHO: u16 = 1;
@@ -571,4 +571,55 @@ async fn a_burst_of_long_messages_does_not_end_the_session() {
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(lock(&server.host).ended, [], "the session was ended");
     ann.until("all eight", |s| s.messages.len() == 8).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn video_says_what_it_needs_and_both_sides_can_ask_how_things_go() {
+    let (ann, ben) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+    let server = Server::start(&[ann.clone(), ben.clone()]).await;
+    let dial = |who| Node::connect(server.addr, server.key, who, Limits::default());
+    let ann = soon("ann", dial(ann)).await.unwrap();
+    let mut ben = soon("ben", dial(ben)).await.unwrap();
+    let showing = soon("ann joins", ann.join("tv", b"")).await.unwrap();
+    let watching = soon("ben joins", ben.join("tv", b"")).await.unwrap();
+
+    let camera = showing.open_stream(StreamKind::Video).await.unwrap();
+    assert!(camera.bitrate() >= 100_000);
+    for i in 0..10u64 {
+        let kind = if i == 0 {
+            FrameKind::Key
+        } else {
+            FrameKind::Delta
+        };
+        let at = Duration::from_millis(i * 33);
+        camera.push_video(at, kind, &[i as u8; 2000]).unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let (mut from, mut got) = (None, vec![]);
+    soon("ten frames", async {
+        while got.len() < 10 {
+            if let Event::Stream {
+                from: who,
+                stream,
+                frame,
+                ..
+            } = ben.next().await.unwrap()
+            {
+                from = Some((who, stream));
+                got.push(frame.data[0]);
+            }
+        }
+    })
+    .await;
+    assert_eq!(got, (0..10).collect::<Vec<u8>>());
+
+    let (who, stream) = from.unwrap();
+    let stats = watching.stream_stats(who, stream).await.unwrap();
+    assert_eq!((stats.played, stats.lost, stats.skipped), (10, 0, 0));
+    assert!(watching.stream_stats(who, camera.id()).await.is_some());
+    // The counters are looked at four times a second.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let quality = soon("quality", ann.server_quality()).await.unwrap();
+    assert_eq!(quality.grade, Grade::Good);
+    assert!(quality.round_trip > Duration::ZERO);
 }

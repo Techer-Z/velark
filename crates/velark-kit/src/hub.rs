@@ -5,6 +5,7 @@ use crate::{
     event::{Event, Reason, SHUTDOWN},
     hello::{Agreed, HELLO, Hello, Limits, PATIENCE, WELCOME},
     part::{Out, Part, PeerId, Role, RoomId, Violation},
+    quality::{EVERY, Meters},
     reconnect::{Redial, Step},
     rooms::Rooms,
     state::State,
@@ -16,7 +17,7 @@ use std::{
     hash::BuildHasher,
     time::Instant,
 };
-use velark_native::{CloseReason, ConnId, PublicKey, SendError};
+use velark_native::{CloseReason, ConnId, PublicKey, SendError, Stats};
 
 /// What the driver has to do, in this order.
 #[derive(Debug, PartialEq, Eq)]
@@ -63,6 +64,8 @@ pub(crate) struct Hub {
     /// Rooms whose earlier events the application shall not hear any more.
     forgotten: Vec<RoomId>,
     parts: Parts,
+    /// When the counters of the sessions are due to be looked at.
+    measure_at: Option<Instant>,
 }
 
 pub(crate) struct Parts {
@@ -70,14 +73,16 @@ pub(crate) struct Parts {
     pub state: State,
     pub calls: Calls,
     pub streams: Streams,
+    pub meters: Meters,
 }
 impl Parts {
-    fn all(&mut self) -> [&mut dyn Part; 4] {
+    fn all(&mut self) -> [&mut dyn Part; 5] {
         [
             &mut self.rooms,
             &mut self.state,
             &mut self.calls,
             &mut self.streams,
+            &mut self.meters,
         ]
     }
 }
@@ -106,7 +111,9 @@ impl Hub {
                 state: State::new(role, limits),
                 calls: Calls::new(role, limits),
                 streams: Streams::new(role, limits),
+                meters: Meters::default(),
             },
+            measure_at: None,
         }
     }
 
@@ -147,6 +154,11 @@ impl Hub {
         message: &[u8],
     ) -> Result<(), Violation> {
         let (&kind, body) = message.split_first().ok_or(Violation)?;
+        // A node of before these does not know the kinds.
+        #[cfg(test)]
+        if self.hello.features == 0 && matches!(kind, 0x44 | 0x45 | 0x4c | 0x4d | 0x4e) {
+            return Err(Violation);
+        }
         let area = Area::of(kind, channel).ok_or(Violation)?;
         let s = self.sessions.get_mut(&conn).ok_or(Violation)?;
         if area == Area::Session {
@@ -334,6 +346,23 @@ impl Hub {
 
     // ---- time and results ----
 
+    /// Look at the counters of every session, if it is time: `stats` gets them from the
+    /// engine. To be called before `tick`, which says when to come back.
+    pub fn measure(&mut self, now: Instant, mut stats: impl FnMut(ConnId) -> Option<Stats>) {
+        if self.measure_at.is_some_and(|at| now < at) || self.announced.is_empty() {
+            return;
+        }
+        self.measure_at = Some(now + EVERY);
+        for (&peer, &conn) in &self.announced {
+            if let Some(stats) = stats(conn) {
+                self.parts.meters.sample(peer, &stats, &mut self.out);
+                self.parts.streams.measured(now, peer, &stats);
+            }
+        }
+        self.parts.streams.advise(now, &mut self.out);
+        self.settle(now, None);
+    }
+
     /// Returns when to call this again.
     pub fn tick(&mut self, now: Instant) -> Option<Instant> {
         while let Some(&(deadline, conn, peer)) = self.young.front() {
@@ -360,7 +389,8 @@ impl Hub {
             None => {}
         }
         let wake = self.redial.as_ref().and_then(|r| r.wake(ready));
-        let mut next = [self.young.front().map(|y| y.0), wake]
+        let measure = self.measure_at.filter(|_| !self.announced.is_empty());
+        let mut next = [self.young.front().map(|y| y.0), wake, measure]
             .into_iter()
             .flatten()
             .min();
@@ -443,6 +473,10 @@ impl Hub {
     /// Claim to take larger messages than any node does.
     pub fn boast(&mut self, message: u32) {
         self.hello.message = message;
+    }
+    /// Pretend to know no optional abilities, as a node of before them does.
+    pub fn without_features(&mut self) {
+        self.hello.features = 0;
     }
     /// Pretend to be another version.
     pub fn speak(&mut self, version: u16) {

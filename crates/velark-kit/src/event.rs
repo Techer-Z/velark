@@ -4,6 +4,7 @@ use crate::{
     handle::{Handle, Room},
     jitter::Frame,
     part::{MemberId, PeerId, RoomId},
+    quality::Quality,
     rooms::{JoinError, JoinRequest},
     streams::{StreamId, StreamKind},
 };
@@ -87,6 +88,19 @@ pub enum Event {
         from: MemberId,
         stream: StreamId,
     },
+    /// Client only: the way takes more or less of our video stream than before. See
+    /// `Stream::bitrate`.
+    Bitrate {
+        room: Room,
+        stream: StreamId,
+        bits_per_second: u64,
+    },
+    /// Client only: somebody who watches our video stream cannot go on without a key
+    /// frame. See `Stream::push_video`.
+    KeyFrameWanted { room: Room, stream: StreamId },
+    // ---- the connection ----
+    /// The grade of the connection to a peer has changed. See `Node::quality`.
+    Quality { peer: PeerId, quality: Quality },
 }
 impl Event {
     /// The room that it is about.
@@ -101,12 +115,40 @@ impl Event {
             | Self::StreamOpened { room, .. }
             | Self::Stream { room, .. }
             | Self::StreamClosed { room, .. }
+            | Self::Bitrate { room, .. }
+            | Self::KeyFrameWanted { room, .. }
             | Self::Resynced { room } => Some(room.id),
             Self::Connected { .. }
             | Self::Disconnected { .. }
             | Self::JoinRequest(_)
             | Self::Call(_)
+            | Self::Quality { .. }
             | Self::RejoinFailed { .. } => None,
+        }
+    }
+    pub(crate) fn only_newest_counts(&self) -> bool {
+        matches!(
+            self,
+            Self::Quality { .. } | Self::Bitrate { .. } | Self::KeyFrameWanted { .. }
+        )
+    }
+    /// Whether an older event that still waits is of no use beside this one.
+    pub(crate) fn replaces(&self, older: &Event) -> bool {
+        match (self, older) {
+            (Self::Quality { peer: a, .. }, Self::Quality { peer: b, .. }) => a == b,
+            (
+                Self::Bitrate {
+                    room: a, stream: s, ..
+                },
+                Self::Bitrate {
+                    room: b, stream: t, ..
+                },
+            )
+            | (
+                Self::KeyFrameWanted { room: a, stream: s },
+                Self::KeyFrameWanted { room: b, stream: t },
+            ) => a.id == b.id && s == t,
+            _ => false,
         }
     }
     /// Bytes that it holds beside itself.
@@ -137,6 +179,8 @@ impl Event {
             | Self::StreamOpened { room, .. }
             | Self::Stream { room, .. }
             | Self::StreamClosed { room, .. }
+            | Self::Bitrate { room, .. }
+            | Self::KeyFrameWanted { room, .. }
             | Self::Resynced { room } => room.handle = handle.at(room.handle.era()),
             _ => {}
         }
