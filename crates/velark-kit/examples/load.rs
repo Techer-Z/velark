@@ -9,6 +9,9 @@
 //!
 //! The server is told the clients' keys, so no limit on strangers applies.
 //!
+//! With `LOAD_STALL_MS=1000` the server is frozen for that long before the measurement,
+//! which starts 3 s after it wakes. A server that gets over it shows a clean row.
+//!
 //! Loopback has no loss, delay, reordering or bandwidth limit of its own. What is measured
 //! here is processing, not how the protocol copes with a network.
 use std::{
@@ -44,6 +47,8 @@ const ECHO: u16 = 1;
 /// address would hit.
 const DIAL_EVERY: Duration = Duration::from_millis(12);
 const SECONDS: u64 = 8;
+/// What a server gets to recover in before it is measured, after a stall.
+const AFTER_STALL: Duration = Duration::from_secs(3);
 
 /// Both processes run on one machine, so they share this clock.
 fn now() -> u64 {
@@ -86,12 +91,22 @@ async fn serve(clients: usize) -> Result<(), Failure> {
 
     let lost = Arc::new(Mutex::new(BTreeMap::<String, usize>::new()));
     let report = lost.clone();
+    let (stall, mut stalls) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Some(ms) = stalls.recv().await {
+            // Holds the only thread, as a machine that is busy elsewhere would.
+            std::thread::sleep(Duration::from_millis(ms));
+        }
+    });
     std::thread::spawn(move || {
         for line in std::io::stdin().lines() {
-            if line.is_err() {
+            let Ok(line) = line else {
                 break;
+            };
+            match line.parse() {
+                Ok(ms) => drop(stall.send(ms)),
+                Err(_) => println!("{:?}", lock(&report)),
             }
-            println!("{:?}", lock(&report));
         }
         // The parent is gone.
         std::process::exit(0);
@@ -149,6 +164,10 @@ impl Server {
             addr,
             key,
         })
+    }
+    fn stall(&mut self, ms: u64) -> Result<(), Failure> {
+        writeln!(self.child.stdin.as_mut().ok_or("no input")?, "{ms}")?;
+        Ok(())
     }
     fn lost(&mut self) -> Result<String, Failure> {
         writeln!(self.child.stdin.as_mut().ok_or("no input")?)?;
@@ -366,6 +385,12 @@ async fn measure(clients: usize, seconds: u64) -> Result<(), Failure> {
         sleep(Duration::from_millis(50)).await;
     }
     sleep(Duration::from_secs(1)).await;
+    // To see whether a server that was overloaded for a moment gets over it.
+    if let Ok(ms) = std::env::var("LOAD_STALL_MS") {
+        let ms = ms.parse()?;
+        server.stall(ms)?;
+        sleep(Duration::from_millis(ms) + AFTER_STALL).await;
+    }
     let (server_pid, own_pid) = (server.child.id(), std::process::id());
     let before = (Usage::of(server_pid)?, Usage::of(own_pid)?);
     let from = now();

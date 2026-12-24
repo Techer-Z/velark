@@ -25,6 +25,7 @@ It asks by PCP (RFC 6887), then NAT-PMP (RFC 6886), then UPnP IGD. The external 
 
 * `close().await` removes the forward. Dropping the `Mapping` does too, if the runtime lives on long enough.
 * Every forward has an end, `lifetime` (a minute to a day), and is renewed at half time. After a crash it goes by itself.
+* A PCP or NAT-PMP reply can get lost after the router already made the forward. So a request without an answer is followed by a removal, also when you drop `open` while it is waiting. NAT-PMP's removal is repeated until confirmed if the call runs on; a removal sent while you give up, and PCP's, is one datagram. If that is lost, the forward lasts until its lifetime ends. Giving up during a UPnP request can leave its forward too, until then.
 * Some UPnP routers only make forwards without an end. That is refused with `Error::OnlyPermanent`, unless `Options::allow_permanent` is set. Such a forward stays after a crash until the program runs again and closes it, or you delete it in the router.
 
 ## When it cannot work
