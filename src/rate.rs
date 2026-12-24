@@ -1,6 +1,6 @@
 //! Fits a media send rate to the loss and queueing delay a sender can observe.
 //!
-//! Feed a [Controller](crate::rate::Controller) with [Path](crate::metrics::Path)
+//! Feed a [Controller] with [Path]
 //! snapshots, then pass its rate to the encoder and to
 //! [Pacer::set_rate](crate::queue::Pacer::set_rate). Use one controller per
 //! connection and a new one after reconnecting. QUIC congestion control stays

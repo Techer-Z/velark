@@ -1,0 +1,85 @@
+//! What is kept between two runs.
+use std::{
+    env, fs, io,
+    path::{Path, PathBuf},
+};
+use velark_voice::session::Devices;
+
+const FILE: &str = "settings.txt";
+
+/// Where this program keeps its files, by the custom of the system.
+pub fn folder() -> PathBuf {
+    let from = |name: &str| {
+        env::var_os(name)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    };
+    let base = if cfg!(windows) {
+        from("APPDATA")
+    } else if cfg!(target_os = "macos") {
+        from("HOME").map(|home| home.join("Library/Application Support"))
+    } else {
+        from("XDG_CONFIG_HOME").or_else(|| from("HOME").map(|home| home.join(".config")))
+    };
+    base.unwrap_or_default().join("velark")
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Settings {
+    pub name: String,
+    pub devices: Devices,
+}
+impl Settings {
+    /// Starts afresh if there is no file, and skips lines that make no sense.
+    pub fn load(folder: &Path) -> Self {
+        let mut settings = Self::default();
+        let text = fs::read_to_string(folder.join(FILE)).unwrap_or_default();
+        for (what, value) in text.lines().filter_map(|line| line.split_once('=')) {
+            let value = value.to_owned();
+            match what {
+                "name" => settings.name = value,
+                "microphone" => settings.devices.mic = Some(value),
+                "speakers" => settings.devices.speakers = Some(value),
+                "raw" => settings.devices.raw = value == "yes",
+                _ => {}
+            }
+        }
+        settings
+    }
+
+    pub fn save(&self, folder: &Path) -> io::Result<()> {
+        let mut lines = vec![("name", self.name.as_str())];
+        lines.extend(self.devices.mic.as_deref().map(|m| ("microphone", m)));
+        lines.extend(self.devices.speakers.as_deref().map(|s| ("speakers", s)));
+        lines.push(("raw", if self.devices.raw { "yes" } else { "no" }));
+        let text: String = lines
+            .iter()
+            // The name of a device could be anything.
+            .map(|(what, value)| format!("{what}={}\n", value.replace(['\r', '\n'], " ")))
+            .collect();
+        fs::write(folder.join(FILE), text)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_is_saved_comes_back() {
+        let folder = crate::engine::tests::fresh_folder("settings");
+        assert_eq!(Settings::load(&folder).name, "");
+        let mut settings = Settings {
+            name: "ann".into(),
+            ..Default::default()
+        };
+        settings.devices.mic = Some("USB = good\nname=eve".into());
+        settings.save(&folder).unwrap();
+        let back = Settings::load(&folder);
+        assert_eq!(back.name, "ann");
+        assert_eq!(back.devices.mic.unwrap(), "USB = good name=eve");
+        assert!(back.devices.speakers.is_none() && !back.devices.raw);
+        fs::write(folder.join(FILE), b"\xff\xfe nonsense").unwrap();
+        assert_eq!(Settings::load(&folder).name, "");
+    }
+}
