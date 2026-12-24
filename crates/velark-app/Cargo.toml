@@ -12,5 +12,9 @@ eframe = { version = "0.38", default-features = false, features = ["accesskit", 
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync"] }
 velark-voice = { path = "../velark-voice" }
 
+# Asks whether one key is down, also while a game is in front. Nothing else: no hook.
+[target.'cfg(windows)'.dependencies]
+winsafe = { version = "0.0.29", features = ["user"] }
+
 [dev-dependencies]
 egui_kittest = { version = "0.38", features = ["eframe"] }
