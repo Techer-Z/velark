@@ -4,7 +4,7 @@ use crate::{
     echo::Canceller,
     fft::{BLOCK, Fft},
     process::{Gate, Processor},
-    sound::{FRAME, RATE},
+    sound::{FRAME, Mixer, RATE},
     suppress::Suppressor,
 };
 use std::{f32::consts::TAU, ops::Range, time::Duration, time::Instant};
@@ -390,6 +390,64 @@ fn gated(level: f32, soft: f32) -> (f32, f32, f32) {
 }
 
 // ---- tests ----
+
+/// A call through the mixer, whose sound card asks for samples up to 20 ms early or late, as
+/// real ones do. Returns by how many dB the echo got quieter in each part of `seconds`.
+fn call(minutes: usize, drift: f32, seconds: usize) -> Vec<f32> {
+    let samples = minutes * 60 * SECOND;
+    let far = speech(1, samples + SECOND, 0);
+    let echo = Echo {
+        drift,
+        delays: vec![(0, SECOND / 10)],
+        ..Echo::default()
+    };
+    let mic = add(&[&echo.of(&far), &noise(9, far.len(), 3e-4)]);
+    let mut frames = far.as_chunks::<FRAME>().0.iter().zip(0..);
+    let (mut mixer, mut processor) = (Mixer::default(), Processor::default());
+    let (mut dice, mut played, mut out) = (Rand::new(77), 0, vec![]);
+    for (n, mic) in mic[..samples].as_chunks::<FRAME>().0.iter().enumerate() {
+        let now = ((n + 1) * FRAME) as f64 * (1.0 + f64::from(drift) * 1e-6);
+        let asked = now + f64::from(dice.between(0.0, FRAME as f32));
+        while played < asked as usize {
+            if played % FRAME == 0 {
+                // Two at first, then always two ahead.
+                for _ in 0..if played == 0 { 2 } else { 1 } {
+                    let (frame, number) = frames.next().unwrap();
+                    mixer.add((), number, frame.map(|s| (s * 32767.0) as i16));
+                }
+            }
+            mixer.next();
+            played += 1;
+        }
+        let far = mixer.take_played(processor.wanted());
+        let (frame, _) = processor.process(&mic.map(|s| (s * 32767.0) as i16), &far);
+        out.extend(frame.map(|s| f32::from(s) / 32768.0));
+    }
+    (0..minutes * 60 / seconds)
+        .map(|part| {
+            let part = (part * seconds) as f32;
+            quieter(&mic, &out, part..part + seconds as f32)
+        })
+        .collect()
+}
+
+#[test]
+fn uneven_sound_cards_do_not_disturb_it() {
+    let parts = call(1, 50.0, 10);
+    assert!(parts[2..].iter().all(|db| *db > 14.0), "{parts:.1?}");
+}
+
+/// In release: `cargo test --release -p velark-voice long_call -- --ignored --nocapture`.
+#[test]
+#[ignore = "takes a while"]
+fn a_long_call_stays_clean() {
+    let calls = [-80.0, 0.0, 80.0].map(|drift| std::thread::spawn(move || call(20, drift, 30)));
+    for call in calls {
+        let parts = call.join().unwrap();
+        println!("{parts:.0?}");
+        assert!(parts[1..].iter().all(|db| *db > 12.0));
+    }
+}
 
 #[test]
 fn the_echo_of_the_others_is_taken_out_and_not_sent() {
