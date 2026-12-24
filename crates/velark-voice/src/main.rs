@@ -2,10 +2,12 @@
 #![forbid(unsafe_code)]
 
 mod chat;
+mod conceal;
 mod device;
 mod drift;
 mod echo;
 mod fft;
+mod level;
 mod process;
 #[cfg(test)]
 mod simulation;

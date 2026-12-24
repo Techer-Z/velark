@@ -1,8 +1,9 @@
 //! Rooms, speakers and talkers made of numbers, to try the cleaning on. Nothing here has
 //! heard a real room.
 use crate::{
+    conceal::Conceal,
     echo::Canceller,
-    fft::{BLOCK, Fft},
+    fft::{BLOCK, Fft, SIZE},
     process::{Gate, Processor},
     sound::{FRAME, Mixer, RATE},
     suppress::Suppressor,
@@ -387,6 +388,332 @@ fn gated(level: f32, soft: f32) -> (f32, f32, f32) {
     let wasted = quiet.iter().filter(|&&n| sent[n]).count() as f32 / quiet.len().max(1) as f32;
     let all = sent.iter().filter(|s| **s).count() as f32 / sent.len() as f32;
     (kept / loud.iter().sum::<f32>(), all, wasted)
+}
+
+// ---- volume ----
+
+struct Levelled {
+    /// Loudness of the speech in the second half, dB of full scale, as it came and went out.
+    came: f32,
+    went: f32,
+    /// The same between words.
+    noise_came: f32,
+    noise_went: f32,
+    /// Highest and lowest gain in the second half.
+    swing: f32,
+    /// Seconds until the gain is within 3 dB of where it ends.
+    found: f32,
+    peak: f32,
+}
+
+/// The whole cleaning on a microphone that is `mic` dB off, with noise under it.
+fn levelled(seed: u64, mic: f32) -> Levelled {
+    let samples = 30 * SECOND;
+    let scale = 10f32.powf(mic / 20.0);
+    let near: Vec<f32> = speech(seed, samples, SECOND)
+        .iter()
+        .map(|s| s * scale)
+        .collect();
+    let heard = add(&[&near, &noise(9, samples, 1e-3 * scale)]);
+    let mut processor = Processor::default();
+    let (mut out, mut gains) = (vec![], vec![]);
+    for frame in heard.as_chunks::<FRAME>().0 {
+        let frame = frame.map(|s| (s * 32767.0) as i16);
+        let (clean, _) = processor.process(&frame, &[]);
+        out.extend(clean.map(|s| f32::from(s) / 32768.0));
+        gains.push(processor.gain());
+    }
+    let loud = |s: &[f32]| energy(s) / s.len() as f32;
+    let floor = 0.01 * scale * scale * 0.01;
+    let blocks = near.len() / BLOCK;
+    let (mut came, mut went, mut n) = (0.0, 0.0, 0);
+    let (mut noise_came, mut noise_went, mut quiet) = (0.0, 0.0, 0);
+    for b in blocks / 2..blocks - 1 {
+        let at = b * BLOCK..(b + 1) * BLOCK;
+        let late = at.start + LATE..at.end + LATE;
+        if loud(&near[at.clone()]) > floor {
+            came += loud(&heard[at]);
+            went += loud(&out[late]);
+            n += 1;
+        } else if loud(
+            &near[at.start.saturating_sub(SECOND / 5)..(at.end + SECOND / 10).min(near.len())],
+        ) == 0.0
+        {
+            noise_came += loud(&heard[at]);
+            noise_went += loud(&out[late]);
+            quiet += 1;
+        }
+    }
+    let last = &gains[gains.len() / 2..];
+    let end = gains[gains.len() - 1];
+    let far_off = gains.iter().rposition(|g| (g - end).abs() > 3.0);
+    Levelled {
+        came: db(came / n as f32, 1.0),
+        went: db(went / n as f32, 1.0),
+        noise_came: db(noise_came / quiet.max(1) as f32, 1.0),
+        noise_went: db(noise_went / quiet.max(1) as f32, 1.0),
+        swing: last.iter().fold(f32::MIN, |a, g| a.max(*g))
+            - last.iter().fold(f32::MAX, |a, g| a.min(*g)),
+        found: far_off.map_or(0.0, |i| (i + 1) as f32 * 0.02 - 1.0),
+        peak: out.iter().fold(0.0, |a, s| a.max(s.abs())),
+    }
+}
+
+const MICROPHONES: [f32; 6] = [-24.0, -18.0, -12.0, -6.0, 0.0, 10.0];
+
+fn spread(levels: &[f32]) -> f32 {
+    levels.iter().fold(f32::MIN, |a, l| a.max(*l)) - levels.iter().fold(f32::MAX, |a, l| a.min(*l))
+}
+
+#[test]
+fn microphones_far_apart_come_out_alike() {
+    let all = MICROPHONES.map(|mic| levelled(2, mic));
+    let came = spread(&all.each_ref().map(|l| l.came));
+    let went = spread(&all.each_ref().map(|l| l.went));
+    assert!(came > 30.0 && went < 8.0, "{came} dB apart, then {went}");
+    for l in &all {
+        assert!(l.swing < 6.0, "it pumps: {} dB", l.swing);
+        assert!(l.peak < 0.901, "{}", l.peak);
+        assert!(l.noise_went < -50.0, "noise at {} dB", l.noise_went);
+    }
+}
+
+#[test]
+fn the_echo_on_a_quiet_microphone_is_not_turned_up_and_sent() {
+    // Somebody with a quiet microphone talks, then only listens, over speakers.
+    let samples = 40 * SECOND;
+    let mut near: Vec<f32> = speech(2, samples, SECOND).iter().map(|s| s * 0.1).collect();
+    near[20 * SECOND..].fill(0.0);
+    let far = speech(1, samples, 0);
+    let echo = Echo {
+        gain: 0.1,
+        ..Echo::default()
+    };
+    let mic = add(&[&echo.of(&far), &near, &noise(9, samples, 1e-4)]);
+    let mut processor = Processor::default();
+    let mut played = far.iter().copied();
+    let (mut before, mut sent, mut frames) = (0.0, 0, 0);
+    let mut gate = Gate::default();
+    for (n, frame) in mic.as_chunks::<FRAME>().0.iter().enumerate() {
+        let new: Vec<f32> = played.by_ref().take(processor.wanted()).collect();
+        // Nothing comes from the others while we find our own volume.
+        let new = if n < 500 { vec![0.0; new.len()] } else { new };
+        let mic = frame.map(|s| (s * 32767.0) as i16);
+        let (clean, talks) = processor.process(&mic, &new);
+        if n == 999 {
+            before = processor.gain();
+        }
+        gate.push(Duration::ZERO, clean, talks, |_, _| {
+            if n >= 1100 {
+                sent += 1;
+            }
+        });
+        frames += usize::from(n >= 1100);
+    }
+    assert!(before > 10.0, "a quiet microphone: {before} dB");
+    let after = processor.gain();
+    assert!((after - before).abs() < 3.0, "{before} to {after} dB");
+    assert!(sent * 20 < frames, "{sent} of {frames} frames of echo sent");
+}
+
+/// `cargo test --release -p velark-voice volume_report -- --ignored --nocapture`
+#[test]
+#[ignore = "prints the numbers"]
+fn volume_report() {
+    let mut spreads = [vec![], vec![]];
+    for seed in [2, 3, 4, 5, 6, 7] {
+        let all = MICROPHONES.map(|mic| levelled(seed, mic));
+        for (mic, l) in MICROPHONES.iter().zip(&all) {
+            println!(
+                "voice {seed} mic {mic:+4}: speech {:6.1} -> {:6.1} dB, noise {:6.1} -> {:6.1} dB, \
+                 found in {:4.1} s, swing {:3.1} dB, peak {:.2}",
+                l.came, l.went, l.noise_came, l.noise_went, l.found, l.swing, l.peak
+            );
+        }
+        spreads[0].extend(all.each_ref().map(|l| l.came));
+        spreads[1].extend(all.each_ref().map(|l| l.went));
+    }
+    println!(
+        "all voices and microphones: {:.1} dB apart before, {:.1} after",
+        spread(&spreads[0]),
+        spread(&spreads[1])
+    );
+}
+
+// ---- lost frames ----
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Cover {
+    Silence,
+    /// The last frame again, half as loud each time, as it was before.
+    Repeat,
+    Pitch,
+}
+
+/// Which frames are lost: a share of them one by one, or in runs of 2 or 3.
+fn lost(seed: u64, frames: usize, share: f32, bursts: bool) -> Vec<bool> {
+    let mut dice = Rand::new(seed);
+    let mut lost = vec![false; frames];
+    let mut i = 2;
+    while i < frames {
+        let run = if bursts {
+            2 + (dice.next() < 0.5) as usize
+        } else {
+            1
+        };
+        // A run starts seldom enough for `share` of the frames to be lost.
+        if dice.next() < share / if bursts { 2.5 } else { 1.0 } {
+            lost[i..(i + run).min(frames)].fill(true);
+            i += run;
+        }
+        i += 1;
+    }
+    lost
+}
+
+fn cover(speech: &[f32], lost: &[bool], how: Cover) -> Vec<f32> {
+    let mut out = vec![];
+    let mut conceal = Conceal::default();
+    let (mut last, mut again) = ([0.0; FRAME], 0);
+    for (frame, lost) in speech.as_chunks::<FRAME>().0.iter().zip(lost) {
+        again = if *lost { again + 1 } else { 0 };
+        match how {
+            Cover::Pitch if *lost => out.extend((0..FRAME).map(|_| conceal.fake())),
+            Cover::Pitch => out.extend(frame.iter().map(|s| conceal.real(*s))),
+            _ if !*lost => {
+                out.extend(frame);
+                last = *frame;
+            }
+            Cover::Repeat if again <= 3 => {
+                out.extend(last.map(|s| s * 0.5_f32.powi(again)));
+            }
+            _ => out.extend([0.0; FRAME]),
+        }
+    }
+    out
+}
+
+/// How far the spectra of two frames of 20 ms are apart, 100 Hz to 7 kHz, in dB. What is
+/// 40 dB under the peak of the wanted one does not count.
+fn spectral_distance(fft: &Fft, want: &[f32], got: &[f32]) -> f32 {
+    let spectrum = |signal: &[f32]| {
+        let windowed: [f32; SIZE] = std::array::from_fn(|i| {
+            signal[i] * (std::f32::consts::PI * (i as f32 + 0.5) / SIZE as f32).sin()
+        });
+        fft.forward(&windowed)
+    };
+    let (want, got) = (spectrum(want), spectrum(got));
+    let floor = want.iter().map(|c| c.power()).fold(0.0, f32::max) * 1e-4;
+    let bins = 2..141;
+    let n = bins.len() as f32;
+    let sum: f32 = bins
+        .map(|f| db_of((want[f].power() + floor) / (got[f].power() + floor)).powi(2))
+        .sum();
+    (sum / n).sqrt()
+}
+fn db_of(ratio: f32) -> f32 {
+    10.0 * ratio.log10()
+}
+
+/// Spectral distance and signal to error ratio, both in dB, over `seeds` voices of 8 s.
+/// The means are over windows of 20 ms every 10 ms that hold speech and touch a lost frame
+/// or the join after it, so that a jump at a join counts.
+fn covered(how: Cover, share: f32, bursts: bool, rough: bool, seeds: u64) -> (f32, f32) {
+    let fft = Fft::default();
+    let (mut far, mut snr, mut n) = (0.0, 0.0, 0);
+    for seed in 0..seeds {
+        let mut voice = speech(100 + seed, 8 * SECOND, 0);
+        if rough {
+            voice = unsteady(seed, &voice);
+        }
+        let lost = lost(seed + 1, voice.len() / FRAME, share, bursts);
+        let got = cover(&voice, &lost, how);
+        let gone = |i: usize| lost.get(i / FRAME) == Some(&true);
+        for at in (0..got.len() - SIZE).step_by(BLOCK) {
+            let want = &voice[at..at + SIZE];
+            let touched = gone(at) || gone(at + SIZE - 1) || (at >= BLOCK && gone(at - BLOCK));
+            if touched && energy(want) > FRAME as f32 * 1e-4 {
+                let got = &got[at..at + SIZE];
+                let wrong: f32 = want.iter().zip(got).map(|(a, b)| (a - b).powi(2)).sum();
+                far += spectral_distance(&fft, want, got);
+                snr += db(energy(want), wrong).clamp(-10.0, 35.0);
+                n += 1;
+            }
+        }
+    }
+    (far / n as f32, snr / n as f32)
+}
+
+/// Less like a machine: the pitch trembles by 3 % and there is breath, 20 dB under.
+fn unsteady(seed: u64, voice: &[f32]) -> Vec<f32> {
+    let mut dice = Rand::new(seed + 500);
+    let (mut at, mut drift) = (0.0_f64, 0.0_f32);
+    (0..voice.len())
+        .map(|_| {
+            drift = 0.999 * drift + 0.001 * (dice.next() - 0.5);
+            at += 1.0 + f64::from((drift * 2.0).clamp(-0.03, 0.03));
+            let (i, part) = (at as usize, at.fract() as f32);
+            let s = |i: usize| voice.get(i).copied().unwrap_or(0.0);
+            let value = s(i) + part * (s(i + 1) - s(i));
+            value * (1.0 + 0.3 * (dice.next() - 0.5))
+        })
+        .collect()
+}
+
+const LOSSES: [(&str, f32, bool); 4] = [
+    ("2 % random", 0.02, false),
+    ("5 % random", 0.05, false),
+    ("10 % random", 0.10, false),
+    ("10 % in runs of 2-3", 0.10, true),
+];
+
+#[test]
+fn lost_frames_are_hidden_better_than_by_silence_or_repeating() {
+    for (name, share, bursts) in LOSSES {
+        for rough in [false, true] {
+            let [silence, repeat, pitch] = [Cover::Silence, Cover::Repeat, Cover::Pitch]
+                .map(|how| covered(how, share, bursts, rough, 12).0);
+            assert!(
+                pitch < repeat - if bursts { 0.6 } else { 0.1 } && pitch < silence - 1.5,
+                "{name}, rough {rough}: {pitch} dB, repeating {repeat}, silence {silence}"
+            );
+        }
+    }
+}
+
+/// `cargo test --release -p velark-voice hidden_loss -- --ignored --nocapture`
+#[test]
+#[ignore = "prints the numbers"]
+fn hidden_loss_report() {
+    for rough in [false, true] {
+        for (name, share, bursts) in LOSSES {
+            for how in [Cover::Silence, Cover::Repeat, Cover::Pitch] {
+                let (far, snr) = covered(how, share, bursts, rough, 60);
+                println!(
+                    "rough {rough:5} {name:20} {how:8?}: distance {far:5.2} dB, SNR {snr:5.2} dB"
+                );
+            }
+        }
+    }
+    // What a gap costs the audio callback: the search at its start.
+    let mut conceal = Conceal::default();
+    let voice = speech(1, SECOND, 0);
+    voice.iter().for_each(|s| {
+        conceal.real(*s);
+    });
+    let mut times: Vec<_> = (0..1000)
+        .map(|_| {
+            let start = Instant::now();
+            conceal.cut();
+            std::hint::black_box(&mut conceal);
+            start.elapsed()
+        })
+        .collect();
+    times.sort();
+    println!(
+        "start of a gap: median {:?}, 99 % {:?}",
+        times[500], times[990]
+    );
 }
 
 // ---- tests ----
