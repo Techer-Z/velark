@@ -1480,6 +1480,10 @@ impl Part for Rooms {
 }
 
 #[cfg(test)]
+#[path = "video_sim.rs"]
+mod video_sim;
+
+#[cfg(test)]
 #[path = "reconnect_sim.rs"]
 mod reconnect_sim;
 

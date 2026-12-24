@@ -6,8 +6,11 @@ use std::time::Duration;
 const VERSION: u16 = 1;
 /// The oldest version this one can still speak.
 const OLDEST: u16 = 1;
-/// Optional abilities, one bit each. There are none yet.
-const FEATURES: u32 = 0;
+/// Advice on the bit rate of video, frames that say what they need, and asking for key
+/// frames. Messages for these are only sent to a peer that has this bit.
+pub(crate) const VIDEO_FEEDBACK: u32 = 1;
+/// Optional abilities, one bit each.
+const FEATURES: u32 = VIDEO_FEEDBACK;
 /// How long a session may last without agreement.
 pub(crate) const PATIENCE: Duration = Duration::from_secs(10);
 
@@ -56,6 +59,10 @@ pub struct Limits {
     pub reconnect: Duration,
     /// How long a session lasts without a word from the peer, held to 1 to 60 seconds.
     pub idle_timeout: Duration,
+    /// The lowest and the highest bit rate that is advised for a video stream, in bits a
+    /// second.
+    pub video_floor: u64,
+    pub video_ceiling: u64,
 }
 impl Default for Limits {
     fn default() -> Self {
@@ -76,6 +83,8 @@ impl Default for Limits {
             state_rate: 20,
             reconnect: Duration::from_secs(300),
             idle_timeout: Duration::from_secs(15),
+            video_floor: 100_000,
+            video_ceiling: 8_000_000,
         }
     }
 }

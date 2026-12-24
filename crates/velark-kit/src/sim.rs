@@ -43,7 +43,39 @@ impl Link {
     }
 }
 
+/// A bottleneck: so many bytes a second, and a queue that drops what does not fit.
+#[derive(Clone, Copy)]
+pub struct Pipe {
+    pub rate: u64,
+    pub queue: u64,
+    free: Option<Instant>,
+}
+impl Pipe {
+    pub fn new(rate: u64, queue: u64) -> Self {
+        Self {
+            rate,
+            queue,
+            free: None,
+        }
+    }
+    /// When a packet that comes at `at` has passed, if it was not dropped.
+    fn pass(&mut self, at: Instant, bytes: usize) -> Option<Instant> {
+        let start = self.free.map_or(at, |free| free.max(at));
+        let waiting = (start - at).as_secs_f64() * self.rate as f64;
+        if waiting as u64 + bytes as u64 > self.queue {
+            return None;
+        }
+        let done = start + Duration::from_secs_f64(bytes as f64 / self.rate as f64);
+        self.free = Some(done);
+        Some(done)
+    }
+}
+
 pub struct SimNode {
+    /// Bottlenecks of this node, towards the network and from it, and extra delay each way.
+    pub up: Option<Pipe>,
+    pub down: Option<Pipe>,
+    pub extra: Duration,
     pub hub: Hub,
     pub events: Vec<Event>,
     end: Endpoint,
@@ -91,6 +123,9 @@ impl World {
             addr: ([10, 0, 0, 1], 1000 + i as u16).into(),
             wake: None,
             stopped: None,
+            up: None,
+            down: None,
+            extra: Duration::ZERO,
         });
         Self {
             now,
@@ -142,13 +177,31 @@ impl World {
         let Some(i) = self.nodes.iter().position(|n| n.addr == to) else {
             return;
         };
+        let sender = self.nodes.iter().position(|n| n.addr == from);
+        let mut through = self.now;
+        if let Some(s) = sender {
+            if let Some(pipe) = &mut self.nodes[s].up {
+                let Some(done) = pipe.pass(through, data.len()) else {
+                    return;
+                };
+                through = done;
+            }
+            through += self.nodes[s].extra;
+        }
+        if let Some(pipe) = &mut self.nodes[i].down {
+            let Some(done) = pipe.pass(through, data.len()) else {
+                return;
+            };
+            through = done;
+        }
+        through += self.nodes[i].extra;
         for copy in 0..2 {
             let chance = [100 - self.link.loss, self.link.repeat][copy];
             if self.roll(100) >= chance {
                 break;
             }
             let extra = self.roll(self.link.jitter.as_micros() as u64 + 1);
-            let at = self.now + self.link.delay + Duration::from_micros(extra);
+            let at = through + self.link.delay + Duration::from_micros(extra);
             self.serial += 1;
             self.wire
                 .insert((at, self.serial), (i, from, data.to_vec()));
@@ -163,6 +216,7 @@ impl World {
         let n = &mut self.nodes[i];
         let hub = &mut n.hub;
         n.end.on_timeout(now, |e| tell(hub, now, e));
+        n.hub.measure(now, |conn| n.end.stats(conn));
         n.wake = n.hub.tick(now);
         loop {
             while let Some(action) = n.hub.action() {
