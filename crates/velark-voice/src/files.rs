@@ -492,7 +492,11 @@ impl Files {
                 let mut bytes = vec![0; left.min(CHUNK) as usize];
                 left -= bytes.len() as u64;
                 let read = match &mut file {
-                    Ok(file) => file.read_exact(&mut bytes).map_err(|e| e.to_string()),
+                    Ok(file) => {
+                        let read = file.read_exact(&mut bytes).map_err(|e| e.to_string());
+                        // Or they would save a mix of before and after.
+                        unchanged(file, size, changed).and(read)
+                    }
                     Err(e) => Err(e.clone()),
                 };
                 // Each asking is answered, also after it has failed: they are counted.
@@ -819,11 +823,16 @@ fn look(path: &Path) -> Result<(u64, Option<SystemTime>), String> {
 /// The file as it was when it was offered.
 fn open(path: &Path, size: u64, changed: Option<SystemTime>) -> Result<File, String> {
     let file = File::open(path).map_err(|e| e.to_string())?;
+    unchanged(&file, size, changed)?;
+    Ok(file)
+}
+
+fn unchanged(file: &File, size: u64, changed: Option<SystemTime>) -> Result<(), String> {
     let about = file.metadata().map_err(|e| e.to_string())?;
     if about.len() != size || about.modified().ok() != changed {
         return Err("it has changed since".into());
     }
-    Ok(file)
+    Ok(())
 }
 
 /// The empty file that keeps a name for us, and the one that is written beside it. Both are
