@@ -524,6 +524,36 @@ async fn tick() {
     let tick = tx.flush(&mut q, Policy::Priority, &mut p, 1).await.unwrap();
     assert_eq!((tick.sent, q.depth()), (1, 1));
 }
+/// An application that waits for incoming data and flushes in the same `select!`.
+#[tokio::test]
+async fn cancelled_flush_keeps_the_item() {
+    use velark::queue::{Pacer, Pending, Policy, Priority, Queue};
+    let (_c, _s, a, _b) = pair().await;
+    let mut tx = Sender::new(a.clone());
+    let n = std::time::Instant::now();
+    let end = n + std::time::Duration::from_secs(5);
+    // Nothing leaves before this task waits for something, so the buffer stays full.
+    while a.datagram_send_buffer_space() >= 1000 {
+        tx.send(1, Mode::Unordered, &[0; 900]).unwrap();
+    }
+    let mut q = Queue::new(4, 4000);
+    let mut p = Pacer::new(1, 2000, n).unwrap();
+    for ch in [2, 3] {
+        let item = Pending::new(ch, Mode::Unordered, Priority::Audio, end, &[ch; 1000]);
+        q.push(item.unwrap(), n);
+    }
+    for _ in 0..3 {
+        tokio::select! {
+            biased;
+            _ = tx.flush(&mut q, Policy::Priority, &mut p, 1) => panic!("the buffer is full"),
+            () = std::future::ready(()) => {}
+        }
+        assert_eq!((q.depth(), q.bytes()), (2, 2000));
+    }
+    let tick = tx.flush(&mut q, Policy::Priority, &mut p, 1).await.unwrap();
+    assert_eq!((tick.sent, q.depth()), (1, 1));
+    assert_eq!(q.pop(n).unwrap().channel, 3);
+}
 #[tokio::test]
 async fn expired_media() {
     let (_c, _s, a, _b) = pair().await;
