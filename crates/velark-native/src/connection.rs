@@ -544,15 +544,16 @@ impl Connection {
         // the channels' own accounting so ACKs and expiry release space once.
         let budget = self.tuning.session_queue_bytes;
         if budget != usize::MAX && (!direct || c.cfg.repair || c.cfg.mode == Mode::Reliable) {
-            let mut available = budget;
-            for other in &self.channels {
-                if other.cfg.id != channel || c.cfg.mode == Mode::Reliable {
-                    available = available.saturating_sub(other.retained());
-                }
+            let mut available = self.available(i as usize);
+            if payload.len() > available {
+                // Nothing visits a quiet channel when its messages expire.
+                self.channels.iter_mut().for_each(|c| c.outbox.expire(now));
+                available = self.available(i as usize);
             }
             if payload.len() > available {
                 return Err(SendError::Full);
             }
+            let c = &self.channels[i as usize];
             if c.cfg.mode != Mode::Reliable {
                 let limit = available.min(c.cfg.queue_bytes);
                 self.channels[i as usize].outbox.limit(limit);
@@ -620,6 +621,18 @@ impl Connection {
             self.sooner(self.shield.due());
         }
         Ok(Sent::Datagram(len))
+    }
+
+    /// What the budget of the session leaves to channel `i`. An unreliable one can replace
+    /// what it holds itself.
+    fn available(&self, i: usize) -> usize {
+        let mut available = self.tuning.session_queue_bytes;
+        for (j, c) in self.channels.iter().enumerate() {
+            if j != i || c.cfg.mode == Mode::Reliable {
+                available = available.saturating_sub(c.retained());
+            }
+        }
+        available
     }
 
     /// Primary traffic earns the right to send as many redundant bytes.
