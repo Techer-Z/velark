@@ -505,7 +505,7 @@ packet. Long-term private keys, the OS random source and both hosts are trusted.
   5.7 ms on a phone, for 128 fragments with half of them missing. Only an authenticated
   peer can cause it. The default 64 KiB `max_message` allows at most 60 fragments.
 * A peer decides what loss its sender sees. It can lie to raise the sender's rate
-  towards itself, limited by the 1024-packet window.
+  towards itself, limited by the window of 1984 packets.
 * An attacker who forges source addresses can use up the requests that are answered
   without a cookie. New clients then need a round trip more.
 * The handshake rate limit is global, so an attacker with many real addresses can

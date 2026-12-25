@@ -241,6 +241,43 @@ fn bulk_fills_the_link_without_filling_its_buffer() {
     assert!(net.worst_queue < 100 * MS, "queue {:?}", net.worst_queue);
 }
 
+/// Bulk data for 10 s over 100 Mbit/s, after 2 s to get going. In Mbit/s.
+fn over_a_long_path(rtt: Duration, loss: f64, window: usize) -> f64 {
+    let link = Link {
+        rate: Some(12.5e6),
+        queue: 30 * MS,
+        loss: Loss::Random(loss),
+        ..Link::clean(rtt / 2)
+    };
+    let channel = ChannelConfig::reliable(1)
+        .window(window)
+        .queue_bytes(4 << 20);
+    let mut net = Net::new(&[channel], link, 4);
+    let mut i = 0;
+    for step in 0..12_000 {
+        if step == 2000 {
+            net.inbox[1].clear();
+        }
+        while net.send(0, 1, &numbered(i, 1400)) {
+            i += 1;
+        }
+        net.run_for(MS);
+    }
+    let bytes: usize = net.inbox[1].iter().map(|m| m.len).sum();
+    bytes as f64 * 8.0 / 10.0 / 1e6
+}
+
+#[test]
+fn a_large_window_fills_a_long_path() {
+    for (rtt, least) in [(50, 90.0), (100, 70.0)] {
+        let rates = [128, 512, 2048].map(|window| over_a_long_path(MS * rtt, 0.0, window));
+        println!("{rtt} ms: {rates:.0?} Mbit/s with windows of 128, 512 and 2048");
+        assert!(rates[2] > least, "{rates:?}");
+    }
+    let lossy = over_a_long_path(MS * 50, 1.0, 2048);
+    println!("50 ms and 1 % loss: {lossy:.0} Mbit/s");
+}
+
 #[test]
 fn sessions_outlive_key_epochs_and_detect_silence() {
     let mut net = Net::new(&[ChannelConfig::reliable(1)], Link::clean(5 * MS), 3);
