@@ -1,5 +1,6 @@
 //! The window.
 use crate::{
+    chimes::Chimes,
     engine::{Call, Engine, Order, Update, Wake},
     files::{self, Shared, State},
     ptt::{self, Chosen, Ptt, TalkKey},
@@ -25,7 +26,7 @@ use velark_voice::{
     invite::{self, Invite},
     nearby::{self, Known, Room},
     session::Devices,
-    sound::LOUDEST,
+    sound::{Chime, LOUDEST},
 };
 
 pub const GREEN: Color32 = Color32::from_rgb(0x3d, 0xd6, 0x8c);
@@ -71,6 +72,9 @@ struct InRoom {
     draft: String,
     /// Nothing without a microphone.
     microphone: Option<bool>,
+    /// Everybody is silenced for us.
+    deaf: bool,
+    chimes: Chimes,
     invite: Option<(String, bool)>,
     /// The codes that friends elsewhere send us, being typed. Only if they need one.
     code: Option<String>,
@@ -127,20 +131,26 @@ impl InRoom {
         }
     }
 
-    /// Returns whether it is worth calling the user to the window.
-    fn news(&mut self, news: News) -> bool {
+    /// Returns the chime that this is worth, if any.
+    fn news(&mut self, news: News) -> Option<Chime> {
         match news {
-            News::Entered(_) => self.entered = true,
+            News::Entered(_) => {
+                self.entered = true;
+                self.chimes.settle(Instant::now());
+            }
             News::Private(private) => self.private = private,
             News::Here(name) => {
-                if name != self.me {
+                let other = name != self.me;
+                if other {
                     self.say(None, format!("{name} is here."));
                 }
                 self.people.insert(name, None);
+                return other.then_some(Chime::Joined);
             }
             News::Left(name) => {
                 self.people.remove(&name);
                 self.say(None, format!("{name} left."));
+                return Some(Chime::Left);
             }
             News::Heard(name) => {
                 if let Some(last) = self.people.get_mut(&name) {
@@ -149,7 +159,7 @@ impl InRoom {
             }
             News::Said { from, text } => {
                 self.say(Some(from), text);
-                return true;
+                return Some(Chime::Message);
             }
             News::Offered {
                 number,
@@ -169,6 +179,7 @@ impl InRoom {
             News::FileOver { number, why, gone } => self.file(number, State::Over { why, gone }),
             News::Unsent { text, why } => self.take_back(&text, &why),
             News::Microphone(on) => self.microphone = Some(on),
+            News::Deaf(deaf) => self.deaf = deaf,
             News::Lost { again } => {
                 self.lost = true;
                 let next = if again { ", trying again" } else { "" };
@@ -176,6 +187,7 @@ impl InRoom {
             }
             News::Back => {
                 self.lost = false;
+                self.chimes.settle(Instant::now());
                 self.say(None, "Back in the room.");
             }
             News::Invite { invite, anywhere } => self.invite = Some((invite, anywhere)),
@@ -218,7 +230,16 @@ impl InRoom {
             News::Note(text) => self.say(None, sentence(&text)),
             News::Who(_) => {}
         }
-        false
+        None
+    }
+
+    /// Ring for news. A message only when the window is not looked at.
+    fn ring(&mut self, chime: Chime, away: bool, wanted: bool) {
+        let somebody = chime != Chime::Message;
+        // Who hears nobody wants no sound at all.
+        if wanted && !self.deaf && (somebody || away) && self.chimes.may(somebody, Instant::now()) {
+            self.call.wish(Wish::Ring(chime));
+        }
     }
 
     /// What nobody got goes back to where it was typed, unless something else is there by now.
@@ -346,6 +367,7 @@ impl App {
         // No microphone is left open beside the call.
         self.sound_check.stop();
         self.choosing_key = false;
+        self.forget_devices();
         self.save();
         let me = self.settings.name.clone();
         let own = matches!(order, Order::Open { .. });
@@ -368,6 +390,8 @@ impl App {
             kept: 0,
             draft: String::new(),
             microphone: None,
+            deaf: false,
+            chimes: Chimes::default(),
             invite: None,
             code: None,
             knock: None,
@@ -420,9 +444,16 @@ impl App {
         }
         let Some(room) = &mut self.room else { return };
         let mut messages = 0;
+        // The raw input is current also while nothing is drawn.
+        let away = !ctx.input(|i| i.raw.focused);
         while let Ok(update) = room.call.updates.try_recv() {
             match update {
-                Update::News(news) => messages += usize::from(room.news(news)),
+                Update::News(news) => {
+                    if let Some(chime) = room.news(news) {
+                        messages += usize::from(chime == Chime::Message);
+                        room.ring(chime, away, !self.settings.quiet);
+                    }
+                }
                 Update::Over(done) => {
                     self.trouble = done.err().map(|e| sentence(&e));
                     self.room = None;
@@ -443,8 +474,7 @@ impl App {
             self.settings.last = came_with;
             self.save();
         }
-        // The raw input is current also while nothing is drawn.
-        if messages > 0 && !ctx.input(|i| i.raw.focused) {
+        if messages > 0 && away {
             self.unread += messages;
             ctx.send_viewport_cmd(ViewportCommand::Title(title(self.unread)));
             let attention = UserAttentionType::Informational;
@@ -504,7 +534,9 @@ impl App {
             let edit = TextEdit::singleline(name).desired_width(f32::INFINITY);
             ui.add(edit).labelled_by(label.id);
             if !name.is_empty() && !good_name(name) {
-                ui.colored_label(AMBER, "A name has up to 32 letters and no spaces.");
+                let text = "A name has up to 32 letters and no spaces. Accented and non-Latin \
+                            letters count as two or more.";
+                ui.colored_label(AMBER, text);
             } else if name.is_empty() {
                 ui.label(RichText::new("Pick a name to begin.").color(QUIET));
             }
@@ -610,6 +642,13 @@ impl App {
         }
     }
 
+    /// Ask for the devices anew next time: a headset may have been plugged in.
+    fn forget_devices(&mut self) {
+        if matches!(self.names, Names::Here(_)) {
+            self.names = Names::Unasked;
+        }
+    }
+
     fn sound(&mut self, ui: &mut Ui) {
         let mut changed = false;
         card(ui, |ui| {
@@ -635,6 +674,12 @@ impl App {
                 let key = &mut self.settings.talk_key;
                 changed |= how_to_talk(ui, devices, key, &mut self.choosing_key, self.keys);
                 self.sound_check.show(ui, devices, &self.wake);
+                let mut sounds = !self.settings.quiet;
+                let text = "Chime when somebody comes or goes, or writes while I look away";
+                if ui.checkbox(&mut sounds, text).changed() {
+                    self.settings.quiet = !sounds;
+                    changed = true;
+                }
             });
             // It is the last card, and would unfold below the edge.
             if shown.openness > self.unfolded
@@ -647,6 +692,7 @@ impl App {
             if shown.body_returned.is_none() {
                 self.sound_check.stop();
                 self.choosing_key = false;
+                self.forget_devices();
             }
         });
         if changed {
@@ -827,29 +873,48 @@ impl eframe::App for App {
 
 /// The bar at the top. Returns whether to leave.
 fn bar(ui: &mut Ui, room: &mut InRoom) -> bool {
-    let mut leave = false;
-    ui.horizontal(|ui| {
-        let (color, text) = match room.lost {
-            true => (AMBER, "Connecting again"),
-            false => (GREEN, "Connected"),
-        };
-        dot(ui, color);
-        ui.label(RichText::new(text).strong());
-        let (color, text, hint) = match room.private {
-            true => (
-                GREEN,
-                "End-to-end encrypted",
-                "Only who has the invite can read and hear you. Nothing keeps a person in the \
+    // In a small window the buttons get a line of their own, or they would cover the state.
+    if ui.available_width() < 780.0 {
+        ui.horizontal(|ui| state(ui, room));
+        ui.horizontal(|ui| buttons(ui, room)).inner
+    } else {
+        ui.horizontal(|ui| {
+            state(ui, room);
+            buttons(ui, room)
+        })
+        .inner
+    }
+}
+
+/// Whether we are connected, and who can listen.
+fn state(ui: &mut Ui, room: &InRoom) {
+    let (color, text) = match room.lost {
+        true => (AMBER, "Connecting again"),
+        false => (GREEN, "Connected"),
+    };
+    dot(ui, color);
+    ui.label(RichText::new(text).strong());
+    let (color, text, hint) = match room.private {
+        true => (
+            GREEN,
+            "End-to-end encrypted",
+            "Only who has the invite can read and hear you. Nothing keeps a person in the \
                  room from recording it.",
-            ),
-            false => (
-                QUIET,
-                "Encrypted to the host",
-                "The computer with the room can read and hear everything.",
-            ),
-        };
-        ui.label(RichText::new(text).color(color)).on_hover_text(hint);
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        ),
+        false => (
+            QUIET,
+            "Encrypted to the host",
+            "The computer with the room can read and hear everything.",
+        ),
+    };
+    ui.label(RichText::new(text).color(color))
+        .on_hover_text(hint);
+}
+
+/// From the right. Returns whether to leave.
+fn buttons(ui: &mut Ui, room: &mut InRoom) -> bool {
+    let mut leave = false;
+    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let (text, hint) = if room.own {
                 ("End the room", "You opened it, so it ends for everybody.")
             } else {
@@ -862,12 +927,30 @@ fn bar(ui: &mut Ui, room: &mut InRoom) -> bool {
                 button.on_hover_text(hint);
             }
             // Held down, the key repeats, which would turn it on and off again and again.
-            let shortcut = ui.input(|i| {
-                i.events.iter().any(|e| {
-                    matches!(e, egui::Event::Key { key: Key::M, pressed: true, repeat: false, modifiers, .. }
-                        if modifiers.matches_logically(Modifiers::COMMAND))
+            let shortcut = |ui: &Ui, wanted: Key| {
+                ui.input(|i| {
+                    i.events.iter().any(|e| {
+                        matches!(e, egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. }
+                            if *key == wanted && modifiers.matches_logically(Modifiers::COMMAND))
+                    })
                 })
-            });
+            };
+            let command = if cfg!(target_os = "macos") {
+                "Cmd"
+            } else {
+                "Ctrl"
+            };
+            let (mute, deafen) = (shortcut(ui, Key::M), shortcut(ui, Key::D));
+            let button = if room.deaf {
+                let text = RichText::new("Hear everyone").color(Color32::BLACK);
+                Button::new(text).fill(AMBER)
+            } else {
+                Button::new("Mute everyone")
+            };
+            let hint = format!("Silences all voices and your microphone. {command}+D");
+            if ui.add(button).on_hover_text(hint).clicked() || deafen {
+                room.call.wish(Wish::Deaf);
+            }
             match room.microphone {
                 Some(on) => {
                     let text = if on { "Mute" } else { "Unmute" };
@@ -876,12 +959,8 @@ fn bar(ui: &mut Ui, room: &mut InRoom) -> bool {
                     } else {
                         Button::new(RichText::new(text).color(Color32::BLACK)).fill(AMBER)
                     };
-                    let hint = if cfg!(target_os = "macos") {
-                        "Cmd+M"
-                    } else {
-                        "Ctrl+M"
-                    };
-                    if ui.add(button).on_hover_text(hint).clicked() || shortcut {
+                    let hint = format!("{command}+M");
+                    if ui.add(button).on_hover_text(hint).clicked() || mute {
                         room.call.wish(Wish::Mute);
                     }
                 }
@@ -906,7 +985,6 @@ fn bar(ui: &mut Ui, room: &mut InRoom) -> bool {
                 }
             }
         });
-    });
     leave
 }
 
@@ -948,7 +1026,9 @@ fn people(ui: &mut Ui, room: &mut InRoom, volumes: &mut HashMap<String, f32>) {
                         name.clone()
                     };
                     ui.add(egui::Label::new(shown).truncate());
-                    if muted {
+                    if me && room.deaf {
+                        ui.label(RichText::new("hears nobody").color(AMBER));
+                    } else if muted {
                         ui.label(RichText::new("muted").color(AMBER));
                     }
                 });
@@ -1239,8 +1319,33 @@ fn read_invite(text: &str) -> Result<Invite, String> {
         let text = "This is a friend's code. Start your room first, then paste it there.";
         return Err(text.into());
     }
+    if let Some(invite) = wrapped_invite(text) {
+        return Ok(invite);
+    }
     let word = text.split_whitespace().find(|w| invite::looks_like_one(w));
     Invite::from_text(word.unwrap_or(text.trim())).map_err(|e| sentence(&e.to_string()))
+}
+
+/// The first whole invite in a text, also one that a mail has broken over several lines. Its
+/// checksum tells when all of its parts are together.
+fn wrapped_invite(text: &str) -> Option<Invite> {
+    /// Well over the longest invite, with what may stand between its parts.
+    const LONGEST: usize = 400;
+    let words: Vec<&str> = text.split_whitespace().collect();
+    let starts = |word: &str| {
+        let mut letters = word.chars().filter(char::is_ascii_alphanumeric);
+        "vlk"
+            .chars()
+            .all(|c| letters.next().is_some_and(|l| l.eq_ignore_ascii_case(&c)))
+    };
+    let from = words.iter().enumerate().filter(|(_, word)| starts(word));
+    from.map(|(at, _)| &words[at..]).find_map(|rest| {
+        let mut joined = String::new();
+        rest.iter().find_map(|word| {
+            (joined.len() < LONGEST).then(|| joined.push_str(word))?;
+            Invite::from_text(&joined).ok()
+        })
+    })
 }
 
 /// The title of the window, which is all that shows of it in the bar of the system.
@@ -1267,9 +1372,7 @@ fn parts(text: &str) -> Vec<(&str, bool)> {
             continue;
         }
         // What ends a sentence is no part of the link.
-        let link = word
-            .trim_end()
-            .trim_end_matches(['.', ',', ';', ':', '!', '?', ')', '"', '\'']);
+        let link = link_of(word);
         all.push((&text[plain..start], false));
         all.push((link, true));
         plain = start + link.len();
@@ -1277,6 +1380,19 @@ fn parts(text: &str) -> Vec<(&str, bool)> {
     all.push((&text[plain..], false));
     all.retain(|(part, _)| !part.is_empty());
     all
+}
+
+/// The word without the marks after it. A bracket that the link itself opened is part of it,
+/// as in addresses of Wikipedia.
+fn link_of(word: &str) -> &str {
+    let mut link = word.trim_end();
+    while let Some(last) = link.chars().next_back()
+        && ".,;:!?)\"'".contains(last)
+        && !(last == ')' && link.matches('(').count() >= link.matches(')').count())
+    {
+        link = &link[..link.len() - 1];
+    }
+    link
 }
 
 /// What somebody wrote. A link shows where it leads, since it is its own text.
@@ -1514,6 +1630,50 @@ mod tests {
     }
 
     #[test]
+    fn an_invite_that_a_mail_broke_into_lines_is_still_read() {
+        let sent = Invite {
+            addrs: vec!["192.168.1.2:7000".parse().unwrap()],
+            key: [1; 32],
+            door: None,
+            secret: None,
+        };
+        let text = sent.to_text();
+        let (a, rest) = text.split_at(20);
+        let (b, c) = rest.split_at(30);
+        for pasted in [
+            format!("vlk friends, here: {a} {b} {c} <name>"),
+            format!("velark-voice join {a}\n> {b}\n> {c}. See you"),
+        ] {
+            assert_eq!(read_invite(&pasted).as_ref(), Ok(&sent), "{pasted}");
+        }
+        assert!(read_invite(&format!("{a} {b}")).is_err(), "cut off");
+        assert!(read_invite(&"vlk ".repeat(20_000)).is_err());
+    }
+
+    #[test]
+    fn a_link_keeps_the_brackets_that_are_its_own() {
+        let link = |text: &str| {
+            let found = parts(text).into_iter().find(|(_, is_link)| *is_link);
+            found.map(|(part, _)| part.to_owned()).unwrap()
+        };
+        let wiki = "https://en.wikipedia.org/wiki/Rust_(language)";
+        assert_eq!(link(&format!("see {wiki} now")), wiki);
+        assert_eq!(link(&format!("(see {wiki}).")), wiki);
+        assert_eq!(link("(see https://a.example/x)!"), "https://a.example/x");
+    }
+
+    #[test]
+    fn a_headset_plugged_in_later_is_listed_when_sound_is_opened_again() {
+        let mut ann = window("replug");
+        click(&mut ann, "Sound");
+        ann.run_steps(30);
+        ann.state_mut().names = Names::Here([vec!["old".into()], vec![]]);
+        click(&mut ann, "Sound");
+        ann.run_steps(120);
+        assert!(matches!(ann.state().names, Names::Unasked));
+    }
+
+    #[test]
     fn only_websites_become_links() {
         let site = "https://example.org/a?b=(c)";
         let text = format!("see {site}x, or HTTP://b.example. bye");
@@ -1603,6 +1763,102 @@ mod tests {
         assert_eq!(titles(&ann), ["Velark"]);
     }
 
+    /// Hand the window news as the call would, and say whether that rang a chime.
+    fn rings(ann: &mut Harness<App>, news: News) -> bool {
+        let (update, updates) = std::sync::mpsc::channel();
+        update.send(Update::News(news)).unwrap();
+        let room = ann.state_mut().room.as_mut().unwrap();
+        // As if long after entering and after the last chime.
+        room.chimes = Chimes::default();
+        let real = std::mem::replace(&mut room.call.updates, updates);
+        ann.step();
+        let room = ann.state_mut().room.as_mut().unwrap();
+        room.call.updates = real;
+        room.chimes.rang().is_some()
+    }
+
+    #[test]
+    fn chimes_tell_of_others_and_of_what_is_written_while_away() {
+        let mut ann = window("chimed");
+        click(&mut ann, "Start");
+        wait(&mut [&mut ann], "Copy invite");
+        let here = |name: &str| News::Here(name.into());
+        let said = || News::Said {
+            from: "ben".into(),
+            text: "psst".into(),
+        };
+        assert!(!rings(&mut ann, here("chimed")), "for ourselves");
+        assert!(rings(&mut ann, here("ben")));
+        assert!(rings(&mut ann, News::Left("ben".into())));
+        assert!(!rings(&mut ann, said()), "while we look");
+        ann.input_mut().focused = false;
+        assert!(rings(&mut ann, said()));
+        ann.state_mut().settings.quiet = true;
+        assert!(!rings(&mut ann, here("eve")), "switched off");
+        ann.state_mut().settings.quiet = false;
+        ann.state_mut().room.as_mut().unwrap().deaf = true;
+        assert!(!rings(&mut ann, here("mia")), "deafened");
+
+        // Who is there when we come in is no news.
+        let room = ann.state_mut().room.as_mut().unwrap();
+        (room.deaf, room.chimes) = (false, Chimes::default());
+        room.news(News::Back);
+        let chime = room.news(here("old")).unwrap();
+        room.ring(chime, true, true);
+        assert_eq!(room.chimes.rang(), None);
+    }
+
+    #[test]
+    fn the_sounds_can_be_switched_off_for_good() {
+        let mut ann = window("hush");
+        ann.set_size(vec2(860.0, 900.0));
+        click(&mut ann, "Sound");
+        ann.run_steps(120);
+        click(
+            &mut ann,
+            "Chime when somebody comes or goes, or writes while I look away",
+        );
+        assert!(Settings::load(&ann.state().engine.folder).quiet);
+    }
+
+    #[test]
+    fn everyone_can_be_muted_and_it_shows() {
+        let mut ann = window("deaf");
+        click(&mut ann, "Start");
+        wait(&mut [&mut ann], "Copy invite");
+        assert!(ann.query_by_label("hears nobody").is_none());
+        click(&mut ann, "Mute everyone");
+        wait(&mut [&mut ann], "hears nobody");
+        assert!(ann.query_by_label("Mute everyone").is_none());
+        click(&mut ann, "Hear everyone");
+        wait(&mut [&mut ann], "Mute everyone");
+        assert!(ann.query_by_label("hears nobody").is_none());
+        ann.key_press_modifiers(Modifiers::COMMAND, Key::D);
+        wait(&mut [&mut ann], "Hear everyone");
+    }
+
+    #[test]
+    fn a_small_window_keeps_the_bar_apart() {
+        let mut ann = window("narrow");
+        click(&mut ann, "Start");
+        wait(&mut [&mut ann], "Copy invite");
+        // The smallest there is, with every button the bar can have.
+        ann.set_size(vec2(560.0, 420.0));
+        let room = ann.state_mut().room.as_mut().unwrap();
+        room.microphone = Some(false);
+        room.deaf = true;
+        ann.run_steps(3);
+        let buttons = ["End the room", "Hear everyone", "Unmute", "Copy invite"];
+        let shown = ["Connected", "End-to-end encrypted"].iter().chain(&buttons);
+        let rects: Vec<_> = shown.map(|l| (*l, ann.get_by_label(l).rect())).collect();
+        for (i, (a, one)) in rects.iter().enumerate() {
+            assert!(one.min.x >= 0.0 && one.max.x <= 560.0, "{a}: {one}");
+            for (b, other) in &rects[i + 1..] {
+                assert!(!one.shrink(1.0).intersects(*other), "{a} {one} {b} {other}");
+            }
+        }
+    }
+
     #[test]
     fn a_friend_at_the_door_is_let_in_with_a_code() {
         let code = invite::code("93.184.7.1:7001".parse().unwrap());
@@ -1677,6 +1933,10 @@ mod tests {
         ann.run_steps(2);
         assert!(ann.get_by_label("Start").accesskit_node().is_disabled());
         assert!(ann.query_by_label_contains("no spaces").is_some());
+        // Eleven letters, but too long.
+        ann.state_mut().settings.name = "\u{65e5}".repeat(11);
+        ann.run_steps(2);
+        assert!(ann.query_by_label_contains("count as two").is_some());
         ann.state_mut().settings.name = "ann".into();
         ann.run_steps(2);
         assert!(!ann.get_by_label("Start").accesskit_node().is_disabled());

@@ -178,9 +178,21 @@ fn choose(
 ) -> Result<Device, Error> {
     let found = match part {
         None => usual,
-        Some(part) => all()?.into_iter().find(|d| is_meant(&d.to_string(), part)),
+        Some(part) => {
+            let mut all = all()?;
+            let names: Vec<_> = all.iter().map(Device::to_string).collect();
+            best(&names, part).map(|at| all.swap_remove(at))
+        }
     };
     found.ok_or_else(|| ErrorKind::DeviceNotAvailable.into())
+}
+
+/// The device of exactly this name if there is one, as chosen in a list. Otherwise the first
+/// that has `part` in it.
+fn best(names: &[String], part: &str) -> Option<usize> {
+    let exact = |name: &String| name.to_lowercase() == part.to_lowercase();
+    let found = names.iter().position(exact);
+    found.or_else(|| names.iter().position(|name| is_meant(name, part)))
 }
 
 #[cfg(test)]
@@ -192,6 +204,15 @@ mod tests {
     fn a_part_of_the_name_is_enough() {
         assert!(is_meant("Headset (Astro A10)", "astro"));
         assert!(!is_meant("Headset (Astro A10)", "a20"));
+    }
+
+    #[test]
+    fn a_whole_name_is_not_taken_for_a_longer_one() {
+        let names = ["AirPods Max".to_owned(), "AirPods".to_owned()];
+        assert_eq!(best(&names, "airpods"), Some(1));
+        assert_eq!(best(&names, "max"), Some(0));
+        assert_eq!(best(&names, "pods"), Some(0));
+        assert_eq!(best(&names, "usb"), None);
     }
 
     /// Plays silence.
