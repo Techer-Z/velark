@@ -446,6 +446,13 @@ fn is_quiet(e: &io::Error) -> bool {
     {
         return true;
     }
+    // The same on systems with a BSD heritage: EMSGSIZE, ENOPROTOOPT and EHOSTDOWN.
+    const BSD: [i32; 3] = [40, 42, 64];
+    if cfg!(any(target_vendor = "apple", target_os = "freebsd"))
+        && e.raw_os_error().is_some_and(|code| BSD.contains(&code))
+    {
+        return true;
+    }
     matches!(
         e.kind(),
         ErrorKind::WouldBlock
