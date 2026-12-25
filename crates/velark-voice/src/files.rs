@@ -22,8 +22,11 @@ const CHUNK: u64 = 4 << 10;
 /// How much may be on the way for one who gets a file.
 const LEAST_WINDOW: u64 = CHUNK;
 const FIRST_WINDOW: u64 = 2 * CHUNK;
-const MOST_WINDOW: u64 = 64 * CHUNK;
-/// And for all of them. The kit makes us wait at twice that, and voice would wait too.
+/// Who gets a file says how much it takes. Those before 0.9.0 take this and do not say so.
+const USUAL_WINDOW: u64 = 64 * CHUNK;
+/// Enough for 36 Mbit/s at 100 ms.
+const MOST_WINDOW: u64 = 112 * CHUNK;
+/// And for all of them. At 512 KiB the kit makes us wait, and voice would wait too.
 const MOST_ON_THE_WAY: u64 = MOST_WINDOW;
 /// Reads that may be asked for and not heard of, also of transfers that are over. What the
 /// disk has read waits in memory, and a new transfer is cheap to ask for.
@@ -32,7 +35,8 @@ const MOST_UNREAD: u64 = 2 * MOST_ON_THE_WAY / CHUNK;
 /// Voice waits as long as that in a slow line, and is thrown away if it comes 150 ms late.
 const LATE: Duration = Duration::from_millis(70);
 const PROMPT: Duration = Duration::from_millis(35);
-/// Files that may come at once. A room puts out who is 1 MiB behind.
+/// Files that may come at once, only one of them with `MOST_WINDOW`. A room puts out who is
+/// 1 MiB behind.
 const MOST_COMING: usize = 2;
 /// Files that may go out at once, to all.
 const MOST_GOING: usize = 64;
@@ -61,6 +65,8 @@ enum Message {
     Want {
         id: u32,
         run: u32,
+        /// How much may be on the way.
+        room: u32,
     },
     Data {
         run: u32,
@@ -83,9 +89,17 @@ enum Message {
 }
 impl Message {
     fn write(&self) -> Vec<u8> {
+        let room;
         let (kind, id, number, rest): (u8, u32, Option<u64>, &[u8]) = match self {
             Self::Offer { id, size, name } => (1, *id, Some(*size), name.as_bytes()),
-            Self::Want { id, run } => (2, *id, Some(u64::from(*run)), &[]),
+            Self::Want {
+                id,
+                run,
+                room: most,
+            } => {
+                room = most.to_be_bytes();
+                (2, *id, Some(u64::from(*run)), &room)
+            }
             Self::Data { run, at, bytes } => (3, *run, Some(*at), bytes),
             Self::Have { run, upto } => (4, *run, Some(*upto), &[]),
             Self::Gone { id } => (5, *id, None, &[]),
@@ -118,6 +132,10 @@ impl Message {
             2 => Self::Want {
                 id,
                 run: number.try_into().ok()?,
+                room: match rest.first_chunk() {
+                    Some(room) => u32::from_be_bytes(*room),
+                    None => USUAL_WINDOW as u32,
+                },
             },
             3 => Self::Data {
                 run: id,
@@ -190,6 +208,8 @@ struct Theirs {
 
 struct Coming {
     run: u32,
+    /// How much we take that is not on the disk yet.
+    room: u64,
     received: u64,
     written: u64,
     told: Instant,
@@ -235,6 +255,7 @@ impl Theirs {
 /// goes first at each computer, but not in what a slow line has already taken.
 struct Pace {
     window: u64,
+    most: u64,
     shortest: Duration,
     /// Judged again once this much has arrived, so that each change shows.
     next: u64,
@@ -242,9 +263,10 @@ struct Pace {
     starting: bool,
 }
 impl Pace {
-    fn new() -> Self {
+    fn new(most: u64) -> Self {
         Self {
             window: FIRST_WINDOW,
+            most: most.clamp(FIRST_WINDOW, MOST_WINDOW),
             shortest: Duration::MAX,
             // The last of the first ones, which has waited behind the others.
             next: FIRST_WINDOW,
@@ -257,12 +279,16 @@ impl Pace {
             return;
         }
         let extra = took - self.shortest;
-        let step = if self.starting { self.window } else { CHUNK };
+        let step = match self.starting {
+            true => self.window,
+            // Or a wide one would take minutes on a long way.
+            false => CHUNK.max(self.window / 16),
+        };
         self.starting &= extra < PROMPT;
         if extra > LATE {
             self.window = (self.window / 2).max(LEAST_WINDOW);
         } else if extra < PROMPT {
-            self.window = (self.window + step).min(MOST_WINDOW);
+            self.window = (self.window + step).min(self.most);
         } else {
             return;
         }
@@ -342,7 +368,10 @@ impl Files {
 
     pub fn get(&mut self, number: u32, folder: PathBuf) {
         let run = self.number();
-        let coming = self.theirs.values().filter(|t| t.coming.is_some()).count();
+        let others = self.theirs.values().filter_map(|t| t.coming.as_ref());
+        let (coming, spoken_for) = others.fold((0, false), |(n, most), c| {
+            (n + 1, most || c.room > USUAL_WINDOW)
+        });
         let Some(theirs) = self.theirs.get_mut(&number) else {
             self.over(number, "it is no longer offered", true);
             return;
@@ -373,6 +402,11 @@ impl Files {
         });
         theirs.coming = Some(Coming {
             run,
+            room: if spoken_for {
+                USUAL_WINDOW
+            } else {
+                MOST_WINDOW
+            },
             received: 0,
             written: 0,
             told: Instant::now(),
@@ -442,7 +476,7 @@ impl Files {
                 size,
                 name: file,
             } => self.offered(member, name, id, size, &file),
-            Message::Want { id, run } => self.wanted(member, id, run),
+            Message::Want { id, run, room } => self.wanted(member, id, run, room),
             Message::Data { run, at, bytes } => self.came(member, run, at, bytes, now),
             Message::Have { run, upto } => self.arrived(member, name, run, upto, now),
             Message::Gone { id } => {
@@ -493,7 +527,7 @@ impl Files {
         self.theirs.insert(number, theirs);
     }
 
-    fn wanted(&mut self, to: u32, id: u32, theirs: u32) {
+    fn wanted(&mut self, to: u32, id: u32, theirs: u32, room: u32) {
         // They have begun anew, and wait for nothing of before.
         self.going.retain(|g| (g.to, g.id) != (to, id));
         let Some(ours) = self.ours.get(&id).filter(|_| self.going.len() < MOST_GOING) else {
@@ -536,7 +570,7 @@ impl Files {
             had: 0,
             under_way: VecDeque::new(),
             moved: Instant::now(),
-            pace: Pace::new(),
+            pace: Pace::new(room.into()),
             reader,
         });
         self.pump();
@@ -613,7 +647,7 @@ impl Files {
         let end = at.saturating_add(bytes.len() as u64);
         // Whoever sends more than we have asked for would fill the memory.
         let sound = at == coming.received && end > at && end <= theirs.size;
-        if !sound || end - coming.written > MOST_WINDOW {
+        if !sound || end - coming.written > coming.room {
             self.give_up(number, "what came was damaged");
             return;
         }
@@ -700,7 +734,8 @@ impl Files {
             Disk::Ready { run } => {
                 if let Some((_, theirs)) = self.coming(run) {
                     let (member, id) = (theirs.member, theirs.id);
-                    self.send(member, &Message::Want { id, run });
+                    let room = theirs.coming.as_ref().map_or(0, |c| c.room) as u32;
+                    self.send(member, &Message::Want { id, run, room });
                 }
             }
             Disk::Wrote { run, upto } => {
