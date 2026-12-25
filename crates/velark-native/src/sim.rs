@@ -449,6 +449,34 @@ fn a_blackout_ends_quickly_once_the_link_is_back() {
     assert!(net.packets[0] < 130, "{}", net.packets[0]);
 }
 
+/// A message that cannot arrive in time only delays the ones behind it.
+#[test]
+fn late_messages_are_skipped_with_and_without_repair() {
+    const AGE: Duration = Duration::from_millis(150);
+    let in_time = |repair| {
+        let link = Link {
+            rate: Some(40e3),
+            queue: 30 * MS,
+            ..Link::clean(60 * MS)
+        };
+        let channel = ChannelConfig::unordered(1).max_age(AGE.into());
+        let mut net = Net::new(&[channel.repair(repair)], link, 9);
+        let mut sent = vec![];
+        for i in 0..1500 {
+            sent.push(net.now);
+            net.send(0, 1, &numbered(i, 1000));
+            net.run_for(20 * MS);
+        }
+        let got = &net.inbox[1];
+        got.iter()
+            .filter(|m| m.at <= sent[m.number as usize] + AGE)
+            .count()
+    };
+    let (with, without) = (in_time(true), in_time(false));
+    // Of about 1200 that the link can carry.
+    assert!(with > 650 && without > 650, "{with} {without}");
+}
+
 /// With hardly any buffer there is no queueing delay to warn the sender. Only the
 /// pattern of the losses tells an overload from a lossy path.
 #[test]
