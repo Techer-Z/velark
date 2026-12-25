@@ -103,6 +103,20 @@ Every event about a room carries a `Room`, which you can act on at once. `room.m
 
 A `Room` stops working when what it named has ended: on a server the room, on a client the session. It then fails with `Gone`, or `Closed` for streams.
 
+## Which one for which data
+
+| You have | Use | Why |
+| --- | --- | --- |
+| Chat, commands, anything under 64 kB that must arrive | `room.send` | In order, once |
+| A question with an answer | `node.call` | Runs at most once |
+| Values that everybody should agree on: scores, doors, settings | `room.set` on the server | Everybody ends up with the newest |
+| Positions, pointers, input, sensors | a stream of `StreamKind::Data` | At once or not at all |
+| Voice | a stream of `StreamKind::Voice` | Played evenly |
+| Video, a screen | a stream of `StreamKind::Video` | Says how much the line carries |
+| Files, pictures, recordings, anything large or without a known end | `node.open_pipe` | All of it or an error |
+
+`StreamKind::Data` hands over every piece as soon as it arrives, up to 16 KiB less 21 bytes. A piece may be missing or come after a later one; `Frame::number` tells the order. `open_stream` fails with `Unsupported` if the server is older than this, and members with an older version do not hear of the stream.
+
 ## Files, pictures and everything else that is large
 
 A room message holds 64,000 bytes and a call 60,000. For more there are pipes. A pipe carries bytes of any number between a client and the server, either way, while you still make them or read them.
@@ -207,7 +221,7 @@ Defaults are in `Limits`. Fixed sizes are not configurable.
 | Members per room | 256, at most 1024 |
 | State per room | 4096 keys, 1 MiB, 1024 bytes per value, sent 20 times a second |
 | Open streams per client | 8 |
-| Voice frame, video frame | 2027 bytes, 256 KiB less 21 bytes (26 with `push_video`) |
+| Voice frame, data frame, video frame | 2027 bytes, 16 KiB less 21 bytes, 256 KiB less 21 bytes (26 with `push_video`) |
 | Room messages waiting to be sent to one peer | 1 MiB |
 
 * **`send` returns before delivery.** On a client it waits while a lot is on its way. On a server it never waits, since one slow member would hold up all others: a member that falls 1 MiB behind is disconnected with `Reason::Slow`.
