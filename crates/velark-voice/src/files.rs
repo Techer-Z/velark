@@ -265,6 +265,9 @@ pub struct Files {
     last: u32,
     ours: BTreeMap<u32, Ours>,
     theirs: BTreeMap<u32, Theirs>,
+    /// Transfers that are over for the others, but of which all is here and is being saved:
+    /// `run` and our number.
+    finishing: BTreeMap<u32, u32>,
     going: VecDeque<Going>,
     unread: u64,
     /// Each thread that writes holds one, so that we can wait for them at the end.
@@ -282,6 +285,7 @@ impl Files {
             last: 0,
             ours: BTreeMap::new(),
             theirs: BTreeMap::new(),
+            finishing: BTreeMap::new(),
             going: VecDeque::new(),
             unread: 0,
             disk,
@@ -377,12 +381,33 @@ impl Files {
 
     fn give_up(&mut self, number: u32, why: impl Into<String>) {
         if let Some(theirs) = self.theirs.get_mut(&number)
-            && let Some(Coming { run, .. }) = theirs.coming.take()
+            && let Some(run) = theirs.coming.as_ref().map(|c| c.run)
         {
             let member = theirs.member;
+            self.finish(number);
+            if let Some(theirs) = self.theirs.get_mut(&number) {
+                theirs.coming = None;
+            }
             self.send(member, &Message::Enough { run });
             self.over(number, why, false);
         }
+    }
+
+    /// If all of it is here, nothing stops the saving any more, and the user is told when it
+    /// is done.
+    fn finish(&mut self, number: u32) {
+        let Some(theirs) = self.theirs.get(&number) else {
+            return;
+        };
+        if let Some(coming) = theirs.coming.as_ref().filter(|c| c.received == theirs.size) {
+            self.finishing.insert(coming.run, number);
+        }
+    }
+
+    fn forget(&mut self, number: u32, why: impl Into<String>) {
+        self.finish(number);
+        self.theirs.remove(&number);
+        self.over(number, why, true);
     }
 
     // ---- what the others say ----
@@ -403,8 +428,7 @@ impl Files {
             Message::Have { run, upto } => self.arrived(member, name, run, upto, now),
             Message::Gone { id } => {
                 if let Some(number) = self.theirs_of(member, id) {
-                    self.theirs.remove(&number);
-                    self.over(number, format!("{name} no longer offers it"), true);
+                    self.forget(number, format!("{name} no longer offers it"));
                 }
             }
             Message::Enough { run } => {
@@ -613,8 +637,7 @@ impl Files {
         self.going.retain(|g| g.to != member);
         let theirs = self.theirs.iter().filter(|(_, t)| t.member == member);
         for number in theirs.map(|(number, _)| *number).collect::<Vec<_>>() {
-            self.theirs.remove(&number);
-            self.over(number, "who offered it is gone", true);
+            self.forget(number, "who offered it is gone");
         }
         self.pump();
     }
@@ -622,9 +645,13 @@ impl Files {
     /// The connection is lost. Everybody will have other numbers.
     pub fn clear(&mut self) {
         self.going.clear();
-        let theirs = std::mem::take(&mut self.theirs).into_keys();
-        let ours = std::mem::take(&mut self.ours).into_keys();
-        for number in theirs.chain(ours).collect::<Vec<_>>() {
+        for number in self.theirs.keys().copied().collect::<Vec<_>>() {
+            self.forget(
+                number,
+                "the connection was lost. It has to be offered again",
+            );
+        }
+        for number in std::mem::take(&mut self.ours).into_keys() {
             self.over(number, "the connection was lost. Offer it again", true);
         }
     }
@@ -675,9 +702,13 @@ impl Files {
                     // Only now, so that they are not told too early.
                     self.send(member, &Message::Have { run, upto });
                     self.tell(News::Saved { number, path });
+                } else if let Some(number) = self.finishing.remove(&run) {
+                    // It was said to be over, but here it is.
+                    self.tell(News::Saved { number, path });
                 }
             }
             Disk::Failed { run, why } => {
+                self.finishing.remove(&run);
                 if let Some((number, _)) = self.coming(run) {
                     self.give_up(number, format!("it could not be saved: {why}"));
                 }

@@ -491,9 +491,7 @@ fn a_transfer_waiting_for_the_disk_of_old_ones_goes_on() {
     let (number, id) = two.offer(&path);
     for run in 1000..1100 {
         let body = Message::Want { id, run }.write();
-        two.ends[0]
-            .files
-            .receive(BEN, "ben", &body, Instant::now());
+        two.ends[0].files.receive(BEN, "ben", &body, Instant::now());
     }
     two.ends[0].files.take_out();
     two.ends[1].files.get(number, to.0.clone());
@@ -562,4 +560,35 @@ fn leaving_leaves_nothing_behind() {
     // Gone as soon as this returns: the program may end right after.
     drop(two);
     assert!(to.names().is_empty(), "{:?}", to.names());
+}
+
+#[test]
+fn what_is_all_here_is_said_to_be_saved_whatever_happens_to_who_sent_it() {
+    let whys: [fn(&mut Files, u32); 3] = [
+        |files, _| files.left(ANN),
+        |files, _| files.clear(),
+        |files, number| files.stop(number),
+    ];
+    for why in whys {
+        let (from, to) = (Folder::new(), Folder::new());
+        let (path, _) = from.file("a.bin", 1000);
+        let mut two = Two::new();
+        let (number, _) = two.offer(&path);
+        two.ends[1].files.get(number, to.0.clone());
+        let received = |two: &Two| {
+            two.ends[1].files.theirs[&number]
+                .coming
+                .as_ref()
+                .unwrap()
+                .received
+        };
+        // All of it is here, and we have not heard that it is on the disk.
+        while received(&two) < 1000 {
+            two.step();
+            thread::sleep(Duration::from_millis(1));
+        }
+        why(&mut two.ends[1].files, number);
+        two.until(1, |n| matches!(n, News::Saved { .. }));
+        assert_eq!(to.names(), ["a.bin"]);
+    }
 }
