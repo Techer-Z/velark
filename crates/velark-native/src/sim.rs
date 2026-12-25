@@ -483,6 +483,54 @@ fn a_bottleneck_without_a_queue_is_not_taken_for_random_loss() {
     }
 }
 
+/// What an encoder needs to know to choose a bitrate that fits.
+#[test]
+fn stats_describe_the_path() {
+    let bulk = [ChannelConfig::reliable(1)];
+    let describe = |link, seed| {
+        let mut net = Net::new(&bulk, link, seed);
+        let (mut rates, mut losses) = (vec![], vec![]);
+        for i in 0..2000 {
+            while net.send(0, 1, &numbered(i, 4000)) {}
+            net.run_for(10 * MS);
+            let stats = net.conn(0).stats();
+            if i >= 500 {
+                rates.push(stats.send_rate as f64);
+                losses.push(f64::from(stats.loss_ppm));
+            }
+        }
+        let mean = |v: Vec<f64>| v.iter().sum::<f64>() / v.len() as f64;
+        (mean(rates), mean(losses), net.conn(0).stats())
+    };
+    let link = Link {
+        rate: Some(250e3),
+        queue: 100 * MS,
+        ..Link::clean(30 * MS)
+    };
+    let near = |x: f64, y: f64| (0.75..1.1).contains(&(x / y));
+    let (rate, loss, stats) = describe(link, 1);
+    assert!(near(rate, 250e3) && loss < 2000.0, "{rate} {loss}");
+    let (least, usual) = (stats.min_rtt.unwrap(), stats.smoothed_rtt.unwrap());
+    assert!(
+        (60..70).contains(&least.as_millis()) && least <= usual,
+        "{stats:?}"
+    );
+
+    let lossy = Link {
+        loss: Loss::Random(5.0),
+        ..link
+    };
+    let (rate, loss, _) = describe(lossy, 2);
+    assert!(near(rate, 250e3) && near(loss, 5e4), "{rate} {loss}");
+
+    let shaky = Link {
+        jitter: 40 * MS,
+        ..link
+    };
+    let varied = describe(shaky, 2).2.rtt_variation;
+    assert!(varied > stats.rtt_variation * 2, "{varied:?} {stats:?}");
+}
+
 #[test]
 fn a_new_network_does_not_inherit_the_redundancy_of_the_old_one() {
     let lossy = Link {

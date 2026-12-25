@@ -425,6 +425,17 @@ impl Recovery {
     pub fn rtt(&self) -> Option<Duration> {
         self.srtt
     }
+    /// Without queues, as far as that was seen lately.
+    pub fn min_rtt(&self) -> Option<Duration> {
+        self.srtt.and(Some(self.min_rtt.0))
+    }
+    pub fn rtt_variation(&self) -> Duration {
+        self.rttvar
+    }
+    /// Share of packets lost lately.
+    pub fn loss(&self) -> f64 {
+        self.slow.rate()
+    }
     #[cfg(test)]
     pub fn squeeze(&mut self) {
         self.window = MIN_WINDOW;
