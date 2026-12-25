@@ -17,6 +17,7 @@ mod wire;
 #[cfg(test)]
 mod sim;
 
+pub use calls::{AnswerError, Call, CallError, MAX_CALL_BODY};
 pub use event::{Event, Reason};
 pub use handle::Room;
 pub use hello::Limits;

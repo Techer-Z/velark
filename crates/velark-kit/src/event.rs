@@ -1,5 +1,6 @@
 //! What the application gets to see.
 use crate::{
+    calls::Call,
     handle::{Handle, Room},
     part::{MemberId, PeerId, RoomId},
     rooms::JoinRequest,
@@ -36,6 +37,8 @@ pub enum Event {
     /// Client only: the server put us out of the room. The end of the session is not
     /// reported like this, `Disconnected` says it.
     Removed { room: Room, code: u8 },
+    /// A peer asks for something. See `Call`.
+    Call(Call),
 }
 impl Event {
     /// The room that it is about.
@@ -45,7 +48,10 @@ impl Event {
             | Self::MemberJoined { room, .. }
             | Self::MemberLeft { room, .. }
             | Self::Removed { room, .. } => Some(room.id),
-            Self::Connected { .. } | Self::Disconnected { .. } | Self::JoinRequest(_) => None,
+            Self::Connected { .. }
+            | Self::Disconnected { .. }
+            | Self::JoinRequest(_)
+            | Self::Call(_) => None,
         }
     }
     /// Bytes that it holds beside itself.
@@ -53,6 +59,7 @@ impl Event {
         match self {
             Self::JoinRequest(ask) => 256 + ask.room().len() + ask.ticket().len(),
             Self::Message { body, .. } => body.len(),
+            Self::Call(call) => 128 + call.body().len(),
             _ => 0,
         }
     }
@@ -60,6 +67,7 @@ impl Event {
     pub(crate) fn attach(&mut self, handle: &Handle) {
         match self {
             Self::JoinRequest(ask) => ask.attach(handle),
+            Self::Call(call) => call.attach(handle),
             Self::Message { room, .. }
             | Self::MemberJoined { room, .. }
             | Self::MemberLeft { room, .. }

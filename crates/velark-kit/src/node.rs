@@ -1,6 +1,7 @@
 //! Runs the hub over a socket. One task owns both, and handles talk to it through a bounded
 //! queue, so a slow application cannot stall the network.
 use crate::{
+    calls::{self, CallError},
     event::{Event, Reason},
     handle::{Command, Handle, Room},
     hello::Limits,
@@ -27,12 +28,15 @@ use velark_native::{Config, Event as Engine, Identity, PublicKey, SendError, net
 const FAREWELL: Duration = Duration::from_secs(1);
 /// How long to try to deliver what was sent before that.
 const FLUSH: Duration = Duration::from_secs(3);
-/// A client that has this much on the way waits before it sends more room messages.
+/// A client that has this much on the way waits before it sends more room messages. Calls
+/// go on.
 const ENOUGH: usize = MESSAGES_WAITING / 2;
 /// Bytes that may wait for the application in all, and on a server those that one client
 /// made happen. Whoever adds to more than that is disconnected as `Reason::Slow`.
 const MOST_WAITING: usize = 256 << 20;
 const MOST_BY_PEER: usize = 4 << 20;
+/// How often to look through all that waits for calls whose time ran out.
+const PRUNE_EVERY: Duration = Duration::from_millis(100);
 
 #[derive(Debug)]
 #[non_exhaustive]
@@ -75,6 +79,8 @@ struct Waiting {
     most_by_peer: usize,
     /// Clients whose `Connected` still waits.
     unseen: HashSet<PeerId>,
+    /// When we last looked for calls whose time ran out.
+    pruned: Option<Instant>,
 }
 struct Queued {
     cause: Option<PeerId>,
@@ -130,6 +136,7 @@ impl Waiting {
                 Role::Client => MOST_WAITING,
             },
             unseen: HashSet::new(),
+            pruned: None,
         }
     }
 
@@ -159,6 +166,14 @@ impl Waiting {
             bytes,
             event,
         });
+        self.over(cause)?;
+        // Calls that the application will no longer get do not count against anyone. This
+        // looks at everything, so not each time.
+        let now = Instant::now();
+        if self.pruned.is_none_or(|at| now - at >= PRUNE_EVERY) {
+            self.pruned = Some(now);
+            self.retain(|q| !matches!(&q.event, Event::Call(call) if call.expired()));
+        }
         let peer = self.over(cause)?;
         // Who comes and goes is still told. That is little, and the rest of the
         // application's picture depends on it.
@@ -305,6 +320,10 @@ impl Node {
             {
                 let mut waiting = self.inbox.lock();
                 if let Some(mut event) = waiting.pop() {
+                    // A call whose time ran out is never handed over.
+                    if matches!(&event, Event::Call(call) if !call.take(Instant::now())) {
+                        continue;
+                    }
                     event.attach(&self.handle);
                     return Ok(event);
                 }
@@ -332,6 +351,29 @@ impl Node {
     /// End the session with a peer and tell it `code`. Does nothing if the peer has left.
     pub async fn disconnect(&self, peer: PeerId, code: u8) -> Result<(), Error> {
         self.handle.ask(move |hub| hub.disconnect(peer, code)).await
+    }
+
+    /// Ask the server to do something, and wait at most `within`. Only for a client. The
+    /// future does not borrow the node, so `next` can run at the same time. Cancelling it
+    /// does not cancel the call, which counts until the server is done with it.
+    pub fn call(
+        &self,
+        method: u16,
+        body: &[u8],
+        within: Duration,
+    ) -> impl Future<Output = Result<Vec<u8>, CallError>> + Send + 'static + use<> {
+        calls::call(self.handle.clone(), None, method, body, within)
+    }
+
+    /// The same, to a peer that is named. This is how a server calls a client.
+    pub fn call_peer(
+        &self,
+        peer: PeerId,
+        method: u16,
+        body: &[u8],
+        within: Duration,
+    ) -> impl Future<Output = Result<Vec<u8>, CallError>> + Send + 'static + use<> {
+        calls::call(self.handle.clone(), Some(peer), method, body, within)
     }
 
     /// End all sessions, tell the peers, and stop. Every `Room` of this node stops working.
