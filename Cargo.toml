@@ -11,5 +11,13 @@ tokio = { version = "1", features = ["macros", "rt", "time", "net"] }
 [dev-dependencies]
 rcgen = { version = "0.14", default-features = false, features = ["ring"] }
 
+# Cargo builds examples but leaves their tests out unless told otherwise.
+[[example]]
+name = "mixed"
+test = true
+[[example]]
+name = "replay"
+test = true
+
 [workspace]
 members = ["crates/velark-compare", "crates/velark-kit", "crates/velark-native"]
