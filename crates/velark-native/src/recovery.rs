@@ -284,6 +284,36 @@ struct Drain {
     rounds: u8,
 }
 
+/// Growth while somebody else fills the queue: CUBIC of RFC 9438, as most senders use it.
+/// Soon back to where it was, careful there, and then faster and faster.
+#[derive(Clone, Copy)]
+struct Cubic {
+    since: Instant,
+    /// The window before it was reduced, in packets.
+    top: f64,
+    /// Seconds until it is back there.
+    back: f64,
+    /// The queue that the others were found to keep.
+    level: Duration,
+}
+impl Cubic {
+    fn new(now: Instant, top: u64, window: u64, level: Duration) -> Self {
+        let packets = |bytes: u64| bytes as f64 / MTU as f64;
+        let (top, window) = (packets(top.max(window)), packets(window));
+        Self {
+            since: now,
+            top,
+            back: ((top - window) / 0.4).cbrt(),
+            level,
+        }
+    }
+    /// The window to have at `at`, in bytes.
+    fn target(&self, at: Instant) -> u64 {
+        let t = at.saturating_duration_since(self.since).as_secs_f64() - self.back;
+        ((self.top + 0.4 * t.powi(3)).max(0.0) * MTU as f64) as u64
+    }
+}
+
 /// What a loss says about the path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Verdict {
@@ -345,6 +375,8 @@ pub(crate) struct Recovery {
     congested_at: Option<Instant>,
     drain: Option<Drain>,
     contended: Option<Instant>,
+    /// Only while that is set.
+    cubic: Option<Cubic>,
     tokens: f64,
     refilled: Instant,
 
@@ -405,6 +437,7 @@ impl Recovery {
             congested_at: None,
             drain: None,
             contended: None,
+            cubic: None,
             tokens: INITIAL_WINDOW as f64,
             refilled: now,
             slow: Tally::default(),
@@ -678,6 +711,7 @@ impl Recovery {
         let reduced = self.recovering_since == Some(now);
         if limited && !reduced {
             self.grow(bytes);
+            self.compete(now, bytes);
         }
         Ok(())
     }
@@ -694,6 +728,7 @@ impl Recovery {
         }
         if !self.contended(now) {
             self.contended = None;
+            self.cubic = None;
         }
         self.steer(now, self.round_rtt[0]);
         self.round_rtt = [Duration::MAX, self.round_rtt[0]];
@@ -772,6 +807,17 @@ impl Recovery {
         self.window = self.window.min(MAX_WINDOW);
     }
 
+    /// Take a share of a queue that others keep full. Without this it takes minutes.
+    fn compete(&mut self, now: Instant, bytes: u64) {
+        let Some(cubic) = self.cubic.filter(|_| self.drain.is_none()) else {
+            return;
+        };
+        // Spread over the round trip in which the acknowledgements come.
+        let target = cubic.target(now + self.srtt.unwrap_or(INITIAL_RTT));
+        let missing = target.min(self.window * 3 / 2).saturating_sub(self.window);
+        self.window = (self.window + missing * bytes / self.window).min(MAX_WINDOW);
+    }
+
     /// Judge losses that came without a queue.
     fn verdict(&mut self, now: Instant) -> Verdict {
         let loss = self.trend.loss();
@@ -815,6 +861,17 @@ impl Recovery {
         } else {
             self.verdict(now)
         };
+        if let Some(d) = &mut self.drain
+            && verdict == Verdict::Congestion
+        {
+            // Lost before there was less in flight. That is where to go back to, a little
+            // lower, if the queue turns out to be somebody else's.
+            d.window = (d.window * 7 / 10).max(MIN_WINDOW);
+            self.undo = None;
+            self.congested_at = Some(now);
+            self.recovering_since = Some(now);
+            return;
+        }
         let mut floor = MIN_WINDOW;
         match verdict {
             Verdict::Random => return self.restore(),
@@ -832,9 +889,13 @@ impl Recovery {
             }
         }
         self.recovering_since = Some(now);
-        self.window = (self.used() * 7 / 10).max(floor);
+        let before = self.used();
+        self.window = (before * 7 / 10).max(floor);
         self.threshold = self.window;
         self.drain = None;
+        if let Some(cubic) = &mut self.cubic {
+            *cubic = Cubic::new(now, before, self.window, cubic.level);
+        }
     }
     /// The part of the window that was really used lately. Reducing an idle window
     /// would change nothing.
@@ -873,8 +934,16 @@ impl Recovery {
                 self.window = self.window.max(d.window);
             } else if queue > d.queue / 2 {
                 // It is not our queue. Holding back would only starve us.
-                self.window = self.window.max(d.window);
                 self.contended = Some(now);
+                if self.cubic.is_some() && queue + DELAY_TARGET < d.queue {
+                    // But what came on top of it was. Or the path only became longer.
+                    self.cubic = None;
+                    self.window = self.window.max(d.window * 7 / 10);
+                    return;
+                }
+                self.window = self.window.max(d.window);
+                let start = Cubic::new(now, self.window, self.window, queue);
+                self.cubic.get_or_insert(start).level = queue;
             }
             return;
         }
@@ -888,7 +957,12 @@ impl Recovery {
         let used = self.used();
         let target = if refresh {
             used / 2
-        } else if queue > DELAY_TARGET + self.reorder / 2 && !self.contended(now) {
+        } else if queue > DELAY_TARGET + self.reorder / 2
+            && (!self.contended(now)
+                || self
+                    .cubic
+                    .is_some_and(|c| queue > c.level + DELAY_TARGET * 2))
+        {
             let share = (self.min_rtt.0 + QUEUE_EVIDENCE).as_secs_f64() / round_rtt.as_secs_f64();
             (used as f64 * share.max(0.4)) as u64
         } else {
