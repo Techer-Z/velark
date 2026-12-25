@@ -1,6 +1,7 @@
 //! The window.
 use crate::{
     engine::{Call, Engine, Order, Update, Wake},
+    files::{self, Shared, State},
     ptt::{self, Chosen, Ptt, TalkKey},
     settings::Settings,
     sound_check::SoundCheck,
@@ -12,7 +13,11 @@ use eframe::egui::{
 };
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
-    sync::{Arc, mpsc::Receiver},
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        mpsc::{Receiver, TryRecvError},
+    },
     time::{Duration, Instant},
 };
 use velark_voice::{
@@ -29,7 +34,7 @@ pub const RED: Color32 = Color32::from_rgb(0xff, 0x7b, 0x72);
 const DEEP_RED: Color32 = Color32::from_rgb(0x9c, 0x2f, 0x2f);
 pub const AMBER: Color32 = Color32::from_rgb(0xf2, 0xc1, 0x4e);
 pub const QUIET: Color32 = Color32::from_rgb(0x9a, 0xa4, 0xb2);
-const CARD: Color32 = Color32::from_rgb(0x20, 0x25, 0x2d);
+pub const CARD: Color32 = Color32::from_rgb(0x20, 0x25, 0x2d);
 const GROUND: Color32 = Color32::from_rgb(0x16, 0x1a, 0x20);
 
 /// Somebody counts as talking for this long after we last heard them.
@@ -44,6 +49,8 @@ struct Line {
     /// Nobody for what the program has to say.
     from: Option<String>,
     text: String,
+    /// The file that is offered here.
+    file: Option<Shared>,
 }
 
 /// The room we are in, or on the way to.
@@ -73,6 +80,8 @@ struct InRoom {
     came_with: Option<String>,
     findable: Option<(String, String)>,
     copied: Option<Instant>,
+    /// The files that are being chosen.
+    choosing: Option<Receiver<Vec<PathBuf>>>,
     /// The key to hold, with push to talk.
     talk_key: Option<&'static TalkKey>,
     /// From when we are in.
@@ -94,7 +103,28 @@ impl InRoom {
             };
             self.kept -= old.text.len();
         }
-        self.lines.push_back(Line { from, text });
+        self.lines.push_back(Line {
+            from,
+            text,
+            file: None,
+        });
+    }
+
+    fn file(&mut self, number: u32, state: State) {
+        let mut files = self.lines.iter_mut().filter_map(|l| l.file.as_mut());
+        // Its line may be too old to be there.
+        if let Some(file) = files.find(|file| file.number == number) {
+            file.state = state;
+        }
+    }
+
+    fn offer(&mut self, files: Vec<PathBuf>) {
+        for path in files {
+            if !self.call.wish(Wish::Offer(path)) {
+                self.say(None, "That was too much at once. Offer the rest again.");
+                break;
+            }
+        }
     }
 
     /// Returns whether it is worth calling the user to the window.
@@ -121,6 +151,22 @@ impl InRoom {
                 self.say(Some(from), text);
                 return true;
             }
+            News::Offered {
+                number,
+                from,
+                name,
+                size,
+            } => {
+                let ours = from == self.me;
+                self.say(Some(from), name);
+                if let Some(line) = self.lines.back_mut() {
+                    line.file = Some(Shared::new(number, size, ours));
+                }
+                return !ours;
+            }
+            News::FileMoves { number, done, .. } => self.file(number, State::Coming(done)),
+            News::Saved { number, path } => self.file(number, State::Saved(path)),
+            News::FileOver { number, why, gone } => self.file(number, State::Over { why, gone }),
             News::Unsent { text, why } => self.take_back(&text, &why),
             News::Microphone(on) => self.microphone = Some(on),
             News::Lost { again } => {
@@ -177,7 +223,9 @@ impl InRoom {
 
     /// What nobody got goes back to where it was typed, unless something else is there by now.
     fn take_back(&mut self, text: &str, why: &str) {
-        let ours = |line: &Line| line.from.as_ref() == Some(&self.me) && line.text == text;
+        let ours = |line: &Line| {
+            line.file.is_none() && line.from.as_ref() == Some(&self.me) && line.text == text
+        };
         let at = self.lines.iter().rposition(ours);
         if self.draft.trim().is_empty() {
             self.draft = text.to_owned();
@@ -246,6 +294,9 @@ pub struct App {
     choosing_key: bool,
     /// How a key is seen while another window is in front.
     keys: fn(&'static TalkKey) -> Option<Box<dyn ptt::Keys>>,
+    /// Where files are saved, and how the ones to send are chosen.
+    downloads: PathBuf,
+    choose: fn() -> Vec<PathBuf>,
     /// How loud to play whom, also if they come back.
     volumes: HashMap<String, f32>,
     /// Messages that came while the user looked elsewhere.
@@ -275,6 +326,8 @@ impl App {
             unfolded: 0.0,
             choosing_key: false,
             keys: ptt::system,
+            downloads: files::downloads(),
+            choose: files::choose,
             volumes: HashMap::new(),
             unread: 0,
             closing: false,
@@ -321,6 +374,7 @@ impl App {
             came_with: None,
             findable: None,
             copied: None,
+            choosing: None,
             talk_key,
             ptt: None,
         });
@@ -375,6 +429,14 @@ impl App {
                     return;
                 }
             }
+        }
+        match room.choosing.as_ref().map(Receiver::try_recv) {
+            Some(Ok(chosen)) => {
+                room.choosing = None;
+                room.offer(chosen);
+            }
+            Some(Err(TryRecvError::Disconnected)) => room.choosing = None,
+            Some(Err(TryRecvError::Empty)) | None => {}
         }
         let came_with = room.came_with.take_if(|_| room.entered);
         if came_with.is_some() && came_with != self.settings.last {
@@ -694,7 +756,13 @@ impl App {
             .resizable(false)
             .frame(Frame::new().fill(GROUND).inner_margin(12))
             .show(ui, |ui| people(ui, room, &mut self.volumes));
-        CentralPanel::default().show(ui, |ui| chat(ui, room));
+        let dropped = ui.input(|i| i.raw.dropped_files.clone());
+        room.offer(dropped.iter().map(|file| file.path().into()).collect());
+        let mut choose = false;
+        CentralPanel::default().show(ui, |ui| choose = chat(ui, room, &self.downloads));
+        if choose {
+            room.choosing = Some(files::ask(self.choose, self.wake.clone()));
+        }
         if leave {
             room.leave();
         }
@@ -909,7 +977,9 @@ fn people(ui: &mut Ui, room: &mut InRoom, volumes: &mut HashMap<String, f32>) {
     });
 }
 
-fn chat(ui: &mut Ui, room: &mut InRoom) {
+/// Returns whether to choose a file to send.
+fn chat(ui: &mut Ui, room: &mut InRoom, downloads: &Path) -> bool {
+    let mut choose = false;
     Panel::bottom("typing")
         .frame(Frame::new().inner_margin(Margin::symmetric(0, 8)))
         .show_separator_line(false)
@@ -917,6 +987,16 @@ fn chat(ui: &mut Ui, room: &mut InRoom) {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let ready = !room.lost && !room.draft.trim().is_empty();
                 let clicked = main_button(ui, ready, "Send");
+                let free = room.private && !room.lost && room.choosing.is_none();
+                choose = ui
+                    .add_enabled(free, Button::new("File"))
+                    .on_hover_text(
+                        "Offer a file to everybody here. You can also drop it on this window.",
+                    )
+                    .on_disabled_hover_text(
+                        "Files need a room that is end-to-end encrypted, and a connection.",
+                    )
+                    .clicked();
                 let edit = TextEdit::singleline(&mut room.draft)
                     .hint_text("Write to the room")
                     .char_limit(LONGEST)
@@ -929,11 +1009,15 @@ fn chat(ui: &mut Ui, room: &mut InRoom) {
                 }
             });
         });
+    if room.private && ui.input(|i| !i.raw.hovered_files.is_empty()) {
+        ui.label(RichText::new("Let go to offer it to everybody here.").color(GREEN));
+    }
+    let call = &room.call;
     ScrollArea::vertical()
         .auto_shrink(false)
         .stick_to_bottom(true)
         .show(ui, |ui| {
-            for line in &room.lines {
+            for line in &mut room.lines {
                 match &line.from {
                     None => {
                         ui.label(RichText::new(&line.text).color(QUIET).italics());
@@ -946,8 +1030,13 @@ fn chat(ui: &mut Ui, room: &mut InRoom) {
                         };
                         ui.horizontal_wrapped(|ui| {
                             ui.label(RichText::new(from).strong().color(color));
-                            words(ui, &line.text);
+                            if line.file.is_none() {
+                                words(ui, &line.text);
+                            }
                         });
+                        if let Some(file) = &mut line.file {
+                            file.show(ui, &line.text, call, downloads);
+                        }
                     }
                 }
             }
@@ -963,6 +1052,7 @@ fn chat(ui: &mut Ui, room: &mut InRoom) {
                 ui.label(RichText::new(text).color(AMBER));
             }
         });
+    choose
 }
 
 /// With push to talk, whether we are heard right now and what to hold.
@@ -1089,7 +1179,7 @@ fn card<R>(ui: &mut Ui, content: impl FnOnce(&mut Ui) -> R) {
     ui.add_space(4.0);
 }
 
-fn main_button(ui: &mut Ui, ready: bool, text: &str) -> bool {
+pub fn main_button(ui: &mut Ui, ready: bool, text: &str) -> bool {
     let text = RichText::new(text).color(Color32::WHITE).strong();
     let button = Button::new(text).fill(DEEP_GREEN);
     ui.add_enabled(ready, button).clicked()
@@ -1251,7 +1341,11 @@ mod tests {
         Harness::builder()
             .with_size([860.0, 900.0])
             .allow_missing_glyphs()
-            .build_eframe(|cc| App::new(&cc.egui_ctx, engine))
+            .build_eframe(|cc| App {
+                // Not where the user has theirs.
+                downloads: fresh_folder("downloads"),
+                ..App::new(&cc.egui_ctx, engine)
+            })
     }
     /// Draw all windows until something shows in the first.
     fn wait(windows: &mut [&mut Harness<App>], what: &str) {
@@ -1318,6 +1412,65 @@ mod tests {
 
         click(&mut ann, "End the room");
         wait(&mut [&mut ann], "Start a room");
+    }
+
+    #[test]
+    fn a_file_is_offered_and_saved() {
+        let folder = fresh_folder("files");
+        let path = folder.join("holiday photos.zip");
+        std::fs::write(&path, vec![7; 300_000]).unwrap();
+        let (mut ann, mut ben) = (window("ann"), window("ben"));
+        ben.state_mut().downloads = folder.join("downloads");
+        click(&mut ann, "Start");
+        wait(&mut [&mut ann], "Copy invite");
+        let invite = ann.state().room.as_ref().unwrap().invite.clone();
+        ben.state_mut().join(&invite.unwrap().0);
+        wait(&mut [&mut ben, &mut ann], "ann is quiet");
+        wait(&mut [&mut ann, &mut ben], "ben is here");
+
+        // As if it was dropped on the window. Nothing is saved before Ben says so.
+        #[derive(Debug)]
+        struct Dropped(PathBuf);
+        impl egui::DroppedFile for Dropped {
+            fn path(&self) -> &Path {
+                &self.0
+            }
+            fn bytes(&self) -> Result<Vec<u8>, String> {
+                unreachable!("the core reads it")
+            }
+        }
+        let file = Arc::new(Dropped(path));
+        // Until they have each other's keys, there is nobody to offer it to.
+        ann.state_mut().room.as_mut().unwrap().draft = "look".into();
+        ann.run_steps(2);
+        click(&mut ann, "Send");
+        wait(&mut [&mut ben, &mut ann], "look");
+        ann.input_mut().dropped_files.push(file);
+        wait(&mut [&mut ben, &mut ann], "holiday photos.zip");
+        wait(&mut [&mut ben, &mut ann], "300 kB");
+        wait(&mut [&mut ann, &mut ben], "Take back");
+        assert!(!folder.join("downloads").exists());
+        click(&mut ben, "Save");
+        wait(
+            &mut [&mut ben, &mut ann],
+            "Saved in your downloads as holiday photos.zip",
+        );
+        wait(
+            &mut [&mut ann, &mut ben],
+            "holiday photos.zip was saved by ben",
+        );
+        let saved = std::fs::read(folder.join("downloads/holiday photos.zip"));
+        assert_eq!(saved.unwrap(), vec![7; 300_000]);
+
+        click(&mut ann, "Take back");
+        wait(&mut [&mut ann, &mut ben], "you took it back");
+        wait(&mut [&mut ben, &mut ann], "ann no longer offers it");
+        assert!(ben.query_by_label("Save").is_none());
+        // By the button, where nothing is chosen.
+        ann.state_mut().choose = Vec::new;
+        click(&mut ann, "File");
+        ann.run_steps(3);
+        std::fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]
