@@ -128,6 +128,20 @@ impl Two {
         (number(self.until(1, offered)), ours)
     }
 }
+/// Some of it is on the disk, and more is to come. The thread takes its time to begin.
+fn some_of_it_is_there(two: &mut Two, to: &Folder) {
+    let limit = Instant::now() + Duration::from_secs(10);
+    let written = |two: &Two| {
+        let mut all = two.ends[1].files.theirs.values();
+        all.any(|t| t.coming.as_ref().is_some_and(|c| c.written > 0))
+    };
+    while !written(two) {
+        assert!(Instant::now() < limit);
+        two.step();
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(to.names(), ["long.bin", "long.bin.part"]);
+}
 fn over(news: &News) -> bool {
     matches!(news, News::FileOver { .. })
 }
@@ -198,11 +212,7 @@ fn a_file_that_does_not_come_to_its_end_leaves_nothing_behind() {
         let (number, ours) = two.offer(&path);
         two.ends[1].files.get(number, to.0.clone());
         // Some of it is there.
-        for _ in 0..40 {
-            two.step();
-            thread::sleep(Duration::from_millis(1));
-        }
-        assert_eq!(to.names(), ["long.bin", "long.bin.part"], "{nth}");
+        some_of_it_is_there(&mut two, &to);
         why(&mut two, number, ours);
         two.until(1, over);
         let limit = Instant::now() + Duration::from_secs(10);
@@ -455,4 +465,242 @@ fn progress_is_told_now_and_then() {
     let told = two.ends[1].news.iter().filter(|n| moves(n)).count();
     // 5 MB are 306 messages.
     assert!((1..100).contains(&told), "{told}");
+}
+
+#[test]
+fn who_keeps_beginning_anew_does_not_fill_the_memory() {
+    let from = Folder::new();
+    let (path, _) = from.file("a.bin", 2_000_000);
+    let mut two = Two::new();
+    let (_, id) = two.offer(&path);
+    let ann = &mut two.ends[0];
+    // Faster than we hear the disk.
+    for run in 0..200 {
+        for message in [Message::Want { id, run }, Message::Enough { run }] {
+            ann.files
+                .receive(BEN, "ben", &message.write(), Instant::now());
+            ann.files.take_out();
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+    thread::sleep(Duration::from_millis(200));
+    let mut queued = 0;
+    while let Ok(done) = ann.disk.try_recv() {
+        if let Disk::Read { bytes: Ok(b), .. } = done {
+            queued += b.len() as u64;
+        }
+    }
+    assert!(queued <= 32 * CHUNK, "{queued}");
+}
+
+#[test]
+fn a_transfer_waiting_for_the_disk_of_old_ones_goes_on() {
+    let (from, to) = (Folder::new(), Folder::new());
+    let (path, _) = from.file("a.bin", 2_000_000);
+    let mut two = Two::new();
+    let (number, id) = two.offer(&path);
+    for run in 1000..1100 {
+        let body = Message::Want { id, run }.write();
+        two.ends[0].files.receive(BEN, "ben", &body, Instant::now());
+    }
+    two.ends[0].files.take_out();
+    two.ends[1].files.get(number, to.0.clone());
+    two.until(1, |n| matches!(n, News::Saved { .. }));
+}
+
+#[test]
+fn who_takes_nothing_does_not_hold_up_the_others_for_ever() {
+    let (from, to) = (Folder::new(), Folder::new());
+    let (path, _) = from.file("a.bin", 2_000_000);
+    let mut two = Two::new();
+    let (number, id) = two.offer(&path);
+    // Four who ask and then are silent take all the room there is.
+    for member in 10..14 {
+        let body = Message::Want { id, run: 1 }.write();
+        two.ends[0]
+            .files
+            .receive(member, "x", &body, Instant::now());
+    }
+    two.ends[0].files.take_out();
+    two.ends[1].files.get(number, to.0.clone());
+    for _ in 0..50 {
+        two.step();
+        thread::sleep(Duration::from_millis(1));
+    }
+    let files = &mut two.ends[0].files;
+    assert!(files.going.iter().any(|g| g.to == BEN && g.asked == 0));
+    let due = files.next_tick().unwrap();
+    files.tick(due - Duration::from_secs(1));
+    assert_eq!(files.going.len(), 5);
+    files.tick(Instant::now() + STALLED);
+    two.until(0, |n| n.to_string().contains("takes nothing more"));
+    two.until(1, |n| matches!(n, News::Saved { .. }));
+}
+
+#[test]
+fn a_file_of_which_nothing_comes_is_given_up() {
+    let (from, to) = (Folder::new(), Folder::new());
+    let (path, _) = from.file("a.bin", 2_000_000);
+    let mut two = Two::new();
+    let (number, _) = two.offer(&path);
+    let ben = &mut two.ends[1].files;
+    assert_eq!(ben.next_tick(), None);
+    // Ann never answers.
+    ben.get(number, to.0.clone());
+    let due = ben.next_tick().unwrap();
+    ben.tick(due - Duration::from_secs(1));
+    assert!(ben.theirs[&number].coming.is_some());
+    ben.tick(due);
+    assert_eq!(ben.next_tick(), None);
+    two.until(1, |n| n.to_string().contains("nothing more of it came"));
+}
+
+#[test]
+fn leaving_leaves_nothing_behind() {
+    let (from, to) = (Folder::new(), Folder::new());
+    let (path, _) = from.file("long.bin", 5_000_000);
+    let mut two = Two::new();
+    let (number, _) = two.offer(&path);
+    two.ends[1].files.get(number, to.0.clone());
+    some_of_it_is_there(&mut two, &to);
+    // Gone as soon as this returns: the program may end right after.
+    drop(two);
+    assert!(to.names().is_empty(), "{:?}", to.names());
+}
+
+#[test]
+fn what_is_all_here_is_said_to_be_saved_whatever_happens_to_who_sent_it() {
+    let whys: [fn(&mut Files, u32); 3] = [
+        |files, _| files.left(ANN),
+        |files, _| files.clear(),
+        |files, number| files.stop(number),
+    ];
+    for why in whys {
+        let (from, to) = (Folder::new(), Folder::new());
+        let (path, _) = from.file("a.bin", 1000);
+        let mut two = Two::new();
+        let (number, _) = two.offer(&path);
+        two.ends[1].files.get(number, to.0.clone());
+        let received = |two: &Two| {
+            two.ends[1].files.theirs[&number]
+                .coming
+                .as_ref()
+                .unwrap()
+                .received
+        };
+        // All of it is here, and we have not heard that it is on the disk.
+        while received(&two) < 1000 {
+            two.step();
+            thread::sleep(Duration::from_millis(1));
+        }
+        why(&mut two.ends[1].files, number);
+        two.until(1, |n| matches!(n, News::Saved { .. }));
+        assert_eq!(to.names(), ["a.bin"]);
+    }
+}
+
+/// Ben gets a file into `to`, and `meanwhile` happens once a name is taken for it.
+fn gets_while(to: &Folder, meanwhile: impl FnOnce()) -> PathBuf {
+    let from = Folder::new();
+    let (path, _) = from.file("a.txt", 100_000);
+    let mut two = Two::new();
+    let (number, _) = two.offer(&path);
+    two.ends[1].files.get(number, to.0.clone());
+    let limit = Instant::now() + Duration::from_secs(10);
+    while !to.0.join("a.txt.part").exists() && !to.0.join("a (2).txt.part").exists() {
+        assert!(Instant::now() < limit, "{:?}", to.names());
+        thread::sleep(Duration::from_millis(1));
+    }
+    meanwhile();
+    match two.until(1, |n| matches!(n, News::Saved { .. }) || over(n)) {
+        News::Saved { path, .. } => path,
+        other => panic!("{other}"),
+    }
+}
+
+#[test]
+fn what_is_put_where_a_file_is_coming_stays() {
+    let to = Folder::new();
+    let mine = to.0.join("a.txt");
+    let saved = gets_while(&to, || fs::write(&mine, "mine").unwrap());
+    assert_eq!(saved, to.0.join("a (2).txt"));
+    assert_eq!(fs::read(&mine).unwrap(), b"mine");
+    assert_eq!(to.names(), ["a (2).txt", "a.txt"]);
+
+    // Also if it is then stopped.
+    let to = Folder::new();
+    let (unfinished, file) = reserve(&to.0, "a.txt").unwrap();
+    fs::write(&unfinished.path, "mine").unwrap();
+    drop((file, unfinished));
+    assert_eq!(to.names(), ["a.txt"]);
+}
+
+#[test]
+fn a_name_that_cannot_be_had_is_passed_over() {
+    // Half a file of somebody else, and a folder.
+    let taken: [fn(&Path); 2] = [
+        |at| fs::write(at.join("a.txt.part"), "other").unwrap(),
+        |at| fs::create_dir(at.join("a.txt")).unwrap(),
+    ];
+    for take in taken {
+        let to = Folder::new();
+        take(&to.0);
+        assert_eq!(gets_while(&to, || {}), to.0.join("a (2).txt"));
+        assert_eq!(to.names().len(), 2);
+    }
+}
+
+#[test]
+fn a_file_that_changes_on_the_way_is_not_saved() {
+    let (from, to) = (Folder::new(), Folder::new());
+    let (path, _) = from.file("long.bin", 5_000_000);
+    let mut two = Two::new();
+    let (number, _) = two.offer(&path);
+    two.ends[1].files.get(number, to.0.clone());
+    some_of_it_is_there(&mut two, &to);
+    // As long as before.
+    fs::write(&path, vec![9; 5_000_000]).unwrap();
+    assert!(two.until(0, over).to_string().contains("it has changed"));
+    two.until(1, over);
+}
+
+#[test]
+fn a_name_does_not_look_like_another() {
+    for (name, safe) in [
+        ("a\u{200b}.txt", "a.txt"),
+        ("a\u{3164}\u{2800}.txt", "a.txt"),
+        ("doc.pdf      \u{a0}\u{3000}   .exe", "doc.pdf .exe"),
+        ("  two  words  ", "two words"),
+        (
+            "\u{1f469}\u{200d}\u{1f4bb}.png",
+            "\u{1f469}\u{200d}\u{1f4bb}.png",
+        ),
+    ] {
+        assert_eq!(safe_name(name), safe, "{name:?}");
+    }
+    // What is cut short ends as Windows would leave it.
+    let long = safe_name(&("a".repeat(119) + " " + &"b".repeat(100)));
+    assert_eq!(long, "a".repeat(119));
+}
+
+#[test]
+fn what_was_to_be_offered_before_the_connection_broke_is_not() {
+    let from = Folder::new();
+    let (path, _) = from.file("a.txt", 10);
+    let mut two = Two::new();
+    two.ends[0].files.look_at(path);
+    two.ends[0].files.clear();
+    two.until(0, |n| n.to_string().contains("offer the file again"));
+    assert!(two.ends[0].files.ours.is_empty());
+}
+
+#[test]
+fn an_offer_that_makes_room_for_newer_ones_says_so() {
+    let from = Folder::new();
+    let (path, _) = from.file("a.txt", 10);
+    let mut two = Two::new();
+    for _ in 0..=MOST_OFFERS {
+        two.offer(&path);
+    }
+    assert!(two.until(0, over).to_string().contains("newer ones"));
 }
