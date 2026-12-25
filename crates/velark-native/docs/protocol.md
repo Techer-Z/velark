@@ -234,6 +234,10 @@ packet 32 or more behind the newest received. PING, LAZY, SUM and data frames
 trigger acknowledgements. ACK-only packets can appear in the bitmap without
 triggering a reply. CLOSE ends processing immediately.
 
+The side that closed keeps the CLOSE packet for its idle timeout. It repeats it, byte for
+byte, when a packet for that session comes from the address of the peer: at once the first
+time, then at most after 50 ms, 100 ms and so on.
+
 The low four bits of a data frame are flags. Undefined bits must be zero.
 
 | Bit | Meaning |
@@ -511,7 +515,8 @@ packet. Long-term private keys, the OS random source and both hosts are trusted.
 * The handshake rate limit is global, so an attacker with many real addresses can
   delay new sessions. An accepted handshake also runs on the thread that serves
   existing sessions and delays them by its public-key work.
-* CLOSE is sent once. If it is lost the peer waits for its idle timeout.
+* CLOSE is sent once, and the same packet again when the peer goes on sending. A lost one
+  goes unnoticed until the idle timeout if the closing program has ended by then.
 * An early message has weaker protection than the rest of a session. Whoever steals the
   server's static key can read recorded ones and forge new ones from any client.
 * A server remembers 4096 used resume tokens. When that is full, all tokens it issued
