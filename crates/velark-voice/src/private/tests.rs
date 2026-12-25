@@ -47,7 +47,7 @@ impl Room {
                         assert_eq!(missed, 0);
                         self.said.push((me, name, String::from_utf8(body).unwrap()));
                     }
-                    Got::File(_) | Got::Refused => {}
+                    Got::File(_) | Got::Hears { .. } | Got::Refused => {}
                 }
             }
             self.seen.push((from, body));
@@ -545,7 +545,7 @@ impl Server {
                         None
                     }
                     // Keys and words of a friend are never to be refused.
-                    Got::File(_) | Got::Refused => {
+                    Got::File(_) | Got::Hears { .. } | Got::Refused => {
                         assert!(!met || body[1] == HELLO, "refused kind {}", body[1]);
                         None
                     }
@@ -719,4 +719,18 @@ fn a_key_for_files_is_never_used_twice_for_the_same_count() {
     // Without new keys after somebody left, nothing goes out any more.
     ann.ours.chat.count = u32::MAX;
     assert_eq!(ann.tell(2, b"x"), None);
+}
+
+#[test]
+fn who_understands_the_codec_says_so_and_is_answered() {
+    let mut ann = person(7, "ann");
+    let asks = |got| match got {
+        Got::Hears { asks } => Some(asks),
+        _ => None,
+    };
+    assert_eq!(asks(ann.receive(8, &hears(ALL))), Some(true));
+    assert_eq!(asks(ann.receive(8, &hears(7))), Some(false));
+    assert_eq!(asks(ann.receive(8, &hears(9))), None, "it is for another");
+    assert_eq!(route(&hears(ALL)), Route::Others);
+    assert_eq!(route(&hears(7)), Route::One(7));
 }

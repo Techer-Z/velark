@@ -4,6 +4,7 @@
 
 pub mod chat;
 pub mod check;
+mod codec;
 mod conceal;
 pub mod device;
 pub mod door;
