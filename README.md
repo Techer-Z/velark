@@ -4,7 +4,7 @@
 
 ![The window of the voice chat: four people in a room, one of them talking, and a chat beside it](docs/app.png)
 
-**[Build it](#build-it-yourself)** · [How to use it](crates/velark-app/README.md) · [For the terminal](crates/velark-voice/README.md)
+**[Download for Windows, Linux and macOS](https://github.com/Techer-Z/velark/releases)** · [How to use it](crates/velark-app/README.md) · [For the terminal](crates/velark-voice/README.md)
 
 * Voice with echo and noise removed, a volume for each person, and chat.
 * Friends elsewhere can join without you changing your router: the program asks it by itself, and if it refuses, a short code lets them in. This is new and has only met simulated routers.
