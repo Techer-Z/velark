@@ -383,6 +383,8 @@ impl Outbox {
             // Over budget: this message goes without the rest of its parity.
             let m = &mut self.kept[i];
             m.units.many.truncate(unit);
+            // It may have been about to replace something lost.
+            self.lossy |= self.repair && m.lost > 0;
             self.settle();
             return self.next_frame(now, capacity, allow_parity, write);
         }
@@ -764,6 +766,29 @@ mod tests {
             payload: &f.2,
         };
         i.receive(&d, |m| got.push(m.to_vec())).map(|()| got)
+    }
+
+    #[test]
+    fn parity_that_is_given_up_does_not_take_a_repair_with_it() {
+        let now = Instant::now();
+        let mut o = Outbox::new(&ChannelConfig::unordered(1));
+        o.adapt(&lossy_path());
+        o.enqueue(now, &[7; 4 * MAX_FRAGMENT]);
+        let sent = drain(&mut o, now, false);
+        assert_eq!(sent.len(), 4);
+
+        o.enqueue(now, &[7; 4 * MAX_FRAGMENT]);
+        for _ in 0..4 {
+            o.next_frame(now, &capacity(), true, |_| true);
+        }
+        // Parity could replace this one, but then there is no allowance for it.
+        o.lost(1, 2);
+        assert!(matches!(
+            o.next_frame(now, &capacity(), true, |_| false),
+            Some(None)
+        ));
+        let units: Vec<_> = drain(&mut o, now, false).iter().map(|f| f.3.unit).collect();
+        assert_eq!(units, [2]);
     }
 
     #[test]
