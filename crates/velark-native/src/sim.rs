@@ -553,6 +553,34 @@ fn bulk_uses_what_the_path_carries_and_survives_when_that_shrinks() {
     }
 }
 
+/// On short ways lost packets are forgotten before a smaller one gets through.
+#[test]
+fn a_shrinking_path_is_noticed_at_any_distance() {
+    let channels = [ChannelConfig::reliable(1).window(256).queue_bytes(1 << 20)];
+    for micros in [50, 200, 1000, 2000, 5000, 20_000] {
+        let mut link = Link::clean(Duration::from_micros(micros));
+        (link.rate, link.queue, link.mtu) = (Some(4e6), 100 * MS, 1452);
+        let mut net = Net::new(&channels, link, 77);
+        net.conn(0).allow_large();
+        let mut i = 0;
+        let mut feed = |net: &mut Net| {
+            let before = net.inbox[1].len();
+            for _ in 0..200 {
+                while net.send(0, 1, &numbered(i, 7000 + i as usize % 13)) {
+                    i += 1;
+                }
+                net.run_for(5 * MS);
+            }
+            net.inbox[1].len() - before
+        };
+        let usual = feed(&mut net);
+        net.link.mtu = 1200;
+        feed(&mut net);
+        let then = feed(&mut net);
+        assert!(then > usual / 2, "{then} instead of {usual} at {micros} us");
+    }
+}
+
 /// Segments cut for large datagrams must still leave when the window becomes small.
 #[test]
 fn a_tiny_window_does_not_strand_long_segments() {
