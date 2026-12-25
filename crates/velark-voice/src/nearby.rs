@@ -246,7 +246,8 @@ pub fn remember(path: &Path, name: &str, key: &PublicKey) -> io::Result<()> {
         .create(true)
         .append(true)
         .open(path)?;
-    writeln!(file, "{} {name}", key_to_text(key))
+    // The last line may lack its end, if somebody edited the file or it was cut off.
+    writeln!(file, "\n{} {name}", key_to_text(key))
 }
 
 /// Whether this can only be meant as a code. A room may call itself anything, also this.
@@ -537,6 +538,7 @@ mod tests {
     fn the_first_key_of_a_name_is_the_one_kept() {
         let path = std::env::temp_dir().join(format!("velark-known-{}", std::process::id()));
         assert_eq!(recall(&path).unwrap(), Known::new());
+        std::fs::write(&path, "no end of the line").unwrap();
         remember(&path, "Ann", &key(1)).unwrap();
         remember(&path, "ann", &key(2)).unwrap();
         remember(&path, "ben", &key(3)).unwrap();
