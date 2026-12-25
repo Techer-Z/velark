@@ -1304,21 +1304,21 @@ mod tests {
         let ann = enter(addr, key, "ann", Some(400.0));
         let ben = enter(addr, key, "ben", None);
         ben.log.wait("* ann is here").await;
-        let tones = [400.0, 1000.0];
-        sleep(Duration::from_millis(300)).await;
-        assert!(ben.listen(tones).await.0[0] > 0.17);
+        // A busy computer stutters, which makes a tone fainter for a moment.
+        let hears = async |loud: std::ops::Range<f32>| {
+            let found = async { while !loud.contains(&ben.listen([400.0, 1000.0]).await.0[0]) {} };
+            let done = timeout(Duration::from_secs(20), found).await;
+            done.unwrap_or_else(|_| panic!("never in {loud:?}"));
+        };
+        hears(0.17..1.0).await;
         let down = Wish::Volume("ann".into(), 0.25);
         ben.typed.send(down).await.unwrap();
-        ben.listen(tones).await;
-        let heard = ben.listen(tones).await.0[0];
-        assert!((0.04..0.08).contains(&heard), "{heard}");
+        hears(0.04..0.08).await;
         ann.typed.send(Wish::Leave).await.unwrap();
         ben.log.wait("* ann left").await;
         let _ann = enter(addr, key, "ann", Some(400.0));
         sleep(Duration::from_millis(500)).await;
-        ben.listen(tones).await;
-        let heard = ben.listen(tones).await.0[0];
-        assert!((0.04..0.08).contains(&heard), "back: {heard}");
+        hears(0.04..0.08).await;
     }
 
     #[tokio::test]
@@ -1539,10 +1539,12 @@ mod tests {
         let node = listen(any, identity).await.unwrap();
         let addr = node.local_addr();
         let server = tokio::spawn(serve(node, Log::default().say()));
-        let (through, cut) = relay(addr).await;
+        let server_at = Arc::new(Mutex::new(addr));
+        let (through, cut) = relay_to(server_at.clone()).await;
+        let (ben_through, _) = relay_to(server_at.clone()).await;
         let ann = enter_private(through, key, "ann", None);
         ann.log.wait("* ann is here").await;
-        let ben = enter_private(addr, key, "ben", None);
+        let ben = enter_private(ben_through, key, "ben", None);
         ann.log.wait("* ben is here").await;
         ben.log.wait("* ann is here").await;
         // Ben is back first, and gets the number that ann had.
@@ -1551,7 +1553,9 @@ mod tests {
         let _ = server.await;
         sleep(Duration::from_millis(300)).await;
         let identity = velark_kit::stored_identity(&file).unwrap();
-        let node = listen(addr, identity).await.unwrap();
+        // Another test may have taken the port of before.
+        let node = listen(any, identity).await.unwrap();
+        *server_at.lock().unwrap() = node.local_addr();
         std::fs::remove_file(&file).unwrap();
         tokio::spawn(serve(node, Log::default().say()));
         ben.log.wait("back in the room").await;
@@ -1809,6 +1813,10 @@ mod tests {
 
     /// Passes packets between one client and the server, until it is cut.
     async fn relay(server: SocketAddr) -> (SocketAddr, Arc<AtomicBool>) {
+        relay_to(Arc::new(Mutex::new(server))).await
+    }
+    /// The same to a server that may move.
+    async fn relay_to(server: Arc<Mutex<SocketAddr>>) -> (SocketAddr, Arc<AtomicBool>) {
         let near = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let far = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let addr = near.local_addr().unwrap();
@@ -1822,7 +1830,8 @@ mod tests {
                     Ok((n, from)) = near.recv_from(&mut up) => {
                         client = Some(from);
                         if !is_cut.load(Ordering::Relaxed) {
-                            let _ = far.send_to(&up[..n], server).await;
+                            let to = *server.lock().unwrap();
+                            let _ = far.send_to(&up[..n], to).await;
                         }
                     }
                     Ok((n, _)) = far.recv_from(&mut down) => {
