@@ -200,6 +200,31 @@ impl Pacer {
         true
     }
 }
+/// An item on its way out. It returns to the front of its queue unless its fate is settled.
+pub(crate) struct Unsent<'a> {
+    queue: &'a mut Queue,
+    pacer: &'a mut Pacer,
+    item: Option<Pending>,
+}
+impl<'a> Unsent<'a> {
+    pub fn new(queue: &'a mut Queue, pacer: &'a mut Pacer, item: Pending) -> Self {
+        let item = Some(item);
+        Self { queue, pacer, item }
+    }
+    pub fn settle(&mut self) {
+        self.item = None;
+    }
+}
+impl Drop for Unsent<'_> {
+    fn drop(&mut self) {
+        if let Some(item) = self.item.take() {
+            let cost = (item.data.len() + crate::wire::HEADER) as u128 * UNIT;
+            self.pacer.credit = (self.pacer.credit + cost).min(self.pacer.capacity);
+            self.queue.bytes += item.data.len();
+            self.queue.items.push_front(item);
+        }
+    }
+}
 #[derive(Debug)]
 pub struct Paced;
 impl Queue {
