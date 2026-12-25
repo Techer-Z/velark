@@ -1265,6 +1265,9 @@ impl Entry {
 }
 
 #[cfg(test)]
+mod churn;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
