@@ -649,3 +649,17 @@ fn a_name_that_cannot_be_had_is_passed_over() {
         assert_eq!(to.names().len(), 2);
     }
 }
+
+#[test]
+fn a_file_that_changes_on_the_way_is_not_saved() {
+    let (from, to) = (Folder::new(), Folder::new());
+    let (path, _) = from.file("long.bin", 5_000_000);
+    let mut two = Two::new();
+    let (number, _) = two.offer(&path);
+    two.ends[1].files.get(number, to.0.clone());
+    some_of_it_is_there(&mut two, &to);
+    // As long as before.
+    fs::write(&path, vec![9; 5_000_000]).unwrap();
+    assert!(two.until(0, over).to_string().contains("it has changed"));
+    two.until(1, over);
+}
