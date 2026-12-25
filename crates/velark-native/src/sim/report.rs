@@ -721,6 +721,29 @@ fn a_large_buffer_is_shared_as_well() {
     }
 }
 
+/// Whoever is on a call meanwhile waits behind everything that is in the queue.
+#[test]
+fn alone_on_a_slow_line_it_does_not_keep_the_buffer_full() {
+    for (rate, delay, queue) in [(125e3, 20, 300), (250e3, 30, 100), (250e3, 10, 200)] {
+        let link = Link {
+            rate: Some(rate),
+            queue: queue * MS,
+            ..Link::clean(delay * MS)
+        };
+        let mut net = Net::new(&[ChannelConfig::reliable(1)], link, 1);
+        let mut worst = vec![];
+        for i in 0..2000 {
+            while net.send(0, 1, &numbered(i, 4000)) {}
+            net.run_for(10 * MS);
+            if i % 500 == 499 {
+                worst.push(std::mem::replace(&mut net.worst_queue, Duration::ZERO));
+            }
+        }
+        eprintln!("{rate} B/s, every 5 s: {worst:?}");
+        assert!(worst[1] < 90 * MS && worst[3] < 50 * MS, "{worst:?}");
+    }
+}
+
 /// It looks like a queue of somebody else. Growing against that must not build a real one.
 #[test]
 fn a_longer_path_is_not_a_rival_for_long() {
