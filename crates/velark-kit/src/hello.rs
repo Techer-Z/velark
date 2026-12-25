@@ -23,18 +23,28 @@ pub struct Limits {
     pub sessions: usize,
     /// Sessions at the same time with one key.
     pub sessions_per_key: usize,
+    /// How many of the sessions may have keys that the server does not know. The
+    /// application tells them from others by the key in `Event::Connected`. 0 admits none.
+    pub strangers: usize,
     /// Largest room message in bytes, at most 64,000.
     pub message: u32,
     /// Calls that one peer may have in flight.
     pub calls: u16,
+    /// Rooms that one session may be in, and joins that it may have in flight.
+    pub rooms: u16,
+    /// Members of one room, at most 1024.
+    pub members: u16,
 }
 impl Default for Limits {
     fn default() -> Self {
         Self {
             sessions: 1024,
             sessions_per_key: 4,
+            strangers: 0,
             message: 64_000,
             calls: 64,
+            rooms: 8,
+            members: 256,
         }
     }
 }
@@ -79,7 +89,8 @@ impl Hello {
         Some(Self {
             version: r.u16()?,
             features: r.u32()?,
-            message: r.u32()?,
+            // Nothing larger fits the channel, whatever the peer claims.
+            message: r.u32()?.min(64_000),
             calls: r.u16()?,
         })
     }
@@ -109,6 +120,14 @@ mod tests {
         }
         sent.extend(b"from the future");
         assert_eq!(Hello::read(&sent[1..]), Some(ours));
+    }
+
+    #[test]
+    fn no_peer_is_believed_to_take_more_than_the_channel_does() {
+        let mut claim = Hello::new(&Limits::default());
+        claim.message = u32::MAX;
+        let read = Hello::read(&claim.write()[1..]).unwrap();
+        assert_eq!(read.message, 64_000);
     }
 
     #[test]
