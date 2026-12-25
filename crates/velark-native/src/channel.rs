@@ -343,9 +343,9 @@ impl Channel {
     /// Record an unfragmented message that is being sent right now and return its
     /// number. `None` means a reliable channel reached its byte limit.
     #[inline(always)]
-    pub fn direct(&mut self, now: Instant, payload: &[u8], room: usize) {
+    pub fn direct(&mut self, now: Instant, payload: &[u8]) {
         if !self.reliable() {
-            return self.outbox.direct(now, payload, room);
+            return self.outbox.direct(now, payload);
         }
         let data = self.store(payload);
         self.queued += payload.len();
@@ -367,33 +367,10 @@ impl Channel {
         fits.then_some((self.base + self.out.len() as u64) as u32)
     }
 
-    /// Payload bytes held for sending, including what is not yet acknowledged.
-    #[inline(always)]
-    pub fn held(&self) -> usize {
-        if self.reliable() {
-            self.queued
-        } else {
-            self.outbox.bytes()
-        }
-    }
-    /// Whether a message fits if the channel may hold `room` bytes in all. An
-    /// unreliable channel drops its own older messages to make the space.
-    #[inline(always)]
-    pub fn admits(&self, len: usize, room: usize) -> bool {
-        let before = if self.reliable() { self.queued } else { 0 };
-        before + len <= room
-    }
-    /// Release unreliable messages that are too old to be of use.
-    pub fn expire(&mut self, now: Instant) {
-        if !self.reliable() {
-            self.outbox.expire(now);
-        }
-    }
-
     /// Returns false if a reliable queue has no room.
-    pub fn enqueue(&mut self, now: Instant, payload: &[u8], room: usize) -> bool {
+    pub fn enqueue(&mut self, now: Instant, payload: &[u8]) -> bool {
         if !self.reliable() {
-            self.outbox.enqueue(now, payload, room);
+            self.outbox.enqueue(now, payload);
             return true;
         }
         let count = payload.len().div_ceil(self.segment).max(1);
@@ -615,15 +592,6 @@ impl Channel {
     }
 }
 
-#[cfg(test)]
-impl Channel {
-    /// Count what is held by looking at every message.
-    pub fn recount(&self) -> usize {
-        let reliable: usize = self.out.iter().map(|s| s.data.len()).sum();
-        reliable + self.outbox.recount()
-    }
-}
-
 /// Append an in-order segment and deliver the message if it is complete.
 fn join(
     whole: &mut Vec<u8>,
@@ -668,7 +636,7 @@ mod tests {
         while got < 3000 {
             rounds += 1;
             assert!(rounds < 1_000_000, "stuck");
-            if sent < 3000 && from.enqueue(now, &message(sent), usize::MAX) {
+            if sent < 3000 && from.enqueue(now, &message(sent)) {
                 sent += 1;
             }
             if rng.chance(5.0) {

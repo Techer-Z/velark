@@ -442,7 +442,6 @@ An authenticated peer can make the other side hold state. It is bounded per sess
 | Duplicate detection, per channel | One fixed window |
 | Reliable receive, per channel | `window` segments of up to 1400 bytes and one message |
 | Sent messages awaiting acknowledgement, per unreliable channel | `queue_bytes` and 4096 messages |
-| Payload held for sending, all channels of a session | `session_queue_bytes`, if set |
 | Sent packets | 1024 and 16 probes |
 | Parity plans, per channel | 32 |
 | Small frames for sums, once the peer sends sums | 64 packets of 640 bytes and 16 sums |

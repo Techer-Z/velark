@@ -1,9 +1,7 @@
 //! Sans-I/O endpoint: session table, handshakes and packet demultiplexing.
 use crate::{
     channel::ChannelConfig,
-    connection::{
-        Budget, CloseReason, Connection, Fatal, MAX_CHANNELS, SendError, Sent, Stats, Tuning,
-    },
+    connection::{CloseReason, Connection, Fatal, MAX_CHANNELS, SendError, Sent, Stats, Tuning},
     handshake::{
         COOKIE_REPLY, CookieJar, Extension, Identity, Init, Initiator, MAX_EARLY, PublicKey,
         Response, ResumeToken, Spent, TokenJar, token_id,
@@ -79,16 +77,6 @@ pub struct Config {
     /// suits ordinary networks. More helps where every link has jumbo frames. Only the
     /// Tokio driver goes beyond 1200, see [`Endpoint::allow_large_datagrams`].
     pub max_datagram: usize,
-    /// Payload bytes that all channels of one session may hold together for sending, on top
-    /// of each channel's own [`ChannelConfig::queue_bytes`]: waiting messages, and sent ones
-    /// until they are acknowledged or given up. `None`, the default, sets no such limit.
-    ///
-    /// Each channel has 4 KiB of this to itself, or an equal share if the limit is smaller
-    /// than that for every channel, so that bulk data cannot shut out urgent channels. The
-    /// rest is first come, first served. Beyond it a send returns [`SendError::Full`],
-    /// except that an unordered or latest channel first drops its own older messages.
-    /// Every channel's `max_message` must fit an idle session.
-    pub session_queue_bytes: Option<usize>,
 }
 impl Config {
     pub fn new(identity: Identity, channels: Vec<ChannelConfig>) -> Self {
@@ -106,7 +94,6 @@ impl Config {
             idle_timeout: time::Duration::from_secs(15),
             keepalive: Some(time::Duration::from_secs(5)),
             max_datagram: 1452,
-            session_queue_bytes: None,
         }
     }
     pub fn allow(mut self, peer: PublicKey) -> Self {
@@ -135,10 +122,6 @@ impl Config {
                 .keepalive
                 .is_some_and(|k| k < time::Duration::from_millis(1) || k > MAX_IDLE)
         {
-            return Err(ConfigError::Limits);
-        }
-        let room = Budget::new(self.session_queue_bytes, self.channels.len()).room(0);
-        if self.channels.iter().any(|c| c.max_message > room) {
             return Err(ConfigError::Limits);
         }
         Ok(())
@@ -799,7 +782,6 @@ impl Endpoint {
             idle: self.config.idle_timeout.into(),
             keepalive: self.config.keepalive.map(Into::into),
             max_datagram: self.config.max_datagram,
-            queue_bytes: self.config.session_queue_bytes,
         }
     }
 
@@ -1255,19 +1237,6 @@ mod churn;
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_session_limit_must_leave_room_for_the_largest_message() {
-        let limit = |bytes| {
-            let channels = vec![ChannelConfig::latest(1), ChannelConfig::reliable(2)];
-            let mut config = Config::new(Identity::generate().unwrap(), channels);
-            config.session_queue_bytes = Some(bytes);
-            Endpoint::new(time::Instant::now(), config).err()
-        };
-        assert_eq!(limit(68 * 1024), None);
-        assert_eq!(limit(68 * 1024 - 1), Some(ConfigError::Limits));
-        assert_eq!(limit(0), Some(ConfigError::Limits));
-    }
 
     /// More tokens are used than the server can remember. None of them may work again.
     #[test]

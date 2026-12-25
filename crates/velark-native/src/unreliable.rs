@@ -148,16 +148,6 @@ impl Outbox {
         r
     }
 
-    /// Payload bytes of the messages kept.
-    #[inline(always)]
-    pub fn bytes(&self) -> usize {
-        self.bytes
-    }
-    #[cfg(test)]
-    pub fn recount(&self) -> usize {
-        self.kept.iter().map(|m| m.data.len()).sum()
-    }
-
     /// Nothing new is waiting for its first transmission.
     pub fn idle(&self) -> bool {
         self.fresh == self.kept.len()
@@ -198,7 +188,7 @@ impl Outbox {
 
     /// Account for an unfragmented message that is being sent right now.
     #[inline(always)]
-    pub fn direct(&mut self, now: Instant, payload: &[u8], room: usize) {
+    pub fn direct(&mut self, now: Instant, payload: &[u8]) {
         if !self.repair {
             // Nothing is kept, and `idle` held, so the deque is empty.
             self.base = self.base.wrapping_add(1);
@@ -208,7 +198,7 @@ impl Outbox {
             // This message replaces everything before it.
             self.clear();
         }
-        self.make_room(payload.len(), room);
+        self.make_room(payload.len());
         let m = self.insert(now, payload, 0);
         m.units.set(0, Unit::Flying);
         m.next = 1;
@@ -225,7 +215,7 @@ impl Outbox {
         self.base.wrapping_add(self.kept.len() as u32)
     }
 
-    pub fn enqueue(&mut self, now: Instant, payload: &[u8], room: usize) {
+    pub fn enqueue(&mut self, now: Instant, payload: &[u8]) {
         if self.mode == Mode::Latest {
             // A message already partly on the wire is finished; other unsent ones
             // are replaced.
@@ -235,7 +225,7 @@ impl Outbox {
                 }
             }
         }
-        self.make_room(payload.len(), room);
+        self.make_room(payload.len());
         let k = payload.len().div_ceil(MAX_FRAGMENT).max(1);
         let parity = self.plan(k);
         self.insert(now, payload, parity);
@@ -243,9 +233,8 @@ impl Outbox {
     }
 
     /// Drop the oldest messages until `len` more bytes fit.
-    fn make_room(&mut self, len: usize, room: usize) {
-        let most = self.max_bytes.min(room);
-        while self.kept.len() >= MAX_KEPT || self.bytes + len > most {
+    fn make_room(&mut self, len: usize) {
+        while self.kept.len() >= MAX_KEPT || self.bytes + len > self.max_bytes {
             // Prefer messages that were sent, then whole unsent ones. A message
             // in the middle of its first transmission goes last.
             let victim = (0..self.kept.len())
@@ -316,7 +305,7 @@ impl Outbox {
         }
     }
     /// Give up on messages that are too old to send or to repair.
-    pub fn expire(&mut self, now: Instant) {
+    fn expire(&mut self, now: Instant) {
         // Lifetimes are equal within a channel, so the oldest expire first.
         while let Some(m) = self.kept.front()
             && if self.fresh > 0 {
@@ -779,7 +768,7 @@ mod tests {
         let message: Vec<u8> = (0..10_500).map(|i| i as u8).collect();
         for skip in 0..4 {
             let mut i = Inbox::new(&cfg);
-            o.enqueue(now, &message, usize::MAX);
+            o.enqueue(now, &message);
             let frames = drain(&mut o, now, true);
             assert!(frames.len() > 13, "{}", frames.len());
             assert_eq!(
@@ -806,7 +795,7 @@ mod tests {
             loss: 0.0,
             ..lossy_path()
         });
-        o.enqueue(t, &[1; 3000], usize::MAX);
+        o.enqueue(t, &[1; 3000]);
         let frames = drain(&mut o, t, true);
         assert_eq!(frames.len(), 3);
         assert!(o.lost(0, 1) && !o.lost(0, 1));
@@ -830,10 +819,10 @@ mod tests {
             o.adapt(&lossy_path());
             for i in 0..20_000u32 {
                 if i % 7 == 0 {
-                    o.enqueue(now, &vec![0; (i as usize * 31) % 50_000], usize::MAX);
+                    o.enqueue(now, &vec![0; (i as usize * 31) % 50_000]);
                     drain(&mut o, now, i % 2 == 0);
                 } else if o.idle() {
-                    o.direct(now, b"small", usize::MAX);
+                    o.direct(now, b"small");
                 }
                 assert!(o.bytes <= 100_000 && o.kept.len() <= MAX_KEPT);
                 assert_eq!(o.bytes, o.kept.iter().map(|m| m.data.len()).sum::<usize>());
@@ -846,8 +835,8 @@ mod tests {
         let cfg = ChannelConfig::unordered(1).max_age((100 * MS).into());
         let t = Instant::now();
         let mut o = Outbox::new(&cfg);
-        o.enqueue(t, &[1; 20_000], usize::MAX);
-        o.enqueue(t + 60 * MS, &[2; 20_000], usize::MAX);
+        o.enqueue(t, &[1; 20_000]);
+        o.enqueue(t + 60 * MS, &[2; 20_000]);
         // 20 kB take 80 ms here, so only the second can still make it.
         let slow = Capacity {
             now: 0,
@@ -907,7 +896,7 @@ mod tests {
             per_second: 1e9,
         };
         let mut o = Outbox::new(&ChannelConfig::unordered(1).repair(false));
-        o.enqueue(now, &[7; 5 * MAX_FRAGMENT], usize::MAX);
+        o.enqueue(now, &[7; 5 * MAX_FRAGMENT]);
         let next = |o: &mut Outbox| {
             let sent = o.next_frame(now, &plenty, true, |_| true);
             sent.flatten().map(|w| w.unit)
