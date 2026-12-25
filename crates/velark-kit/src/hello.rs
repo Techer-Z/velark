@@ -9,8 +9,10 @@ const OLDEST: u16 = 1;
 /// Advice on the bit rate of video, frames that say what they need, and asking for key
 /// frames. Messages for these are only sent to a peer that has this bit.
 pub(crate) const VIDEO_FEEDBACK: u32 = 1;
+/// It accepts `MANY` segments of room messages.
+pub(crate) const LONG_WAYS: u32 = 2;
 /// Optional abilities, one bit each.
-const FEATURES: u32 = VIDEO_FEEDBACK;
+const FEATURES: u32 = VIDEO_FEEDBACK | LONG_WAYS;
 /// How long a session may last without agreement.
 pub(crate) const PATIENCE: Duration = Duration::from_secs(10);
 

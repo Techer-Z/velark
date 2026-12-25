@@ -3,7 +3,7 @@
 use crate::{
     calls::Calls,
     event::{Event, Reason, SHUTDOWN},
-    hello::{Agreed, HELLO, Hello, Limits, PATIENCE, WELCOME},
+    hello::{Agreed, HELLO, Hello, LONG_WAYS, Limits, PATIENCE, WELCOME},
     part::{Out, Part, PeerId, Role, RoomId, Violation},
     quality::{EVERY, Meters},
     reconnect::{Redial, Step},
@@ -32,6 +32,8 @@ fn much(sizes: impl ExactSizeIterator<Item = usize>) -> bool {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Action {
     Send(ConnId, Channel, Vec<u8>),
+    /// Have more room messages on the way than usual.
+    Widen(ConnId),
     Close(ConnId, u16),
     /// Start a new session with the server. Report it with `connected`, or `failed`.
     Dial,
@@ -179,6 +181,9 @@ impl Hub {
                         return Ok(());
                     };
                     s.agreed = Some(agreed);
+                    if agreed.features & LONG_WAYS != 0 {
+                        self.actions.push_back(Action::Widen(conn));
+                    }
                     let welcome = vec![WELCOME];
                     self.actions
                         .push_back(Action::Send(conn, Channel::Control, welcome));
