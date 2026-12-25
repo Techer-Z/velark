@@ -115,7 +115,8 @@ fn an_ipv6_network_counts_as_one_host() {
         let (now, c, sk, mut server) = setup();
         let mut n = 0u32;
         real_client(&mut server, &c, sk, now, |s, at| {
-            for _ in 0..if n == 0 { 250 } else { 3 } {
+            // Enough to use up what a new second allows before the client tries again.
+            for _ in 0..if n == 0 { 250 } else { 30 } {
                 n += 1;
                 let from: SocketAddr = address(n as u16).parse().unwrap();
                 garbage(s, at, from, n);
