@@ -795,3 +795,26 @@ fn only_direct_media_without_repair_can_bypass_a_full_queue() {
     net.run_for(100 * MS);
     assert_eq!(net.inbox[1].len(), 1);
 }
+
+/// Long runs and high rates, where numbers leave the windows that watch them.
+mod endurance {
+    use super::*;
+
+    #[test]
+    fn repairs_arrive_however_many_messages_overtook_them() {
+        let link = Link {
+            loss: Loss::Random(2.0),
+            ..Link::clean(50 * MS)
+        };
+        let channel = ChannelConfig::unordered(1).queue_bytes(1 << 20);
+        let mut net = Net::new(&[channel], link, 3);
+        for i in 0..20_000 {
+            net.send(0, 1, &numbered(i, 20));
+            if i % 10 == 9 {
+                net.run_for(MS);
+            }
+        }
+        net.run_for(Duration::from_secs(1));
+        assert_eq!(net.inbox[1].len(), 20_000);
+    }
+}
