@@ -3,6 +3,7 @@ use crate::{
     codec::{Coder, Ear},
     device::Captured,
     files::{Disk, Files, Out, size_text},
+    pour::{self, Label},
     private::{self, Got, Private, Route, Secret},
     process::{Gate, Processor},
     reach,
@@ -406,12 +407,22 @@ pub async fn serve(mut node: Node, say: Say) -> Result<(), Failure> {
                     }
                 }
             }
+            Event::Pipe(offer) => {
+                let members = guests.iter().map(|(peer, g)| (*peer, g.member.get()));
+                pour::pass_on(offer, &members.collect(), |peer, label| {
+                    node.open_pipe_to(peer, label)
+                });
+            }
             Event::Message { room, from, body } => {
                 // The room may have ended, or who it is for may be gone.
                 let _ = match private::route(&body) {
                     Route::Others => room.send_to_others(from, &body).await,
                     Route::One(member) => room.pass_on(from, member.into(), &body).await,
-                    Route::Asked => room.send_to(from, &private::can_route()).await,
+                    Route::Asked => {
+                        // First, so that it is known once the other lets files go.
+                        let _ = room.send_to(from, &private::can_pipe()).await;
+                        room.send_to(from, &private::can_route()).await
+                    }
                 };
             }
             _ => {}
@@ -711,10 +722,14 @@ impl Client {
     }
 
     /// Send and tell what the files bring about.
-    async fn hand_out(&mut self) {
+    async fn hand_out(&mut self, node: &Node) {
         for out in self.files.take_out() {
             match out {
                 Out::Tell(news) => (self.tell)(news),
+                Out::Pour(pouring) => {
+                    let open = node.open_pipe(&pouring.label.write());
+                    tokio::spawn(pouring.go(open));
+                }
                 Out::Send(to, body) => {
                     let open = self.lock.as_mut().and_then(|lock| lock.open.as_mut());
                     if let Some(sealed) = open.and_then(|open| open.tell(to, &body)) {
@@ -759,6 +774,10 @@ impl Client {
             return;
         };
         let Some(open) = &mut lock.open else { return };
+        if from == MemberId::SERVER && body == private::can_pipe() {
+            self.files.pipes = true;
+            return;
+        }
         if from == MemberId::SERVER && body == private::can_route() {
             self.routes = true;
             self.answer_due = None;
@@ -1006,6 +1025,18 @@ impl Client {
                 self.voices().remove(&(from, stream));
             }
             Event::Message { from, body, .. } => self.message(from, body).await,
+            Event::Pipe(offer) => {
+                let label = Label::read(offer.label());
+                let catching = label.and_then(|label| self.files.catch(label));
+                match catching {
+                    Some(catching) => {
+                        if let Some(pipe) = offer.accept() {
+                            tokio::spawn(catching.go(pipe));
+                        }
+                    }
+                    None => offer.refuse(0),
+                }
+            }
             Event::MemberJoined { member, .. } => self.meet(member.get()).await,
             Event::MemberLeft { member, .. } => {
                 self.release(|of, _| of == member);
@@ -1054,7 +1085,7 @@ impl Client {
                 self.voices().clear();
                 self.ears.clear();
                 self.files.clear();
-                (self.routes, self.answer_due) = (false, None);
+                (self.routes, self.files.pipes, self.answer_due) = (false, false, None);
                 self.to_offer.clear();
                 self.due.clear();
                 self.named.clear();
@@ -1237,7 +1268,7 @@ pub async fn join(
     beat.set_missed_tick_behavior(MissedTickBehavior::Delay);
     beat.tick().await;
     loop {
-        client.hand_out().await;
+        client.hand_out(&node).await;
         let sound = async {
             match &mut mic {
                 Some(mic) => mic.recv().await,

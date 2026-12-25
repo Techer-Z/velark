@@ -2,23 +2,35 @@
 //!
 //! This part decides, and neither waits nor touches a disk: threads do that, and say so by
 //! `Disk`. What is to be sent and told piles up in `out`.
-use crate::{chat::News, private::ALL};
+use crate::{
+    chat::News,
+    pour::{Alive, Catching, Fault, FileKey, Label, Piece, Pouring},
+    private::ALL,
+};
 use std::{
     collections::{BTreeMap, VecDeque},
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     path::{Path, PathBuf},
-    sync::mpsc as std_mpsc,
+    sync::{Arc, mpsc as std_mpsc},
     thread,
     time::{Duration, Instant, SystemTime},
 };
-use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::{
+    mpsc::{self, UnboundedSender},
+    oneshot,
+};
 
 /// The largest file, 1 GiB.
 const LARGEST: u64 = 1 << 30;
 /// How much of a file goes into one message. Voice and chat wait behind it, so it is short:
 /// 33 ms on a line of 1 Mbit/s.
 const CHUNK: u64 = 4 << 10;
+/// How much of a file is sealed at once where it goes through a pipe.
+pub const RECORD: usize = 16 << 10;
+/// Files that may go out through pipes at once. The kit lets no more go side by side, and who
+/// waits for its turn would take the file for lost. The others go the way of the chat.
+const MOST_PIPES: usize = 4;
 /// How much may be on the way for one who gets a file.
 const LEAST_WINDOW: u64 = CHUNK;
 const FIRST_WINDOW: u64 = 2 * CHUNK;
@@ -67,6 +79,8 @@ enum Message {
         run: u32,
         /// How much may be on the way.
         room: u32,
+        /// For a pipe, from who can take one. Those before 0.10.0 cannot, and pass over it.
+        key: Option<FileKey>,
     },
     Data {
         run: u32,
@@ -89,16 +103,13 @@ enum Message {
 }
 impl Message {
     fn write(&self) -> Vec<u8> {
-        let room;
+        let mut want;
         let (kind, id, number, rest): (u8, u32, Option<u64>, &[u8]) = match self {
             Self::Offer { id, size, name } => (1, *id, Some(*size), name.as_bytes()),
-            Self::Want {
-                id,
-                run,
-                room: most,
-            } => {
-                room = most.to_be_bytes();
-                (2, *id, Some(u64::from(*run)), &room)
+            Self::Want { id, run, room, key } => {
+                want = room.to_be_bytes().to_vec();
+                want.extend(key.iter().flat_map(FileKey::bytes));
+                (2, *id, Some(u64::from(*run)), &want)
             }
             Self::Data { run, at, bytes } => (3, *run, Some(*at), bytes),
             Self::Have { run, upto } => (4, *run, Some(*upto), &[]),
@@ -136,6 +147,7 @@ impl Message {
                     Some(room) => u32::from_be_bytes(*room),
                     None => USUAL_WINDOW as u32,
                 },
+                key: rest.get(4..).and_then(FileKey::read),
             },
             3 => Self::Data {
                 run: id,
@@ -182,6 +194,15 @@ pub enum Disk {
         run: u32,
         why: String,
     },
+    /// All of it has come through its pipe.
+    Came {
+        run: u32,
+    },
+    /// One of ours did not get through its pipe.
+    Stuck {
+        run: u32,
+        fault: Fault,
+    },
 }
 
 #[derive(Debug, PartialEq)]
@@ -189,6 +210,8 @@ pub enum Out {
     /// To this member or to `ALL`.
     Send(u32, Vec<u8>),
     Tell(News),
+    /// Through a pipe.
+    Pour(Pouring),
 }
 
 struct Ours {
@@ -216,7 +239,10 @@ struct Coming {
     /// When something of it last came or was written.
     moved: Instant,
     /// Dropped to give up.
-    writer: std_mpsc::Sender<Vec<u8>>,
+    writer: Arc<std_mpsc::Sender<Piece>>,
+    key: Option<FileKey>,
+    /// If it comes through a pipe.
+    pipe: Option<Alive>,
 }
 
 struct Going {
@@ -235,7 +261,14 @@ struct Going {
     /// When they last took something, or something was put on an empty way.
     moved: Instant,
     pace: Pace,
-    reader: std_mpsc::Sender<()>,
+    by: Way,
+}
+/// How a file goes out.
+enum Way {
+    /// In messages, as many as may be on the way. The thread that reads waits for each asking.
+    Messages(std_mpsc::Sender<()>),
+    /// It takes care of itself.
+    Pipe { _alive: Alive },
 }
 
 impl Going {
@@ -309,6 +342,8 @@ pub struct Files {
     finishing: BTreeMap<u32, u32>,
     going: VecDeque<Going>,
     unread: u64,
+    /// Whether the room passes pipes on.
+    pub pipes: bool,
     /// Each thread that writes holds one, so that we can wait for them at the end.
     writing: std_mpsc::Sender<()>,
     written: std_mpsc::Receiver<()>,
@@ -328,6 +363,7 @@ impl Files {
             finishing: BTreeMap::new(),
             going: VecDeque::new(),
             unread: 0,
+            pipes: false,
             disk,
             out: vec![],
         }
@@ -411,7 +447,9 @@ impl Files {
             written: 0,
             told: Instant::now(),
             moved: Instant::now(),
-            writer,
+            writer: Arc::new(writer),
+            key: FileKey::new(),
+            pipe: None,
         });
     }
 
@@ -476,7 +514,7 @@ impl Files {
                 size,
                 name: file,
             } => self.offered(member, name, id, size, &file),
-            Message::Want { id, run, room } => self.wanted(member, id, run, room),
+            Message::Want { id, run, room, key } => self.wanted(member, id, run, room, key),
             Message::Data { run, at, bytes } => self.came(member, run, at, bytes, now),
             Message::Have { run, upto } => self.arrived(member, name, run, upto, now),
             Message::Gone { id } => {
@@ -527,7 +565,7 @@ impl Files {
         self.theirs.insert(number, theirs);
     }
 
-    fn wanted(&mut self, to: u32, id: u32, theirs: u32, room: u32) {
+    fn wanted(&mut self, to: u32, id: u32, theirs: u32, room: u32, key: Option<FileKey>) {
         // They have begun anew, and wait for nothing of before.
         self.going.retain(|g| (g.to, g.id) != (to, id));
         let Some(ours) = self.ours.get(&id).filter(|_| self.going.len() < MOST_GOING) else {
@@ -536,6 +574,56 @@ impl Files {
         };
         let (path, size, changed) = (ours.path.clone(), ours.size, ours.changed);
         let run = self.number();
+        let in_pipes = |g: &&Going| matches!(g.by, Way::Pipe { .. });
+        let free = self.pipes && self.going.iter().filter(in_pipes).count() < MOST_PIPES;
+        let by = match key.filter(|_| free) {
+            Some(key) => {
+                let label = Label {
+                    member: to,
+                    run: theirs,
+                };
+                let (alive, stopped) = oneshot::channel();
+                self.out.push(Out::Pour(Pouring {
+                    run,
+                    label,
+                    key,
+                    pieces: read_all(path, size, changed),
+                    stopped,
+                    disk: self.disk.clone(),
+                }));
+                Way::Pipe { _alive: alive }
+            }
+            None => Way::Messages(self.read_when_asked(run, path, size, changed)),
+        };
+        let all = if matches!(by, Way::Pipe { .. }) {
+            size
+        } else {
+            0
+        };
+        self.going.push_back(Going {
+            run,
+            to,
+            id,
+            theirs,
+            size,
+            asked: all,
+            sent: all,
+            had: 0,
+            under_way: VecDeque::new(),
+            moved: Instant::now(),
+            pace: Pace::new(room.into()),
+            by,
+        });
+        self.pump();
+    }
+
+    fn read_when_asked(
+        &self,
+        run: u32,
+        path: PathBuf,
+        size: u64,
+        changed: Option<SystemTime>,
+    ) -> std_mpsc::Sender<()> {
         let (reader, asked) = std_mpsc::channel();
         let disk = self.disk.clone();
         thread::spawn(move || {
@@ -559,32 +647,45 @@ impl Files {
                 }
             }
         });
-        self.going.push_back(Going {
-            run,
-            to,
-            id,
-            theirs,
+        reader
+    }
+
+    /// Somebody sends us a file through a pipe. Nothing if we did not ask for it.
+    pub fn catch(&mut self, label: Label) -> Option<Catching> {
+        let disk = self.disk.clone();
+        let (_, theirs) = self.coming(label.run)?;
+        let (member, size) = (theirs.member, theirs.size);
+        let coming = theirs.coming.as_mut()?;
+        // Not into the middle of what comes another way, nor twice.
+        if member != label.member || coming.received > 0 || coming.pipe.is_some() {
+            return None;
+        }
+        let key = coming.key.take()?;
+        let (alive, stopped) = oneshot::channel();
+        coming.pipe = Some(alive);
+        Some(Catching {
+            run: label.run,
             size,
-            asked: 0,
-            sent: 0,
-            had: 0,
-            under_way: VecDeque::new(),
-            moved: Instant::now(),
-            pace: Pace::new(room.into()),
-            reader,
-        });
-        self.pump();
+            key,
+            writer: Arc::downgrade(&coming.writer),
+            stopped,
+            disk,
+        })
     }
 
     /// Read on where there is room on the way.
     fn pump(&mut self) {
-        let mut on_the_way: u64 = self.going.iter().map(|g| g.asked - g.had).sum();
+        let in_messages = |g: &&Going| matches!(g.by, Way::Messages(_));
+        let going = self.going.iter().filter(in_messages);
+        let mut on_the_way: u64 = going.map(|g| g.asked - g.had).sum();
         // One after the other, so that all of them move.
         for _ in 0..self.going.len() {
             let Some(mut going) = self.going.pop_front() else {
                 break;
             };
-            while going.asked < going.size {
+            while let Way::Messages(reader) = &going.by
+                && going.asked < going.size
+            {
                 let next = CHUNK.min(going.size - going.asked);
                 let full = going.asked - going.had + next > going.pace.window;
                 if full || on_the_way + next > MOST_ON_THE_WAY || self.unread >= MOST_UNREAD {
@@ -594,7 +695,7 @@ impl Files {
                     going.moved = Instant::now();
                 }
                 // If the thread is gone, it has said why.
-                let _ = going.reader.send(());
+                let _ = reader.send(());
                 going.asked += next;
                 on_the_way += next;
                 self.unread += 1;
@@ -646,7 +747,8 @@ impl Files {
         };
         let end = at.saturating_add(bytes.len() as u64);
         // Whoever sends more than we have asked for would fill the memory.
-        let sound = at == coming.received && end > at && end <= theirs.size;
+        let sound =
+            at == coming.received && end > at && end <= theirs.size && coming.pipe.is_none();
         if !sound || end - coming.written > coming.room {
             self.give_up(number, "what came was damaged");
             return;
@@ -654,7 +756,7 @@ impl Files {
         coming.received = end;
         coming.moved = now;
         // If the thread is gone, it has said why.
-        let _ = coming.writer.send(bytes);
+        let _ = coming.writer.send(bytes.into());
     }
 
     // ---- what takes too long ----
@@ -734,8 +836,10 @@ impl Files {
             Disk::Ready { run } => {
                 if let Some((_, theirs)) = self.coming(run) {
                     let (member, id) = (theirs.member, theirs.id);
-                    let room = theirs.coming.as_ref().map_or(0, |c| c.room) as u32;
-                    self.send(member, &Message::Want { id, run, room });
+                    let coming = theirs.coming.as_ref();
+                    let room = coming.map_or(0, |c| c.room) as u32;
+                    let key = coming.and_then(|c| c.key.clone());
+                    self.send(member, &Message::Want { id, run, room, key });
                 }
             }
             Disk::Wrote { run, upto } => {
@@ -748,16 +852,30 @@ impl Files {
                 };
                 coming.written = upto;
                 coming.moved = now;
+                let piped = coming.pipe.is_some();
                 let tell = now.saturating_duration_since(coming.told) >= TELL_EVERY;
                 if tell {
                     coming.told = now;
                 }
-                self.send(member, &Message::Have { run, upto });
+                // It keeps the window of messages open. Through a pipe it only shows that it goes
+                // on.
+                if tell || !piped {
+                    self.send(member, &Message::Have { run, upto });
+                }
                 if tell {
                     let done = upto;
                     self.tell(News::FileMoves { number, done, size });
                 }
             }
+            Disk::Came { run } => {
+                if let Some((_, theirs)) = self.coming(run) {
+                    let size = theirs.size;
+                    if let Some(coming) = &mut theirs.coming {
+                        coming.received = size;
+                    }
+                }
+            }
+            Disk::Stuck { run, fault } => self.stuck(run, fault),
             Disk::Saved { run, path } => {
                 if let Some((number, theirs)) = self.coming(run) {
                     theirs.coming = None;
@@ -842,13 +960,38 @@ impl Files {
                 };
                 self.send(to, &data);
             }
-            // It fails for everybody else too.
-            Err(why) => {
-                self.going.retain(|g| g.id != id);
-                self.ours.remove(&id);
-                self.send(ALL, &Message::Gone { id });
-                self.over(id, format!("it could not be read: {why}"), true);
+            Err(why) => self.unreadable(id, &why),
+        }
+    }
+
+    /// It fails for everybody else too.
+    fn unreadable(&mut self, id: u32, why: &str) {
+        self.going.retain(|g| g.id != id);
+        self.ours.remove(&id);
+        self.send(ALL, &Message::Gone { id });
+        self.over(id, format!("it could not be read: {why}"), true);
+        self.pump();
+    }
+
+    /// If nothing has come through the pipe, it goes the way of the chat. Otherwise who wants
+    /// it has seen the pipe end, and can ask again.
+    fn stuck(&mut self, run: u32, fault: Fault) {
+        let Some(at) = self.going.iter().position(|g| g.run == run) else {
+            return;
+        };
+        let (id, had) = (self.going[at].id, self.going[at].had);
+        match (fault, self.ours.get(&id)) {
+            (Fault::File(why), _) => self.unreadable(id, &why),
+            (Fault::Pipe(_), Some(ours)) if had == 0 => {
+                let (path, size, changed) = (ours.path.clone(), ours.size, ours.changed);
+                let reader = self.read_when_asked(run, path, size, changed);
+                let going = &mut self.going[at];
+                (going.asked, going.sent) = (0, 0);
+                going.by = Way::Messages(reader);
                 self.pump();
+            }
+            (Fault::Pipe(_), _) => {
+                self.going.remove(at);
             }
         }
     }
@@ -877,6 +1020,38 @@ fn look(path: &Path) -> Result<(u64, Option<SystemTime>), String> {
         )),
         size => Ok((size, about.modified().ok())),
     }
+}
+
+/// Reads it piece by piece in a thread of its own, a little ahead of who takes them.
+fn read_all(
+    path: PathBuf,
+    size: u64,
+    changed: Option<SystemTime>,
+) -> mpsc::Receiver<Result<Vec<u8>, String>> {
+    let (pieces, taken) = mpsc::channel(8);
+    thread::spawn(move || {
+        let mut file = open(&path, size, changed);
+        let mut left = size;
+        while left > 0 {
+            let length = left.min(RECORD as u64);
+            // With place for what sealing it adds.
+            let mut bytes = Vec::with_capacity(length as usize + 16);
+            bytes.resize(length as usize, 0);
+            let read = match &mut file {
+                Ok(file) => {
+                    let read = file.read_exact(&mut bytes).map_err(|e| e.to_string());
+                    unchanged(file, size, changed).and(read)
+                }
+                Err(e) => Err(e.clone()),
+            };
+            left -= length;
+            let failed = read.is_err();
+            if pieces.blocking_send(read.map(|()| bytes)).is_err() || failed {
+                break;
+            }
+        }
+    });
+    taken
 }
 
 /// The file as it was when it was offered.
@@ -923,7 +1098,7 @@ fn save(
     name: &str,
     size: u64,
     run: u32,
-    chunks: &std_mpsc::Receiver<Vec<u8>>,
+    pieces: &std_mpsc::Receiver<Piece>,
     disk: &UnboundedSender<Disk>,
 ) -> io::Result<Option<PathBuf>> {
     fs::create_dir_all(folder)?;
@@ -933,11 +1108,11 @@ fn save(
     let _ = disk.send(Disk::Ready { run });
     let mut upto = 0;
     while upto < size {
-        let Ok(bytes) = chunks.recv() else {
+        let Ok(piece) = pieces.recv() else {
             return Ok(None);
         };
-        file.write_all(&bytes)?;
-        upto += bytes.len() as u64;
+        file.write_all(&piece.bytes)?;
+        upto += piece.bytes.len() as u64;
         if upto < size {
             let _ = disk.send(Disk::Wrote { run, upto });
         }

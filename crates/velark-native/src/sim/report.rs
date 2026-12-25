@@ -811,3 +811,51 @@ fn repaired_messages_arrive_once_even_if_the_original_was_only_late() {
         assert!(g.voice.missed() < 2.0, "{}", g.voice.missed());
     }
 }
+
+/// How much of an otherwise empty line one transfer gets, and how soon.
+#[test]
+#[ignore = "a report"]
+fn report_lines() {
+    let mut rows = vec![];
+    for mbit in [2, 20, 100] {
+        for rtt in [10, 50, 200] {
+            for queue in [20, 100] {
+                for clump in [0, 5, 16] {
+                    let name = format!("{mbit} Mbit/s, {rtt} ms, buffer {queue}, clumps {clump}");
+                    rows.push((name, (mbit, rtt, queue, clump)));
+                }
+            }
+        }
+    }
+    print_rows(&rows, |name, &(mbit, rtt, queue, clump)| {
+        let rate = f64::from(mbit) * 125e3;
+        let link = Link {
+            rate: Some(rate),
+            queue: MS * queue,
+            clump: MS * clump,
+            ..Link::clean(MS * rtt / 2)
+        };
+        let bulk = ChannelConfig::reliable(1).window(2048).queue_bytes(4 << 20);
+        let mut net = Net::new(&[bulk], link, 4);
+        let (mut i, mut each) = (0, vec![]);
+        for _second in 0..20 {
+            for _ in 0..1000 {
+                while net.send(0, 1, &numbered(i, 1100)) {
+                    i += 1;
+                }
+                net.run_for(MS);
+            }
+            let bytes: usize = net.inbox[1].drain(..).map(|m| m.len).sum();
+            each.push(100.0 * bytes as f64 / rate);
+        }
+        let mean = |s: &[f64]| s.iter().sum::<f64>() / s.len() as f64;
+        format!(
+            "{name:43} 1st s {:3.0} %, 2nd {:3.0} %, 3-10 {:3.0} %, 11-20 {:3.0} %, queue {:4.0} ms",
+            each[0],
+            each[1],
+            mean(&each[2..10]),
+            mean(&each[10..]),
+            net.worst_queue.as_secs_f64() * 1e3
+        )
+    });
+}

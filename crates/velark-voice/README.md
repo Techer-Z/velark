@@ -124,6 +124,7 @@ A room of `host` is **end-to-end encrypted**: chat and voice can only be read an
 * The invite holds a secret of 128 bits that the room is not told. With it, every two people do a Noise handshake (`NNpsk0`, X25519, ChaCha20-Poly1305, BLAKE2s) through the room, and give each other the keys of what they send. Both add fresh keys, so an invite that leaks later does not open what was recorded before.
 * The keys are renewed one way when somebody comes, so newcomers cannot read what was said before. When somebody leaves, everybody else draws new ones at random, so who left cannot go on reading or hearing, not even together with whoever runs the room. They still have the invite and can come back, but then you are told. All this counts from when the list shows them gone: a dishonest room can go on showing somebody who has left, and they can still read.
 * The room cannot change or repeat what is said, or pass it off as somebody else's. It can hold anything back; a chat message held back shows when a later one of that person arrives.
+* A file has a key of its own for every transfer, made by who gets it and told only to who sends it. The room joins the two ends and sees only sealed bytes.
 * The room still learns the names, who sends when, and how much. It also writes the list of who is here: a dishonest one can leave out somebody who has the invite and listens. Your program notices that within a few seconds, and warns you.
 * Somebody with the invite who gives the others another name than the room has for them is shown as "member" and a number, and everybody is told.
 * **Not private:** a room with `--nearby`, since who finds it that way gets no secret, and one of `serve`, which prints its invite on the computer that is not to listen. For that one, somebody runs `velark-voice private <invite>` on their own computer and sends the new invite to everybody.
@@ -136,6 +137,16 @@ None of this has been checked by anybody independent.
 Anyone with an invite, or the address and the key, may enter, and an honest room tells everybody about it.
 
 ## How it works
+
+Files go through [pipes](../velark-kit/README.md), from who has them to the room and from there to who wants them. If somebody involved has a version before 0.10.0, they go in messages beside the chat, as they did before. From one person through a room to another, each on the line named, with a buffer of 100 ms (`measure_files`):
+
+| Line | In messages | Through pipes | Round trip | Chat meanwhile, in messages | Through pipes |
+|---|---|---|---|---|---|
+| no limit | 586 Mbit/s | 1386 | none | 4 ms | 2 |
+| 100 Mbit/s | 59.9 | 89.9 | 50 ms | 30 ms | 72 |
+| 100 Mbit/s | 12.5 | 33.9 | 200 ms | 105 ms | 106 |
+| 20 Mbit/s | 18.0 | 18.8 | 50 ms | 71 ms | 53 |
+| 2 Mbit/s | 1.8 | 1.9 | 50 ms | 98 ms | 65 |
 
 Sound is mono at 24 kHz in frames of 20 ms. In a private room where everybody has 0.8.0 or newer it is packed with [Opus](https://opus-codec.org), by [`opus-pure`](https://crates.io/crates/opus-pure), which needs no C compiler: 64 kbit/s for each voice, or 40 with more than 4 listeners, before headers. Every frame has the same size, so that the size tells nothing of what is said. Otherwise it is IMA ADPCM with 4 bits a sample, 97 kbit/s, which older programs understand. Every voice is mixed with its gaps filled, see above.
 
@@ -162,6 +173,8 @@ Nobody has compared them by ear. Opus frames build on each other: if one of the 
 | `simulation.rs` | Made-up rooms and voices for the tests |
 | `device.rs` | The microphone and the speakers, through [cpal](https://github.com/RustAudio/cpal) |
 | `chat.rs` | The room and the client |
+| `files.rs` | Which files are offered, wanted and saved |
+| `pour.rs` | The bytes of a file, through pipes of `velark-kit` |
 | `invite.rs` | The one word that invites |
 | `reach.rs` | Our own addresses, and which address of a room answers |
 | `nearby.rs` | Finding rooms in the local network, and remembered keys |
