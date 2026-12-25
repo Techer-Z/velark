@@ -619,6 +619,9 @@ impl Inbox {
         let i = match self.partials.iter().position(|p| p.seq == seq) {
             Some(i) => i,
             None => {
+                // Room of a message that gives way. Clearing it would cost more than all else
+                // here, and nothing is read before a fragment or a repair has written it.
+                let mut data = Vec::new();
                 while self.partials.len() >= MAX_PARTIALS || self.bytes + size > self.budget {
                     let Some(old) = self.oldest_other(seq) else {
                         return Err(Violation);
@@ -626,8 +629,12 @@ impl Inbox {
                     if self.partials[old].seq > seq {
                         return Ok(()); // Everything held is newer than this.
                     }
-                    self.remove(old);
+                    data = self.remove(old).data;
                 }
+                if data.capacity() > 2 * size {
+                    data = Vec::new(); // The budget would not count the rest.
+                }
+                data.resize(size, 0);
                 self.newest = self.newest.max(seq);
                 self.bytes += size;
                 self.partials.push(Partial {
@@ -636,7 +643,7 @@ impl Inbox {
                     have: 0,
                     present: vec![0; (count as usize).div_ceil(64)],
                     len: 0,
-                    data: vec![0; size],
+                    data,
                     parity: Vec::new(),
                 });
                 self.partials.len() - 1
@@ -943,6 +950,8 @@ mod tests {
             );
             let _ = deliver(&mut i, Mode::Unordered, &frame);
             assert!(i.bytes <= budget && i.partials.len() <= MAX_PARTIALS);
+            let held: usize = i.partials.iter().map(|p| p.data.capacity()).sum();
+            assert!(held <= 2 * budget);
             assert_eq!(
                 i.bytes,
                 i.partials.iter().map(Partial::bytes).sum::<usize>()
