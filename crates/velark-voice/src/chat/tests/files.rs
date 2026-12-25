@@ -154,8 +154,7 @@ async fn a_file_on_a_slow_line_leaves_room_for_the_voice_and_the_chat() {
     let before = loudness(&ben).await;
     let get = Wish::Get(1, folder.saved());
     ben.typed.send(get).await.unwrap();
-    // Until it has found its pace.
-    ben.log.wait("* file 1: 4 %").await;
+    ben.log.wait("* file 1: ").await;
     let mut heard = vec![];
     for _ in 0..5 {
         heard.push(ben.listen([400.0, 1000.0]).await.0[0]);
@@ -169,7 +168,7 @@ async fn a_file_on_a_slow_line_leaves_room_for_the_voice_and_the_chat() {
     println!("voice {before:.3} before, {heard:.3?} with the file; chat {chat:?}; {last:?}");
     assert!(chat < Duration::from_secs(2), "{chat:?}");
     let mean = heard.iter().sum::<f32>() / heard.len() as f32;
-    assert!(mean > 0.5 * before, "{mean} instead of {before}");
+    assert!(mean > 0.8 * before, "{mean} instead of {before}");
 }
 
 #[tokio::test]
