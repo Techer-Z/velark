@@ -744,6 +744,31 @@ fn alone_on_a_slow_line_it_does_not_keep_the_buffer_full() {
     }
 }
 
+/// Growing by one packet for each round trip, it stayed at 62 % for minutes.
+#[test]
+fn after_a_loss_a_long_and_fast_path_fills_again() {
+    let rate = 12.5e6;
+    let link = Link {
+        rate: Some(rate),
+        queue: 20 * MS,
+        ..Link::clean(100 * MS)
+    };
+    let bulk = [ChannelConfig::reliable(1).window(2048).queue_bytes(4 << 20)];
+    let mut net = Net::new(&bulk, link, 4);
+    let (mut i, mut bytes) = (0, 0);
+    for step in 0..2000 {
+        while net.send(0, 1, &numbered(i, 1100)) {
+            i += 1;
+        }
+        net.run_for(10 * MS);
+        let got: usize = net.inbox[1].drain(..).map(|m| m.len).sum();
+        bytes += if step >= 1000 { got } else { 0 };
+    }
+    let share = bytes as f64 / 10.0 / rate;
+    assert!(net.overflowed[0] > 0, "nothing was lost");
+    assert!(share > 0.72, "{share}");
+}
+
 /// It looks like a queue of somebody else. Growing against that must not build a real one.
 #[test]
 fn a_longer_path_is_not_a_rival_for_long() {
