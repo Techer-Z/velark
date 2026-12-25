@@ -360,6 +360,39 @@ fn a_large_window_fills_a_long_path() {
     println!("50 ms and 1 % loss: {lossy:.0} Mbit/s");
 }
 
+/// Both begin as an old version would, and the messages of this session can show that both
+/// take more.
+#[test]
+fn a_window_grows_once_the_peer_is_known_to_accept_it() {
+    let link = Link {
+        rate: Some(6.25e6),
+        queue: 50 * MS,
+        ..Link::clean(50 * MS)
+    };
+    let channel = ChannelConfig::reliable(1).queue_bytes(2 << 20);
+    let mut net = Net::new(&[channel.accept(512)], link, 4);
+    let mut mbits = [0.0; 2];
+    let mut i = 0;
+    for (after, rate) in mbits.iter_mut().enumerate() {
+        if after == 1 {
+            assert!(net.conn(0).set_window(1, 512));
+        }
+        net.inbox[1].clear();
+        for _ in 0..5000 {
+            while net.send(0, 1, &numbered(i, 1100)) {
+                i += 1;
+            }
+            net.run_for(MS);
+        }
+        let bytes: usize = net.inbox[1].iter().map(|m| m.len).sum();
+        *rate = bytes as f64 * 8.0 / 5.0 / 1e6;
+    }
+    println!("50 Mbit/s, 100 ms: {mbits:.0?} Mbit/s before and after");
+    assert!(mbits[0] < 16.0 && mbits[1] > 35.0, "{mbits:?}");
+    // The peer would take that for an attack.
+    assert!(!net.conn(0).set_window(9, 512));
+}
+
 #[test]
 fn sessions_outlive_key_epochs_and_detect_silence() {
     let mut net = Net::new(&[ChannelConfig::reliable(1)], Link::clean(5 * MS), 3);
