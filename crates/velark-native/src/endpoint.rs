@@ -492,6 +492,20 @@ impl Endpoint {
         Some(id)
     }
 
+    /// Let a reliable channel have this many segments on the way, 1 to 2048, in place of its
+    /// [`ChannelConfig::window`]. Ask the peer first: it ends the session over more than its
+    /// [`ChannelConfig::accept`]. False without such a channel or session.
+    pub fn set_window(&mut self, id: ConnId, channel: u8, segments: usize) -> bool {
+        let Some(Kind::Open(s)) = self.entry_mut(id).map(|e| &mut e.kind) else {
+            return false;
+        };
+        if !s.conn.set_window(channel, segments) {
+            return false;
+        }
+        self.touch(id);
+        true
+    }
+
     /// Send a message. For [`Sent::Datagram`] transmit `out` to [`Endpoint::address`].
     pub fn send(
         &mut self,

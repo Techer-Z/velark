@@ -54,6 +54,11 @@ pub struct ChannelConfig {
     /// at 100 ms. The peer may have to hold as much, see
     /// [`crate::Config::receive_memory_per_session`].
     pub window: usize,
+    /// Reliable segments that the peer may have on the way to us, if more than `window`.
+    /// It sends no more than its own `window` until [`crate::Endpoint::set_window`] there
+    /// allows it. So a new version can take more, and learn from the first messages whether
+    /// its peer does.
+    pub accept: usize,
     /// Whether a reliable message waits for those sent before it. On by default.
     pub ordered: bool,
     /// Take a message that arrives with the handshake, and send one that way. See
@@ -73,6 +78,7 @@ impl ChannelConfig {
             queue_bytes: 256 * 1024,
             max_age: None,
             window: 128,
+            accept: 0,
             ordered: true,
             early: false,
             repair: true,
@@ -107,6 +113,14 @@ impl ChannelConfig {
         self.window = segments;
         self
     }
+    pub fn accept(mut self, segments: usize) -> Self {
+        self.accept = segments;
+        self
+    }
+    /// The window that the peer may use.
+    fn accepts(&self) -> usize {
+        self.window.max(self.accept)
+    }
 
     /// With `false`, a reliable channel hands over every message as soon as it is complete.
     /// A lost one then holds up nobody else, but the order is no longer that of sending.
@@ -132,7 +146,8 @@ impl ChannelConfig {
     pub(crate) fn valid(&self) -> bool {
         (1..=MAX_MESSAGE).contains(&self.max_message)
             && self.queue_bytes >= self.max_message
-            && (self.mode != Mode::Reliable || (1..=MAX_RELIABLE_WINDOW).contains(&self.window))
+            && (self.mode != Mode::Reliable
+                || self.window > 0 && self.accepts() <= MAX_RELIABLE_WINDOW)
     }
     /// Upper bound on payload bytes a peer can make this channel hold.
     pub(crate) fn receive_memory(&self) -> usize {
@@ -140,8 +155,8 @@ impl ChannelConfig {
         match self.mode {
             Mode::Unordered | Mode::Latest => Inbox::budget(self),
             // One message in order, and one that is put together ahead of it.
-            Mode::Reliable if !self.ordered => self.window * MAX_SEGMENT + 2 * whole,
-            Mode::Reliable => self.window * MAX_SEGMENT + whole,
+            Mode::Reliable if !self.ordered => self.accepts() * MAX_SEGMENT + 2 * whole,
+            Mode::Reliable => self.accepts() * MAX_SEGMENT + whole,
         }
     }
 }
@@ -259,6 +274,8 @@ pub(crate) struct Written {
 
 pub(crate) struct Channel {
     pub cfg: ChannelConfig,
+    /// Reliable segments that may be on the way to the peer.
+    pub window: usize,
     pub outbox: Outbox,
     pub inbox: Inbox,
 
@@ -292,6 +309,7 @@ pub(crate) struct Channel {
 impl Channel {
     pub fn new(cfg: ChannelConfig) -> Self {
         Self {
+            window: cfg.window,
             outbox: Outbox::new(&cfg),
             inbox: Inbox::new(&cfg),
             spare: Vec::new(),
@@ -384,14 +402,14 @@ impl Channel {
     #[inline(always)]
     pub fn idle(&self) -> bool {
         if self.reliable() {
-            self.lost == 0 && self.fresh == self.out.len() && self.out.len() < self.cfg.window
+            self.lost == 0 && self.fresh == self.out.len() && self.out.len() < self.window
         } else {
             self.outbox.idle()
         }
     }
     pub fn waiting_to_send(&self) -> bool {
         if self.reliable() {
-            self.lost > 0 || self.fresh < self.out.len().min(self.cfg.window)
+            self.lost > 0 || self.fresh < self.out.len().min(self.window)
         } else {
             self.outbox.waiting()
         }
@@ -434,7 +452,7 @@ impl Channel {
         let count = payload.len().div_ceil(self.segment).max(1);
         // Empty and tiny messages still cost a segment, so bound the count too.
         if self.queued + payload.len() > self.cfg.queue_bytes
-            || self.out.len() + count > self.cfg.window.max(count) + MAX_WAITING
+            || self.out.len() + count > self.window.max(count) + MAX_WAITING
         {
             return false;
         }
@@ -481,7 +499,7 @@ impl Channel {
                     .out
                     .range(start..)
                     .position(|s| s.state == State::Lost)?
-        } else if self.fresh < self.out.len().min(self.cfg.window) {
+        } else if self.fresh < self.out.len().min(self.window) {
             self.fresh
         } else {
             return None;
@@ -503,7 +521,7 @@ impl Channel {
             mode: kind(&self.cfg, seg.first),
             channel: self.cfg.id,
             seq: number,
-            // The peer expects one of the segments that `window` allows.
+            // The peer expects one of the segments that it accepts.
             short: true,
             shard: half.map(|second| Shard::Half {
                 second,
@@ -629,7 +647,7 @@ impl Channel {
         let Some(ahead) = seq.checked_sub(self.expected) else {
             return Ok(());
         };
-        let window = self.cfg.window;
+        let window = self.cfg.accepts();
         if ahead >= window as u64 {
             return Err(Violation);
         }
@@ -678,7 +696,7 @@ impl Channel {
         let Some(ahead) = seq.checked_sub(self.expected) else {
             return Ok(());
         };
-        let (window, max) = (self.cfg.window as u64, self.cfg.max_message);
+        let (window, max) = (self.cfg.accepts() as u64, self.cfg.max_message);
         if ahead >= window {
             return Err(Violation);
         }
@@ -695,7 +713,7 @@ impl Channel {
             }
         } else {
             if self.held.is_empty() {
-                self.held.resize_with(self.cfg.window, Incoming::default);
+                self.held.resize_with(self.cfg.accepts(), Incoming::default);
             }
             let slot = &mut self.held[(seq % window) as usize];
             if slot.present || !slot.add(d)? {
@@ -731,7 +749,7 @@ impl Channel {
         seq: u64,
         deliver: &mut impl FnMut(&[u8]),
     ) -> Result<(), Violation> {
-        let window = self.cfg.window as u64;
+        let window = self.cfg.accepts() as u64;
         let slot = |n: u64| &self.held[(n % window) as usize];
         // The end first: while a long message comes in order, that takes one look.
         let (mut start, mut end) = (seq, seq);

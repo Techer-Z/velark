@@ -1,7 +1,7 @@
 //! One established session: packet assembly, acknowledgements and timers.
 use crate::time::{Duration, Instant};
 use crate::{
-    channel::{Channel, ChannelConfig, Mode},
+    channel::{Channel, ChannelConfig, MAX_RELIABLE_WINDOW, Mode},
     crypto::{Opener, Sealer},
     handshake::Keys,
     mtu::Search,
@@ -461,6 +461,17 @@ impl Connection {
             at: self.head,
             end: PLAIN_END,
         }
+    }
+
+    /// See [`crate::Endpoint::set_window`].
+    pub fn set_window(&mut self, channel: u8, segments: usize) -> bool {
+        let i = self.lookup[channel as usize];
+        let c = self.channels.get_mut(i as usize);
+        let Some(c) = c.filter(|c| c.cfg.mode == Mode::Reliable) else {
+            return false;
+        };
+        c.window = segments.clamp(1, MAX_RELIABLE_WINDOW);
+        true
     }
 
     /// Send with no queueing when nothing stands in the way, else queue.
