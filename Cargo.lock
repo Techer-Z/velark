@@ -1269,6 +1269,7 @@ dependencies = [
  "socket2",
  "tokio",
  "velark",
+ "velark-timer",
  "zeroize",
 ]
 
@@ -1278,6 +1279,10 @@ version = "0.1.0"
 dependencies = [
  "tokio",
 ]
+
+[[package]]
+name = "velark-timer"
+version = "0.1.0"
 
 [[package]]
 name = "wasi"
