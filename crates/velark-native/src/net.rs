@@ -359,7 +359,15 @@ impl Socket {
     ) -> io::Result<()> {
         let now = self.core.start();
         if !self.core.at_rest(now) {
-            self.attend(now, &mut sink);
+            let mut told = false;
+            self.attend(now, |e| {
+                told = true;
+                sink(e);
+            });
+            if told {
+                // The caller may be waiting for just this, and nothing else may ever come.
+                return Ok(());
+            }
         }
         if !self.busy {
             let until = self.core.deadline().saturating_duration_since(now);
