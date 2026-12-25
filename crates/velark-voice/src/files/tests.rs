@@ -339,8 +339,8 @@ fn nobody_can_get_what_was_not_offered_or_hurry_us() {
         ann.files.take_out()
     };
     let gone = Out::Send(BEN, Message::Gone { id: 99 }.write());
-    assert_eq!(says(ann, Message::Want { id: 99, run: 1 }), [gone]);
-    says(ann, Message::Want { id, run: 1 });
+    assert_eq!(says(ann, want(99, 1)), [gone]);
+    says(ann, want(id, 1));
     // Having what was never sent brings no more of it.
     for upto in [CHUNK, 2_000_000, u64::MAX] {
         assert_eq!(says(ann, Message::Have { run: 1, upto }), []);
@@ -349,7 +349,7 @@ fn nobody_can_get_what_was_not_offered_or_hurry_us() {
     assert!(going.had == 0 && going.asked <= FIRST_WINDOW);
     // However often somebody begins, there is one of each.
     for run in 2..200 {
-        says(ann, Message::Want { id, run });
+        says(ann, want(id, run));
         assert_eq!(ann.files.going.len(), 1);
     }
     // Rubbish of every length.
@@ -370,7 +370,7 @@ fn many_who_want_it_share_the_way() {
     let (_, id) = two.offer(&path);
     let files = &mut two.ends[0].files;
     for to in 2..60 {
-        let body = Message::Want { id, run: 1 }.write();
+        let body = want(id, 1).write();
         files.receive(to, "x", &body, Instant::now());
         let on_the_way: u64 = files.going.iter().map(|g| g.asked - g.had).sum();
         assert!(on_the_way <= MOST_ON_THE_WAY);
@@ -387,10 +387,54 @@ fn many_who_want_it_share_the_way() {
     assert!(files.going.iter().any(|g| g.to == waits && g.asked > 0));
 }
 
+fn want(id: u32, run: u32) -> Message {
+    Message::Want {
+        id,
+        run,
+        room: MOST_WINDOW as u32,
+    }
+}
+
+/// Those before 0.9.0 end a transfer when more is on the way than they know of.
+#[test]
+fn who_does_not_say_how_much_it_takes_gets_no_more_than_before() {
+    let from = Folder::new();
+    let (path, _) = from.file("a.bin", 2_000_000);
+    let mut two = Two::new();
+    let (_, id) = two.offer(&path);
+    let new = want(id, 1).write();
+    let old = &new[..new.len() - 4];
+    let huge = [old, &u32::MAX.to_be_bytes()].concat();
+    let ann = &mut two.ends[0];
+    for (body, most) in [
+        (old, USUAL_WINDOW),
+        (&new, MOST_WINDOW),
+        (&huge, MOST_WINDOW),
+    ] {
+        ann.files.receive(BEN, "ben", body, Instant::now());
+        assert_eq!(ann.files.going.back().unwrap().pace.most, most);
+    }
+}
+
+#[test]
+fn only_one_of_two_files_gets_the_wide_window() {
+    let (from, to) = (Folder::new(), Folder::new());
+    let mut two = Two::new();
+    for name in ["a.bin", "b.bin"] {
+        let (path, _) = from.file(name, 5_000_000);
+        let (number, _) = two.offer(&path);
+        two.ends[1].files.get(number, to.0.clone());
+    }
+    let coming = two.ends[1].files.theirs.values();
+    let mut rooms: Vec<u64> = coming.map(|t| t.coming.as_ref().unwrap().room).collect();
+    rooms.sort_unstable();
+    assert_eq!(rooms, [USUAL_WINDOW, MOST_WINDOW]);
+}
+
 #[test]
 fn it_slows_down_when_the_way_gets_long() {
     let ms = Duration::from_millis;
-    let mut pace = Pace::new();
+    let mut pace = Pace::new(MOST_WINDOW);
     let mut had = 0;
     let mut go = |pace: &mut Pace, took: Duration, times: usize| {
         for _ in 0..times {
@@ -419,7 +463,7 @@ fn it_fills_a_slow_line_but_does_not_clog_it() {
         (1250e3, 40),
     ] {
         let way = Duration::from_millis(way);
-        let mut pace = Pace::new();
+        let mut pace = Pace::new(MOST_WINDOW);
         // When each part arrives, and how long it takes.
         let mut line: VecDeque<(Duration, Duration)> = VecDeque::new();
         let (mut now, mut free) = (Duration::ZERO, Duration::ZERO);
@@ -515,7 +559,7 @@ fn who_keeps_beginning_anew_does_not_fill_the_memory() {
     let ann = &mut two.ends[0];
     // Faster than we hear the disk.
     for run in 0..200 {
-        for message in [Message::Want { id, run }, Message::Enough { run }] {
+        for message in [want(id, run), Message::Enough { run }] {
             ann.files
                 .receive(BEN, "ben", &message.write(), Instant::now());
             ann.files.take_out();
@@ -539,7 +583,7 @@ fn a_transfer_waiting_for_the_disk_of_old_ones_goes_on() {
     let mut two = Two::new();
     let (number, id) = two.offer(&path);
     for run in 1000..1100 {
-        let body = Message::Want { id, run }.write();
+        let body = want(id, run).write();
         two.ends[0].files.receive(BEN, "ben", &body, Instant::now());
     }
     two.ends[0].files.take_out();
@@ -556,7 +600,7 @@ fn who_takes_nothing_does_not_hold_up_the_others_for_ever() {
     // So many who ask and then are silent take all the room there is.
     let silent = (MOST_ON_THE_WAY / FIRST_WINDOW) as u32;
     for member in 10..10 + silent {
-        let body = Message::Want { id, run: 1 }.write();
+        let body = want(id, 1).write();
         two.ends[0]
             .files
             .receive(member, "x", &body, Instant::now());
