@@ -6,14 +6,14 @@ Ready-made programs. No Rust needed.
 
 If in doubt, wear headphones. The README in the package says more.
 
-## New in 0.8.0
+## New in 0.9.0
 
-* **Voices take a third less data, and up to 60 % less in a big room**, packed with Opus. That helps most whoever opens the room. It is used in private rooms where everybody has 0.8.0.
-* **The window says when the connection is weak or bad.** Rest the mouse on it for the numbers.
-* **It tells you when your microphone gives only silence**, for example because it is muted or your system keeps programs from using it.
-* **Copy report**, on the start screen after a call: if something went wrong, paste it into a bug report. It holds no names, messages, invites or addresses, and goes nowhere by itself.
+* **Files go up to three times as fast on fast lines over long distances.** On a line of 50 Mbit/s with a round trip of 100 ms: 35 Mbit/s, 13 before. Everybody involved needs 0.9.0 for that. Ordinary lines were full before and still are.
+* **The engine below is better with large data**, for those who build on it: it gets its share next to other downloads, a transfer that is alone no longer keeps the buffer of a slow line full, and fewer packets are taken for lost that were only late.
 
-It works together with 0.6.0 and 0.7.0, and invites stay the same.
+These were measured in simulations and on one computer, not between two homes.
+
+It works together with 0.6.0 and newer, and invites stay the same.
 
 If you come from a version before 0.5.0: private rooms need a new invite, and older programs refuse it.
 
