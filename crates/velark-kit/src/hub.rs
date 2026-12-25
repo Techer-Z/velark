@@ -4,7 +4,8 @@ use crate::{
     calls::Calls,
     event::{Event, Reason},
     hello::{Agreed, HELLO, Hello, Limits, PATIENCE, WELCOME},
-    part::{Out, Part, PeerId, Role, Violation},
+    part::{Out, Part, PeerId, Role, RoomId, Violation},
+    pipes::Pipes,
     rooms::Rooms,
     state::State,
     streams::Streams,
@@ -45,6 +46,10 @@ pub(crate) struct Hub {
     young: VecDeque<(Instant, ConnId, PeerId)>,
     actions: VecDeque<Action>,
     out: Out,
+    /// What the application will hear, and which peer made it happen, if one did.
+    events: Vec<(Option<PeerId>, Event)>,
+    /// Rooms whose earlier events the application shall not hear any more.
+    forgotten: Vec<RoomId>,
     parts: Parts,
 }
 
@@ -53,14 +58,16 @@ pub(crate) struct Parts {
     pub state: State,
     pub calls: Calls,
     pub streams: Streams,
+    pub pipes: Pipes,
 }
 impl Parts {
-    fn all(&mut self) -> [&mut dyn Part; 4] {
+    fn all(&mut self) -> [&mut dyn Part; 5] {
         [
             &mut self.rooms,
             &mut self.state,
             &mut self.calls,
             &mut self.streams,
+            &mut self.pipes,
         ]
     }
 }
@@ -75,11 +82,14 @@ impl Hub {
             young: VecDeque::new(),
             actions: VecDeque::new(),
             out: Out::default(),
+            events: vec![],
+            forgotten: vec![],
             parts: Parts {
                 rooms: Rooms::new(role, limits),
                 state: State::new(role, limits),
                 calls: Calls::new(role, limits),
                 streams: Streams::new(role, limits),
+                pipes: Pipes::new(role),
             },
         }
     }
@@ -104,14 +114,14 @@ impl Hub {
     }
 
     pub fn message(&mut self, now: Instant, conn: ConnId, channel: u8, message: &[u8]) {
-        match self.sessions.get(&conn) {
-            Some(s) if s.closing.is_none() => {}
+        let peer = match self.sessions.get(&conn) {
+            Some(s) if s.closing.is_none() => s.peer,
             _ => return,
-        }
+        };
         if self.handle(now, conn, channel, message).is_err() {
             self.close(conn, Reason::Violation);
         }
-        self.settle(now);
+        self.settle(now, Some(peer));
     }
     fn handle(
         &mut self,
@@ -121,6 +131,11 @@ impl Hub {
         message: &[u8],
     ) -> Result<(), Violation> {
         let (&kind, body) = message.split_first().ok_or(Violation)?;
+        // A node of before these does not know the kinds.
+        #[cfg(test)]
+        if self.hello.features == 0 && matches!(kind, 0x46 | 0x4f..) {
+            return Err(Violation);
+        }
         let area = Area::of(kind, channel).ok_or(Violation)?;
         let s = self.sessions.get_mut(&conn).ok_or(Violation)?;
         if area == Area::Session {
@@ -160,6 +175,7 @@ impl Hub {
             Area::State => parts.state.receive(now, peer, kind, body, out),
             Area::Calls => parts.calls.receive(now, peer, kind, body, out),
             Area::Streams => parts.streams.receive(now, peer, kind, body, out),
+            Area::Pipes => parts.pipes.receive(now, peer, kind, body, out),
         }
     }
     /// Both sides can use the session now.
@@ -194,7 +210,7 @@ impl Hub {
             let peer = s.peer;
             self.out.event(Event::Disconnected { peer, reason });
         }
-        self.settle(now);
+        self.settle(now, Some(s.peer));
         reason
     }
 
@@ -202,12 +218,37 @@ impl Hub {
     /// offered again until acknowledged, so those channels tolerate a full queue.
     pub fn refused(&mut self, conn: ConnId, channel: Channel, error: SendError) {
         if error == SendError::Full
-            && matches!(channel, Channel::Voice | Channel::Video | Channel::State)
+            && matches!(
+                channel,
+                Channel::Voice | Channel::Video | Channel::State | Channel::Data
+            )
         {
             return;
         }
         debug_assert!(matches!(error, SendError::Full | SendError::NotConnected));
         self.close(conn, Reason::Slow);
+    }
+
+    /// To be left out of what `take_caused` returned before.
+    pub fn take_forgotten(&mut self) -> Vec<RoomId> {
+        std::mem::take(&mut self.forgotten)
+    }
+    /// Whether the application of a client sends more than the network takes.
+    pub fn congested(&mut self, yes: bool) {
+        self.parts.rooms.congested(yes);
+    }
+    pub fn in_pipes(&self) -> usize {
+        self.parts.pipes.on_the_way()
+    }
+    pub fn conns(&self) -> impl Iterator<Item = ConnId> {
+        self.announced.values().copied()
+    }
+
+    /// The peer makes more happen than the application keeps up with.
+    pub fn overrun(&mut self, peer: PeerId) {
+        if let Some(&conn) = self.announced.get(&peer) {
+            self.close(conn, Reason::Slow);
+        }
     }
 
     // ---- from the application ----
@@ -219,7 +260,7 @@ impl Hub {
         f: impl FnOnce(&mut Parts, Instant, &mut Out) -> T,
     ) -> T {
         let result = f(&mut self.parts, now, &mut self.out);
-        self.settle(now);
+        self.settle(now, None);
         result
     }
     pub fn disconnect(&mut self, peer: PeerId, code: u8) {
@@ -259,14 +300,19 @@ impl Hub {
                 .flatten()
                 .min();
         }
-        self.settle(now);
+        self.settle(now, None);
         next
     }
     pub fn action(&mut self) -> Option<Action> {
         self.actions.pop_front()
     }
+    #[cfg(test)]
     pub fn take_events(&mut self) -> Vec<Event> {
-        std::mem::take(&mut self.out.events)
+        self.take_caused().into_iter().map(|(_, e)| e).collect()
+    }
+    /// What the application will hear, with the peer that made it happen, if one did.
+    pub fn take_caused(&mut self) -> Vec<(Option<PeerId>, Event)> {
+        std::mem::take(&mut self.events)
     }
 
     fn close(&mut self, conn: ConnId, reason: Reason) {
@@ -281,7 +327,7 @@ impl Hub {
         }
     }
     /// Tell the parts about each other, and turn what they want to send into actions.
-    fn settle(&mut self, now: Instant) {
+    fn settle(&mut self, now: Instant, cause: Option<PeerId>) {
         // Nobody but `rooms` reports a move, and never because of one, so this ends.
         while !self.out.moves.is_empty() {
             for membership in std::mem::take(&mut self.out.moves) {
@@ -290,6 +336,13 @@ impl Hub {
                 }
             }
         }
+        for room in self.out.forget.drain(..) {
+            self.events.retain(|(_, e)| e.room() != Some(room));
+            self.out.events.retain(|e| e.room() != Some(room));
+            self.forgotten.push(room);
+        }
+        self.events
+            .extend(self.out.events.drain(..).map(|e| (cause, e)));
         for (peer, channel, message) in self.out.sends.drain(..) {
             // A part may not know yet that the peer is gone.
             if let Some(&conn) = self.announced.get(&peer) {
@@ -301,6 +354,14 @@ impl Hub {
 
 #[cfg(test)]
 impl Hub {
+    /// Claim to take larger messages than any node does.
+    pub fn boast(&mut self, message: u32) {
+        self.hello.message = message;
+    }
+    /// Pretend to be from before there were any.
+    pub fn without_features(&mut self) {
+        self.hello.features = 0;
+    }
     /// Pretend to be another version.
     pub fn speak(&mut self, version: u16) {
         self.hello.version = version;
