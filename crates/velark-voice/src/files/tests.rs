@@ -546,3 +546,20 @@ fn a_file_of_which_nothing_comes_is_given_up() {
     assert_eq!(ben.next_tick(), None);
     two.until(1, |n| n.to_string().contains("nothing more of it came"));
 }
+
+#[test]
+fn leaving_leaves_nothing_behind() {
+    let (from, to) = (Folder::new(), Folder::new());
+    let (path, _) = from.file("long.bin", 5_000_000);
+    let mut two = Two::new();
+    let (number, _) = two.offer(&path);
+    two.ends[1].files.get(number, to.0.clone());
+    for _ in 0..40 {
+        two.step();
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(to.names(), ["long.bin", "long.bin.part"]);
+    // Gone as soon as this returns: the program may end right after.
+    drop(two);
+    assert!(to.names().is_empty(), "{:?}", to.names());
+}

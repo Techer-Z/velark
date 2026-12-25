@@ -42,6 +42,8 @@ const SILENT: Duration = Duration::from_secs(60);
 const MOST_OFFERS: usize = 16;
 /// The longest name in bytes.
 const LONGEST_NAME: usize = 120;
+/// How long leaving waits for half a file to be deleted. A disk may hang.
+const TIDYING: Duration = Duration::from_secs(2);
 /// How often to tell how far a file is.
 const TELL_EVERY: Duration = Duration::from_millis(100);
 
@@ -265,12 +267,18 @@ pub struct Files {
     theirs: BTreeMap<u32, Theirs>,
     going: VecDeque<Going>,
     unread: u64,
+    /// Each thread that writes holds one, so that we can wait for them at the end.
+    writing: std_mpsc::Sender<()>,
+    written: std_mpsc::Receiver<()>,
     disk: UnboundedSender<Disk>,
     out: Vec<Out>,
 }
 impl Files {
     pub fn new(disk: UnboundedSender<Disk>) -> Self {
+        let (writing, written) = std_mpsc::channel();
         Self {
+            writing,
+            written,
             last: 0,
             ours: BTreeMap::new(),
             theirs: BTreeMap::new(),
@@ -331,7 +339,9 @@ impl Files {
         }
         let (writer, chunks) = std_mpsc::channel();
         let (disk, name, size) = (self.disk.clone(), theirs.name.clone(), theirs.size);
+        let writing = self.writing.clone();
         thread::spawn(move || {
+            let _writing = writing;
             let done = match save(&folder, &name, size, run, &chunks, &disk) {
                 Ok(Some(path)) => Disk::Saved { run, path },
                 // Nobody waits for it any more.
@@ -747,6 +757,16 @@ impl Files {
                 self.pump();
             }
         }
+    }
+}
+
+/// A program that ends would take the threads with it, and half a file would stay.
+impl Drop for Files {
+    fn drop(&mut self) {
+        // Each then deletes what it has, and ends.
+        self.theirs.clear();
+        self.writing = std_mpsc::channel().0;
+        let _ = self.written.recv_timeout(TIDYING);
     }
 }
 
