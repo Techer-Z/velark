@@ -485,7 +485,7 @@ impl Endpoint {
         let now = self.clock.read(now);
         let nonce = self.random()?;
         let id = self.allocate()?;
-        let Ok(initiator) = Initiator::new(&self.config.identity, &peer, id.0, nonce, extension)
+        let Some(initiator) = Initiator::new(&self.config.identity, &peer, id.0, nonce, extension)
         else {
             self.release(id);
             return None;
