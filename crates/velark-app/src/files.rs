@@ -3,7 +3,7 @@ use crate::{
     app::{CARD, QUIET, main_button},
     engine::{Call, Wake},
 };
-use eframe::egui::{Frame, Label, ProgressBar, RichText, Ui};
+use eframe::egui::{Frame, Label, ProgressBar, RichText, TextWrapMode, Ui};
 use std::{
     env,
     path::{Path, PathBuf},
@@ -49,13 +49,9 @@ impl Shared {
             .inner_margin(10)
             .show(ui, |ui| {
                 ui.set_max_width(420.0);
-                ui.horizontal(|ui| {
-                    // First what is on the right, so that a long name does not push it out.
-                    let size = RichText::new(size_text(self.size)).color(QUIET);
-                    ui.label(size);
-                    let name = Label::new(RichText::new(name).strong()).truncate();
-                    ui.add(name);
-                });
+                ui.label(RichText::new(size_text(self.size)).color(QUIET));
+                // All of it, since the end says what kind of file it is.
+                ui.add(Label::new(RichText::new(name).strong()).wrap_mode(TextWrapMode::Wrap));
                 ui.push_id(self.number, |ui| self.below(ui, call, downloads));
             });
     }
@@ -86,7 +82,8 @@ impl Shared {
                 ui.horizontal(|ui| {
                     let saved = path.file_name().unwrap_or_default().to_string_lossy();
                     let text = format!("Saved in your downloads as {saved}");
-                    ui.add(Label::new(RichText::new(text).color(QUIET)).truncate());
+                    let text = RichText::new(text).color(QUIET);
+                    ui.add(Label::new(text).wrap_mode(TextWrapMode::Wrap));
                 });
                 // The folder and not the file: what others send is not started from here.
                 if ui.button("Open the folder").clicked()
