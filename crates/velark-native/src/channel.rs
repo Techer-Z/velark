@@ -32,7 +32,7 @@ pub enum Mode {
 pub struct ChannelConfig {
     pub id: u8,
     pub mode: Mode,
-    /// Lower values leave first when several channels are waiting.
+    /// Lower values leave first when several channels are waiting. Equal ones take turns.
     pub priority: u8,
     /// Largest message in bytes, at most 1024 fragments.
     pub max_message: usize,
