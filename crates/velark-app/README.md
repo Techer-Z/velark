@@ -27,7 +27,7 @@ If your friends are not in your home, tick **Friends outside my home can join** 
 * A link in the chat opens in your browser, but only one to a website, and it always shows where it leads. While you look elsewhere, the title of the window counts the new messages. A message that nobody got comes back to where you typed it.
 * **Join the last room again** brings you back to the last friend's room that let you in, as long as its host opens it again on the same computer and its address has not changed. **Forget it** deletes the invite from your computer.
 * **Show it to everybody in this network** lets others at home press **Search** and enter without an invite. The first time, they are asked to compare a code with yours, since anybody in a network can give a room your name.
-* **Sound** chooses the microphone and the speakers, before you enter a room. A headset plugged in meanwhile is listed after you close and open the card again.
+* **Sound** chooses the microphone and the speakers, before you enter a room. A headset plugged in meanwhile is listed after you close and open the card again. If a device goes away in a call, the sound goes on by itself: with the next usual one of your system, or, if you chose a certain one, once that is back.
 * Before you enter, check your sound under **Sound**. **Test my microphone** shows how loud you come in and says in words what it hears. **Hear myself** records 3 seconds and plays them back once, cleaned the same way as in a room, so you hear what your friends would. The microphone is only open while you test: **Stop**, closing the card, entering a room or a minute ends it.
 * Whoever opened the room ends it for everybody by leaving.
 * If the connection breaks, it dials again by itself.
