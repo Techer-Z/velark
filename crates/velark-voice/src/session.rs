@@ -598,6 +598,10 @@ async fn talk(
     let (opened, both) = oneshot::channel();
     let ready = || {
         entered();
+        tell(News::Sound(device::formats(
+            wanted.mic.as_deref(),
+            wanted.speakers.as_deref(),
+        )));
         let speakers = play()
             .inspect_err(|e| note(&tell, format!("* no speakers, you will hear nothing: {e}")));
         let microphone = record().inspect_err(|e| {

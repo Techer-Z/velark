@@ -18,11 +18,13 @@ use std::{
     sync::{Arc, Mutex, MutexGuard},
     time::{Duration, Instant},
 };
-use tokio::sync::mpsc;
+use tokio::{sync::mpsc, time::MissedTickBehavior};
 use velark_kit::{
     Error as NodeError, Event, Identity, JoinError, Limits, MemberId, Node, PeerId, PublicKey,
-    Room, Stream, StreamError, StreamId, StreamKind,
+    Quality, Room, Stream, StreamError, StreamId, StreamKind,
 };
+
+pub use velark_kit::Grade;
 
 pub type Failure = Box<dyn Error + Send + Sync>;
 /// Where the lines of a server go.
@@ -108,8 +110,35 @@ pub enum News {
         why: String,
         gone: bool,
     },
+    /// How the call is going. Told every two seconds.
+    Health(Health),
+    /// What the microphone and the speakers of this computer work with.
+    Sound(String),
     /// Anything else worth knowing.
     Note(String),
+}
+
+/// The way to the computer with the room.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Link {
+    pub round_trip: Duration,
+    /// How many in a thousand of our packets were lost lately.
+    pub loss: u16,
+    pub grade: Grade,
+}
+/// How the call went since it was last told. Frames are 20 ms long.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Health {
+    /// Nothing while the connection is lost.
+    pub link: Option<Link>,
+    /// Frames that came from the microphone, also while muted.
+    pub recorded: u32,
+    /// Frames that we sent.
+    pub sent: u32,
+    /// Frames that came from all others and could be played.
+    pub came: u32,
+    /// The loudest sample from the microphone, of 32768.
+    pub loudest: u16,
 }
 impl fmt::Display for News {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -186,6 +215,16 @@ impl fmt::Display for News {
                 write!(f, "* file {number} is saved as {}", path.display())
             }
             Self::FileOver { number, why, .. } => write!(f, "* file {number}: {why}"),
+            Self::Health(health) => match health.link {
+                Some(link) => write!(
+                    f,
+                    "* connection: {} ms, {} of 1000 packets lost",
+                    link.round_trip.as_millis(),
+                    link.loss
+                ),
+                None => f.write_str("* no connection"),
+            },
+            Self::Sound(formats) => write!(f, "* {formats}"),
             Self::Note(text) => f.write_str(text),
         }
     }
@@ -253,6 +292,10 @@ const ROOM: &str = "voice";
 /// Refusal codes.
 const BAD_NAME: u8 = 1;
 const NAME_TAKEN: u8 = 2;
+/// How often to tell how the call is going.
+const HEALTH_EVERY: Duration = Duration::from_secs(2);
+/// A microphone that gave nothing but silence for so many times that is worth a word.
+const SILENT: u32 = 5;
 /// How often to tell that somebody is talking.
 const HEARD_EVERY: Duration = Duration::from_millis(100);
 /// How long a message waits for the keys of who has just come.
@@ -442,6 +485,10 @@ struct Client {
     clean: Option<(Processor, Gate)>,
     started: Instant,
     has_mic: bool,
+    health: Health,
+    /// How often in a row the microphone gave only silence, from the beginning. Nothing once
+    /// it gave a sound or the user was told.
+    silent: Option<u32>,
     /// Mute and push to talk.
     switch: Switch,
     /// While deafened: whether we were muted before.
@@ -839,7 +886,33 @@ impl Client {
         }
     }
 
+    /// Tell how it went since the last time.
+    fn tell_health(&mut self, link: Option<Quality>) {
+        let health = std::mem::take(&mut self.health);
+        // A noise gate in the device gives silence between words, so only before the first
+        // sound of all does it mean something.
+        self.silent = match self.silent {
+            Some(times) if health.loudest == 0 => Some(times + 1),
+            _ => None,
+        };
+        if self.silent == Some(SILENT) {
+            self.silent = None;
+            self.note(
+                "* your microphone gives only silence so far. Is it muted, or does your system \
+                 keep programs from using it? Another one can be chosen before entering",
+            );
+        }
+        let link = link.map(|q| Link {
+            round_trip: q.round_trip,
+            loss: q.loss,
+            grade: q.grade,
+        });
+        (self.tell)(News::Health(Health { link, ..health }));
+    }
     fn talk(&mut self, (captured, frame): Captured) {
+        let loudest = frame.iter().map(|s| s.unsigned_abs()).max();
+        self.health.loudest = self.health.loudest.max(loudest.unwrap_or(0));
+        self.health.recorded += 1;
         let open = self.switch.lets_through(captured);
         let at = captured.saturating_duration_since(self.started);
         let Some((processor, gate)) = &mut self.clean else {
@@ -888,6 +961,7 @@ impl Client {
         {
             self.voice = None;
         }
+        self.health.sent += 1;
         let me = self.me.clone();
         self.heard(&me);
     }
@@ -910,6 +984,7 @@ impl Client {
                 let number = frame.number;
                 let sound = data.and_then(|data| self.unpack((from, stream), number, &data));
                 if let Some(sound) = sound {
+                    self.health.came += 1;
                     let name = self.known_name(from);
                     let volume = match &name {
                         Some(name) => self.volumes.get(name).copied().unwrap_or(1.0),
@@ -1150,12 +1225,17 @@ pub async fn join(
         clean: (!visit.raw).then(Default::default),
         started,
         has_mic: mic.is_some(),
+        health: Health::default(),
+        silent: mic.is_some().then_some(0),
         switch: Switch::new(visit.push_to_talk, Instant::now()),
         deaf: None,
     };
     client.meet_all().await;
     client.tell_modern().await;
     client.unmute().await;
+    let mut beat = tokio::time::interval(HEALTH_EVERY);
+    beat.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    beat.tick().await;
     loop {
         client.hand_out().await;
         let sound = async {
@@ -1173,6 +1253,10 @@ pub async fn join(
         };
         tokio::select! {
             () = settled => client.settle().await,
+            _ = beat.tick() => {
+                let link = node.server_quality().await;
+                client.tell_health(link);
+            }
             Some(done) = done.recv() => client.files.disk(done, visit.name, Instant::now()),
             wish = wishes.recv() => match wish {
                 Some(wish) => if !client.wish(wish).await {
@@ -1208,7 +1292,7 @@ mod tests {
         net::UdpSocket,
         sync::oneshot,
         task::JoinHandle,
-        time::{MissedTickBehavior, interval, sleep, timeout},
+        time::{interval, sleep, timeout},
     };
 
     mod files;
@@ -1224,7 +1308,7 @@ mod tests {
             let log = self.0.clone();
             // Talking would drown the rest.
             Arc::new(move |news| match news {
-                News::Heard(_) => {}
+                News::Heard(_) | News::Health(_) => {}
                 news => log.lock().unwrap().push(news.to_string()),
             })
         }
@@ -1370,6 +1454,55 @@ mod tests {
             }
             panic!("never loud enough {loud:?}: {last:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_call_tells_how_it_goes_and_of_a_silent_microphone() {
+        let identity = Identity::generate().unwrap();
+        let key = identity.public();
+        let local = "127.0.0.1:0".parse().unwrap();
+        let node = listen(local, identity).await.unwrap();
+        let addr = node.local_addr();
+        let server = tokio::spawn(serve(node, Log::default().say()));
+        let ann = enter(addr, key, "ann", Some(400.0));
+        // Ben's microphone gives nothing but zeros.
+        let ben = enter(addr, key, "ben", Some(0.0));
+        let healths = Arc::new(Mutex::new(vec![]));
+        let told = healths.clone();
+        let (_typed, lines) = mpsc::channel(8);
+        let eve = tokio::spawn(async move {
+            let visit = Visit {
+                addrs: &[addr],
+                door: None,
+                key,
+                secret: None,
+                name: "eve",
+                raw: true,
+                push_to_talk: false,
+                volumes: HashMap::new(),
+            };
+            let tell: Tell = Arc::new(move |news| {
+                if let News::Health(health) = news {
+                    told.lock().unwrap().push(health);
+                }
+            });
+            join(visit, Voices::default(), || None, lines, tell).await
+        });
+        ben.log.wait("gives only silence").await;
+        assert!(
+            !ann.log
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|l| l.contains("only silence"))
+        );
+        let healths = healths.lock().unwrap().clone();
+        assert!(healths.len() >= 3, "{healths:?}");
+        assert!(healths.iter().any(|h| h.came > 50), "{healths:?}");
+        assert!(healths.iter().all(|h| h.link.is_some() && h.recorded == 0));
+        eve.abort();
+        server.abort();
     }
 
     #[tokio::test]
