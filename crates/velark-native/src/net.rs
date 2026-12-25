@@ -641,6 +641,8 @@ mod with_tokio {
         /// A call to [`AsyncSocket::recv`] may send them too.
         pub fn queue(&mut self, id: ConnId, channel: u8, payload: &[u8]) -> io::Result<()> {
             let now = self.core.clock.now();
+            // It would become the time of sending, if the next call to `recv` sends this.
+            self.core.recent = None;
             let tx = &mut self.core.tx;
             self.core
                 .endpoint
