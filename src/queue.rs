@@ -232,6 +232,16 @@ impl Pacer {
         }
         Self::new(rate, burst, now)
     }
+    /// Keep the credit earned so far and refill at the new rate from now on.
+    /// A zero rate is refused and changes nothing.
+    pub fn set_rate(&mut self, bytes_per_second: u64, now: Instant) -> bool {
+        if bytes_per_second == 0 {
+            return false;
+        }
+        self.allow(0, now);
+        self.rate = bytes_per_second;
+        true
+    }
     /// None means the requested size can never fit.
     pub fn wait_for(&mut self, bytes: u32, now: Instant) -> Option<std::time::Duration> {
         self.allow(0, now);
