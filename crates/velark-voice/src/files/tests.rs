@@ -49,6 +49,8 @@ struct Two {
     now: Instant,
     /// The most bytes of a file that were on the way at once.
     most: usize,
+    /// What was to go through pipes. Nothing does here.
+    pours: Vec<Pouring>,
 }
 impl Two {
     fn new() -> Self {
@@ -65,6 +67,7 @@ impl Two {
             way: VecDeque::new(),
             now: Instant::now(),
             most: 0,
+            pours: vec![],
         }
     }
     fn hand_out(&mut self) {
@@ -73,6 +76,7 @@ impl Two {
                 match out {
                     Out::Send(_, body) => self.way.push_back((1 - from, body)),
                     Out::Tell(news) => end.news.push(news),
+                    Out::Pour(pouring) => self.pours.push(pouring),
                 }
             }
         }
@@ -175,6 +179,80 @@ fn a_file_arrives_as_it_was() {
         assert!(two.ends[0].files.going.is_empty());
         assert!(two.most <= MOST_WINDOW as usize + 1000, "{}", two.most);
     }
+}
+
+/// Ann begins to pour a file, which Ben wants. Returns the number that Ben has for it.
+fn poured(two: &mut Two, from: &Folder, to: &Folder) -> u32 {
+    two.ends[0].files.pipes = true;
+    let (path, _) = from.file("0.bin", 100_000);
+    let (number, _) = two.offer(&path);
+    two.ends[1].files.get(number, to.0.clone());
+    let limit = Instant::now() + Duration::from_secs(10);
+    while two.pours.is_empty() {
+        assert!(Instant::now() < limit);
+        two.step();
+        two.hand_out();
+        thread::sleep(Duration::from_millis(1));
+    }
+    number
+}
+
+#[test]
+fn what_no_pipe_takes_goes_the_way_of_the_chat() {
+    let (from, to) = (Folder::new(), Folder::new());
+    let mut two = Two::new();
+    let number = poured(&mut two, &from, &to);
+    assert_eq!(two.pours.len(), 1);
+    assert_eq!(two.most, 0, "not both ways");
+    let stuck = Disk::Stuck {
+        run: two.pours[0].run,
+        fault: Fault::Pipe(velark_kit::PipeError::Stopped(0)),
+    };
+    let now = two.now;
+    two.ends[0].files.disk(stuck, "ann", now);
+    let saved = two.until(1, |n| matches!(n, News::Saved { .. }));
+    assert!(matches!(saved, News::Saved { number: n, .. } if n == number));
+    let same = |folder: &Folder| fs::read(folder.0.join("0.bin")).unwrap();
+    assert_eq!(same(&from), same(&to));
+}
+
+#[test]
+fn a_fifth_file_does_not_wait_for_a_pipe() {
+    let from = Folder::new();
+    let (path, _) = from.file("a.bin", 100_000);
+    let mut two = Two::new();
+    let (_, id) = two.offer(&path);
+    let ann = &mut two.ends[0];
+    ann.files.pipes = true;
+    for member in BEN..BEN + 5 {
+        let want = Message::Want {
+            id,
+            run: member,
+            room: MOST_WINDOW as u32,
+            key: FileKey::new(),
+        };
+        ann.files
+            .receive(member, "somebody", &want.write(), two.now);
+    }
+    let out = ann.files.take_out();
+    let pours = out.iter().filter(|o| matches!(o, Out::Pour(_))).count();
+    assert_eq!(pours, MOST_PIPES);
+    let fifth = &ann.files.going[MOST_PIPES];
+    assert!(matches!(fifth.by, Way::Messages(_)) && fifth.asked > 0);
+}
+
+#[test]
+fn only_who_was_asked_can_send_through_a_pipe() {
+    let (from, to) = (Folder::new(), Folder::new());
+    let mut two = Two::new();
+    poured(&mut two, &from, &to);
+    let run = two.pours[0].label.run;
+    let ben = &mut two.ends[1].files;
+    let mut takes = |member, run| ben.catch(Label { member, run }).is_some();
+    assert!(!takes(ANN + 7, run), "somebody else");
+    assert!(!takes(ANN, run + 1), "something else");
+    assert!(takes(ANN, run));
+    assert!(!takes(ANN, run), "twice");
 }
 
 #[test]
@@ -392,6 +470,7 @@ fn want(id: u32, run: u32) -> Message {
         id,
         run,
         room: MOST_WINDOW as u32,
+        key: None,
     }
 }
 

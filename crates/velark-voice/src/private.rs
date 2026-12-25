@@ -45,6 +45,8 @@ const FILE: u8 = 6;
 /// Asks the room whether it does, since older ones give everything to everybody.
 const ASK: u8 = 7;
 const CAN: u8 = 8;
+/// And from a room that also passes pipes on. Older programs ignore it.
+const PIPES: u8 = 10;
 /// That we understand `codec`, for one member or for all. Older programs ignore it. It is not
 /// sealed: a room that lies about it makes us send what somebody cannot play, and it could as
 /// well pass nothing on.
@@ -661,6 +663,9 @@ pub(crate) fn ask_route() -> [u8; 2] {
 }
 pub(crate) fn can_route() -> [u8; 2] {
     [MARK, CAN]
+}
+pub(crate) fn can_pipe() -> [u8; 2] {
+    [MARK, PIPES]
 }
 
 /// Whether this comes from somebody in a private room, for who is there without the secret.
