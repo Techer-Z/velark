@@ -663,3 +663,22 @@ fn a_file_that_changes_on_the_way_is_not_saved() {
     assert!(two.until(0, over).to_string().contains("it has changed"));
     two.until(1, over);
 }
+
+#[test]
+fn a_name_does_not_look_like_another() {
+    for (name, safe) in [
+        ("a\u{200b}.txt", "a.txt"),
+        ("a\u{3164}\u{2800}.txt", "a.txt"),
+        ("doc.pdf      \u{a0}\u{3000}   .exe", "doc.pdf .exe"),
+        ("  two  words  ", "two words"),
+        (
+            "\u{1f469}\u{200d}\u{1f4bb}.png",
+            "\u{1f469}\u{200d}\u{1f4bb}.png",
+        ),
+    ] {
+        assert_eq!(safe_name(name), safe, "{name:?}");
+    }
+    // What is cut short ends as Windows would leave it.
+    let long = safe_name(&("a".repeat(119) + " " + &"b".repeat(100)));
+    assert_eq!(long, "a".repeat(119));
+}
