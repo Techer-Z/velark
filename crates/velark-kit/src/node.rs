@@ -821,16 +821,26 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         // Holding the inbox stands for a driver that is slow to get to it. `next` on
-        // another thread may take it first just as well.
-        let inbox = client.inbox.lock();
-        if let Ok(left) = timeout(Duration::from_secs(1), room.leave()).await {
-            left.unwrap();
-            let still = inbox.events.iter().filter(|q| q.event.room().is_some());
-            assert_eq!(
-                still.count(),
-                0,
+        // another thread may take it first just as well. A thread of its own holds it, since
+        // a worker that waits for it may be the one that keeps the runtime's time.
+        let inbox = client.inbox.clone();
+        let (held, holds) = oneshot::channel();
+        let (returned, has_returned) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let inbox = inbox.lock();
+            held.send(()).unwrap();
+            // Without an answer, `leave` waits for us as it should.
+            let early = has_returned.recv_timeout(Duration::from_secs(1)).is_ok();
+            let still = inbox.events.iter().any(|q| q.event.room().is_some());
+            assert!(
+                !(early && still),
                 "leave returned and the events are still there"
             );
-        }
+        });
+        holds.await.unwrap();
+        soon(room.leave()).await.unwrap();
+        let _ = returned.send(());
+        assert!(!waits(), "leave returned and the events are still there");
+        holder.join().unwrap();
     }
 }
