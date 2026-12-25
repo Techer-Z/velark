@@ -34,6 +34,10 @@ pub struct Limits {
     pub rooms: u16,
     /// Members of one room, at most 1024.
     pub members: u16,
+    /// Streams that one client may have open.
+    pub streams: u16,
+    /// Streams of others that a client keeps, at least 1. Each can hold 64 KiB of voice.
+    pub incoming_streams: u16,
     /// Keys that one room may hold.
     pub state_keys: usize,
     /// Bytes of values that one room may hold.
@@ -54,6 +58,8 @@ impl Default for Limits {
             calls: 64,
             rooms: 8,
             members: 256,
+            streams: 8,
+            incoming_streams: 128,
             state_keys: 4096,
             state_bytes: 1 << 20,
             state_removals: 4096,
