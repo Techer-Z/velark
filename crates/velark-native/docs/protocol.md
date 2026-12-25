@@ -224,6 +224,7 @@ value with bit 15 set. For example, 128 becomes `80 80`.
 | `1x` unordered | channel (1), number (4, or 2 if bit 3 of the type is set), optional fragment or parity header, optional length, bytes |
 | `2x` latest | same as unordered |
 | `3x` reliable | channel (1), segment number (4 or 2), optional length, bytes |
+| `5x`, `6x` reliable without order | same as reliable. `5x` starts a message, `6x` continues one |
 
 ACK starts with the word covering the highest number and the preceding 63,
 then works backwards in groups of 64. Each word is big endian. Short ACK
@@ -281,6 +282,11 @@ reconstructed. A sender can always use 32 bits.
   number. A segment at least `window` ahead of it is a violation. Retransmit
   under a fresh packet number with the original segment number. A gap delays
   only its own channel.
+* **Reliable without order** differs only for the receiver. It delivers a message once all of
+  its segments are there, from a `5x` to the first that does not continue. They stay in the
+  window until all before them have come, so a segment is a repeat if it is held or below
+  the first missing number. A message that starts within another one is a violation, at the
+  latest when its turn comes.
 
 Both peers need identical channel settings, agreed out of band. `repair` and
 `max_age` only affect the sender.

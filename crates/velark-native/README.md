@@ -9,6 +9,8 @@ its list of known gaps, before relying on it for anything.
 * Mutual authentication with pinned X25519 keys (Noise IK through `snow`),
   AES-256-GCM through `ring`, automatic rekeying and replay protection.
 * Unordered, latest-wins and reliable-ordered channels that do not block each other.
+* Reliable without order, with `ChannelConfig::reliable(id).ordered(false)`: every message
+  arrives, and a lost one holds up nobody else. For events and parts of files.
 * Sessions survive a change of client address, such as Wi-Fi to mobile data. The
   new address is validated first.
 * Repair of lost messages while they are still useful: retransmission, Reed-Solomon
