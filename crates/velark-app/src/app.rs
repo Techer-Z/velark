@@ -172,7 +172,7 @@ impl InRoom {
                 if let Some(line) = self.lines.back_mut() {
                     line.file = Some(Shared::new(number, size, ours));
                 }
-                return !ours;
+                return (!ours).then_some(Chime::Message);
             }
             News::FileMoves { number, done, .. } => self.file(number, State::Coming(done)),
             News::Saved { number, path } => self.file(number, State::Saved(path)),
