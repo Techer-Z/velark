@@ -1236,7 +1236,7 @@ mod tests {
     #[test]
     fn acknowledgements_shrink_but_never_hide_a_packet() {
         let mut rng = Rng(3);
-        let (mut window, mut reported) = (Window::default(), Reported::default());
+        let (mut window, mut reported) = (<Window>::default(), Reported::default());
         // What arrived, what the peer knows of it, and acknowledgements under way.
         let (mut got, mut known) = (HashSet::new(), HashSet::<u64>::new());
         let mut flying = vec![];
