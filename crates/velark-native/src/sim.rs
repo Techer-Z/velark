@@ -1,4 +1,5 @@
 //! Deterministic simulations of connections over an impaired network.
+mod chaos;
 pub(crate) mod net;
 mod report;
 
