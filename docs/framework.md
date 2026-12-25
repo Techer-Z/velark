@@ -332,13 +332,17 @@ A probe goes out after a third of that in silence, at most 5 s, so a quiet sessi
   members, and the documentation must say so wherever it talks about voice.
 * Early messages stay off. Anything that has an effect must not travel with a handshake.
 
+The kit sets `Config::session_queue_bytes` to 1 MiB. The limit includes payloads
+retained for repair across all channels. If the queue cannot admit a reliable
+message, the session closes. A refused media frame is dropped and an unacknowledged
+state change is offered again.
+
 ## What the engine lacks
 
 1. **Clients unknown in advance.** `Config::allowed_peers` is fixed at the start, so a public
    server is impossible. It needs `Endpoint::allow` at run time, and an opt-in mode that
    admits any key into a small, separately limited pool until the application decides.
-2. **A queue limit across channels**, so that bulk data cannot use up a session's memory.
-3. **Relaying without copies** would help large rooms. Optional.
+2. **Relaying without copies** would help large rooms. Optional.
 
 ## Building it
 

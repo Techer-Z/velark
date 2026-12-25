@@ -290,9 +290,14 @@ impl Hub {
         self.held = held;
     }
 
-    /// The engine did not take a message. A gap would break the promise of its channel, so
-    /// the session ends instead.
-    pub fn refused(&mut self, conn: ConnId, error: SendError) {
+    /// A gap ends a reliable session. Media may drop and state will be
+    /// offered again until acknowledged, so those channels tolerate a full queue.
+    pub fn refused(&mut self, conn: ConnId, channel: Channel, error: SendError) {
+        if error == SendError::Full
+            && matches!(channel, Channel::Voice | Channel::Video | Channel::State)
+        {
+            return;
+        }
         debug_assert!(matches!(error, SendError::Full | SendError::NotConnected));
         self.close(conn, Reason::Slow);
     }

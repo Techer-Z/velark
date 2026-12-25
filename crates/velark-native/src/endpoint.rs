@@ -30,6 +30,8 @@ const MAX_COOKIES: u8 = 8;
 /// Half-open sessions of one dial. There is more than one only if the client moves meanwhile.
 const MAX_PER_DIAL: usize = 4;
 const MAX_IDLE: time::Duration = time::Duration::from_secs(60);
+/// One summary deadline per block of session slots.
+const TIMER_BLOCK: usize = 32;
 
 /// Opaque session handle, valid until its [`Event::Closed`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -47,6 +49,12 @@ pub struct Config {
     /// Client keys that may connect. [`Endpoint::allow`] adds more later.
     pub allowed_peers: HashSet<PublicKey>,
     pub channels: Vec<ChannelConfig>,
+    /// Outgoing payload bytes retained across all channels of one session, including
+    /// repair copies. Defaults to `usize::MAX` (only channel limits apply).
+    /// A send that cannot fit even after replacing unreliable messages on its own
+    /// channel returns [`SendError::Full`]. Set at least as high as the largest
+    /// message you want to queue. This is a local limit and needs no negotiation.
+    pub session_queue_bytes: usize,
     /// Sessions of every kind, including unfinished handshakes. At most 65535.
     pub max_sessions: usize,
     /// Inbound sessions whose client has not yet proved possession of the keys.
@@ -84,6 +92,7 @@ impl Config {
             identity,
             allowed_peers: HashSet::new(),
             channels,
+            session_queue_bytes: usize::MAX,
             max_sessions: 1024,
             max_half_open: 64,
             max_sessions_per_peer: 4,
@@ -245,6 +254,9 @@ pub struct Endpoint {
     /// When each entry needs its timer at the latest, by index. Scanning this is much
     /// cheaper than visiting every session.
     due: Vec<Instant>,
+    /// Like `wake`, each minimum may be early but never late. Moving or
+    /// cancelling a timer need not scan its block to update the minimum.
+    block_due: Vec<Instant>,
     handshake_credit: u32,
     quick_credit: u32,
     credit_at: Instant,
@@ -288,6 +300,7 @@ impl Endpoint {
             closed: Vec::new(),
             wake: Instant::FAR,
             due: Vec::new(),
+            block_due: Vec::new(),
             handshake_credit: config.handshakes_per_second,
             quick_credit: config.quick_handshakes_per_second,
             credit_at: now,
@@ -344,7 +357,10 @@ impl Endpoint {
             Some(i) => i,
             None if self.entries.len() < self.config.max_sessions => {
                 self.entries.push(None);
-                self.due.push(self.started);
+                if self.due.len().is_multiple_of(TIMER_BLOCK) {
+                    self.block_due.push(Instant::FAR);
+                }
+                self.due.push(Instant::FAR);
                 (self.entries.len() - 1) as u16
             }
             None => return None,
@@ -354,6 +370,7 @@ impl Endpoint {
     fn release(&mut self, id: ConnId) {
         if let Some(slot) = self.entries.get_mut(id.index()) {
             *slot = None;
+            self.due[id.index()] = Instant::FAR;
             self.free.push(id.index() as u16);
         }
     }
@@ -375,6 +392,8 @@ impl Endpoint {
     }
     fn wake_at(&mut self, id: ConnId, at: Instant) {
         self.due[id.index()] = at;
+        let block = &mut self.block_due[id.index() / TIMER_BLOCK];
+        *block = (*block).min(at);
         self.wake = self.wake.min(at);
     }
     /// The same if `at` is news, which is rare while traffic flows.
@@ -432,6 +451,10 @@ impl Endpoint {
                     .min(MAX_EARLY)
             {
                 return Err(SendError::TooLarge);
+            }
+            // If refused, this message must fit the new session's empty queue.
+            if data.len() > self.config.session_queue_bytes {
+                return Err(SendError::Full);
             }
         }
         let extension = Extension {
@@ -782,6 +805,7 @@ impl Endpoint {
             idle: self.config.idle_timeout.into(),
             keepalive: self.config.keepalive.map(Into::into),
             max_datagram: self.config.max_datagram,
+            session_queue_bytes: self.config.session_queue_bytes,
         }
     }
 
@@ -1168,27 +1192,39 @@ impl Endpoint {
     pub(crate) fn on_timeout_at(&mut self, now: Instant, mut sink: impl FnMut(Event<'_>)) {
         if self.wake <= now {
             self.wake = Instant::FAR;
-            for i in 0..self.entries.len() {
-                if self.due[i] > now {
-                    // Free slots only cause a needless wake-up.
-                    self.wake = self.wake.min(self.due[i]);
-                    continue;
+            for block in 0..self.block_due.len() {
+                if self.block_due[block] <= now {
+                    self.expire_block(block, now);
                 }
-                let Some(e) = &mut self.entries[i] else {
-                    continue;
-                };
-                let (id, at) = (e.id, e.refresh());
-                if at > now {
-                    self.wake_at(id, at);
-                    continue;
-                }
-                match e.on_timeout(now) {
-                    Ok(()) => self.touch(id),
-                    Err(Fatal(reason)) => self.end(id, reason),
-                }
+                self.wake = self.wake.min(self.block_due[block]);
             }
         }
         self.report(&mut sink);
+    }
+
+    fn expire_block(&mut self, block: usize, now: Instant) {
+        let start = block * TIMER_BLOCK;
+        let mut next = Instant::FAR;
+        for i in start..(start + TIMER_BLOCK).min(self.due.len()) {
+            if self.due[i] <= now {
+                let Some(e) = &mut self.entries[i] else {
+                    continue;
+                };
+                let at = e.refresh();
+                if at <= now {
+                    let id = e.id;
+                    match e.on_timeout(now) {
+                        // poll_transmit refreshes the timer after servicing it.
+                        Ok(()) => self.touch(id),
+                        Err(Fatal(reason)) => self.end(id, reason),
+                    }
+                    continue;
+                }
+                self.due[i] = at;
+            }
+            next = next.min(self.due[i]);
+        }
+        self.block_due[block] = next;
     }
 }
 
@@ -1237,6 +1273,51 @@ mod churn;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sparse_retries_cross_blocks_and_survive_slot_reuse() {
+        let start = time::Instant::now();
+        let config = Config::new(Identity::generate().unwrap(), vec![]);
+        let mut endpoint = Endpoint::new(start, config).unwrap();
+        let key = Identity::generate().unwrap().public();
+        let addr = |port| SocketAddr::from(([127, 0, 0, 1], port));
+        let offset = |i| time::Duration::from_micros(i as u64);
+        let mut out = [0; MAX_DATAGRAM];
+        let mut ids = vec![];
+        for i in 0..=2 * TIMER_BLOCK {
+            let now = start + offset(i);
+            ids.push(endpoint.connect(now, addr(i as u16 + 1), key).unwrap());
+            assert!(endpoint.poll_transmit(now, &mut out).is_some());
+            assert!(endpoint.poll_transmit(now, &mut out).is_none());
+        }
+        // Keep only the slots straddling a boundary and the partial last block.
+        let keep = [TIMER_BLOCK - 1, TIMER_BLOCK, 2 * TIMER_BLOCK];
+        for (i, id) in ids.iter().enumerate().rev() {
+            if !keep.contains(&i) {
+                endpoint.close(*id, 0);
+            }
+        }
+        let last = ids.len();
+        let now = start + offset(last);
+        let replacement = endpoint.connect(now, addr(last as u16 + 1), key).unwrap();
+        assert_eq!(replacement.index(), 0);
+        assert!(endpoint.poll_transmit(now, &mut out).is_some());
+        assert!(endpoint.poll_transmit(now, &mut out).is_none());
+        endpoint.on_timeout(now, |_| {});
+
+        // The cancelled retry may wake us once, but cannot fire on its replacement.
+        let retry = start + time::Duration::from(HANDSHAKE_RETRY);
+        endpoint.on_timeout(retry, |_| panic!());
+        assert!(endpoint.poll_transmit(retry, &mut out).is_none());
+        for i in keep.into_iter().chain([last]) {
+            let at = retry + offset(i);
+            assert_eq!(endpoint.next_timeout(), Some(at));
+            endpoint.on_timeout(at, |_| panic!());
+            let port = i as u16 + 1;
+            assert_eq!(endpoint.poll_transmit(at, &mut out).unwrap().1, addr(port));
+            assert!(endpoint.poll_transmit(at, &mut out).is_none());
+        }
+    }
 
     /// More tokens are used than the server can remember. None of them may work again.
     #[test]

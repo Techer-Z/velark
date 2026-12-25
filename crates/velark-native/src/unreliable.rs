@@ -129,6 +129,15 @@ impl Outbox {
         }
     }
 
+    pub fn retained(&self) -> usize {
+        self.bytes
+    }
+
+    /// Recomputed before each admission when the session has a shared budget.
+    pub fn limit(&mut self, bytes: usize) {
+        self.max_bytes = bytes;
+    }
+
     /// Plan for changed path conditions.
     pub fn adapt(&mut self, path: &Path) {
         self.path = *path;
@@ -216,14 +225,11 @@ impl Outbox {
     }
 
     pub fn enqueue(&mut self, now: Instant, payload: &[u8]) {
-        if self.mode == Mode::Latest {
-            // A message already partly on the wire is finished; other unsent ones
-            // are replaced.
-            for i in self.fresh..self.kept.len() {
-                if self.kept[i].next == 0 {
-                    self.finish(i);
-                }
-            }
+        // Each Latest enqueue replaces the previous unsent message. Only the
+        // tail can still be wholly unsent. Earlier slots are already on the
+        // wire or were retired behind a message that is still in progress.
+        if self.mode == Mode::Latest && self.kept.back().is_some_and(|m| m.next == 0) {
+            self.finish(self.kept.len() - 1);
         }
         self.make_room(payload.len());
         let k = payload.len().div_ceil(MAX_FRAGMENT).max(1);
@@ -808,6 +814,71 @@ mod tests {
         // Afterwards nothing is kept.
         drain(&mut o, t + 150 * MS, true);
         assert_eq!((o.kept.len(), o.bytes, o.base), (0, 0, 1));
+    }
+
+    fn started_latest(repair: bool) -> (Outbox, Instant) {
+        let now = Instant::now();
+        let mut o = Outbox::new(&ChannelConfig::latest(1).repair(repair));
+        o.enqueue(now, &[7; MAX_FRAGMENT + 1]);
+        let sent = o.next_frame(now, &capacity(), false, |_| true);
+        assert!(matches!(
+            sent,
+            Some(Some(Written {
+                number: 0,
+                unit: 0,
+                ..
+            }))
+        ));
+        (o, now)
+    }
+
+    #[test]
+    fn latest_finishes_a_started_message_and_only_the_newest_replacement() {
+        for repair in [false, true] {
+            let (mut o, now) = started_latest(repair);
+            for n in 1..MAX_KEPT as u32 {
+                o.enqueue(now, &n.to_be_bytes());
+            }
+            assert_eq!(o.kept.len(), MAX_KEPT);
+            assert_eq!(o.bytes, MAX_FRAGMENT + 1 + 4);
+            assert_eq!(o.dropped, MAX_KEPT as u64 - 2);
+            let sent = drain(&mut o, now, false);
+            let newest = MAX_KEPT as u32 - 1;
+            assert_eq!(sent.len(), 2);
+            assert_eq!(
+                (sent[0].0, sent[0].3.unit, &sent[0].2[..]),
+                (0, 1, &[7][..])
+            );
+            assert_eq!(
+                (sent[1].0, &sent[1].2[..]),
+                (newest, &newest.to_be_bytes()[..])
+            );
+            o.acked(newest, 0);
+            assert!(o.kept.is_empty());
+            assert_eq!(o.next_number(), MAX_KEPT as u32);
+        }
+    }
+
+    /// Enqueue updates while an earlier message is between fragments.
+    #[test]
+    #[ignore = "benchmark"]
+    fn latest_replacement_cost() {
+        use std::hint::black_box;
+        for burst in [8, 64, 256, 1024, MAX_KEPT - 1] {
+            let rounds = 100_000 / burst;
+            let mut elapsed = std::time::Duration::ZERO;
+            for _ in 0..rounds {
+                let (mut o, now) = started_latest(true);
+                let start = std::time::Instant::now();
+                for _ in 0..burst {
+                    o.enqueue(now, black_box(&[1; 64]));
+                }
+                elapsed += start.elapsed();
+                black_box(o);
+            }
+            let ns = elapsed.as_nanos() as f64 / (rounds * burst) as f64;
+            println!("{burst} updates: {ns:.1} ns/update");
+        }
     }
 
     #[test]

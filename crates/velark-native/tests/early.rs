@@ -518,3 +518,25 @@ fn a_move_during_the_handshake_does_not_repeat_the_message() {
     w.up(&[(w.server.addr, more)]);
     assert_eq!(w.server.take(), [say("more")]);
 }
+
+#[test]
+fn early_data_has_to_fit_even_if_it_is_queued_after_dialing() {
+    let now = Instant::now();
+    let mut cfg = Config::new(
+        Identity::generate().unwrap(),
+        vec![ChannelConfig::reliable(1).early(true)],
+    );
+    cfg.session_queue_bytes = 3;
+    let mut client = Endpoint::new(now, cfg).unwrap();
+    let peer = Identity::generate().unwrap().public();
+    let server = addr(2, 2222);
+    assert_eq!(
+        client.connect_early(now, server, peer, None, Some((1, b"four"))),
+        Err(SendError::Full)
+    );
+    assert!(
+        client
+            .connect_early(now, server, peer, None, Some((1, b"abc")))
+            .is_ok()
+    );
+}
