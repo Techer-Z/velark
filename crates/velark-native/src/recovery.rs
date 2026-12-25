@@ -292,6 +292,10 @@ struct Drain {
     queue: Duration,
     /// Window to return to.
     window: u64,
+    /// With less in flight, a queue of our own shrinks to about this round trip or less
+    /// and still keeps the path busy, so at least this many bytes per second arrive. Next
+    /// to others, whoever sends less gets less.
+    ours: (Duration, f64),
     /// Smallest RTT seen meanwhile.
     floor: Duration,
     rounds: u8,
@@ -355,6 +359,10 @@ pub(crate) struct Recovery {
     /// Smallest RTT in this round trip and in the one before.
     round_rtt: [Duration; 2],
     round_end: u64,
+    /// When the round began, what has arrived in it, and the rate of the last one.
+    round_start: Instant,
+    round_bytes: u64,
+    arrival: f64,
     round_due: Instant,
     /// The last few RTT samples. Their minimum ignores jitter but follows a queue.
     recent: [Duration; 8],
@@ -431,6 +439,9 @@ impl Recovery {
             min_rtt: (Duration::MAX, now),
             round_rtt: [Duration::MAX; 2],
             round_end: 0,
+            round_start: now,
+            round_bytes: 0,
+            arrival: 0.0,
             round_due: now,
             recent: [Duration::ZERO; 8],
             samples: 0,
@@ -664,6 +675,7 @@ impl Recovery {
             if p.status == Status::Acked || !covers(p.pn) {
                 continue;
             }
+            self.round_bytes += u64::from(p.bytes);
             if p.status == Status::Flying {
                 self.in_flight -= u64::from(p.bytes);
                 if self.recovering_since.is_none_or(|t| p.at > t) {
@@ -768,6 +780,9 @@ impl Recovery {
             self.contended = None;
             self.cubic = None;
         }
+        let took = now.saturating_duration_since(self.round_start);
+        self.arrival = self.round_bytes as f64 / took.as_secs_f64().max(1e-6);
+        (self.round_start, self.round_bytes) = (now, 0);
         self.steer(now, self.round_rtt[0]);
         self.round_rtt = [Duration::MAX, self.round_rtt[0]];
 
@@ -972,6 +987,10 @@ impl Recovery {
             if d.refresh {
                 self.min_rtt = (d.floor, now);
                 self.window = self.window.max(d.window);
+            } else if d.floor < d.ours.0 && self.arrival > d.ours.1 {
+                // It is ours, whatever it looked like before.
+                self.contended = None;
+                self.cubic = None;
             } else if queue > d.queue / 2 {
                 // It is not our queue. Holding back would only starve us.
                 self.contended = Some(now);
@@ -1008,14 +1027,21 @@ impl Recovery {
         } else {
             return;
         };
+        let target = target.max(MIN_WINDOW).min(self.window);
+        // Half of what would be missing if it all depended on us.
+        let half = (1.0 + (target as f64 / used as f64).min(1.0)) / 2.0;
         self.drain = Some(Drain {
             refresh,
             queue,
             window: self.window,
+            ours: (
+                Duration::from_secs_f64(self.latest.as_secs_f64() * half),
+                self.arrival * half,
+            ),
             floor: Duration::MAX,
             rounds: 0,
         });
-        self.window = target.max(MIN_WINDOW).min(self.window);
+        self.window = target;
         self.threshold = self.threshold.min(self.window);
     }
     /// Another sender keeps the queue full, so delay says nothing about our share.
