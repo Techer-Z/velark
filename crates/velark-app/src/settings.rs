@@ -82,7 +82,13 @@ impl Settings {
         // Whoever reads the invite can enter that room.
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        options.open(folder.join(FILE))?.write_all(text.as_bytes())
+        // Beside it first: a crash or a full disk in the middle leaves the old ones.
+        let new = folder.join(format!("{FILE}.new"));
+        let mut file = options.open(&new)?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(new, folder.join(FILE))
     }
 }
 
@@ -117,5 +123,20 @@ mod tests {
         assert!(!Settings::load(&folder).quiet);
         fs::write(folder.join(FILE), b"\xff\xfe nonsense").unwrap();
         assert_eq!(Settings::load(&folder).name, "");
+    }
+
+    #[test]
+    fn what_cannot_be_saved_leaves_the_old_ones() {
+        let folder = crate::engine::tests::fresh_folder("settings-kept");
+        let mut settings = Settings {
+            name: "ann".into(),
+            ..Default::default()
+        };
+        settings.save(&folder).unwrap();
+        // As if there was no room for the new ones.
+        fs::create_dir(folder.join(format!("{FILE}.new"))).unwrap();
+        settings.name = "ben".into();
+        assert!(settings.save(&folder).is_err());
+        assert_eq!(Settings::load(&folder).name, "ann");
     }
 }
