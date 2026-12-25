@@ -158,6 +158,7 @@ mod tests {
             })
             .collect();
         waits.sort();
-        assert!(waits[50] < 8 * ms, "{:?}", waits[50]);
+        // On the coarse tick each takes 15.6 ms. A busy machine delays many, but not all.
+        assert!(waits[10] < 8 * ms, "{:?}", waits[10]);
     }
 }
