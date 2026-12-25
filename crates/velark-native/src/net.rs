@@ -359,7 +359,15 @@ impl Socket {
     ) -> io::Result<()> {
         let now = self.core.start();
         if !self.core.at_rest(now) {
-            self.attend(now, &mut sink);
+            let mut told = false;
+            self.attend(now, |e| {
+                told = true;
+                sink(e);
+            });
+            if told {
+                // The caller may be waiting for just this, and nothing else may ever come.
+                return Ok(());
+            }
         }
         if !self.busy {
             let until = self.core.deadline().saturating_duration_since(now);
@@ -435,6 +443,13 @@ fn is_quiet(e: &io::Error) -> bool {
     const ICMP: [i32; 6] = [13, 64, 71, 90, 92, 112];
     if cfg!(any(target_os = "linux", target_os = "android"))
         && e.raw_os_error().is_some_and(|code| ICMP.contains(&code))
+    {
+        return true;
+    }
+    // The same on systems with a BSD heritage: EMSGSIZE, ENOPROTOOPT and EHOSTDOWN.
+    const BSD: [i32; 3] = [40, 42, 64];
+    if cfg!(any(target_vendor = "apple", target_os = "freebsd"))
+        && e.raw_os_error().is_some_and(|code| BSD.contains(&code))
     {
         return true;
     }
@@ -626,6 +641,8 @@ mod with_tokio {
         /// A call to [`AsyncSocket::recv`] may send them too.
         pub fn queue(&mut self, id: ConnId, channel: u8, payload: &[u8]) -> io::Result<()> {
             let now = self.core.clock.now();
+            // It would become the time of sending, if the next call to `recv` sends this.
+            self.core.recent = None;
             let tx = &mut self.core.tx;
             self.core
                 .endpoint
@@ -729,7 +746,7 @@ mod with_tokio {
                     .endpoint
                     .receive_at(now, from, datagram, &mut core.tx, &mut *sink);
                 if let Some(n) = reply {
-                    // Only handshakes are answered here. A full buffer loses one.
+                    // Only handshakes and lost goodbyes are answered here. A full buffer loses one.
                     lossy(socket.try_send_to(&core.tx[..n], from));
                 }
             })

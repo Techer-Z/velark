@@ -32,7 +32,7 @@ pub enum Mode {
 pub struct ChannelConfig {
     pub id: u8,
     pub mode: Mode,
-    /// Lower values leave first when several channels are waiting.
+    /// Lower values leave first when several channels are waiting. Equal ones take turns.
     pub priority: u8,
     /// Largest message in bytes, at most 1024 fragments.
     pub max_message: usize,
@@ -296,6 +296,8 @@ impl Channel {
     /// among larger ones, sums cost next to nothing.
     pub fn adapt(&mut self, path: &Path, thinned: &Path, interval: Duration, few: bool) {
         self.patient = patient(&self.cfg, path);
+        // Also tells what would arrive too late, which matters without repair as well.
+        self.outbox.adapt(path);
         if !self.cfg.repair {
             return;
         }
@@ -308,7 +310,6 @@ impl Channel {
             };
             return;
         }
-        self.outbox.adapt(path);
         let lifetime = Path::lifetime(self.cfg.max_age.map(Into::into));
         let (useful, mut rate) = (path.horizon(lifetime), thinned.rate(lifetime, interval));
         let latest = (self.cfg.mode == Mode::Latest).then_some(self.cfg.id);

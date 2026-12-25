@@ -238,6 +238,10 @@ packet 32 or more behind the newest received. PING, LAZY, SUM and data frames
 trigger acknowledgements. ACK-only packets can appear in the bitmap without
 triggering a reply. CLOSE ends processing immediately.
 
+The side that closed keeps the CLOSE packet for its idle timeout. It repeats it, byte for
+byte, when a packet for that session comes from the address of the peer: at once the first
+time, then at most after 50 ms, 100 ms and so on.
+
 The low four bits of a data frame are flags. Undefined bits must be zero.
 
 | Bit | Meaning |
@@ -246,6 +250,8 @@ The low four bits of a data frame are flags. Undefined bits must be zero.
 | 1 | Unordered and latest: a fragment header follows, index (2) and count (2). Reliable: the message continues in the next segment |
 | 2 | Unordered and latest: a parity header follows, row (1), fragment count (2) and length of the last fragment (2). Excludes bit 1. Reliable: the frame is one half of a segment, `00` for the first or `01` for the second (1) and the segment's length (2) |
 | 3 | Only the low 16 bits of the number are given. The receiver picks the closest to what it expects |
+
+A sender may add PING frames to packets that carry messages or sums, to hide their length.
 
 Unordered and latest frames carry at most 1120 bytes. Parity and every fragment but the
 last carry exactly that. A reliable segment has up to 1400 bytes. Halves only occur for
@@ -267,7 +273,7 @@ number seen, including incomplete messages. Ignore numbers that cannot be
 reconstructed. A sender can always use 32 bits.
 
 * **Unordered** messages are each delivered at most once, in any order.
-  Drop numbers 960 or more behind the highest delivered.
+  Drop numbers 16320 or more behind the highest delivered.
 * **Latest** messages replace queued older ones, except one already partly sent.
   The receiver drops anything not newer than the last delivery.
 * **Reliable** senders may have `window` segments outstanding, including
@@ -280,7 +286,8 @@ Both peers need identical channel settings, agreed out of band. `repair` and
 `max_age` only affect the sender.
 
 Channels share one congestion controller and are served in strict priority
-order. A busy high-priority channel can therefore starve the rest.
+order. A busy high-priority channel can therefore starve the rest. Channels of
+equal priority take turns, packet by packet.
 
 ## Address changes
 
@@ -482,7 +489,8 @@ packet. Long-term private keys, the OS random source and both hosts are trusted.
 * `ring` does not promise to erase expanded AES keys from memory, and `snow` keeps
   its own copies until the handshake state is dropped.
 * Session ids and packet numbers are in the clear, so an observer can link
-  packets, count them and see timing and sizes. There is no padding.
+  packets, count them and see timing and sizes. `Config::padding` hides the length of
+  messages, but not when they are sent, how many share a packet or how long pauses are.
 * A client's identity is encrypted to the server's static key. Theft of that key
   exposes the client identities in recorded handshakes.
 * An attacker on the path can still redirect encrypted traffic by rewriting
@@ -516,7 +524,8 @@ packet. Long-term private keys, the OS random source and both hosts are trusted.
   An attacker with several real addresses can still use up all of them and delay new
   sessions. Clients behind one address share its part. An accepted handshake also runs on the thread that serves
   existing sessions and delays them by its public-key work.
-* CLOSE is sent once. If it is lost the peer waits for its idle timeout.
+* CLOSE is sent once, and the same packet again when the peer goes on sending. A lost one
+  goes unnoticed until the idle timeout if the closing program has ended by then.
 * An early message has weaker protection than the rest of a session. Whoever steals the
   server's static key can read recorded ones and forge new ones from any client.
 * A server remembers 4096 used resume tokens. When that is full, all tokens it issued

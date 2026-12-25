@@ -469,6 +469,39 @@ fn bulk_leaves_room_for_a_reno_flow() {
 }
 
 #[test]
+fn equal_channels_share_a_full_link() {
+    let link = Link {
+        rate: Some(1e6),
+        queue: 50 * MS,
+        ..Link::clean(10 * MS)
+    };
+    let channels = [
+        ChannelConfig::reliable(1),
+        ChannelConfig::unordered(2),
+        ChannelConfig::reliable(3),
+        ChannelConfig::reliable(4).priority(200),
+    ];
+    let mut net = Net::new(&channels, link, 5);
+    for i in 0..500 {
+        for channel in [1, 3, 4] {
+            while net.send(0, channel, &numbered(i, 4000)) {}
+        }
+        for _ in 0..5 {
+            net.send(0, 2, &numbered(i, 4000));
+        }
+        net.run_for(10 * MS);
+    }
+    let bytes = |channel| -> usize {
+        let of = net.inbox[1].iter().filter(|m| m.channel == channel);
+        of.map(|m| m.len).sum()
+    };
+    let shares = [1, 2, 3].map(bytes);
+    let (least, most) = (shares.iter().min().unwrap(), shares.iter().max().unwrap());
+    assert!(least * 4 > most * 3, "{shares:?}");
+    assert_eq!(bytes(4), 0, "a lower priority still waits");
+}
+
+#[test]
 fn a_blackout_ends_quickly_once_the_link_is_back() {
     let mut net = Net::new(&[ChannelConfig::reliable(1)], Link::clean(20 * MS), 3);
     net.send(0, 1, &numbered(0, 100));
@@ -483,6 +516,34 @@ fn a_blackout_ends_quickly_once_the_link_is_back() {
     assert!(net.inbox[1][1].at - back < 250 * MS);
     // Probing is rare enough not to hurt anyone.
     assert!(net.packets[0] < 130, "{}", net.packets[0]);
+}
+
+/// A message that cannot arrive in time only delays the ones behind it.
+#[test]
+fn late_messages_are_skipped_with_and_without_repair() {
+    const AGE: Duration = Duration::from_millis(150);
+    let in_time = |repair| {
+        let link = Link {
+            rate: Some(40e3),
+            queue: 30 * MS,
+            ..Link::clean(60 * MS)
+        };
+        let channel = ChannelConfig::unordered(1).max_age(AGE.into());
+        let mut net = Net::new(&[channel.repair(repair)], link, 9);
+        let mut sent = vec![];
+        for i in 0..1500 {
+            sent.push(net.now);
+            net.send(0, 1, &numbered(i, 1000));
+            net.run_for(20 * MS);
+        }
+        let got = &net.inbox[1];
+        got.iter()
+            .filter(|m| m.at <= sent[m.number as usize] + AGE)
+            .count()
+    };
+    let (with, without) = (in_time(true), in_time(false));
+    // Of about 1200 that the link can carry.
+    assert!(with > 650 && without > 650, "{with} {without}");
 }
 
 /// With hardly any buffer there is no queueing delay to warn the sender. Only the
@@ -517,6 +578,54 @@ fn a_bottleneck_without_a_queue_is_not_taken_for_random_loss() {
             }
         }
     }
+}
+
+/// What an encoder needs to know to choose a bitrate that fits.
+#[test]
+fn stats_describe_the_path() {
+    let bulk = [ChannelConfig::reliable(1)];
+    let describe = |link, seed| {
+        let mut net = Net::new(&bulk, link, seed);
+        let (mut rates, mut losses) = (vec![], vec![]);
+        for i in 0..2000 {
+            while net.send(0, 1, &numbered(i, 4000)) {}
+            net.run_for(10 * MS);
+            let stats = net.conn(0).stats();
+            if i >= 500 {
+                rates.push(stats.send_rate as f64);
+                losses.push(f64::from(stats.loss_ppm));
+            }
+        }
+        let mean = |v: Vec<f64>| v.iter().sum::<f64>() / v.len() as f64;
+        (mean(rates), mean(losses), net.conn(0).stats())
+    };
+    let link = Link {
+        rate: Some(250e3),
+        queue: 100 * MS,
+        ..Link::clean(30 * MS)
+    };
+    let near = |x: f64, y: f64| (0.75..1.1).contains(&(x / y));
+    let (rate, loss, stats) = describe(link, 1);
+    assert!(near(rate, 250e3) && loss < 2000.0, "{rate} {loss}");
+    let (least, usual) = (stats.min_rtt.unwrap(), stats.smoothed_rtt.unwrap());
+    assert!(
+        (60..70).contains(&least.as_millis()) && least <= usual,
+        "{stats:?}"
+    );
+
+    let lossy = Link {
+        loss: Loss::Random(5.0),
+        ..link
+    };
+    let (rate, loss, _) = describe(lossy, 2);
+    assert!(near(rate, 250e3) && near(loss, 5e4), "{rate} {loss}");
+
+    let shaky = Link {
+        jitter: 40 * MS,
+        ..link
+    };
+    let varied = describe(shaky, 2).2.rtt_variation;
+    assert!(varied > stats.rtt_variation * 2, "{varied:?} {stats:?}");
 }
 
 #[test]
@@ -678,6 +787,42 @@ fn datagrams_grow_again_after_a_blackout() {
     assert_eq!(feed(&mut net, Duration::from_secs(4)), 1452);
 }
 
+/// Voice that varies its bitrate, with sums, retransmissions and small reliable messages.
+#[test]
+fn padding_hides_how_long_messages_are() {
+    let channels = [
+        ChannelConfig::unordered(1).max_age((150 * MS).into()),
+        ChannelConfig::reliable(2),
+    ];
+    let link = Link {
+        loss: Loss::Random(10.0),
+        ..Link::clean(20 * MS)
+    };
+    for padding in [0, 256] {
+        let mut net = Net::new(&channels, link, 8);
+        net.conn(0).tuning.padding = padding;
+        for i in 0..3000 {
+            net.send(0, 1, &numbered(i, 20 + i as usize * 7 % 80));
+            if i % 10 == 0 {
+                net.send(0, 2, &numbered(i, 4 + i as usize % 50));
+            }
+            net.run_for(20 * MS);
+        }
+        net.run_for(Duration::from_secs(1));
+        let of = |channel| net.inbox[1].iter().filter(|m| m.channel == channel).count();
+        assert!(of(1) > 2990 && of(2) == 300, "{} {}", of(1), of(2));
+        let before = net.packets.clone();
+        net.run_for(Duration::from_secs(5));
+        assert_eq!(net.packets, before, "padding must not cause traffic");
+        // Shorter ones carry no message, such as probes and acknowledgements.
+        let lengths: Vec<_> = net.lengths[0].range(48..).collect();
+        match padding {
+            0 => assert!(lengths.len() > 80, "{lengths:?}"),
+            _ => assert!(lengths.iter().all(|(len, _)| **len % padding == 0)),
+        }
+    }
+}
+
 #[test]
 fn broken_repairs_are_cut_off() {
     let channels = [ChannelConfig::unordered(1), ChannelConfig::reliable(2)];
@@ -793,6 +938,40 @@ fn session_queue_is_shared_and_released_by_acks() {
         .map(|m| m.number)
         .collect();
     assert_eq!(delivered, [1, 6]);
+}
+
+/// A lost message that nothing can bring back in time must not hold its space for good.
+#[test]
+fn an_expired_message_makes_room_for_other_channels() {
+    let age = (150 * MS).into();
+    let channels = [
+        ChannelConfig::unordered(1).max_age(age),
+        ChannelConfig::reliable(2),
+    ];
+    let mut net = Net::new(&channels, Link::clean(50 * MS), 4);
+    net.conn(0).tuning.session_queue_bytes = 4096;
+    assert!(net.send(0, 2, &numbered(0, 10)));
+    net.run_for(500 * MS);
+    net.link.loss = Loss::Random(100.0);
+    assert!(net.send(0, 1, &numbered(1, 1000)));
+    net.link.loss = Loss::Random(0.0);
+    for i in 2..8 {
+        net.run_for(5 * MS);
+        assert!(net.send(0, 2, &numbered(i, 10)));
+    }
+    net.run_for(Duration::from_secs(5));
+    assert!(net.inbox[1].iter().all(|m| m.number != 1));
+    assert!(net.send(0, 2, &numbered(9, 4000)));
+
+    // Nor may it stay while its own channel goes on.
+    net.run_for(500 * MS);
+    for i in 10..30 {
+        net.link.loss = Loss::Random(if i == 12 { 100.0 } else { 0.0 });
+        assert!(net.send(0, 1, &numbered(i, 100)));
+        net.run_for(20 * MS);
+    }
+    net.run_for(500 * MS);
+    assert_eq!(net.conn(0).stats().queued_bytes, 0);
 }
 
 #[test]
