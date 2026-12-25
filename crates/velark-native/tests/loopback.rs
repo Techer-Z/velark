@@ -76,6 +76,31 @@ fn blocking_sockets_echo_every_mode() {
     thread.join().unwrap();
 }
 
+/// An application that queues, sleeps and queues again, like a game with its ticks.
+#[tokio::test]
+async fn queued_messages_do_not_make_the_path_look_slow() {
+    let any = "127.0.0.1:0".parse().unwrap();
+    let (c, s) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+    let channels = || vec![ChannelConfig::reliable(1)];
+    let config = Config::new(s.clone(), channels()).allow(c.public());
+    let mut server = AsyncSocket::listen(any, config).await.unwrap();
+    let at = server.local_addr().unwrap();
+    tokio::spawn(async move { while server.recv(|_| {}).await.is_ok() {} });
+    let config = Config::new(c, channels());
+    let connecting = AsyncSocket::connect(any, at, s.public(), config);
+    let (mut client, id) = connecting.await.unwrap();
+    for _ in 0..10 {
+        client.flush().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        client.queue(id, 1, b"tick").unwrap();
+        while client.endpoint().stats(id).unwrap().queued_bytes > 0 {
+            client.recv(|_| {}).await.unwrap();
+        }
+    }
+    let rtt = client.endpoint().stats(id).unwrap().smoothed_rtt.unwrap();
+    assert!(rtt < Duration::from_millis(40), "{rtt:?}");
+}
+
 #[tokio::test]
 async fn tokio_sockets_move_bulk_and_interactive_data() {
     let (c, s) = configs();
