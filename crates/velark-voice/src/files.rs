@@ -16,20 +16,22 @@ use tokio::sync::mpsc::UnboundedSender;
 
 /// The largest file, 1 GiB.
 const LARGEST: u64 = 1 << 30;
-/// How much of a file goes into one message. Chat waits behind it, so it is short.
-const CHUNK: u64 = 16 << 10;
+/// How much of a file goes into one message. Voice and chat wait behind it, so it is short:
+/// 33 ms on a line of 1 Mbit/s.
+const CHUNK: u64 = 4 << 10;
 /// How much may be on the way for one who gets a file.
 const LEAST_WINDOW: u64 = CHUNK;
-const FIRST_WINDOW: u64 = 4 * CHUNK;
-const MOST_WINDOW: u64 = 16 * CHUNK;
+const FIRST_WINDOW: u64 = 2 * CHUNK;
+const MOST_WINDOW: u64 = 64 * CHUNK;
 /// And for all of them. The kit makes us wait at twice that, and voice would wait too.
-const MOST_ON_THE_WAY: u64 = 16 * CHUNK;
+const MOST_ON_THE_WAY: u64 = MOST_WINDOW;
 /// Reads that may be asked for and not heard of, also of transfers that are over. What the
 /// disk has read waits in memory, and a new transfer is cheap to ask for.
 const MOST_UNREAD: u64 = 2 * MOST_ON_THE_WAY / CHUNK;
 /// What more than the shortest way may take before we slow down, and up to where we speed up.
-const LATE: Duration = Duration::from_millis(200);
-const PROMPT: Duration = Duration::from_millis(80);
+/// Voice waits as long as that in a slow line, and is thrown away if it comes 150 ms late.
+const LATE: Duration = Duration::from_millis(70);
+const PROMPT: Duration = Duration::from_millis(35);
 /// Files that may come at once. A room puts out who is 1 MiB behind.
 const MOST_COMING: usize = 2;
 /// Files that may go out at once, to all.
@@ -234,15 +236,19 @@ impl Theirs {
 struct Pace {
     window: u64,
     shortest: Duration,
-    /// Judged again once this much has arrived, so that each change can show.
+    /// Judged again once this much has arrived, so that each change shows.
     next: u64,
+    /// Whether to double what is on the way, until the line is full for the first time.
+    starting: bool,
 }
 impl Pace {
     fn new() -> Self {
         Self {
             window: FIRST_WINDOW,
             shortest: Duration::MAX,
-            next: 0,
+            // The last of the first ones, which has waited behind the others.
+            next: FIRST_WINDOW,
+            starting: true,
         }
     }
     fn arrived(&mut self, took: Duration, had: u64, sent: u64) {
@@ -251,14 +257,17 @@ impl Pace {
             return;
         }
         let extra = took - self.shortest;
+        let step = if self.starting { self.window } else { CHUNK };
+        self.starting &= extra < PROMPT;
         if extra > LATE {
             self.window = (self.window / 2).max(LEAST_WINDOW);
         } else if extra < PROMPT {
-            self.window = (self.window + CHUNK).min(MOST_WINDOW);
+            self.window = (self.window + step).min(MOST_WINDOW);
         } else {
             return;
         }
-        self.next = sent;
+        // One that is sent from now on, with all the others of the new window before it.
+        self.next = (had + self.window).max(sent + 1);
     }
 }
 

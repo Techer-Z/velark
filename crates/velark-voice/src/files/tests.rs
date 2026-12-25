@@ -369,7 +369,7 @@ fn many_who_want_it_share_the_way() {
     let mut two = Two::new();
     let (_, id) = two.offer(&path);
     let files = &mut two.ends[0].files;
-    for to in 2..30 {
+    for to in 2..60 {
         let body = Message::Want { id, run: 1 }.write();
         files.receive(to, "x", &body, Instant::now());
         let on_the_way: u64 = files.going.iter().map(|g| g.asked - g.had).sum();
@@ -399,12 +399,51 @@ fn it_slows_down_when_the_way_gets_long() {
         }
     };
     // Far away is not slow.
-    go(&mut pace, ms(300), 500);
+    go(&mut pace, ms(300), 5000);
     assert_eq!(pace.window, MOST_WINDOW);
-    go(&mut pace, ms(900), 100);
+    go(&mut pace, ms(900), 500);
     assert_eq!(pace.window, LEAST_WINDOW);
-    go(&mut pace, ms(320), 500);
+    go(&mut pace, ms(320), 5000);
     assert_eq!(pace.window, MOST_WINDOW);
+}
+
+/// Voice that comes 150 ms late is thrown away, so the file may not fill the line that far.
+#[test]
+fn it_fills_a_slow_line_but_does_not_clog_it() {
+    // Bytes a second, and milliseconds there and back.
+    for (rate, way) in [
+        (125e3, 20),
+        (125e3, 150),
+        (250e3, 5),
+        (250e3, 80),
+        (1250e3, 40),
+    ] {
+        let way = Duration::from_millis(way);
+        let mut pace = Pace::new();
+        // When each part arrives, and how long it takes.
+        let mut line: VecDeque<(Duration, Duration)> = VecDeque::new();
+        let (mut now, mut free) = (Duration::ZERO, Duration::ZERO);
+        let (mut sent, mut had, mut longest) = (0, 0, Duration::ZERO);
+        while now < Duration::from_secs(20) {
+            while sent - had + CHUNK <= pace.window {
+                free = free.max(now) + Duration::from_secs_f64(CHUNK as f64 / rate);
+                sent += CHUNK;
+                line.push_back((free + way, free + way - now));
+                longest = longest.max(free - now);
+            }
+            let (at, took) = line.pop_front().unwrap();
+            now = at;
+            had += CHUNK;
+            pace.arrived(took, had, sent);
+        }
+        let used = had as f64 / (20.0 * rate);
+        println!("{rate} {way:?}: {longest:?} at most, {used:.2} used");
+        assert!(
+            longest < Duration::from_millis(140),
+            "{rate} {way:?}: {longest:?}"
+        );
+        assert!(used > 0.6, "{rate} {way:?}: {used}");
+    }
 }
 
 #[test]
@@ -490,7 +529,7 @@ fn who_keeps_beginning_anew_does_not_fill_the_memory() {
             queued += b.len() as u64;
         }
     }
-    assert!(queued <= 32 * CHUNK, "{queued}");
+    assert!(queued <= MOST_UNREAD * CHUNK, "{queued}");
 }
 
 #[test]
@@ -514,8 +553,9 @@ fn who_takes_nothing_does_not_hold_up_the_others_for_ever() {
     let (path, _) = from.file("a.bin", 2_000_000);
     let mut two = Two::new();
     let (number, id) = two.offer(&path);
-    // Four who ask and then are silent take all the room there is.
-    for member in 10..14 {
+    // So many who ask and then are silent take all the room there is.
+    let silent = (MOST_ON_THE_WAY / FIRST_WINDOW) as u32;
+    for member in 10..10 + silent {
         let body = Message::Want { id, run: 1 }.write();
         two.ends[0]
             .files
@@ -523,15 +563,16 @@ fn who_takes_nothing_does_not_hold_up_the_others_for_ever() {
     }
     two.ends[0].files.take_out();
     two.ends[1].files.get(number, to.0.clone());
-    for _ in 0..50 {
+    for _ in 0..200 {
         two.step();
         thread::sleep(Duration::from_millis(1));
     }
     let files = &mut two.ends[0].files;
-    assert!(files.going.iter().any(|g| g.to == BEN && g.asked == 0));
+    let going: Vec<_> = files.going.iter().map(|g| (g.to, g.asked)).collect();
+    assert!(going.contains(&(BEN, 0)), "{going:?}");
     let due = files.next_tick().unwrap();
     files.tick(due - Duration::from_secs(1));
-    assert_eq!(files.going.len(), 5);
+    assert_eq!(files.going.len(), silent as usize + 1);
     files.tick(Instant::now() + STALLED);
     two.until(0, |n| n.to_string().contains("takes nothing more"));
     two.until(1, |n| matches!(n, News::Saved { .. }));
