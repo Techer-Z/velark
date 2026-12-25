@@ -400,6 +400,22 @@ fn is_quiet(e: &io::Error) -> bool {
     if cfg!(windows) && matches!(e.raw_os_error(), Some(WSAEMSGSIZE | WSAENETRESET)) {
         return true;
     }
+    // Linux hands ICMP errors to connected sockets. EACCES, ENONET, EPROTO, EMSGSIZE,
+    // ENOPROTOOPT and EHOSTDOWN have no portable kind of their own. EMSGSIZE is the answer
+    // of a router to a probe for larger datagrams.
+    const ICMP: [i32; 6] = [13, 64, 71, 90, 92, 112];
+    if cfg!(any(target_os = "linux", target_os = "android"))
+        && e.raw_os_error().is_some_and(|code| ICMP.contains(&code))
+    {
+        return true;
+    }
+    // The same on systems with a BSD heritage: EMSGSIZE, ENOPROTOOPT and EHOSTDOWN.
+    const BSD: [i32; 3] = [40, 42, 64];
+    if cfg!(any(target_vendor = "apple", target_os = "freebsd"))
+        && e.raw_os_error().is_some_and(|code| BSD.contains(&code))
+    {
+        return true;
+    }
     matches!(
         e.kind(),
         ErrorKind::WouldBlock
