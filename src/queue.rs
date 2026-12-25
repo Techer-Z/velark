@@ -235,8 +235,12 @@ impl Queue {
         pacer: Option<&mut Pacer>,
     ) -> Result<Option<Pending>, Paced> {
         self.expire(now);
-        let Some((index, item)) = self.candidate(policy) else {
-            return Ok(None);
+        let Some((index, item)) = self.candidate(policy, pacer.as_deref()) else {
+            // What is left can never leave, and waits for its deadline.
+            return match self.items.is_empty() {
+                true => Ok(None),
+                false => Err(Paced),
+            };
         };
         if let Some(p) = pacer
             && !p.allow((item.data.len() + crate::wire::HEADER) as u32, now)
@@ -279,8 +283,11 @@ impl Pacer {
     }
 }
 impl Queue {
-    fn candidate(&self, policy: Policy) -> Option<(usize, &Pending)> {
+    /// The next item, except those that `pacer` could never let through.
+    fn candidate(&self, policy: Policy, pacer: Option<&Pacer>) -> Option<(usize, &Pending)> {
+        let cost = |p: &Pending| (p.data.len() + crate::wire::HEADER) as u128 * UNIT;
         let it = self.items.iter().enumerate();
+        let it = it.filter(|(_, p)| pacer.is_none_or(|by| cost(p) <= by.capacity));
         match policy {
             Policy::Priority => it.min_by_key(|(_, p)| (p.priority, p.deadline)),
             Policy::Deadline => it.min_by_key(|(_, p)| (p.deadline, p.priority)),
@@ -293,15 +300,16 @@ impl Queue {
         pacer: &mut Pacer,
     ) -> Option<std::time::Duration> {
         self.expire(now);
-        let (_, p) = self.candidate(policy)?;
         let expiry = self
             .items
             .iter()
             .map(|p| p.deadline)
             .min()?
             .saturating_duration_since(now);
-        let wait = pacer
-            .wait_for((p.data.len() + crate::wire::HEADER) as u32, now)
+        let wait = self
+            .candidate(policy, Some(pacer))
+            .map(|(_, p)| (p.data.len() + crate::wire::HEADER) as u32)
+            .and_then(|size| pacer.wait_for(size, now))
             .unwrap_or(expiry);
         Some(wait.min(expiry))
     }
