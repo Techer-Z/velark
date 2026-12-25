@@ -224,12 +224,12 @@ fn a_gap_on_one_channel_does_not_delay_another() {
 }
 
 /// The 95th percentile of the delay of 1000 bytes every 5 ms, and how many came late.
-fn delays(channel: ChannelConfig, loss: f64) -> (Duration, usize) {
+fn delays(channel: ChannelConfig, loss: f64, seed: u64) -> (Duration, usize) {
     let link = Link {
         loss: Loss::Random(loss),
         ..Link::clean(40 * MS)
     };
-    let mut net = Net::new(&[channel.window(512)], link, 5);
+    let mut net = Net::new(&[channel.window(512)], link, seed);
     let mut sent = vec![];
     for i in 0..4000 {
         sent.push(net.now);
@@ -248,15 +248,18 @@ fn delays(channel: ChannelConfig, loss: f64) -> (Duration, usize) {
 fn without_order_a_loss_delays_only_itself() {
     let loose = || ChannelConfig::reliable(1).ordered(false);
     for loss in [1.0, 5.0, 10.0] {
-        let (before, after) = (
-            delays(ChannelConfig::reliable(1), loss),
-            delays(loose(), loss),
-        );
-        println!("{loss} % loss: {before:?} in order, {after:?} without");
-        assert!(after.1 * 3 < before.1, "{loss}: {before:?} {after:?}");
+        // Which packets get lost is chance, so one seed says little.
+        let late = |c: ChannelConfig| {
+            (5..9)
+                .map(|seed| delays(c.clone(), loss, seed).1)
+                .sum::<usize>()
+        };
+        let (before, after) = (late(ChannelConfig::reliable(1)), late(loose()));
+        println!("{loss} % loss: {before} late in order, {after} without");
+        assert!(after * 3 < before, "{loss}: {before} {after}");
     }
     // The first few wait for the congestion window to open.
-    let (usual, late) = delays(loose(), 0.0);
+    let (usual, late) = delays(loose(), 0.0, 5);
     assert!(usual == 40 * MS && late < 10, "{usual:?} {late}");
 }
 
