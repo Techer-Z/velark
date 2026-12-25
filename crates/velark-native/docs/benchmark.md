@@ -353,3 +353,24 @@ target/release/examples/load echo 1000 30 3
 target/release/examples/load echo 100 200 1 4
 target/release/examples/load first 25 11
 ```
+
+### Scheduling and retransmission costs
+
+Run these on the same machine with no other builds in progress. Alternate the
+order of the builds and compare medians across several runs. When measuring an
+older revision, use the same benchmark code there too.
+
+```sh
+cargo test --locked --release -p velark-native --lib sparse_channel_cost bench_retransmit latest_replacement_cost -- --ignored --nocapture --test-threads=1
+cargo run --locked --release -p velark-native --example timers
+```
+
+| Measurement | Work included | Unit |
+| --- | --- | --- |
+| `sparse_channel_cost` | One reliable channel sends 16 KiB at a time behind idle channels. The simulated link includes receipt and acknowledgements. Check that packet counts match. | ns per message |
+| `bench_retransmit` | Mark lost segments in a reliable window and offer each repair in order. No packet encoding or I/O. | ns per repair |
+| `latest_replacement_cost` | Queue a burst of 64-byte updates while the first fragmented message is partly sent. | ns per enqueue |
+| `timers` | Service staggered dialing retries on an endpoint. The four rounds exclude initial setup and socket I/O. | ns per retry |
+
+These measurements isolate specific workloads. Use `costs` for small echoes and
+`load bulk` for sustained loopback throughput. None measures latency across a live network.

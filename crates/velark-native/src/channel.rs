@@ -230,6 +230,9 @@ pub(crate) struct Channel {
     /// Index into `out` of the first segment never sent.
     fresh: usize,
     lost: usize,
+    /// No pending repair precedes this absolute segment number. Late acknowledgements
+    /// may advance `base` past it or leave an acknowledged segment here.
+    retry_from: u64,
     /// What small messages want from sums over several packets.
     pub cover: Cover,
     /// Losing a small message is no hurry: a later repair is still in time.
@@ -255,6 +258,7 @@ impl Channel {
             out: VecDeque::new(),
             fresh: 0,
             lost: 0,
+            retry_from: 0,
             cover: Cover::default(),
             patient: patient(&cfg, &Path::default()),
             segment: MAX_FRAGMENT,
@@ -265,6 +269,10 @@ impl Channel {
             cfg,
         }
     }
+    pub fn retained(&self) -> usize {
+        self.queued + self.outbox.retained()
+    }
+
     fn reliable(&self) -> bool {
         self.cfg.mode == Mode::Reliable
     }
@@ -343,9 +351,9 @@ impl Channel {
     /// Record an unfragmented message that is being sent right now and return its
     /// number. `None` means a reliable channel reached its byte limit.
     #[inline(always)]
-    pub fn direct(&mut self, now: Instant, payload: &[u8], room: usize) {
+    pub fn direct(&mut self, now: Instant, payload: &[u8]) {
         if !self.reliable() {
-            return self.outbox.direct(now, payload, room);
+            return self.outbox.direct(now, payload);
         }
         let data = self.store(payload);
         self.queued += payload.len();
@@ -367,33 +375,10 @@ impl Channel {
         fits.then_some((self.base + self.out.len() as u64) as u32)
     }
 
-    /// Payload bytes held for sending, including what is not yet acknowledged.
-    #[inline(always)]
-    pub fn held(&self) -> usize {
-        if self.reliable() {
-            self.queued
-        } else {
-            self.outbox.bytes()
-        }
-    }
-    /// Whether a message fits if the channel may hold `room` bytes in all. An
-    /// unreliable channel drops its own older messages to make the space.
-    #[inline(always)]
-    pub fn admits(&self, len: usize, room: usize) -> bool {
-        let before = if self.reliable() { self.queued } else { 0 };
-        before + len <= room
-    }
-    /// Release unreliable messages that are too old to be of use.
-    pub fn expire(&mut self, now: Instant) {
-        if !self.reliable() {
-            self.outbox.expire(now);
-        }
-    }
-
     /// Returns false if a reliable queue has no room.
-    pub fn enqueue(&mut self, now: Instant, payload: &[u8], room: usize) -> bool {
+    pub fn enqueue(&mut self, now: Instant, payload: &[u8]) -> bool {
         if !self.reliable() {
-            self.outbox.enqueue(now, payload, room);
+            self.outbox.enqueue(now, payload);
             return true;
         }
         let count = payload.len().div_ceil(self.segment).max(1);
@@ -439,7 +424,12 @@ impl Channel {
             return self.outbox.next_frame(now, capacity, allow_parity, write);
         }
         let i = if self.lost > 0 {
-            self.out.iter().position(|s| s.state == State::Lost)?
+            let start = self.retry_from.saturating_sub(self.base) as usize;
+            start
+                + self
+                    .out
+                    .range(start..)
+                    .position(|s| s.state == State::Lost)?
         } else if self.fresh < self.out.len().min(self.cfg.window) {
             self.fresh
         } else {
@@ -481,7 +471,10 @@ impl Channel {
         seg.begun = half == Some(false) && seg.arrived & 2 == 0;
         if !seg.begun {
             match seg.state {
-                State::Lost => self.lost -= 1,
+                State::Lost => {
+                    self.lost -= 1;
+                    self.retry_from = self.base + i as u64 + 1;
+                }
                 State::Unsent => self.fresh += 1,
                 _ => {}
             }
@@ -548,6 +541,10 @@ impl Channel {
             return false;
         }
         seg.state = State::Lost;
+        let at = self.base + i as u64;
+        if self.lost == 0 || at < self.retry_from {
+            self.retry_from = at;
+        }
         self.lost += 1;
         true
     }
@@ -615,15 +612,6 @@ impl Channel {
     }
 }
 
-#[cfg(test)]
-impl Channel {
-    /// Count what is held by looking at every message.
-    pub fn recount(&self) -> usize {
-        let reliable: usize = self.out.iter().map(|s| s.data.len()).sum();
-        reliable + self.outbox.recount()
-    }
-}
-
 /// Append an in-order segment and deliver the message if it is complete.
 fn join(
     whole: &mut Vec<u8>,
@@ -668,7 +656,7 @@ mod tests {
         while got < 3000 {
             rounds += 1;
             assert!(rounds < 1_000_000, "stuck");
-            if sent < 3000 && from.enqueue(now, &message(sent), usize::MAX) {
+            if sent < 3000 && from.enqueue(now, &message(sent)) {
                 sent += 1;
             }
             if rng.chance(5.0) {
@@ -710,6 +698,74 @@ mod tests {
         }
         assert!(halves > 500, "{halves}");
         assert!(from.out.iter().all(|s| s.state != State::Unsent));
+    }
+
+    #[test]
+    fn retransmits_the_oldest_loss_after_late_acks_and_new_losses() {
+        let now = Instant::now();
+        let capacity = crate::recovery::Recovery::new(now).capacity();
+        let mut c = Channel::new(ChannelConfig::reliable(1));
+        c.base = u64::from(u32::MAX) - 3;
+        for _ in 0..9 {
+            c.direct(now, b"data");
+        }
+        let number = |i: u32| (u32::MAX - 3).wrapping_add(i);
+        let next = |c: &mut Channel| {
+            c.next_frame(now, &capacity, false, |_| true)
+                .unwrap()
+                .unwrap()
+                .number
+        };
+        for i in [8, 5, 6] {
+            assert!(c.lost(number(i), 0));
+        }
+        // A full packet must leave its first unsent repair at the front.
+        assert!(matches!(
+            c.next_frame(now, &capacity, false, |_| false),
+            Some(None)
+        ));
+        assert_eq!(next(&mut c), number(5));
+        assert!(c.lost(number(2), 0));
+        assert_eq!(next(&mut c), number(2));
+        // A late ACK removes the next repair and moves the base beyond it.
+        for i in 0..7 {
+            c.acked(number(i), 0);
+        }
+        assert_eq!(next(&mut c), number(8));
+        assert!(!c.waiting_to_send());
+        assert!(c.lost(number(7), 0));
+        assert_eq!(next(&mut c), number(7));
+        assert!(!c.waiting_to_send());
+    }
+
+    /// cargo test --release -p velark-native --lib bench_retransmit -- --ignored --nocapture
+    #[test]
+    #[ignore = "benchmark"]
+    fn bench_retransmit() {
+        let now = Instant::now();
+        let capacity = crate::recovery::Recovery::new(now).capacity();
+        for (window, stride) in [(128, 128), (128, 16), (512, 16), (512, 1)] {
+            let mut c = Channel::new(ChannelConfig::reliable(1).window(window));
+            for _ in 0..window {
+                c.direct(now, &[0; 64]);
+            }
+            let count = 512_000;
+            let start = std::time::Instant::now();
+            for _ in 0..count / (window / stride) {
+                for i in (stride - 1..window).step_by(stride) {
+                    assert!(c.lost(i as u32, 0));
+                }
+                for i in (stride - 1..window).step_by(stride) {
+                    let written = c.next_frame(now, &capacity, false, |d| {
+                        std::hint::black_box(d);
+                        true
+                    });
+                    assert_eq!(written.unwrap().unwrap().number, i as u32);
+                }
+            }
+            let ns = start.elapsed().as_nanos() as f64 / count as f64;
+            println!("window {window}, lose every {stride}: {ns:.1} ns/repair");
+        }
     }
 
     #[test]

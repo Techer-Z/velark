@@ -5,7 +5,7 @@ mod report;
 use crate::time::Duration;
 use crate::{
     channel::{ChannelConfig, Mode},
-    connection::{Budget, CloseReason, Fatal},
+    connection::{CloseReason, Fatal},
     wire::*,
 };
 use net::*;
@@ -71,6 +71,74 @@ fn every_mode_keeps_its_promise_on_a_terrible_link() {
             assert_eq!((s.forged, s.bytes_in_flight), (0, 0));
             assert!(s.replayed > 0 && s.packets_lost > 0);
         }
+    }
+}
+
+#[test]
+fn sparse_channels_resume_across_windows_and_loss_in_priority_order() {
+    // Channel ids deliberately run in the opposite direction to priority.
+    let channels: Vec<_> = (0..255u8)
+        .rev()
+        .map(|rank| ChannelConfig::reliable(255 - rank).window(4).priority(rank))
+        .collect();
+    let mut net = Net::new(&channels, Link::clean(2 * MS), 44);
+    let ids = [255, 192, 191, 128, 127, 64, 63, 1];
+    let now = net.now;
+    for id in ids.into_iter().rev() {
+        net.conn(0).queue(now, id, &numbered(0, 32));
+    }
+    net.flush(0);
+    net.run_for(20 * MS);
+    assert_eq!(
+        net.inbox[1].iter().map(|m| m.channel).collect::<Vec<_>>(),
+        ids
+    );
+    net.link.loss = Loss::Random(15.0);
+    net.link.jitter = 4 * MS;
+    for n in 1..=12 {
+        for id in ids {
+            assert!(net.send(0, id, &numbered(n, 4000)));
+        }
+    }
+    net.run_for(Duration::from_secs(15));
+    for id in ids {
+        let received: Vec<_> = net.inbox[1]
+            .iter()
+            .filter(|m| m.channel == id)
+            .map(|m| m.number)
+            .collect();
+        assert_eq!(received, Vec::from_iter(0..=12), "channel {id}");
+    }
+}
+
+/// One active bulk channel behind idle channels, including the receive and ACK path.
+/// Report wall time per complete 16 KiB message on a simulated link.
+#[test]
+#[ignore = "benchmark"]
+fn sparse_channel_cost() {
+    for count in [1, 7, 64, 255] {
+        let mut channels: Vec<_> = (1..count).map(ChannelConfig::unordered).collect();
+        channels.push(ChannelConfig::reliable(0).priority(255));
+        let mut net = Net::new(&channels, Link::clean(MS), 9);
+        let payload = numbered(42, 16 * 1024);
+        let mut samples = [0; 9];
+        const MESSAGES: usize = 512;
+        for sample in &mut samples {
+            let start = std::time::Instant::now();
+            for _ in 0..MESSAGES {
+                assert!(net.send(0, 0, &payload));
+                net.run_for(5 * MS);
+            }
+            net.run_for(100 * MS);
+            *sample = start.elapsed().as_nanos() / MESSAGES as u128;
+            assert_eq!(net.inbox[1].len(), MESSAGES);
+            net.inbox[1].clear();
+        }
+        samples.sort_unstable();
+        println!(
+            "{count} channels, {} ns/message, {} packets",
+            samples[4], net.packets[0]
+        );
     }
 }
 
@@ -704,117 +772,67 @@ fn sessions_outlive_many_key_changes_under_loss() {
     }
 }
 
-/// Long runs and high rates, where numbers leave the windows that watch them.
-mod budget {
-    use super::*;
+#[test]
+fn session_queue_is_shared_and_released_by_acks() {
+    let channels = [ChannelConfig::reliable(9), ChannelConfig::reliable(2)];
+    let mut net = Net::new(&channels, Link::clean(10 * MS), 123);
+    net.conn(0).tuning.session_queue_bytes = 4096;
+    assert!(net.send(0, 9, &numbered(1, 96)));
+    assert!(net.send(0, 2, &numbered(2, 4000)));
+    assert_eq!(net.conn(0).stats().queued_bytes, 4096);
+    assert!(!net.send(0, 9, &numbered(3, 4)));
+    assert!(!net.send(0, 2, &numbered(4, 2000)));
+    assert!(net.send(1, 2, &numbered(5, 5000)));
+    net.run_for(500 * MS);
+    assert_eq!(net.conn(0).stats().queued_bytes, 0);
+    assert!(net.send(0, 9, &numbered(6, 4096)));
+    net.run_for(500 * MS);
+    let delivered: Vec<_> = net.inbox[1]
+        .iter()
+        .filter(|m| m.channel == 9)
+        .map(|m| m.number)
+        .collect();
+    assert_eq!(delivered, [1, 6]);
+}
 
-    const LIMIT: usize = 48 * 1024;
-
-    fn channels() -> [ChannelConfig; 5] {
-        [
-            ChannelConfig::latest(1).priority(0),
-            ChannelConfig::latest(2).max_message(32 * 1024),
-            ChannelConfig::unordered(3).max_age(std::time::Duration::from_millis(80)),
-            ChannelConfig::unordered(4).repair(false),
-            ChannelConfig::reliable(5).priority(255).window(32),
-        ]
-    }
-
-    fn limited(link: Link, seed: u64) -> Net {
-        let mut net = Net::new(&channels(), link, seed);
-        for end in [0, 1] {
-            let c = net.conn(end);
-            c.budget = Budget::new(Some(LIMIT), 5);
-            // So that timers run while nothing is sent.
-            c.tuning.keepalive = Some(Duration::from_secs(1));
+#[test]
+fn replacing_media_only_reclaims_its_own_budget() {
+    for media in [ChannelConfig::latest(7), ChannelConfig::unordered(7)] {
+        let channels = [media, ChannelConfig::reliable(0)];
+        let mut net = Net::new(&channels, Link::clean(10 * MS), 23);
+        net.conn(0).tuning.session_queue_bytes = 3000;
+        assert!(net.send(0, 0, &numbered(1, 1000)));
+        for n in 2..10 {
+            assert!(net.send(0, 7, &numbered(n, 2000)));
+            assert!(!net.send(0, 7, &numbered(n, 2001)));
+            assert_eq!(net.conn(0).stats().queued_bytes, 3000);
         }
-        net
-    }
-
-    #[test]
-    fn the_queue_counter_always_matches_a_full_recount() {
-        let mut full = 0;
-        for seed in 1..=6 {
-            let link = Link {
-                jitter: 20 * MS,
-                loss: Loss::Random(25.0),
-                duplicate: 5.0,
-                mtu: 1452,
-                ..Link::clean(20 * MS)
-            };
-            let mut net = limited(link, seed);
-            for i in 0..1500 {
-                let end = (net.rng.next() % 2) as usize;
-                let channel = 1 + (net.rng.next() % 5) as u8;
-                let most = [50, 1000, 3000, 20_000][(net.rng.next() % 4) as usize];
-                let len = (net.rng.next() % most) as usize;
-                full += u32::from(!net.send(end, channel, &numbered(i, len)));
-                net.conn(end).check_budget();
-                if net.rng.chance(1.0) {
-                    let way = (net.rng.next() % 2) as usize;
-                    let (now, new) = (net.now, net.rng.chance(50.0));
-                    net.conn(way).path_changed(now, new);
-                    net.flush(way);
-                }
-                if net.rng.chance(40.0) {
-                    let pause = (net.rng.next() % 8) as u32;
-                    net.run_for(pause * MS);
-                    net.conn(0).check_budget();
-                    net.conn(1).check_budget();
-                }
-            }
-            net.link.loss = Loss::Random(0.0);
-            for _ in 0..100 {
-                net.run_for(100 * MS);
-                net.conn(0).check_budget();
-                net.conn(1).check_budget();
-            }
-            for end in [0, 1] {
-                assert_eq!(net.conn(end).stats().queued_bytes, 0, "seed {seed}");
-            }
-        }
-        assert!(full > 500, "the limit was hardly ever reached: {full}");
-    }
-
-    #[test]
-    fn a_flood_of_bulk_data_leaves_room_for_urgent_channels() {
-        let link = Link {
-            loss: Loss::Random(100.0),
-            ..Link::clean(20 * MS)
-        };
-        let mut net = limited(link, 1);
-        let mut taken = 0;
-        while net.send(0, 5, &[0; 1000]) {
-            taken += 1000;
-        }
-        // All but the reserves of the other four channels.
-        assert!((LIMIT - 4 * 4096 - 1000..=LIMIT - 4 * 4096).contains(&taken));
-        for i in 0..100 {
-            assert!(net.send(0, 1, &numbered(i, 3000)), "{i}");
-            assert!(net.send(0, 4, &numbered(i, 3000)), "{i}");
-        }
-        assert!(!net.send(0, 2, &numbered(0, 8000)));
-        assert!(net.conn(0).stats().queued_bytes <= LIMIT as u64);
-        net.conn(0).check_budget();
-    }
-
-    #[test]
-    fn expired_messages_give_their_room_to_the_next_send() {
-        let link = Link {
-            loss: Loss::Random(100.0),
-            ..Link::clean(20 * MS)
-        };
-        let mut net = limited(link, 1);
-        for i in 0..100 {
-            net.send(0, 3, &numbered(i, 3000));
-        }
-        assert!(!net.send(0, 5, &[0; 30_000]));
-        net.now += Duration::from_secs(5);
-        assert!(net.send(0, 5, &[0; 30_000]));
-        net.conn(0).check_budget();
+        net.run_for(500 * MS);
+        assert!(net.inbox[1].iter().any(|m| m.number == 1));
+        assert!(net.inbox[1].iter().any(|m| m.number == 9));
+        assert_eq!(net.conn(0).stats().queued_bytes, 0);
     }
 }
 
+#[test]
+fn only_direct_media_without_repair_can_bypass_a_full_queue() {
+    let channels = [
+        ChannelConfig::unordered(2).repair(false),
+        ChannelConfig::unordered(3),
+        ChannelConfig::reliable(4).repair(false),
+    ];
+    let mut net = Net::new(&channels, Link::clean(10 * MS), 21);
+    net.conn(0).tuning.session_queue_bytes = 0;
+    assert!(!net.send(0, 3, &numbered(1, 10)));
+    assert!(!net.send(0, 4, &numbered(2, 10)));
+    assert!(!net.send(0, 2, &numbered(3, 5000)));
+    assert!(net.send(0, 2, &numbered(4, 10)));
+    assert_eq!(net.conn(0).stats().queued_bytes, 0);
+    net.run_for(100 * MS);
+    assert_eq!(net.inbox[1].len(), 1);
+}
+
+/// Long runs and high rates, where numbers leave the windows that watch them.
 mod endurance {
     use super::*;
 

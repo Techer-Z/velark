@@ -524,6 +524,7 @@ impl Node {
 
 fn config(identity: Identity, limits: &Limits) -> Config {
     let mut config = Config::new(identity, channels());
+    config.session_queue_bytes = 1 << 20;
     config.max_sessions = limits.sessions;
     config.max_sessions_per_peer = limits.sessions_per_key;
     config.max_strangers = limits.strangers;
@@ -780,7 +781,7 @@ impl Driver {
         };
         let endpoint = socket.endpoint();
         let queued = |conn| endpoint.stats(conn).map_or(0, |s| s.queued_bytes);
-        self.hub.conns().map(queued).max().unwrap_or(0) as usize
+        self.hub.conns().map(queued).max().unwrap_or(0)
     }
 
     /// Take what else has arrived, so that what it leads to is sent together. Only for
@@ -870,7 +871,7 @@ impl Driver {
         let inner = e.get_ref().and_then(|e| e.downcast_ref::<SendError>());
         match inner.copied() {
             Some(error) => {
-                self.hub.refused(conn, error);
+                self.hub.refused(conn, channel, error);
                 Ok(())
             }
             None => Err(e),
