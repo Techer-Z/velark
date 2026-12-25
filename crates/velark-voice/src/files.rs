@@ -957,15 +957,27 @@ fn safe_name(name: &str) -> String {
     let name = name.rsplit(['/', '\\']).next().unwrap_or_default();
     let mut safe: String = crate::chat::clean(name.as_bytes())
         .chars()
+        // Invisible ones make two names look the same. Joiners and selectors are part of
+        // emoji and of some scripts.
+        .filter(|&c| {
+            matches!(c, '\u{200c}' | '\u{200d}' | '\u{fe0e}' | '\u{fe0f}')
+                || !crate::chat::unseen(c)
+        })
         .map(|c| match c {
             '<' | '>' | ':' | '"' | '|' | '?' | '*' => '_',
+            c if c.is_whitespace() => ' ',
             c => c,
         })
         .collect();
+    // Many spaces would push the kind of file out of sight.
+    safe = safe
+        .split(' ')
+        .filter(|w| !w.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
     // Windows drops these, and what is left could be another kind of file.
     let kept = safe.trim_end_matches(['.', ' ']).len();
     safe.truncate(kept);
-    let mut safe = safe.trim_start().to_owned();
     if safe.len() > LONGEST_NAME {
         // What kind of file it is stays visible.
         let end = safe.rfind('.').filter(|dot| safe.len() - dot <= 20);
@@ -975,7 +987,9 @@ fn safe_name(name: &str) -> String {
             length -= 1;
         }
         safe.truncate(length);
+        safe.truncate(safe.trim_end_matches([' ']).len());
         safe += &end;
+        safe.truncate(safe.trim_end_matches(['.', ' ']).len());
     }
     // Names of devices on Windows, with any ending.
     let stem = safe.split('.').next().unwrap_or_default().trim_end();

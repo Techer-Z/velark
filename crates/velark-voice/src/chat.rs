@@ -262,7 +262,7 @@ fn turns(c: char) -> bool {
 }
 
 /// Characters that show as nothing, with which two names would look the same.
-fn unseen(c: char) -> bool {
+pub(crate) fn unseen(c: char) -> bool {
     turns(c)
         || matches!(
             c,
