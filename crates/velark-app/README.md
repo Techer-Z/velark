@@ -1,6 +1,6 @@
 # velark-app
 
-![The start screen: your name, start a room, or join with an invite](https://raw.githubusercontent.com/Techer-Z/velark/main/docs/app-start.png)
+![The start screen: your name, start a room, or join with an invite](../../docs/app-start.png)
 
 [`velark-voice`](../velark-voice/README.md) with a window: talk and write with friends, without an account and without a company in between. One of you opens the room, on their own computer.
 
@@ -14,7 +14,7 @@ It is experimental. It has had no security audit, and nobody has used it with a 
 
 If your friends are not in your home, tick **Friends outside my home can join** before you start. That asks your router to let them in, and closes the way again when you leave. If your router refuses, there is another way: your friends join with the invite, their window shows a short code, they send it to you, and you paste it under **Let a friend in**. For that, both programs ask public servers of Google, Cloudflare and Nextcloud for your address. Only some company and mobile networks allow neither; the window then says so. Whoever has the invite can enter, so send it only to whom you want there.
 
-* **End-to-end encrypted** at the top means that only who has the invite can read and hear you. A room shown to everybody in your network is not: there it says **Encrypted to the host**, whose computer could listen. No program can keep the people in a call from recording it. [More on this](https://github.com/Techer-Z/velark/blob/main/crates/velark-voice/README.md).
+* **End-to-end encrypted** at the top means that only who has the invite can read and hear you. A room shown to everybody in your network is not: there it says **Encrypted to the host**, whose computer could listen. No program can keep the people in a call from recording it. [More on this](../velark-voice/README.md).
 * **Mute** is also Ctrl+M (Cmd+M on a Mac). A green ring shows who is talking.
 * **Mute everyone** (Ctrl+D or Cmd+D), often called deafen: you hear nobody and nobody hears you. Pressed again, your microphone is as it was before.
 * A short, quiet chime tells you that somebody came or left, or wrote while you look at another window. Only you hear it, and the echo cancelling keeps it out of your microphone; with cleaning switched off and speakers, the others may hear it through your microphone. Switch it off under **Sound**, before you enter.
