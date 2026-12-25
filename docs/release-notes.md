@@ -6,16 +6,14 @@ Ready-made programs. No Rust needed.
 
 If in doubt, wear headphones. The README in the package says more.
 
-## New in 0.7.0
+## New in 0.8.0
 
-Nothing new to click this time. The engine below got sturdier:
+* **Voices take a third less data, and up to 60 % less in a big room**, packed with Opus. That helps most whoever opens the room. It is used in private rooms where everybody has 0.8.0.
+* **The window says when the connection is weak or bad.** Rest the mouse on it for the numbers.
+* **It tells you when your microphone gives only silence**, for example because it is muted or your system keeps programs from using it.
+* **Copy report**, on the start screen after a call: if something went wrong, paste it into a bug report. It holds no names, messages, invites or addresses, and goes nowhere by itself.
 
-* **A lost sound packet can no longer use up memory for good.** On a bad line that could end the connection.
-* **Files keep their speed when a VPN starts or the network changes.** Between computers near each other they could drop to a twentieth of it, and stay there.
-* **The engine no longer takes a fast line for a slow one** when a program sends now and then. It waited longer than needed before it sent lost packets again.
-* **Late sound is skipped sooner on a line that is too slow**, and equally important kinds of data take turns instead of waiting for each other.
-
-It works together with 0.6.0, and invites stay the same. To send and get files, everybody needs 0.6.0 or newer.
+It works together with 0.6.0 and 0.7.0, and invites stay the same.
 
 If you come from a version before 0.5.0: private rooms need a new invite, and older programs refuse it.
 
