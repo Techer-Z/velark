@@ -33,6 +33,15 @@ const INITIAL_RTT: Duration = Duration::from_millis(100);
 pub(crate) const MAX_ACK_DELAY: Duration = Duration::from_millis(5);
 /// And this long if the sender expects a later packet to reveal a loss.
 pub(crate) const LAZY_ACK_DELAY: Duration = Duration::from_millis(50);
+/// After this many timeouts in a row, the round trip may have become longer than we think.
+/// Only a late acknowledgement can tell, so lost packets are then remembered for longer.
+/// Doing so earlier would delay what they teach about loss.
+const DOUBT: u32 = 5;
+/// This long, since by default a session that hears nothing for so long ends anyway.
+const LONGEST_RTT: Duration = Duration::from_secs(15);
+/// A timer that runs this late means that the application did not let us listen. What waited
+/// in the socket meanwhile would make the round trip look longer than it is.
+const STALL: Duration = Duration::from_millis(250);
 /// Longest wait between tail probes. A blackout ends within this time.
 const MAX_PROBE_WAIT: Duration = Duration::from_millis(200);
 /// Stop growing the window once this much queueing delay has built up.
@@ -951,7 +960,7 @@ impl Recovery {
                 self.loss_time = Some(p.at + wait);
             }
         }
-        self.forget(now);
+        self.forget(now, Duration::ZERO);
         if let Some(at) = newest
             && self.judged_at.is_none_or(|t| at > t)
         {
@@ -971,15 +980,17 @@ impl Recovery {
         }
     }
 
-    /// Drop settled packets in sending order and learn from them.
-    fn forget(&mut self, now: Instant) {
-        let patience = self.srtt.unwrap_or(INITIAL_RTT) + self.reorder;
+    /// Drop settled packets in sending order and learn from them. A lost one is kept for
+    /// `least` or longer, since it may only be late.
+    fn forget(&mut self, now: Instant, least: Duration) {
+        let patience = self.srtt.unwrap_or(INITIAL_RTT) + self.reorder + self.delivered;
+        let patience = patience.max(least);
         while let Some(p) = self.sent.front() {
             let lost = match p.status {
                 Status::Flying => break,
                 Status::Acked => false,
                 Status::Lost => {
-                    if now.saturating_duration_since(p.at) < patience + self.delivered
+                    if now.saturating_duration_since(p.at) < patience
                         && self.sent.len() < MAX_TRACKED / 2
                     {
                         break;
@@ -1038,9 +1049,9 @@ impl Recovery {
     }
     /// Run expired timers. `lost` receives frames to retransmit.
     pub fn on_timeout(&mut self, now: Instant, mut lost: impl FnMut(Segment)) {
-        if self.deadline().is_none_or(|t| t > now) {
+        let Some(due) = self.deadline().filter(|&t| t <= now) else {
             return;
-        }
+        };
         if self.loss_time.is_some() {
             return self.detect(now, lost);
         }
@@ -1065,7 +1076,12 @@ impl Recovery {
             p.segments.iter().for_each(&mut lost);
         }
         self.probed_at = Some(now);
-        self.forget(now);
+        let stalled = now.saturating_duration_since(due) >= STALL;
+        let least = match self.timeouts >= DOUBT && !stalled {
+            true => LONGEST_RTT,
+            false => Duration::ZERO,
+        };
+        self.forget(now, least);
         if self.timeouts == 1 {
             // One silent round trip is no worse than any other loss.
             if any {
