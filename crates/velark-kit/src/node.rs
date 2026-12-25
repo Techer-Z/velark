@@ -8,7 +8,7 @@ use crate::{
     hub::{Action, Hub},
     part::{PeerId, Role, RoomId},
     rooms::JoinError,
-    wire::{Channel, MESSAGES_WAITING, channels},
+    wire::{Channel, MANY, MESSAGES_WAITING, channels},
 };
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -822,6 +822,12 @@ impl Driver {
                     // A lone message leaves quickest when sent directly.
                     let alone = !self.unflushed && !self.hub.has_actions();
                     self.send(conn, channel, &message, alone).await?;
+                }
+                Action::Widen(conn) => {
+                    if let Some(socket) = &mut self.socket {
+                        let messages = Channel::Messages as u8;
+                        socket.endpoint().set_window(conn, messages, MANY);
+                    }
                 }
                 Action::Close(conn, code) => {
                     self.flush().await?;
