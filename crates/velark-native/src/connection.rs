@@ -585,7 +585,7 @@ impl Connection {
         let number = c.next_number(payload.len()).ok_or(SendError::Full)?;
         let tracked = c.cfg.repair || c.cfg.mode == Mode::Reliable;
         let frame = Data {
-            mode: c.cfg.mode as u8,
+            mode: c.kind(true),
             channel,
             seq: number,
             short: c.short(),
