@@ -2,6 +2,7 @@
 use crate::{
     channel::ChannelConfig,
     connection::{CloseReason, Connection, Fatal, MAX_CHANNELS, SendError, Sent, Stats, Tuning},
+    goodbye::Goodbyes,
     handshake::{
         COOKIE_REPLY, CookieJar, Extension, Identity, Init, Initiator, MAX_EARLY, PublicKey,
         Response, ResumeToken, Spent, TokenJar, token_id,
@@ -249,6 +250,7 @@ pub struct Endpoint {
     active: VecDeque<ConnId>,
     /// Sessions removed outside an event callback.
     closed: Vec<(ConnId, CloseReason)>,
+    goodbyes: Goodbyes,
     /// Never later than the earliest real deadline.
     wake: Instant,
     /// When each entry needs its timer at the latest, by index. Scanning this is much
@@ -298,6 +300,7 @@ impl Endpoint {
             attempts: HashMap::new(),
             active: VecDeque::new(),
             closed: Vec::new(),
+            goodbyes: Goodbyes::default(),
             wake: Instant::FAR,
             due: Vec::new(),
             block_due: Vec::new(),
@@ -554,7 +557,8 @@ impl Endpoint {
         self.entry(id).map(|e| e.addr)
     }
 
-    /// End a session. The peer is told once, without retransmission.
+    /// End a session. The peer is told once, and again if it goes on sending, as long as
+    /// this endpoint is driven.
     pub fn close(&mut self, id: ConnId, code: u16) {
         let Some(e) = self.entry_mut(id) else { return };
         match &mut e.kind {
@@ -598,7 +602,7 @@ impl Endpoint {
 
     /// Process one received datagram, decrypting it in place.
     ///
-    /// Returns the length of a stateless reply in `out` that must be sent back
+    /// Returns the length of a reply in `out` that must be sent back
     /// to `from`. Call `poll_transmit` until empty afterwards.
     pub fn receive(
         &mut self,
@@ -627,7 +631,11 @@ impl Endpoint {
             return self.receive_handshake(now, from, datagram, out, &mut sink);
         }
         let id = ConnId(u32::from_be_bytes(datagram.get(1..5)?.try_into().ok()?));
-        let e = self.entry_mut(id)?;
+        let Some(e) = self.entry_mut(id) else {
+            let packet = self.goodbyes.answer(now, id, from)?;
+            out[..packet.len()].copy_from_slice(packet);
+            return Some(packet.len());
+        };
         let moved = e.addr != from;
         let Kind::Open(s) = &mut e.kind else {
             return None;
@@ -1145,6 +1153,12 @@ impl Endpoint {
                     let n = s.conn.poll_transmit(now, out);
                     if closing {
                         self.end(id, CloseReason::Local);
+                        if let Some(n) = n {
+                            // By then the peer has given up by itself.
+                            let until = now + self.config.idle_timeout.into();
+                            let most = self.config.max_sessions;
+                            self.goodbyes.insert(now, id, addr, &out[..n], until, most);
+                        }
                     }
                     n
                 }
