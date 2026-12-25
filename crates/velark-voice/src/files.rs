@@ -826,14 +826,27 @@ fn open(path: &Path, size: u64, changed: Option<SystemTime>) -> Result<File, Str
     Ok(file)
 }
 
-/// Files to delete, unless all is done.
-struct Unfinished(Vec<PathBuf>);
+/// The empty file that keeps a name for us, and the one that is written beside it. Both are
+/// deleted unless all is done.
+struct Unfinished {
+    path: PathBuf,
+    part: PathBuf,
+    done: bool,
+}
 impl Drop for Unfinished {
     fn drop(&mut self) {
-        for path in &self.0 {
-            let _ = fs::remove_file(path);
+        if !self.done {
+            let _ = fs::remove_file(&self.part);
+            // Not if somebody has put something of their own there meanwhile.
+            if is_empty(&self.path) {
+                let _ = fs::remove_file(&self.path);
+            }
         }
     }
+}
+
+fn is_empty(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|about| about.is_file() && about.len() == 0)
 }
 
 /// Writes what comes to a new file. Nothing if nobody waits for it any more.
@@ -846,17 +859,9 @@ fn save(
     disk: &UnboundedSender<Disk>,
 ) -> io::Result<Option<PathBuf>> {
     fs::create_dir_all(folder)?;
-    let path = reserve(folder, name)?;
-    let mut unfinished = Unfinished(vec![path.clone()]);
-    let mut part = path.clone().into_os_string();
-    part.push(".part");
-    let part = PathBuf::from(part);
-    // If there is one, it is of somebody else, and stays.
-    let made = OpenOptions::new().write(true).create_new(true).open(&part);
     // Closed before `unfinished` deletes it.
-    let mut file = made?;
-    unfinished.0.push(part.clone());
-    mark_as_foreign(&part);
+    let (mut unfinished, mut file) = reserve(folder, name)?;
+    mark_as_foreign(&unfinished.part);
     let _ = disk.send(Disk::Ready { run });
     let mut upto = 0;
     while upto < size {
@@ -871,17 +876,35 @@ fn save(
     }
     file.sync_all()?;
     drop(file);
-    // Over the empty file that keeps the name for us, so never over another.
-    fs::rename(&part, &path)?;
-    unfinished.0.clear();
+    // Over the empty file that keeps the name for us, so never over another. If it is no
+    // longer that, another name is taken.
+    let mut other = None;
+    if !is_empty(&unfinished.path) {
+        let (taken, _) = reserve(folder, name)?;
+        // Only the name is wanted: ours is written already.
+        let _ = fs::remove_file(&taken.part);
+        other = Some(taken);
+    }
+    let path = other.as_ref().map_or(&unfinished.path, |o| &o.path).clone();
+    fs::rename(&unfinished.part, &path)?;
+    unfinished.done = true;
+    if let Some(other) = &mut other {
+        other.done = true;
+    }
     Ok(Some(path))
 }
 
-/// An empty file under this name, or with a number if there is one already.
-fn reserve(folder: &Path, name: &str) -> io::Result<PathBuf> {
+/// Takes this name, or one with a number if there is a file or half of one already.
+fn reserve(folder: &Path, name: &str) -> io::Result<(Unfinished, File)> {
     let (stem, end) = match name.rfind('.') {
         Some(dot) if dot > 0 => name.split_at(dot),
         _ => (name, ""),
+    };
+    let new = |path: &Path| OpenOptions::new().write(true).create_new(true).open(path);
+    // Windows says that access is denied for a name whose file is just being deleted.
+    let taken = |e: &io::Error| {
+        use io::ErrorKind::{AlreadyExists, PermissionDenied};
+        matches!(e.kind(), AlreadyExists | PermissionDenied)
     };
     let mut nth = 1;
     loop {
@@ -889,9 +912,23 @@ fn reserve(folder: &Path, name: &str) -> io::Result<PathBuf> {
             1 => name.to_owned(),
             nth => format!("{stem} ({nth}){end}"),
         });
-        match OpenOptions::new().write(true).create_new(true).open(&path) {
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && nth < 1000 => nth += 1,
-            made => return made.map(|_| path),
+        let mut part = path.clone().into_os_string();
+        part.push(".part");
+        let part = PathBuf::from(part);
+        let made = new(&path).and_then(|_| match new(&part) {
+            Ok(file) => Ok(file),
+            Err(e) => {
+                let _ = fs::remove_file(&path);
+                Err(e)
+            }
+        });
+        match made {
+            Ok(file) => {
+                let done = false;
+                return Ok((Unfinished { path, part, done }, file));
+            }
+            Err(e) if taken(&e) && nth < 1000 => nth += 1,
+            Err(e) => return Err(e),
         }
     }
 }

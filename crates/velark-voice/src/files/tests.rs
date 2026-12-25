@@ -128,6 +128,20 @@ impl Two {
         (number(self.until(1, offered)), ours)
     }
 }
+/// Some of it is on the disk, and more is to come. The thread takes its time to begin.
+fn some_of_it_is_there(two: &mut Two, to: &Folder) {
+    let limit = Instant::now() + Duration::from_secs(10);
+    let written = |two: &Two| {
+        let mut all = two.ends[1].files.theirs.values();
+        all.any(|t| t.coming.as_ref().is_some_and(|c| c.written > 0))
+    };
+    while !written(two) {
+        assert!(Instant::now() < limit);
+        two.step();
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(to.names(), ["long.bin", "long.bin.part"]);
+}
 fn over(news: &News) -> bool {
     matches!(news, News::FileOver { .. })
 }
@@ -198,11 +212,7 @@ fn a_file_that_does_not_come_to_its_end_leaves_nothing_behind() {
         let (number, ours) = two.offer(&path);
         two.ends[1].files.get(number, to.0.clone());
         // Some of it is there.
-        for _ in 0..40 {
-            two.step();
-            thread::sleep(Duration::from_millis(1));
-        }
-        assert_eq!(to.names(), ["long.bin", "long.bin.part"], "{nth}");
+        some_of_it_is_there(&mut two, &to);
         why(&mut two, number, ours);
         two.until(1, over);
         let limit = Instant::now() + Duration::from_secs(10);
@@ -552,11 +562,7 @@ fn leaving_leaves_nothing_behind() {
     let mut two = Two::new();
     let (number, _) = two.offer(&path);
     two.ends[1].files.get(number, to.0.clone());
-    for _ in 0..40 {
-        two.step();
-        thread::sleep(Duration::from_millis(1));
-    }
-    assert_eq!(to.names(), ["long.bin", "long.bin.part"]);
+    some_of_it_is_there(&mut two, &to);
     // Gone as soon as this returns: the program may end right after.
     drop(two);
     assert!(to.names().is_empty(), "{:?}", to.names());
@@ -590,5 +596,56 @@ fn what_is_all_here_is_said_to_be_saved_whatever_happens_to_who_sent_it() {
         why(&mut two.ends[1].files, number);
         two.until(1, |n| matches!(n, News::Saved { .. }));
         assert_eq!(to.names(), ["a.bin"]);
+    }
+}
+
+/// Ben gets a file into `to`, and `meanwhile` happens once a name is taken for it.
+fn gets_while(to: &Folder, meanwhile: impl FnOnce()) -> PathBuf {
+    let from = Folder::new();
+    let (path, _) = from.file("a.txt", 100_000);
+    let mut two = Two::new();
+    let (number, _) = two.offer(&path);
+    two.ends[1].files.get(number, to.0.clone());
+    let limit = Instant::now() + Duration::from_secs(10);
+    while !to.0.join("a.txt.part").exists() && !to.0.join("a (2).txt.part").exists() {
+        assert!(Instant::now() < limit, "{:?}", to.names());
+        thread::sleep(Duration::from_millis(1));
+    }
+    meanwhile();
+    match two.until(1, |n| matches!(n, News::Saved { .. }) || over(n)) {
+        News::Saved { path, .. } => path,
+        other => panic!("{other}"),
+    }
+}
+
+#[test]
+fn what_is_put_where_a_file_is_coming_stays() {
+    let to = Folder::new();
+    let mine = to.0.join("a.txt");
+    let saved = gets_while(&to, || fs::write(&mine, "mine").unwrap());
+    assert_eq!(saved, to.0.join("a (2).txt"));
+    assert_eq!(fs::read(&mine).unwrap(), b"mine");
+    assert_eq!(to.names(), ["a (2).txt", "a.txt"]);
+
+    // Also if it is then stopped.
+    let to = Folder::new();
+    let (unfinished, file) = reserve(&to.0, "a.txt").unwrap();
+    fs::write(&unfinished.path, "mine").unwrap();
+    drop((file, unfinished));
+    assert_eq!(to.names(), ["a.txt"]);
+}
+
+#[test]
+fn a_name_that_cannot_be_had_is_passed_over() {
+    // Half a file of somebody else, and a folder.
+    let taken: [fn(&Path); 2] = [
+        |at| fs::write(at.join("a.txt.part"), "other").unwrap(),
+        |at| fs::create_dir(at.join("a.txt")).unwrap(),
+    ];
+    for take in taken {
+        let to = Folder::new();
+        take(&to.0);
+        assert_eq!(gets_while(&to, || {}), to.0.join("a (2).txt"));
+        assert_eq!(to.names().len(), 2);
     }
 }
