@@ -1151,7 +1151,8 @@ impl Connection {
             if data {
                 self.pulse.heard_at = now;
             }
-            self.unacked += 1;
+            // A larger datagram counts as several, or a sender would wait for the timer.
+            self.unacked += 1 + (plain.len() / ORDINARY) as u32;
             let by = if self.hurry || self.unacked >= ACK_EVERY {
                 now
             } else {
