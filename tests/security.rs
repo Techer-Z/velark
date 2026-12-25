@@ -325,6 +325,43 @@ async fn stalled() {
     .await
     .unwrap();
 }
+/// A receiver that reads nothing for a while. Records and labels here fill its window
+/// of 64 KiB to the last byte, so not a single byte of the next record gets out.
+#[tokio::test]
+async fn abandoned_record_is_no_orderly_end() {
+    let (_c, _s, a, b) = pair().await;
+    for goes_on in [true, false] {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let mut tx = Writer::open(&a, 1).await.unwrap();
+            for len in [16384, 16384, 16384, 16375] {
+                tx.send(&vec![7; len]).await.unwrap();
+            }
+            let soon = tokio::time::Instant::now() + std::time::Duration::from_millis(50);
+            assert!(tx.send_until(b"late", soon).await.is_err());
+            if goes_on {
+                let mut rx = Reader::accept(&b).await.unwrap();
+                for _ in 0..4 {
+                    assert!(rx.recv().await.unwrap().is_some());
+                }
+                tx.send(b"next").await.unwrap();
+                tx.finish().unwrap();
+                assert_eq!(rx.recv().await.unwrap().unwrap(), b"next");
+                assert!(rx.recv().await.unwrap().is_none());
+            } else {
+                drop(tx);
+                let mut rx = Reader::accept(&b).await.unwrap();
+                while let Ok(record) = rx.recv().await {
+                    assert!(
+                        record.is_some(),
+                        "a record is missing, but the end looks fine"
+                    );
+                }
+            }
+        })
+        .await
+        .unwrap();
+    }
+}
 #[tokio::test]
 async fn independent() {
     let (_c, _s, a, b) = pair().await;
