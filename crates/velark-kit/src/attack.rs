@@ -1,6 +1,8 @@
 //! What one member does must not cost another their session.
-use crate::{Event, Identity, JoinError, Limits, MemberId, Node, Reason, Room, RoomError};
-use std::{collections::BTreeMap, net::Ipv4Addr, time::Duration};
+use crate::{
+    Event, Identity, JoinError, Limits, MemberId, Node, Reason, Room, RoomError, StreamKind,
+};
+use std::{collections::BTreeMap, net::Ipv4Addr, task::Poll, time::Duration};
 use tokio::time::{sleep, timeout};
 
 async fn soon<T>(f: impl Future<Output = T>) -> T {
@@ -132,6 +134,32 @@ async fn closing_delivers_what_was_sent_before() {
 }
 
 #[tokio::test]
+async fn cancelled_opens_leave_no_stream_behind() {
+    let (mut server, c) = nodes(Limits::default(), &[Limits::default()]).await;
+    let (_, room, _) = enter(&mut server, &c[0]).await;
+    for _ in 0..8 {
+        // Polled once, so that it is asked for, and then given up.
+        let mut open = Box::pin(room.open_stream(StreamKind::Voice));
+        std::future::poll_fn(|cx| {
+            let _ = open.as_mut().poll(cx);
+            Poll::Ready(())
+        })
+        .await;
+    }
+    let heard = drain(&mut server).await;
+    let opened = heard
+        .iter()
+        .filter(|e| matches!(e, Event::StreamOpened { .. }))
+        .count();
+    let closed = heard
+        .iter()
+        .filter(|e| matches!(e, Event::StreamClosed { .. }))
+        .count();
+    let ninth = room.open_stream(StreamKind::Voice).await.map(|_| ());
+    assert_eq!((ninth, opened - closed), (Ok(()), 0));
+}
+
+#[tokio::test]
 async fn state_larger_than_the_client_allows_does_not_end_its_session() {
     let l = Limits::default();
     let mut small = l;
@@ -194,6 +222,8 @@ async fn limits_of_zero_refuse_things_and_break_nothing() {
     let none = Limits {
         message: 0,
         calls: 0,
+        streams: 0,
+        incoming_streams: 0,
         state_keys: 0,
         state_bytes: 0,
         state_removals: 0,
@@ -205,6 +235,7 @@ async fn limits_of_zero_refuse_things_and_break_nothing() {
     assert_eq!(room.send(b"x").await, Err(RoomError::TooLarge));
     assert_eq!(mine.send(b"x").await, Err(RoomError::TooLarge));
     assert!(room.set(1, b"v").await.is_err());
+    assert!(mine.open_stream(StreamKind::Voice).await.is_err());
     let call = c[0].call(1, b"", Duration::from_secs(1));
     assert!(soon(call).await.is_err());
 

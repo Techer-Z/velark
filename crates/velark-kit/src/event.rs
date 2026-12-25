@@ -2,8 +2,10 @@
 use crate::{
     calls::Call,
     handle::{Handle, Room},
+    jitter::Frame,
     part::{MemberId, PeerId, RoomId},
     rooms::JoinRequest,
+    streams::{StreamId, StreamKind},
 };
 use velark_native::{CloseReason, PublicKey};
 
@@ -45,6 +47,26 @@ pub enum Event {
     },
     /// A peer asks for something. See `Call`.
     Call(Call),
+    /// A member started a stream. Always comes before its first frame.
+    StreamOpened {
+        room: Room,
+        from: MemberId,
+        stream: StreamId,
+        kind: StreamKind,
+    },
+    /// A frame to play or show now. Clients only.
+    Stream {
+        room: Room,
+        from: MemberId,
+        stream: StreamId,
+        kind: StreamKind,
+        frame: Frame,
+    },
+    StreamClosed {
+        room: Room,
+        from: MemberId,
+        stream: StreamId,
+    },
 }
 impl Event {
     /// The room that it is about.
@@ -54,7 +76,10 @@ impl Event {
             | Self::MemberJoined { room, .. }
             | Self::MemberLeft { room, .. }
             | Self::Removed { room, .. }
-            | Self::State { room, .. } => Some(room.id),
+            | Self::State { room, .. }
+            | Self::StreamOpened { room, .. }
+            | Self::Stream { room, .. }
+            | Self::StreamClosed { room, .. } => Some(room.id),
             Self::Connected { .. }
             | Self::Disconnected { .. }
             | Self::JoinRequest(_)
@@ -68,6 +93,7 @@ impl Event {
             Self::Message { body, .. } => body.len(),
             Self::State { value, .. } => value.as_ref().map_or(0, Vec::len),
             Self::Call(call) => 128 + call.body().len(),
+            Self::Stream { frame, .. } => frame.data.len(),
             _ => 0,
         }
     }
@@ -80,7 +106,10 @@ impl Event {
             | Self::MemberJoined { room, .. }
             | Self::MemberLeft { room, .. }
             | Self::Removed { room, .. }
-            | Self::State { room, .. } => room.handle = handle.clone(),
+            | Self::State { room, .. }
+            | Self::StreamOpened { room, .. }
+            | Self::Stream { room, .. }
+            | Self::StreamClosed { room, .. } => room.handle = handle.clone(),
             _ => {}
         }
     }

@@ -2079,4 +2079,28 @@ mod tests {
         soon(client.close()).await;
         soon(server.close()).await;
     }
+
+    #[test]
+    fn a_newcomer_on_a_bad_link_hears_of_the_streams() {
+        for seed in 1..60 {
+            let mut w = world(seed, 2, Link::good());
+            let (room, _) = enter(&mut w, 1, "a");
+            let now = w.now;
+            w.nodes[1]
+                .hub
+                .with(now, |p, now, out| p.streams.test_open(now, room, out));
+            settle(&mut w);
+            w.link = Link::bad(30);
+            let _answer = ask(&mut w, 2, "a");
+            let request = next_requests(&mut w, 1).remove(0);
+            accept(&mut w, &request).unwrap();
+            w.run(LONG, |_| false);
+            assert!(alive(&w));
+            let told = events(&mut w, 2)
+                .iter()
+                .any(|e| matches!(e, Event::StreamOpened { .. }));
+            assert_eq!(view(&mut w, 2).len(), 1, "seed {seed}: not let in");
+            assert!(told, "seed {seed}: in the room, never told of the stream");
+        }
+    }
 }

@@ -194,7 +194,7 @@ Step 0 comes first and alone. After it, A to D touch separate files and can run 
 | A. Rooms | `rooms.rs` | Done. Join, refuse, leave, relay. A forged member id ends the session |
 | B. State | `state.rs` | Done. 100 members converge at 20 % loss. A late joiner gets a snapshot |
 | C. Calls | `calls.rs` | Done, except for reconnects. At most once under loss, repeats and lost sessions. Deadlines and `Unknown` work |
-| D. Voice | `streams.rs` | Frames play in order at 10 % loss, and none late |
+| D. Voice | `streams.rs` | Done. Frames play in order at 10 % loss, and none late |
 | E. Reconnect | `node.rs` | An outage of a minute ends in `Resynced`, and no call runs twice |
 | F. Demo | `examples/room.rs` | Move, chat and talk in one room, from two devices |
 | G. Direct connections | separate crate | Two devices behind different home routers connect, or fall back to the server |

@@ -29,8 +29,11 @@ const FAREWELL: Duration = Duration::from_secs(1);
 /// How long to try to deliver what was sent before that.
 const FLUSH: Duration = Duration::from_secs(3);
 /// A client that has this much on the way waits before it sends more room messages. Calls
-/// go on.
+/// and streams go on.
 const ENOUGH: usize = MESSAGES_WAITING / 2;
+/// Stream frames that wait for the application. An old frame is worth nothing, so the oldest
+/// goes first and a busy application does not fill the memory.
+const FRAMES_WAITING: usize = 256;
 /// Bytes that may wait for the application in all, and on a server those that one client
 /// made happen. Whoever adds to more than that is disconnected as `Reason::Slow`.
 const MOST_WAITING: usize = 256 << 20;
@@ -77,6 +80,7 @@ struct Waiting {
     bytes: usize,
     by_peer: HashMap<PeerId, usize>,
     most_by_peer: usize,
+    frames: usize,
     /// Clients whose `Connected` still waits.
     unseen: HashSet<PeerId>,
     /// When we last looked for calls whose time ran out.
@@ -135,6 +139,7 @@ impl Waiting {
                 // There is only the server, and it may send whole rooms of state at once.
                 Role::Client => MOST_WAITING,
             },
+            frames: 0,
             unseen: HashSet::new(),
             pruned: None,
         }
@@ -154,6 +159,13 @@ impl Waiting {
                 self.retain(|q| q.cause != Some(peer));
                 return None;
             }
+            Event::Stream { .. } if self.frames >= FRAMES_WAITING => {
+                let frame = |q: &Queued| matches!(q.event, Event::Stream { .. });
+                let oldest = self.events.iter().position(frame);
+                if let Some(old) = oldest.and_then(|i| self.events.remove(i)) {
+                    self.forget(&old);
+                }
+            }
             _ => {}
         }
         let bytes = size_of::<Queued>() + event.payload();
@@ -161,6 +173,7 @@ impl Waiting {
         if let Some(peer) = cause {
             *self.by_peer.entry(peer).or_default() += bytes;
         }
+        self.frames += usize::from(matches!(event, Event::Stream { .. }));
         self.events.push_back(Queued {
             cause,
             bytes,
@@ -213,8 +226,12 @@ impl Waiting {
                 self.by_peer.remove(&peer);
             }
         }
-        if let Event::Connected { peer, .. } = queued.event {
-            self.unseen.remove(&peer);
+        match queued.event {
+            Event::Connected { peer, .. } => {
+                self.unseen.remove(&peer);
+            }
+            Event::Stream { .. } => self.frames -= 1,
+            _ => {}
         }
     }
 }
@@ -307,6 +324,11 @@ impl Node {
             task,
             local,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn handle(&self) -> Handle {
+        self.handle.clone()
     }
 
     pub fn local_addr(&self) -> SocketAddr {
@@ -700,6 +722,39 @@ mod tests {
             assert_eq!(share, sum(&|q| q.cause == Some(peer)));
             assert!(share > 0);
         }
+        let frame = |q: &&Queued| matches!(q.event, Event::Stream { .. });
+        assert_eq!(w.frames, w.events.iter().filter(frame).count());
+    }
+
+    #[test]
+    fn old_frames_make_way_for_new_ones() {
+        let mut waiting = waiting();
+        let room = Room {
+            id: RoomId(1),
+            handle: Handle::new().0,
+        };
+        let frame = |number| Event::Stream {
+            room: room.clone(),
+            from: crate::part::MemberId(1),
+            stream: crate::streams::StreamId(1),
+            kind: crate::streams::StreamKind::Voice,
+            frame: crate::jitter::Frame {
+                number,
+                captured_at: Duration::ZERO,
+                data: vec![],
+            },
+        };
+        // Other events do not take the place of frames.
+        for _ in 0..1000 {
+            let (cause, event) = message(1, 1);
+            waiting.push(cause, event);
+        }
+        for i in 0..10_000 {
+            waiting.push(None, frame(i));
+        }
+        check(&waiting);
+        assert_eq!(waiting.events.len(), 1000 + FRAMES_WAITING);
+        assert_eq!(waiting.events.back().map(|q| &q.event), Some(&frame(9999)));
     }
 
     #[test]
