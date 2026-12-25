@@ -323,6 +323,8 @@ pub(crate) struct Recovery {
     reordered_at: Instant,
 
     window: u64,
+    /// Growth too small for a whole byte so far, in the units of `grow`.
+    unspent: u64,
     threshold: u64,
     recovering_since: Option<Instant>,
     /// When losses were last judged. Packets sent before belong to that judgement.
@@ -389,6 +391,7 @@ impl Recovery {
             reorder: Duration::ZERO,
             reordered_at: now,
             window: INITIAL_WINDOW,
+            unspent: 0,
             threshold: u64::MAX,
             recovering_since: None,
             judged_at: None,
@@ -768,7 +771,9 @@ impl Recovery {
             self.window += bytes;
         } else if queue <= DELAY_TARGET || self.contended.is_some() {
             // Matches the average rate of a sender that halves and adds one packet.
-            self.window += MTU * bytes * 53 / (100 * self.window);
+            let (earned, price) = (MTU * bytes * 53 + self.unspent, 100 * self.window);
+            self.window += earned / price;
+            self.unspent = earned % price;
         }
         self.window = self.window.min(MAX_WINDOW);
     }
@@ -1325,6 +1330,20 @@ mod tests {
         assert_eq!(pn, 20);
         let next = r.pacing_deadline().unwrap();
         assert!(next > later && r.can_send(next));
+    }
+
+    #[test]
+    fn growth_does_not_depend_on_how_many_packets_an_ack_covers() {
+        for (size, window) in [(1200, 200_000), (1200, 800_000), (100, 70_000)] {
+            let grown = |packets: u64| {
+                let mut r = Recovery::new(Instant::now());
+                (r.window, r.threshold) = (window, 1);
+                (0..8000 / packets).for_each(|_| r.grow(size * packets));
+                (r.window - window) as f64
+            };
+            let ratio = grown(1) / grown(100);
+            assert!((0.95..1.05).contains(&ratio), "{size}, {window}: {ratio}");
+        }
     }
 
     #[test]
