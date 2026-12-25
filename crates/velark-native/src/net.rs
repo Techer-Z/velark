@@ -12,6 +12,7 @@ use std::{
     net::{SocketAddr, UdpSocket},
     time,
 };
+use velark_timer::FineTimer;
 
 fn invalid(e: impl std::error::Error + Send + Sync + 'static) -> io::Error {
     io::Error::new(ErrorKind::InvalidInput, e)
@@ -83,6 +84,9 @@ type First<'a> = (Option<ResumeToken>, Option<(u8, &'a [u8])>);
 
 /// Buffers and state shared by both drivers.
 struct Core {
+    /// Protocol timers run for a few milliseconds. On the usual Windows tick of 15.6 ms,
+    /// acknowledgements leave so late that the sender takes delivered packets for lost.
+    _timer: FineTimer,
     endpoint: Endpoint,
     clock: Clock,
     /// The time, if it was read just before returning to the application.
@@ -104,6 +108,7 @@ impl Core {
     fn new(config: Config, local: SocketAddr) -> io::Result<Self> {
         let endpoint = Endpoint::new(time::Instant::now(), config).map_err(invalid)?;
         Ok(Self {
+            _timer: FineTimer::request(),
             clock: endpoint.clock(),
             endpoint,
             recent: None,
