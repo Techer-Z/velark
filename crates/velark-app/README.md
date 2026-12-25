@@ -16,6 +16,8 @@ If your friends are not in your home, tick **Friends outside my home can join** 
 
 * **End-to-end encrypted** at the top means that only who has the invite can read and hear you. A room shown to everybody in your network is not: there it says **Encrypted to the host**, whose computer could listen. No program can keep the people in a call from recording it. [More on this](https://github.com/Techer-Z/velark/blob/main/crates/velark-voice/README.md).
 * **Mute** is also Ctrl+M (Cmd+M on a Mac). A green ring shows who is talking.
+* **Mute everyone** (Ctrl+D or Cmd+D), often called deafen: you hear nobody and nobody hears you. Pressed again, your microphone is as it was before.
+* A short, quiet chime tells you that somebody came or left, or wrote while you look at another window. Only you hear it, and the echo cancelling keeps it out of your microphone; with cleaning switched off and speakers, the others may hear it through your microphone. Switch it off under **Sound**, before you enter.
 * **Hold a key to talk** (under **Sound**, before you enter): you are heard only while the key is down, V unless you press **Change key** and pick another, such as Caps Lock or a side button of the mouse. The room says which key, and whether your microphone is on. **Mute** wins over the key.
   * On **Windows** it also works while a game is in front, and the game still gets the key. A letter you type in another program counts too, so pick a key that writes nothing if you type while in a room. A game that runs as administrator hides the key from Velark unless Velark runs as administrator too.
   * On **macOS and Linux** it works only while the Velark window is in front.
@@ -25,7 +27,7 @@ If your friends are not in your home, tick **Friends outside my home can join** 
 * A link in the chat opens in your browser, but only one to a website, and it always shows where it leads. While you look elsewhere, the title of the window counts the new messages. A message that nobody got comes back to where you typed it.
 * **Join the last room again** brings you back to the last friend's room that let you in, as long as its host opens it again on the same computer and its address has not changed. **Forget it** deletes the invite from your computer.
 * **Show it to everybody in this network** lets others at home press **Search** and enter without an invite. The first time, they are asked to compare a code with yours, since anybody in a network can give a room your name.
-* **Sound** chooses the microphone and the speakers, before you enter a room.
+* **Sound** chooses the microphone and the speakers, before you enter a room. A headset plugged in meanwhile is listed after you close and open the card again.
 * Before you enter, check your sound under **Sound**. **Test my microphone** shows how loud you come in and says in words what it hears. **Hear myself** records 3 seconds and plays them back once, cleaned the same way as in a room, so you hear what your friends would. The microphone is only open while you test: **Stop**, closing the card, entering a room or a minute ends it.
 * Whoever opened the room ends it for everybody by leaving.
 * If the connection breaks, it dials again by itself.

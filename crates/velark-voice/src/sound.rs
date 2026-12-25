@@ -179,6 +179,40 @@ impl Cutter {
     }
 }
 
+// ---- chimes ----
+
+/// A short, quiet sound that tells this computer of something. It is made here and only
+/// played here: see `Mixer::ring`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Chime {
+    Joined,
+    Left,
+    Message,
+}
+/// Samples of one note, 80 ms.
+const NOTE: usize = RATE as usize * 8 / 100;
+/// As loud as quiet speech.
+const CHIME_LOUD: f32 = 0.08;
+impl Chime {
+    /// Who comes goes up, who goes goes down.
+    fn notes(self) -> &'static [f32] {
+        match self {
+            Self::Joined => &[523.25, 783.99],
+            Self::Left => &[783.99, 523.25],
+            Self::Message => &[880.0],
+        }
+    }
+    /// Sample number `at`, or `None` once it is over.
+    fn sample(self, at: usize) -> Option<f32> {
+        let hertz = *self.notes().get(at / NOTE)?;
+        let at = (at % NOTE) as f32;
+        // In over 5 ms and out over 25 ms, so that nothing clicks.
+        let edge = (at / 120.0).min((NOTE as f32 - at) / 600.0).min(1.0);
+        let turn = std::f32::consts::TAU * hertz / RATE as f32;
+        Some((turn * at).sin() * edge * CHIME_LOUD)
+    }
+}
+
 // ---- playing ----
 
 struct Voice {
@@ -203,6 +237,11 @@ pub struct Mixer<K> {
     /// Keeps several loud voices from clipping. Before `played`, which has to be what the
     /// speakers get for the echo canceller.
     limiter: Limiter,
+    /// The chime that sounds, and how far it is.
+    chime: Option<(Chime, usize)>,
+    /// Whether all voices are silenced, and how much of them is still heard.
+    deaf: bool,
+    hearing: f32,
     /// The newest samples that were played, not yet taken.
     played: VecDeque<f32>,
     taken: bool,
@@ -212,6 +251,9 @@ impl<K> Default for Mixer<K> {
         Self {
             voices: HashMap::new(),
             limiter: Limiter::default(),
+            chime: None,
+            deaf: false,
+            hearing: 1.0,
             // So that the audio callback never has to grow it.
             played: VecDeque::with_capacity(REMEMBERED),
             taken: false,
@@ -277,6 +319,17 @@ impl<K: std::hash::Hash + Eq> Mixer<K> {
     pub fn clear(&mut self) {
         self.voices.clear();
     }
+    /// Sound `chime` with the voices. It is part of what `take_played` gives, so the echo
+    /// canceller keeps it out of what the others hear. One at a time: while one sounds,
+    /// another is dropped.
+    pub fn ring(&mut self, chime: Chime) {
+        self.chime.get_or_insert((chime, 0));
+    }
+    /// Silence all voices, or hear them again. They are still taken in as they come, so that
+    /// nothing old plays afterwards.
+    pub fn deafen(&mut self, deaf: bool) {
+        self.deaf = deaf;
+    }
     /// Whether nothing waits to be played.
     #[cfg(test)]
     pub fn is_dry(&self) -> bool {
@@ -309,6 +362,18 @@ impl<K: std::hash::Hash + Eq> Mixer<K> {
                     sample * *left as f32 / LEAVING as f32
                 }
             };
+        }
+        let to = if self.deaf { 0.0 } else { 1.0 };
+        self.hearing += (to - self.hearing).clamp(-TURNING, TURNING);
+        sum *= self.hearing;
+        if let Some((chime, at)) = &mut self.chime {
+            match chime.sample(*at) {
+                Some(sample) => {
+                    sum += sample;
+                    *at += 1;
+                }
+                None => self.chime = None,
+            }
         }
         let sum = self.limiter.apply(sum);
         if self.played.len() == REMEMBERED {
@@ -490,6 +555,49 @@ mod tests {
         }
         assert_eq!(mixer.take_played(FRAME)[FRAME / 2..], [0.5; FRAME / 2]);
         assert_eq!(mixer.take_played(FRAME), [0.0; FRAME]);
+    }
+
+    #[test]
+    fn a_chime_is_short_quiet_and_known_to_the_echo_canceller() {
+        for chime in [Chime::Joined, Chime::Left, Chime::Message] {
+            let mut mixer = Mixer::<u8>::default();
+            mixer.ring(chime);
+            // A second one while it sounds does not queue up.
+            mixer.ring(chime);
+            let mut played = vec![];
+            for _ in 0..10 {
+                let now: Vec<f32> = (0..FRAME).map(|_| mixer.next_sample()).collect();
+                assert_eq!(mixer.take_played(FRAME), now);
+                played.extend(now);
+            }
+            let long = chime.notes().len() * NOTE;
+            let loudest = played.iter().fold(0.0f32, |a, s| a.max(s.abs()));
+            assert!((0.05..=CHIME_LOUD).contains(&loudest), "{loudest}");
+            assert!(played[long..].iter().all(|s| *s == 0.0), "{chime:?}");
+            assert!(played.windows(2).all(|w| (w[0] - w[1]).abs() < 0.025));
+            assert!((0..FRAME).all(|_| mixer.next_sample() == 0.0));
+        }
+    }
+
+    #[test]
+    fn a_deafened_mixer_plays_no_voice_and_keeps_none_for_later() {
+        let mut mixer = Mixer::default();
+        mixer.deafen(true);
+        // What was on the way fades out in 10 ms.
+        for _ in 0..FRAME {
+            mixer.next_sample();
+        }
+        for n in 0..20 {
+            mixer.add(1, n, [16384; FRAME]);
+            let played: Vec<f32> = (0..FRAME).map(|_| mixer.next_sample()).collect();
+            assert_eq!(played, [0.0; FRAME], "{n}");
+        }
+        assert!(mixer.voices[&1].waiting.len() <= START);
+        mixer.deafen(false);
+        mixer.add(1, 20, [16384; FRAME]);
+        let played: Vec<f32> = (0..FRAME).map(|_| mixer.next_sample()).collect();
+        assert_eq!(played[FRAME - 1], 0.5);
+        assert!(played.windows(2).all(|w| (w[0] - w[1]).abs() < 0.025));
     }
 
     #[test]
