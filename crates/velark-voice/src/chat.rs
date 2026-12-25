@@ -195,6 +195,9 @@ const HEARD_EVERY: Duration = Duration::from_millis(100);
 const SETTLE: Duration = Duration::from_secs(5);
 /// The most messages that wait for the room to tell who sent them.
 const MOST_UNLISTED: usize = 32;
+/// The most names taken from a room. Twice what a room holds, for names that are still of
+/// before after coming back. Every name is a row in the window.
+const MOST_PEOPLE: usize = 512;
 /// The longest message in bytes. The room takes a little more, for what encryption adds.
 const MOST_TEXT: usize = 60_000;
 /// The code of the kick for a member that has come back as a new one.
@@ -753,7 +756,7 @@ impl Client {
                 key,
                 value: Some(name),
                 ..
-            } => {
+            } if self.names.len() < MOST_PEOPLE || self.names.contains_key(&key) => {
                 // A server that keeps to the rules has none that is longer.
                 let name: String = clean(&name).chars().take(32).collect();
                 // Who comes back has the old place for a moment longer.
@@ -1754,6 +1757,34 @@ mod tests {
             }
         });
         (addr, key, seen)
+    }
+
+    #[tokio::test]
+    async fn a_room_cannot_fill_the_list_of_people_without_end() {
+        let identity = Identity::generate().unwrap();
+        let key = identity.public();
+        let mut node = listen("127.0.0.1:0".parse().unwrap(), identity)
+            .await
+            .unwrap();
+        let addr = node.local_addr();
+        tokio::spawn(async move {
+            while let Ok(event) = node.next().await {
+                if let Event::JoinRequest(ask) = event {
+                    let (room, _) = ask.accept().await.unwrap();
+                    for n in 0..MOST_PEOPLE as u32 + 200 {
+                        room.set(1000 + n, format!("g{n}").as_bytes())
+                            .await
+                            .unwrap();
+                    }
+                }
+            }
+        });
+        let ann = enter(addr, key, "ann", None);
+        ann.log.wait("* g511 is here").await;
+        sleep(Duration::from_secs(1)).await;
+        let log = ann.log.0.lock().unwrap();
+        let told = log.iter().filter(|l| l.ends_with(" is here")).count();
+        assert_eq!(told, MOST_PEOPLE);
     }
 
     #[tokio::test]
