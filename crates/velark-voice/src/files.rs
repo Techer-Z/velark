@@ -24,6 +24,9 @@ const FIRST_WINDOW: u64 = 4 * CHUNK;
 const MOST_WINDOW: u64 = 16 * CHUNK;
 /// And for all of them. The kit makes us wait at twice that, and voice would wait too.
 const MOST_ON_THE_WAY: u64 = 16 * CHUNK;
+/// Reads that may be asked for and not heard of, also of transfers that are over. What the
+/// disk has read waits in memory, and a new transfer is cheap to ask for.
+const MOST_UNREAD: u64 = 2 * MOST_ON_THE_WAY / CHUNK;
 /// What more than the shortest way may take before we slow down, and up to where we speed up.
 const LATE: Duration = Duration::from_millis(200);
 const PROMPT: Duration = Duration::from_millis(80);
@@ -240,6 +243,7 @@ pub struct Files {
     ours: BTreeMap<u32, Ours>,
     theirs: BTreeMap<u32, Theirs>,
     going: VecDeque<Going>,
+    unread: u64,
     disk: UnboundedSender<Disk>,
     out: Vec<Out>,
 }
@@ -250,6 +254,7 @@ impl Files {
             ours: BTreeMap::new(),
             theirs: BTreeMap::new(),
             going: VecDeque::new(),
+            unread: 0,
             disk,
             out: vec![],
         }
@@ -434,9 +439,9 @@ impl Files {
                     Ok(file) => file.read_exact(&mut bytes).map_err(|e| e.to_string()),
                     Err(e) => Err(e.clone()),
                 };
-                let failed = read.is_err();
+                // Each asking is answered, also after it has failed: they are counted.
                 let bytes = read.map(|()| bytes);
-                if disk.send(Disk::Read { run, bytes }).is_err() || failed {
+                if disk.send(Disk::Read { run, bytes }).is_err() {
                     break;
                 }
             }
@@ -468,13 +473,14 @@ impl Files {
             while going.asked < going.size {
                 let next = CHUNK.min(going.size - going.asked);
                 let full = going.asked - going.had + next > going.pace.window;
-                if full || on_the_way + next > MOST_ON_THE_WAY {
+                if full || on_the_way + next > MOST_ON_THE_WAY || self.unread >= MOST_UNREAD {
                     break;
                 }
                 // If the thread is gone, it has said why.
                 let _ = going.reader.send(());
                 going.asked += next;
                 on_the_way += next;
+                self.unread += 1;
             }
             self.going.push_back(going);
         }
@@ -651,7 +657,10 @@ impl Files {
     }
 
     fn read(&mut self, run: u32, bytes: Result<Vec<u8>, String>, now: Instant) {
+        self.unread -= 1;
         let Some(at) = self.going.iter().position(|g| g.run == run) else {
+            // There may be room for the others now.
+            self.pump();
             return;
         };
         let going = &mut self.going[at];

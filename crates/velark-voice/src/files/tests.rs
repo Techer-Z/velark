@@ -456,3 +456,46 @@ fn progress_is_told_now_and_then() {
     // 5 MB are 306 messages.
     assert!((1..100).contains(&told), "{told}");
 }
+
+#[test]
+fn who_keeps_beginning_anew_does_not_fill_the_memory() {
+    let from = Folder::new();
+    let (path, _) = from.file("a.bin", 2_000_000);
+    let mut two = Two::new();
+    let (_, id) = two.offer(&path);
+    let ann = &mut two.ends[0];
+    // Faster than we hear the disk.
+    for run in 0..200 {
+        for message in [Message::Want { id, run }, Message::Enough { run }] {
+            ann.files
+                .receive(BEN, "ben", &message.write(), Instant::now());
+            ann.files.take_out();
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+    thread::sleep(Duration::from_millis(200));
+    let mut queued = 0;
+    while let Ok(done) = ann.disk.try_recv() {
+        if let Disk::Read { bytes: Ok(b), .. } = done {
+            queued += b.len() as u64;
+        }
+    }
+    assert!(queued <= 32 * CHUNK, "{queued}");
+}
+
+#[test]
+fn a_transfer_waiting_for_the_disk_of_old_ones_goes_on() {
+    let (from, to) = (Folder::new(), Folder::new());
+    let (path, _) = from.file("a.bin", 2_000_000);
+    let mut two = Two::new();
+    let (number, id) = two.offer(&path);
+    for run in 1000..1100 {
+        let body = Message::Want { id, run }.write();
+        two.ends[0]
+            .files
+            .receive(BEN, "ben", &body, Instant::now());
+    }
+    two.ends[0].files.take_out();
+    two.ends[1].files.get(number, to.0.clone());
+    two.until(1, |n| matches!(n, News::Saved { .. }));
+}
