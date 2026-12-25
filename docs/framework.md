@@ -106,7 +106,9 @@ largest room message accepted (4), most calls in flight accepted (2). Peers use 
 version and the features both have. Without a common version the session closes with a code
 that says so. Fields that a later version adds at the end are ignored. Feature bit 2 says that
 a node knows pipes and their channel, and bit 3 the same for streams of data, see below. A kind that a peer does not know ends its
-session, so it is only sent what it has the bit for.
+session, so it is only sent what it has the bit for. Bit 4 says that a client dials again when
+a server stops. A server that stops closes such sessions with code `0xff04`, and others with 0
+as before, since they would take the new code for a violation.
 
 **Welcome** answers a hello and is empty. A peer sends nothing else before the welcome,
 because channels do not wait for each other: a call could overtake a hello that got lost.
@@ -165,12 +167,26 @@ server, on channel 8. Nothing about such a stream is sent to a peer without feat
 
 The engine already survives a change of network and short outages. If a session does end:
 
-1. Calls without an answer finish with `Unknown`, and streams close.
-2. The client dials again with bounded, jittered delays. A refused key or ticket ends this.
-3. It joins its rooms again with the same tickets, as a new member. The application on the
-   server decides again.
-4. The client keeps showing the old state until the snapshot arrives, then reports
-   `Resynced`. Messages queued before the loss are returned to the application, not sent.
+1. Calls without an answer finish with `Unknown`, and streams close. Nothing is sent again:
+   calls and sends fail at once while there is no session.
+2. A client reports `Disconnected`, with `reconnecting` set, and dials again, after about
+   250 ms at first, then twice as long each time up to 15 s, with jitter. Only a session that
+   lasted 30 s starts the delays over. It does not dial before the application has taken the
+   `Disconnected`, so what waits for a busy application stays bounded.
+3. It dials again after a lost or slow session and after a server that stopped. It does not
+   if the application on either side disconnected, the versions differ or the protocol was
+   broken. Then `reconnecting` is false, as it always is on a server. It gives up after
+   `Limits::reconnect` (5 minutes; zero never dials). Unless that is zero, `Node::next`
+   fails with `Error::Ended` once it dials no more. A refused key looks like a server that does
+   not answer, so it ends by giving up.
+4. It joins its rooms again with the same tickets, as a new member, and the application on
+   the server decides again. `Rejoined` names the new `Room` and the old id, before anything
+   else about that room. `RejoinFailed` says that the server refused, and the room is
+   forgotten. Until then `join` for that name gives `AlreadyJoined`, and `leave` on the old
+   `Room` stops it from being joined again. Everything else on an old `Room` gives `Gone`,
+   streams `Closed`.
+5. The client keeps the old values until the new snapshot, reports only what differs, then
+   says `Resynced`.
 
 ## Limits
 
@@ -223,9 +239,9 @@ Step 0 comes first and alone. After it, A to D touch separate files and can run 
 | 0. Skeleton | `lib.rs`, `node.rs`, `hub.rs`, `part.rs`, `wire.rs`, `hello.rs`, `sim.rs` | Done. Two nodes say hello over real sockets and in simulation, and refuse a wrong version |
 | A. Rooms | `rooms.rs` | Done. Join, refuse, leave, relay. A forged member id ends the session |
 | B. State | `state.rs` | Done. 100 members converge at 20 % loss. A late joiner gets a snapshot |
-| C. Calls | `calls.rs` | Done, except for reconnects. At most once under loss, repeats and lost sessions. Deadlines and `Unknown` work |
+| C. Calls | `calls.rs` | Done. At most once under loss, repeats and reconnects. Deadlines and `Unknown` work |
 | D. Voice | `streams.rs` | Done. Frames play in order at 10 % loss, and none late |
-| E. Reconnect | `node.rs` | An outage of a minute ends in `Resynced`, and no call runs twice |
+| E. Reconnect | `reconnect.rs`, `node.rs` | Done. An outage of a minute ends in `Resynced`, and no call runs twice |
 | F. Demo | `examples/room.rs` | Move, chat and talk in one room, from two devices |
 | G. Direct connections | separate crate | Two devices behind different home routers connect, or fall back to the server |
 

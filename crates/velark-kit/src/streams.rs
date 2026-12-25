@@ -218,13 +218,16 @@ impl Drop for Stream {
 impl Room {
     /// Start talking or showing in this room. Clients only.
     pub async fn open_stream(&self, kind: StreamKind) -> Result<Stream, StreamError> {
-        let room = self.id;
+        let (room, era) = (self.id, self.handle.era());
         let handle = self.handle.clone();
         // Made in the task of the node: if this call is given up, the stream is dropped
         // unread, which closes it.
         let opened = self
             .handle
             .with(move |parts, now, out| {
+                if parts.rooms.stale(room, era) {
+                    return Err(StreamError::Closed);
+                }
                 let (id, over) = parts.streams.open(now, room, kind, out)?;
                 Ok(Stream {
                     id,
@@ -258,8 +261,11 @@ impl Room {
         stream: Option<StreamId>,
         route: Route,
     ) -> Result<(), StreamError> {
-        let room = self.id;
+        let (room, era) = (self.id, self.handle.era());
         let done = self.handle.with(move |parts, _, _| {
+            if parts.rooms.stale(room, era) {
+                return Err(StreamError::Closed);
+            }
             parts.streams.route(room, member, stream, route);
             Ok(())
         });
@@ -385,8 +391,8 @@ pub(crate) struct Streams {
     quick: BTreeSet<PeerId>,
 
     // Client.
-    /// The server of each room that we are in.
-    rooms: BTreeMap<RoomId, PeerId>,
+    /// The server and the `era` of each room that we are in.
+    rooms: BTreeMap<RoomId, (PeerId, u32)>,
     /// Fills events until `Event::attach` gives them the real one.
     unattached: Handle,
     local: BTreeMap<u16, Local>,
@@ -416,10 +422,10 @@ impl Streams {
         }
     }
 
-    fn room(&self, id: RoomId) -> Room {
+    fn room(&self, id: RoomId, era: u32) -> Room {
         Room {
             id,
-            handle: self.unattached.clone(),
+            handle: self.unattached.at(era),
         }
     }
 
@@ -432,7 +438,7 @@ impl Streams {
         kind: StreamKind,
         out: &mut Out,
     ) -> Result<(StreamId, Over), StreamError> {
-        let &server = self.rooms.get(&room).ok_or(StreamError::NotInRoom)?;
+        let &(server, _) = self.rooms.get(&room).ok_or(StreamError::NotInRoom)?;
         if !self.knows(server, kind) {
             return Err(StreamError::Unsupported);
         }
@@ -474,7 +480,7 @@ impl Streams {
         let Some(local) = self.local.get(&id.0) else {
             return;
         };
-        let Some(&server) = self.rooms.get(&local.room) else {
+        let Some(&(server, _)) = self.rooms.get(&local.room) else {
             return;
         };
         if !Arc::ptr_eq(&local.over, over) || data.len() > local.kind.max_frame() {
@@ -511,7 +517,7 @@ impl Streams {
         let rooms = &self.rooms;
         self.local.retain(|&id, l| {
             let over = l.over.load(Relaxed);
-            if over && let Some(&server) = rooms.get(&l.room) {
+            if over && let Some(&(server, _)) = rooms.get(&l.room) {
                 let mut message = vec![CLOSE];
                 message.extend(l.room.0.to_be_bytes());
                 message.extend(id.to_be_bytes());
@@ -656,7 +662,7 @@ impl Streams {
             }
         }
         out.event(Event::StreamOpened {
-            room: self.room(room),
+            room: self.room(room, 0),
             from: member,
             stream: StreamId(id),
             kind,
@@ -722,7 +728,7 @@ impl Streams {
             }
         }
         out.event(Event::StreamClosed {
-            room: self.room(room),
+            room: self.room(room, 0),
             from: member,
             stream: StreamId(id),
         });
@@ -934,7 +940,8 @@ impl Streams {
                     }
                 }
             }
-            let room = self.room(key.0);
+            let &(_, era) = self.rooms.get(&key.0)?;
+            let room = self.room(key.0, era);
             let new = Incoming {
                 room: room.clone(),
                 kind,
@@ -1074,7 +1081,7 @@ impl Part for Streams {
             (Role::Server, true) => self.entered(m, out),
             (Role::Server, false) => self.left(m.peer, m.room, out),
             (Role::Client, true) => {
-                self.rooms.insert(m.room, m.peer);
+                self.rooms.insert(m.room, (m.peer, m.era));
             }
             (Role::Client, false) => self.leave(m.room, out),
         }
@@ -1186,6 +1193,7 @@ mod tests {
                     room: ROOM,
                     peer,
                     member: member(i),
+                    era: 0,
                     inside,
                 };
                 let now = self.w.now;
@@ -1522,6 +1530,7 @@ mod tests {
                 room: ROOM,
                 peer,
                 member: MemberId(id),
+                era: 0,
                 inside,
             };
             self.part.moved(self.now, m, &mut self.out);

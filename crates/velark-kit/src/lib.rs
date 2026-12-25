@@ -11,6 +11,7 @@ mod jitter;
 mod node;
 mod part;
 mod pipes;
+mod reconnect;
 mod rooms;
 mod state;
 mod streams;

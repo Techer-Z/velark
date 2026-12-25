@@ -2,7 +2,7 @@
 
 A framework on top of [`velark-native`](../velark-native/README.md) for applications in which several people share something live. The [design](../../docs/framework.md) describes the whole plan.
 
-**Rooms, calls, shared state and streams are built. Dialing again after a lost session is not.** Nodes connect, agree on a version and notice when the other side leaves. Clients join rooms and talk in them, and both sides can ask each other for something and get an answer. The server gives a room values, and every member ends up with them. Members open voice and video streams, which the server passes on to the others.
+**Rooms, calls, shared state and streams are built, and a client dials again after a lost session.** Nodes connect, agree on a version and notice when the other side leaves. Clients join rooms and talk in them, and both sides can ask each other for something and get an answer. The server gives a room values, and every member ends up with them. Members open voice and video streams, which the server passes on to the others.
 
 ```rust,no_run
 use velark_kit::{Event, Identity, Limits, Node};
@@ -85,6 +85,44 @@ if let Event::Pipe(offer) = server.next().await? {
 
 Simulated, one pipe on a line without loss: 9.2 of 10 Mbit/s at a round trip of 40 ms, 47 of 50 at 20 ms, 38 of 50 at 100 ms.
 
+## Losing the connection
+
+A client that loses its session dials again by itself and joins its rooms again, with the same tickets. The application has to do little:
+
+```rust,no_run
+use velark_kit::{Error, Event, Node, Room, StreamKind};
+
+# async fn example(mut node: Node, mut room: Room) -> Result<(), Box<dyn std::error::Error>> {
+let mut mic = Some(room.open_stream(StreamKind::Voice).await?);
+loop {
+    match node.next().await {
+        // Calls in flight end as `Unknown`. Until `Rejoined`, the old `Room` fails.
+        Ok(Event::Disconnected { .. }) => mic = None,
+        Ok(Event::Rejoined { room: new, .. }) => {
+            room = new; // We are a new member. `room.me()` has the new id.
+            mic = Some(room.open_stream(StreamKind::Voice).await?);
+        }
+        // The state is current again. What changed was reported before this.
+        Ok(Event::Resynced { .. }) => {}
+        // The server did not let us back in.
+        Ok(Event::RejoinFailed { error, .. }) => return Err(error.into()),
+        // No more dialing: ended on purpose, or `Limits::reconnect` ran out.
+        Err(Error::Ended(reason)) => return Err(format!("over: {reason:?}").into()),
+        Err(error) => return Err(error.into()),
+        Ok(_) => {}
+    }
+}
+# }
+```
+
+* It dials again after a lost or slow session, one replaced by a newer one with the same key, and a server that stopped. It does not if either application disconnected the other, the versions differ or the protocol was broken.
+* `Disconnected` says which it is: `reconnecting` is true on a client that is going to dial again. It may still give up later.
+* It gives up after `Limits::reconnect`: 5 minutes by default. Zero never dials again: `reconnecting` is false and there is no `Error::Ended`.
+* A session is only lost after 15 s of silence. A shorter outage does not end it.
+* Room messages that were on their way may or may not have arrived. Nothing is sent again.
+* The server sees a newcomer and decides again. If it has not noticed the loss yet, the old member is still there for a while.
+* Streams and pipes are not opened again.
+
 ## What to expect
 
 It has the limits of the engine: experimental, unaudited, and never tested on a real network.
@@ -101,6 +139,7 @@ It has the limits of the engine: experimental, unaudited, and never tested on a 
 | `sim.rs` | Runs several hubs over a simulated network that loses and reorders. For tests |
 | `rooms.rs` | Joining, leaving, and messages to everyone in a room |
 | `calls.rs` | Requests with an answer, which run at most once |
+| `reconnect.rs` | When a client dials again, and when it gives up |
 | `state.rs` | Values that every member of a room ends up with |
 | `pipes.rs` | Bytes of any number, and how much of them is on the way |
 | `streams.rs` | Voice and video frames that arrive in time or not at all |

@@ -6,12 +6,15 @@ use std::time::Duration;
 const VERSION: u16 = 1;
 /// The oldest version this one can still speak.
 const OLDEST: u16 = 1;
+/// It dials again if the server says that it stops. A node from before takes the code
+/// that says so for a violation, so it is not sent one.
+pub(crate) const REJOINS: u32 = 16;
 /// It knows pipes and their channel.
 pub(crate) const PIPES: u32 = 4;
 /// It knows streams of data and their channel.
 pub(crate) const DATA: u32 = 8;
 /// Optional abilities, one bit each.
-const FEATURES: u32 = PIPES | DATA;
+const FEATURES: u32 = PIPES | DATA | REJOINS;
 /// How long a session may last without agreement.
 pub(crate) const PATIENCE: Duration = Duration::from_secs(10);
 
@@ -51,6 +54,9 @@ pub struct Limits {
     pub state_removals: usize,
     /// How often a second a server sends changes of state, 1 to 1000.
     pub state_rate: u32,
+    /// Clients: how long to keep dialing without a usable session after one was lost.
+    /// Zero never dials again. A server does not use this.
+    pub reconnect: Duration,
 }
 impl Default for Limits {
     fn default() -> Self {
@@ -68,6 +74,7 @@ impl Default for Limits {
             state_bytes: 1 << 20,
             state_removals: 4096,
             state_rate: 20,
+            reconnect: Duration::from_secs(300),
         }
     }
 }
