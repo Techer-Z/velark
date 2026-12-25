@@ -98,6 +98,18 @@ pub struct Stats {
     /// Unreliable messages dropped locally by replacement, age or queue limits.
     pub messages_dropped: u64,
     pub smoothed_rtt: Option<std::time::Duration>,
+    /// Round trip of the path itself, without waiting in queues. How far `smoothed_rtt` is
+    /// above it tells how full they are.
+    pub min_rtt: Option<std::time::Duration>,
+    /// How much round trips vary, the RTTVAR of RFC 9002. A jitter buffer needs a few of it.
+    pub rtt_variation: std::time::Duration,
+    /// Recent packets lost out of a million, over about the last 256. Repairs hide most of
+    /// it from the application.
+    pub loss_ppm: u32,
+    /// Bytes per second that congestion control lets through now, for everything: headers
+    /// and repairs as well. An encoder should stay below. It is a guess at first, and only
+    /// grows while the session sends about that much.
+    pub send_rate: u64,
     pub congestion_window: u64,
     pub bytes_in_flight: u64,
     /// Payload bytes still held for transmission or repair across all channels.
@@ -454,6 +466,10 @@ impl Connection {
             messages_rebuilt: self.channels.iter().map(|c| c.inbox.rebuilt).sum(),
             packets_rebuilt: self.rebuild.count,
             smoothed_rtt: self.recovery.rtt().map(Into::into),
+            min_rtt: self.recovery.min_rtt().map(Into::into),
+            rtt_variation: self.recovery.rtt_variation().into(),
+            loss_ppm: (self.recovery.loss() * 1e6) as u32,
+            send_rate: self.recovery.capacity().per_second as u64,
             congestion_window: self.recovery.window(),
             bytes_in_flight: self.recovery.in_flight(),
             queued_bytes: self.channels.iter().map(Channel::retained).sum(),
