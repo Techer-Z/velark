@@ -140,20 +140,20 @@ mod tests {
     #[test]
     fn stays_fine_without_a_window() {
         use std::{
-            net::UdpSocket,
+            sync::mpsc,
             thread,
             time::{Duration, Instant},
         };
         let _timer = FineTimer::request();
-        // A wait for a datagram, as in the engine. `sleep` has a fine clock of its own.
-        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        // Not `sleep`, which has a fine clock of its own, and not the read timeout of a
+        // socket, which Windows Server prolongs by 10 ms whatever the clock.
+        let (_sender, never) = mpsc::channel::<()>();
         let ms = Duration::from_millis(1);
-        socket.set_read_timeout(Some(ms)).unwrap();
         thread::sleep(5000 * ms);
         let mut waits: Vec<_> = (0..101)
             .map(|_| {
                 let start = Instant::now();
-                assert!(socket.recv(&mut [0]).is_err());
+                assert!(never.recv_timeout(ms).is_err());
                 start.elapsed()
             })
             .collect();
