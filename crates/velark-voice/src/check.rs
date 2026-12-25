@@ -161,12 +161,12 @@ impl Hardware for Real {
         frames: mpsc::Sender<Captured>,
         tell: &Tell,
     ) -> Result<Box<dyn Any>, String> {
-        let stream = device::record(frames, self.mic.as_deref(), tell);
+        let stream = device::record(frames, self.mic.as_deref(), device::complain(tell));
         Ok(Box::new(stream.map_err(|e| e.to_string())?))
     }
     fn play(&mut self, sound: Playback, tell: &Tell) -> Result<Box<dyn Any>, String> {
         let sound = Arc::new(Mutex::new(sound));
-        let stream = device::play(sound, self.speakers.as_deref(), tell);
+        let stream = device::play(sound, self.speakers.as_deref(), device::complain(tell));
         Ok(Box::new(stream.map_err(|e| e.to_string())?))
     }
 }

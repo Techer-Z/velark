@@ -12,6 +12,7 @@ mod echo;
 mod fft;
 pub mod files;
 pub mod invite;
+mod keep;
 mod level;
 pub mod nearby;
 pub mod private;
