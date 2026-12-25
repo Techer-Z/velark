@@ -17,7 +17,7 @@ opt-level = 3
 [dependencies]
 bytes = "1"
 quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring", "bloom"] }
-tokio = { version = "1", features = ["macros", "rt", "time", "net"] }
+tokio = { version = "1", features = ["macros", "rt", "time", "net", "sync"] }
 [dev-dependencies]
 rcgen = { version = "0.14", default-features = false, features = ["ring"] }
 
