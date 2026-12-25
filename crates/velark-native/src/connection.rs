@@ -296,6 +296,8 @@ pub(crate) struct Connection {
     sealer: Sealer,
     opener: Opener,
     window: Window,
+    /// Acknowledgement owed for what arrived before a jump of numbers, and since when.
+    overtaken: Option<(Ack, Instant)>,
     pub recovery: Recovery,
     pub tuning: Tuning,
 
@@ -364,6 +366,7 @@ impl Connection {
             sealer: Sealer::new(&keys.send, &keys.transcript, now),
             opener: Opener::new(&keys.recv, &keys.transcript),
             window: Window::default(),
+            overtaken: None,
             recovery: Recovery::new(now),
             tuning,
             channels,
@@ -484,8 +487,10 @@ impl Connection {
         if payload.len() > c.cfg.max_message {
             return Err(SendError::TooLarge);
         }
+        // After a jump of numbers there are two acknowledgements to carry.
+        let taken = if self.overtaken.is_some() { MAX_ACK } else { 0 };
         let direct = !self.backlog.any()
-            && payload.len() <= MAX_FRAGMENT
+            && payload.len() + taken <= MAX_FRAGMENT
             && c.idle()
             && self.recovery.can_send(now);
         // Only a direct, unprotected datagram leaves no payload behind. Do the
@@ -600,6 +605,11 @@ impl Connection {
     fn write_ack(&mut self, now: Instant, w: &mut Writer<'_>) {
         if self.ack_by == Instant::FAR {
             return;
+        }
+        if let Some((mut ack, since)) = self.overtaken.take() {
+            let delay = now.saturating_duration_since(since).as_micros();
+            ack.delay_us = u32::try_from(delay).unwrap_or(u32::MAX);
+            ack.write(64, w);
         }
         let next = self.window.next();
         let span = self.reported.span(self.sealer.upcoming(now), next);
@@ -794,7 +804,8 @@ impl Connection {
             self.write_ack(now, &mut w);
         }
         if !eliciting && self.shield.due() <= now {
-            if self.recovery.can_send(now) && self.write_sums(now, &mut w, MAX_ACK + 6, true) > 0 {
+            let acks = MAX_ACK * (1 + usize::from(self.overtaken.is_some()));
+            if self.recovery.can_send(now) && self.write_sums(now, &mut w, acks + 6, true) > 0 {
                 self.write_ack(now, &mut w);
                 w.put(&[F_LAZY]);
                 (eliciting, lazy) = (true, true);
@@ -950,6 +961,17 @@ impl Connection {
             self.stats.forged += 1;
             return None;
         };
+        if pn - next.min(pn) >= 64 && next > 0 && self.ack_by != Instant::FAR {
+            let (words, len) = self.window.ack(ACK_WORDS);
+            let ack = Ack {
+                largest: (next - 1) as u32,
+                short: false,
+                delay_us: 0,
+                words,
+                len,
+            };
+            self.overtaken = Some((ack, self.newest_at));
+        }
         self.window.commit(pn);
         self.newest = pn;
         self.reported.received(pn);
