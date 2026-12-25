@@ -8,8 +8,10 @@ const VERSION: u16 = 1;
 const OLDEST: u16 = 1;
 /// It knows pipes and their channel.
 pub(crate) const PIPES: u32 = 4;
+/// It knows streams of data and their channel.
+pub(crate) const DATA: u32 = 8;
 /// Optional abilities, one bit each.
-const FEATURES: u32 = PIPES;
+const FEATURES: u32 = PIPES | DATA;
 /// How long a session may last without agreement.
 pub(crate) const PATIENCE: Duration = Duration::from_secs(10);
 

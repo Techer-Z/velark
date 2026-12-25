@@ -19,6 +19,8 @@ pub(crate) enum Channel {
     Bulk = 6,
     /// Pipes, only with a peer that has `hello::PIPES`.
     Pipes = 7,
+    /// Streams of data, only with a peer that has `hello::DATA`.
+    Data = 8,
 }
 
 /// Largest room message with its header.
@@ -66,6 +68,10 @@ pub(crate) fn channels() -> Vec<ChannelConfig> {
             .priority(192)
             .queue_bytes(PIPES_WAITING)
             .window(512),
+        unordered(Data, 150)
+            .max_message(16 * KB)
+            .priority(40)
+            .queue_bytes(64 * KB),
     ]
 }
 
@@ -92,6 +98,7 @@ impl Area {
             (4, 2) if matches!(kind, 0x40 | 0x41 | 0x48 | 0x49) => Self::Streams,
             (4, 3) if matches!(kind, 0x42 | 0x4a) => Self::Streams,
             (4, 5) if matches!(kind, 0x43 | 0x4b) => Self::Streams,
+            (4, 8) if matches!(kind, 0x46 | 0x4f) => Self::Streams,
             // What the reader says does not wait behind data that goes the same way.
             (5, 7) if kind <= 0x53 => Self::Pipes,
             (5, 1) if (0x54..=0x57).contains(&kind) => Self::Pipes,
@@ -134,7 +141,7 @@ mod tests {
     fn channels_have_the_ids_and_limits_that_the_design_promises() {
         let all = channels();
         let ids: Vec<_> = all.iter().map(|c| c.id).collect();
-        assert_eq!(ids, [0, 1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(ids, [0, 1, 2, 3, 4, 5, 6, 7, 8]);
         let identity = velark_native::Identity::generate().unwrap();
         let config = velark_native::Config::new(identity, all);
         let held = config.receive_memory_per_session();
@@ -155,6 +162,7 @@ mod tests {
                 0x40 | 0x41 | 0x48 | 0x49 => &[Channel::Messages as u8],
                 0x42 | 0x4a => &[Channel::Voice as u8],
                 0x43 | 0x4b => &[Channel::Video as u8],
+                0x46 | 0x4f => &[Channel::Data as u8],
                 _ => &[],
             };
             assert_eq!(on, expected, "{kind:#x}");

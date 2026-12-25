@@ -37,6 +37,20 @@ guest.close().await;
 # }
 ```
 
+## Which one for which data
+
+| You have | Use | Why |
+| --- | --- | --- |
+| Chat, commands, anything under 64 kB that must arrive | `room.send` | In order, once |
+| A question with an answer | `node.call` | Runs at most once |
+| Values that everybody should agree on: scores, doors, settings | `room.set` on the server | Everybody ends up with the newest |
+| Positions, pointers, input, sensors | a stream of `StreamKind::Data` | At once or not at all |
+| Voice | a stream of `StreamKind::Voice` | Played evenly |
+| Video, a screen | a stream of `StreamKind::Video` | The newest wins, nothing waits |
+| Files, pictures, recordings, anything large or without a known end | `node.open_pipe` | All of it or an error |
+
+`StreamKind::Data` hands over every piece as soon as it arrives, up to 16 KiB less 21 bytes. A piece may be missing or come after a later one; `Frame::number` tells the order. `open_stream` fails with `Unsupported` if the server is older than this, and members with an older version do not hear of the stream.
+
 ## Files, pictures and everything else that is large
 
 A room message holds 64,000 bytes and a call 60,000. For more there are pipes. A pipe carries bytes of any number between a client and the server, either way, while you still make them or read them.
