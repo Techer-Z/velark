@@ -1,6 +1,6 @@
 # velark-app
 
-![The start screen: your name, start a room, or join with an invite](https://raw.githubusercontent.com/Techer-Z/velark/main/docs/app-start.png)
+![The start screen: your name, start a room, or join with an invite](../../docs/app-start.png)
 
 [`velark-voice`](../velark-voice/README.md) with a window: talk and write with friends, without an account and without a company in between. One of you opens the room, on their own computer.
 
@@ -14,7 +14,7 @@ It is experimental. It has had no security audit, and nobody has used it with a 
 
 If your friends are not in your home, tick **Friends outside my home can join** before you start. That asks your router to let them in, and closes the way again when you leave. If your router refuses, there is another way: your friends join with the invite, their window shows a short code, they send it to you, and you paste it under **Let a friend in**. For that, both programs ask public servers of Google, Cloudflare and Nextcloud for your address. Only some company and mobile networks allow neither; the window then says so. Whoever has the invite can enter, so send it only to whom you want there.
 
-* **End-to-end encrypted** at the top means that only who has the invite can read and hear you. A room shown to everybody in your network is not: there it says **Encrypted to the host**, whose computer could listen. No program can keep the people in a call from recording it. [More on this](https://github.com/Techer-Z/velark/blob/main/crates/velark-voice/README.md).
+* **End-to-end encrypted** at the top means that only who has the invite can read and hear you. A room shown to everybody in your network is not: there it says **Encrypted to the host**, whose computer could listen. No program can keep the people in a call from recording it. [More on this](../velark-voice/README.md).
 * **Mute** is also Ctrl+M (Cmd+M on a Mac). A green ring shows who is talking.
 * **Hold a key to talk** (under **Sound**, before you enter): you are heard only while the key is down, V unless you press **Change key** and pick another, such as Caps Lock or a side button of the mouse. The room says which key, and whether your microphone is on. **Mute** wins over the key.
   * On **Windows** it also works while a game is in front, and the game still gets the key. A letter you type in another program counts too, so pick a key that writes nothing if you type while in a room. A game that runs as administrator hides the key from Velark unless Velark runs as administrator too.
