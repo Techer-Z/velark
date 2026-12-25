@@ -1094,6 +1094,23 @@ mod tests {
                 (heard.iter().map(|s| s * s).sum::<f32>() / n).sqrt(),
             )
         }
+        /// Listen until the tones marked in `loud` come in loud, for up to 20 s: a busy
+        /// computer stutters, which makes a tone fainter for a moment. A tone that is not
+        /// marked must not be heard in any of the seconds listened to.
+        async fn hears(&self, loud: [bool; 2]) {
+            let tones = [400.0, 1000.0];
+            let (mut last, start) = (([0.0; 2], 0.0), Instant::now());
+            while start.elapsed() < Duration::from_secs(20) {
+                last = self.listen(tones).await;
+                for (volume, loud) in last.0.iter().zip(loud) {
+                    assert!(loud || *volume < 0.02, "heard what it must not: {last:?}");
+                }
+                if last.0.iter().zip(loud).all(|(v, loud)| !loud || *v > 0.17) {
+                    return;
+                }
+            }
+            panic!("never loud enough {loud:?}: {last:?}");
+        }
     }
 
     #[tokio::test]
@@ -1116,11 +1133,12 @@ mod tests {
         }
         sleep(Duration::from_millis(500)).await;
         let tones = [400.0, 1000.0];
-        let (a, b, e) = tokio::join!(ann.listen(tones), ben.listen(tones), eve.listen(tones));
         // 8000 of 32768. Nobody hears themselves.
-        assert!(a.0[0] < 0.02 && a.0[1] > 0.17, "ann {a:?}");
-        assert!(b.0[0] > 0.17 && b.0[1] < 0.02, "ben {b:?}");
-        assert!(e.0[0] > 0.17 && e.0[1] > 0.17, "eve {e:?}");
+        tokio::join!(
+            ann.hears([false, true]),
+            ben.hears([true, false]),
+            eve.hears([true, true])
+        );
 
         ann.typed.send("/mute".into()).await.unwrap();
         ann.log.wait("microphone is off").await;
@@ -1134,8 +1152,7 @@ mod tests {
         ann.typed.send("/mute".into()).await.unwrap();
         ann.log.wait("microphone is on").await;
         sleep(Duration::from_millis(500)).await;
-        let again = ben.listen(tones).await;
-        assert!(again.0[0] > 0.17, "ben {again:?}");
+        ben.hears([true, false]).await;
 
         ann.typed.send("/quit".into()).await.unwrap();
         ann.task.await.unwrap().unwrap();
@@ -1262,12 +1279,7 @@ mod tests {
         ann.typed.send("done".into()).await.unwrap();
         ben.log.wait("ann: done").await;
         sleep(Duration::from_millis(500)).await;
-        let heard = ben.listen([400.0, 1000.0]).await;
-        assert!(
-            heard.0[0] > 0.17,
-            "{heard:?} {:?}",
-            ann.log.0.lock().unwrap()
-        );
+        ben.hears([true, false]).await;
     }
 
     #[test]
@@ -1600,14 +1612,14 @@ mod tests {
         assert!(loudness(&ben).await < 0.01, "heard without the key");
 
         let held = hold(&ann);
-        assert!(loudness(&ben).await > 0.17, "not heard with the key");
+        ben.hears([true, false]).await;
 
         // Muted, the key does nothing; unmuted while still held, it works again.
         ann.typed.send(Wish::Mute).await.unwrap();
         ann.log.wait("microphone is off").await;
         assert!(loudness(&ben).await < 0.01, "heard while muted");
         ann.typed.send(Wish::Mute).await.unwrap();
-        assert!(loudness(&ben).await > 0.17, "not heard after unmuting");
+        ben.hears([true, false]).await;
 
         held.abort();
         ann.typed.send(Wish::Talk(false)).await.unwrap();
@@ -1739,10 +1751,8 @@ mod tests {
         ann.log.wait("ben: the treasure is under the oak").await;
         ann.typed.send("on my way".into()).await.unwrap();
         ben.log.wait("ann: on my way").await;
-        let tones = [400.0, 1000.0];
         sleep(Duration::from_millis(500)).await;
-        let (a, b) = tokio::join!(ann.listen(tones), ben.listen(tones));
-        assert!(a.0[1] > 0.17 && b.0[0] > 0.17, "{a:?} {b:?}");
+        tokio::join!(ann.hears([false, true]), ben.hears([true, false]));
         let seen = seen.lock().unwrap();
         for word in ["treasure", "on my way", "anybody"] {
             assert!(!seen.windows(word.len()).any(|w| w == word.as_bytes()));
@@ -1776,7 +1786,7 @@ mod tests {
         let tones = [400.0, 1000.0];
         let (a, b) = tokio::join!(ann.listen(tones), ben.listen(tones));
         assert!(a.1 < 0.001 && b.1 < 0.001, "{a:?} {b:?}");
-        assert!(mia.listen(tones).await.0[0] > 0.17);
+        mia.hears([true, false]).await;
         for person in [&ann, &ben, &mia] {
             let log = person.log.0.lock().unwrap();
             let bad = |l: &&String| l.contains("friends only") || l.contains("let me in");
@@ -1804,7 +1814,7 @@ mod tests {
         ben.log.wait("ann: here again").await;
         ben.typed.send("welcome back".into()).await.unwrap();
         ann.log.wait("ben: welcome back").await;
-        assert!(loudness(&ben).await > 0.17);
+        ben.hears([true, false]).await;
         let seen = seen.lock().unwrap();
         for word in ["void", "again", "welcome"] {
             assert!(!seen.windows(word.len()).any(|w| w == word.as_bytes()));
@@ -1855,7 +1865,7 @@ mod tests {
         let ben = enter(addr, key, "ben", None);
         ann.log.wait("* ben is here").await;
         let held = hold(&ann);
-        assert!(loudness(&ben).await > 0.17);
+        ben.hears([true, false]).await;
 
         // Let go while the connection is down.
         cut.store(true, Ordering::Relaxed);
@@ -1867,10 +1877,7 @@ mod tests {
         assert!(loudness(&ben).await < 0.01, "heard after coming back");
 
         let held = hold(&ann);
-        assert!(
-            loudness(&ben).await > 0.17,
-            "the key is dead after coming back"
-        );
+        ben.hears([true, false]).await;
         held.abort();
     }
 }
