@@ -103,6 +103,40 @@ Every event about a room carries a `Room`, which you can act on at once. `room.m
 
 A `Room` stops working when what it named has ended: on a server the room, on a client the session. It then fails with `Gone`, or `Closed` for streams.
 
+## Files, pictures and everything else that is large
+
+A room message holds 64,000 bytes and a call 60,000. For more there are pipes. A pipe carries bytes of any number between a client and the server, either way, while you still make them or read them.
+
+```rust,no_run
+use velark_kit::{Event, Node};
+
+# async fn example(client: Node, mut server: Node) -> Result<(), Box<dyn std::error::Error>> {
+// One side writes. `write` waits while the network or the reader is slower.
+let mut pipe = client.open_pipe(b"holiday.jpg").await?;
+pipe.write(&[0; 5_000_000]).await?;
+pipe.finish().await?; // The other application has read all of it.
+
+// The other side reads, or says no with `offer.refuse(code)`.
+if let Event::Pipe(offer) = server.next().await? {
+    let name = String::from_utf8_lossy(offer.label()).into_owned();
+    let mut reader = offer.accept().ok_or("answered before")?;
+    while let Some(bytes) = reader.read().await? {
+        println!("{} more bytes of {name}", bytes.len());
+    }
+}
+# Ok(())
+# }
+```
+
+* **All or an error.** `read` returns `None` only after the last byte. If the writer goes away before `finish`, it is an error, so half a file never looks like a whole one.
+* **Everything else goes first.** Voice, calls, messages and state do not wait behind a pipe in the sender. What a slow line has already taken, they do wait for, so a pipe has less on the way when it takes longer to arrive.
+* **A slow reader holds up only its own pipe**, and the peer makes us hold at most 640 KiB for each. Four run at once between two peers in each direction, and up to 60 more wait for their turn.
+* **To another client** it goes through the server, which opens a second pipe with `open_pipe_to` and writes what it reads. It then goes as fast as the slower of the two.
+* A pipe ends with its session. To go on after a lost connection, open a new one and say in the label where to start.
+* `open_pipe` fails with `Unsupported` if the peer is older than pipes.
+
+Simulated, one pipe on a line without loss: 9.6 of 10 Mbit/s at a round trip of 40 ms, 47 of 50 at 20 ms, 38 of 50 at 100 ms.
+
 ## Losing the connection
 
 A client that loses its session dials again by itself and joins its rooms again, with the same tickets. The application has to do little:
@@ -149,6 +183,7 @@ These hold while the session lasts.
 | Room message | Arrives once and in order per sender, or the session ends | Order between senders |
 | State | Every member ends up with the newest value of every key | Seeing every value in between |
 | Call | Runs at most once. The caller gets an answer, an error or `Unknown` | A retry |
+| Pipe | All of it arrives in order, or both sides get an error. `finish` returns once it was read | Going on after the session |
 | Stream frame | Arrives in time or is dropped | Arriving at all |
 
 `Unknown` means that nobody can know whether the call ran. Do not simply call again.
@@ -167,6 +202,7 @@ Defaults are in `Limits`. Fixed sizes are not configurable.
 | Room message | 64,000 bytes |
 | Call body and answer | 60,000 bytes |
 | Calls in flight per peer | 64 |
+| Pipes with one peer, each way | 4 at once and 64 with those that wait, 1024 bytes of label |
 | Rooms per session | 8 |
 | Members per room | 256, at most 1024 |
 | State per room | 4096 keys, 1 MiB, 1024 bytes per value, sent 20 times a second |
@@ -195,5 +231,6 @@ Defaults are in `Limits`. Fixed sizes are not configurable.
 | `part.rs` | The `Part` trait that every part implements, and `Out`, which collects what it wants to send and report |
 | `wire.rs` | Channels, message kinds, reading and writing |
 | `hub.rs` | Sessions, the hello, and handing messages to the parts. No I/O and no clock |
+| `pipes.rs` | Bytes of any number, and how much of them is on the way |
 | `bitrate.rs`, `quality.rs`, `video.rs` | The advised bit rate, the grade of a connection, and frames that build on each other |
 | `handle.rs` | `Handle`, which runs code in the task of the node, and `Room`, to which every part adds its own methods |

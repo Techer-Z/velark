@@ -5,7 +5,7 @@ use crate::{
     hello::Limits,
     hub::{Action, Hub},
     part::Role,
-    wire::{Channel, MANY, channels},
+    wire::{Channel, MANY, SESSION_WAITING, channels},
 };
 use std::{
     collections::BTreeMap,
@@ -109,7 +109,7 @@ impl World {
         let configs: Vec<Config> = (ids.into_iter().enumerate())
             .map(|(i, id)| {
                 let mut config = Config::new(id, channels());
-                config.session_queue_bytes = 1 << 20;
+                config.session_queue_bytes = SESSION_WAITING;
                 if i == 0 {
                     config.allowed_peers.extend(&keys[1..]);
                 }
@@ -212,7 +212,7 @@ impl World {
         }
     }
     /// Let a node do everything it wants to do now.
-    fn serve(&mut self, i: usize) {
+    pub fn serve(&mut self, i: usize) {
         let now = self.now;
         let (server, key) = (self.nodes[0].addr, self.key);
         let mut out = [0; MAX_DATAGRAM];
