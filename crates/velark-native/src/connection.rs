@@ -252,7 +252,7 @@ impl Pulse {
 
 /// Candidates for the next packet, indexed by priority-sorted channel slot.
 /// A stale bit costs one visit. Clear it only when the channel reports no
-/// sendable frame. A full packet leaves the rest queued in priority order.
+/// sendable frame. A full packet leaves the rest queued.
 #[derive(Clone, Copy, Default)]
 struct Backlog {
     slots: [u64; MAX_CHANNELS.div_ceil(64)],
@@ -278,16 +278,56 @@ impl Backlog {
         self.active != 0
     }
 
-    fn slots(mut self) -> impl Iterator<Item = usize> {
-        std::iter::from_fn(move || {
-            if !self.any() {
-                return None;
-            }
-            let word = self.active.trailing_zeros() as usize;
-            let i = word * 64 + self.slots[word].trailing_zeros() as usize;
-            self.clear(i);
-            Some(i)
-        })
+    fn first(&self) -> Option<usize> {
+        let word = self.any().then(|| self.active.trailing_zeros() as usize)?;
+        Some(word * 64 + self.slots[word].trailing_zeros() as usize)
+    }
+
+    fn has(&self, i: usize) -> bool {
+        self.slots[i / 64] >> (i % 64) & 1 == 1
+    }
+}
+
+/// Channels of equal priority take turns, or the first one with much to send would keep
+/// the others waiting for as long as it has more.
+struct Turns {
+    /// For each slot, where the slots of its priority begin and end.
+    equals: Vec<(u8, u8)>,
+    /// The slot to begin with, kept where its priority begins.
+    begin: Vec<u8>,
+}
+
+impl Turns {
+    /// Expects the channels in the order of their priority.
+    fn new(channels: &[Channel]) -> Self {
+        let same = |a: &Channel, b: &Channel| a.cfg.priority == b.cfg.priority;
+        let mut equals = Vec::with_capacity(channels.len());
+        for run in channels.chunk_by(same) {
+            let start = equals.len();
+            equals.resize(start + run.len(), (start as u8, (start + run.len()) as u8));
+        }
+        let begin = equals.iter().map(|(start, _)| *start).collect();
+        Self { equals, begin }
+    }
+
+    /// Take the slot that comes next out of those `left` for this packet.
+    #[inline]
+    fn next(&self, left: &mut Backlog) -> Option<usize> {
+        let first = left.first()?;
+        let (start, end) = self.equals[first];
+        let begin = self.begin[start as usize].max(first as u8);
+        let i = (begin..end).map(usize::from).find(|i| left.has(*i));
+        let i = i.unwrap_or(first);
+        left.clear(i);
+        Some(i)
+    }
+
+    /// Slot `i` had its turn.
+    #[inline]
+    fn served(&mut self, i: usize) {
+        let (start, end) = self.equals[i];
+        let next = i as u8 + 1;
+        self.begin[start as usize] = if next == end { start } else { next };
     }
 }
 
@@ -303,6 +343,7 @@ pub(crate) struct Connection {
     channels: Vec<Channel>,
     lookup: [u8; 256],
     backlog: Backlog,
+    turns: Turns,
 
     unacked: u32,
     /// An acknowledgement is owed by this time, `FAR` when nothing is owed.
@@ -355,6 +396,7 @@ impl Connection {
     ) -> Self {
         let mut channels: Vec<_> = channels.iter().cloned().map(Channel::new).collect();
         channels.sort_by_key(|c| c.cfg.priority);
+        let turns = Turns::new(&channels);
         let mut lookup = [NO_CHANNEL; 256];
         for (i, c) in channels.iter().enumerate() {
             lookup[c.cfg.id as usize] = i as u8;
@@ -369,6 +411,7 @@ impl Connection {
             channels,
             lookup,
             backlog: Backlog::default(),
+            turns,
             unacked: 0,
             ack_by: Instant::FAR,
             hurry: false,
@@ -722,7 +765,8 @@ impl Connection {
             let capacity = self.recovery.capacity();
             self.shield.begin();
             lazy = true;
-            'fill: for i in self.backlog.slots() {
+            let mut left = self.backlog;
+            'fill: while let Some(i) = self.turns.next(&mut left) {
                 let c = &mut self.channels[i];
                 // A reliable segment loses nothing by sharing its fate with others.
                 w.end = match c.cfg.mode {
@@ -751,6 +795,7 @@ impl Connection {
                         }
                         Some(None) => break,
                         Some(Some(frame)) => {
+                            self.turns.served(i);
                             eliciting = true;
                             lazy &= small && c.patient;
                             any_small |= small;
