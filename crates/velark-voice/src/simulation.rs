@@ -1016,9 +1016,11 @@ fn packed(share: f32, listeners: Option<usize>, voices: u64) -> f32 {
                 None => unpack(&packer.pack(&frame)),
                 Some(listeners) => {
                     let small = coder.pack(&frame, listeners).unwrap();
-                    (!lost[i])
-                        .then(|| ear.unpack(i as u32, &small))
-                        .unwrap_or(Some([0; FRAME]))
+                    if lost[i] {
+                        Some([0; FRAME])
+                    } else {
+                        ear.unpack(i as u32, &small)
+                    }
                 }
             };
             got.extend(heard.unwrap().map(|s| f32::from(s) / 32768.0));
