@@ -6,6 +6,9 @@ use std::time::Duration;
 const VERSION: u16 = 1;
 /// The oldest version this one can still speak.
 const OLDEST: u16 = 1;
+/// Advice on the bit rate of video, frames that say what they need, and asking for key
+/// frames. Messages for these are only sent to a peer that has this bit.
+pub(crate) const VIDEO_FEEDBACK: u32 = 1;
 /// It dials again if the server says that it stops. A node from before takes the code
 /// that says so for a violation, so it is not sent one.
 pub(crate) const REJOINS: u32 = 16;
@@ -14,7 +17,7 @@ pub(crate) const PIPES: u32 = 4;
 /// It knows streams of data and their channel.
 pub(crate) const DATA: u32 = 8;
 /// Optional abilities, one bit each.
-const FEATURES: u32 = PIPES | DATA | REJOINS;
+const FEATURES: u32 = VIDEO_FEEDBACK | PIPES | DATA | REJOINS;
 /// How long a session may last without agreement.
 pub(crate) const PATIENCE: Duration = Duration::from_secs(10);
 
@@ -57,6 +60,10 @@ pub struct Limits {
     /// Clients: how long to keep dialing without a usable session after one was lost.
     /// Zero never dials again. A server does not use this.
     pub reconnect: Duration,
+    /// The lowest and the highest bit rate that is advised for a video stream, in bits a
+    /// second.
+    pub video_floor: u64,
+    pub video_ceiling: u64,
 }
 impl Default for Limits {
     fn default() -> Self {
@@ -75,6 +82,8 @@ impl Default for Limits {
             state_removals: 4096,
             state_rate: 20,
             reconnect: Duration::from_secs(300),
+            video_floor: 100_000,
+            video_ceiling: 8_000_000,
         }
     }
 }

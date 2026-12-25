@@ -1049,7 +1049,9 @@ mod tests {
             for (node, seen) in self.w.nodes.iter_mut().zip(&mut self.seen).skip(1) {
                 for event in node.events.drain(..) {
                     let Event::State { key, value, .. } = event else {
-                        assert!(matches!(event, Event::Connected { .. }), "{event:?}");
+                        let known =
+                            matches!(event, Event::Connected { .. } | Event::Quality { .. });
+                        assert!(known, "{event:?}");
                         continue;
                     };
                     match value {

@@ -72,8 +72,10 @@ impl Pipe {
 }
 
 pub struct SimNode {
-    /// A bottleneck of this node towards the network.
+    /// Bottlenecks of this node, towards the network and from it, and extra delay each way.
     pub up: Option<Pipe>,
+    pub down: Option<Pipe>,
+    pub extra: Duration,
     pub hub: Hub,
     pub events: Vec<Event>,
     end: Endpoint,
@@ -123,6 +125,8 @@ impl World {
             wake: None,
             stopped: None,
             up: None,
+            down: None,
+            extra: Duration::ZERO,
         });
         Self {
             now,
@@ -174,14 +178,24 @@ impl World {
         let Some(i) = self.nodes.iter().position(|n| n.addr == to) else {
             return;
         };
-        let sender = self.nodes.iter_mut().find(|n| n.addr == from);
+        let sender = self.nodes.iter().position(|n| n.addr == from);
         let mut through = self.now;
-        if let Some(pipe) = sender.and_then(|n| n.up.as_mut()) {
+        if let Some(s) = sender {
+            if let Some(pipe) = &mut self.nodes[s].up {
+                let Some(done) = pipe.pass(through, data.len()) else {
+                    return;
+                };
+                through = done;
+            }
+            through += self.nodes[s].extra;
+        }
+        if let Some(pipe) = &mut self.nodes[i].down {
             let Some(done) = pipe.pass(through, data.len()) else {
                 return;
             };
             through = done;
         }
+        through += self.nodes[i].extra;
         for copy in 0..2 {
             let chance = [100 - self.link.loss, self.link.repeat][copy];
             if self.roll(100) >= chance {
@@ -203,6 +217,7 @@ impl World {
         let n = &mut self.nodes[i];
         let hub = &mut n.hub;
         n.end.on_timeout(now, |e| tell(hub, now, e));
+        n.hub.measure(now, |conn| n.end.stats(conn));
         n.wake = n.hub.tick(now);
         loop {
             while let Some(action) = n.hub.action() {

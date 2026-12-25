@@ -2,7 +2,7 @@
 
 A framework on top of [`velark-native`](../velark-native/README.md) for applications in which several people share something live. The [design](../../docs/framework.md) describes the whole plan.
 
-**Rooms, calls, shared state and streams are built, and a client dials again after a lost session.** Nodes connect, agree on a version and notice when the other side leaves. Clients join rooms and talk in them, and both sides can ask each other for something and get an answer. The server gives a room values, and every member ends up with them. Members open voice and video streams, which the server passes on to the others.
+**Rooms, calls, shared state and streams are built, and a client dials again after a lost session.** Nodes connect, agree on a version and notice when the other side leaves. Clients join rooms and talk in them, and both sides can ask each other for something and get an answer. The server gives a room values, and every member ends up with them. Members open voice and video streams, which the server passes on to the others. Both sides learn how good the connection is, and a sender of video learns what bit rate it can have.
 
 ```rust,no_run
 use velark_kit::{Event, Identity, Limits, Node};
@@ -50,6 +50,34 @@ guest.close().await;
 | Files, pictures, recordings, anything large or without a known end | `node.open_pipe` | All of it or an error |
 
 `StreamKind::Data` hands over every piece as soon as it arrives, up to 16 KiB less 21 bytes. A piece may be missing or come after a later one; `Frame::number` tells the order. `open_stream` fails with `Unsupported` if the server is older than this, and members with an older version do not hear of the stream.
+
+## Video and how good the connection is
+
+```rust,no_run
+use std::time::Duration;
+use velark_kit::{Event, FrameKind, Node, Room, StreamKind};
+
+# async fn example(mut node: Node, room: Room) -> Result<(), Box<dyn std::error::Error>> {
+let camera = room.open_stream(StreamKind::Video).await?;
+let mut key = true;
+loop {
+    let kind = if std::mem::take(&mut key) { FrameKind::Key } else { FrameKind::Delta };
+    // Encode for `camera.bitrate()` bits a second.
+    camera.push_video(Duration::from_millis(0), kind, &[0; 1000])?;
+    match node.next().await? {
+        Event::Bitrate { bits_per_second, .. } => println!("encode at {bits_per_second}"),
+        Event::KeyFrameWanted { .. } => key = true,
+        Event::Quality { quality, .. } => println!("connection is {:?}", quality.grade),
+        _ => {}
+    }
+}
+# }
+```
+
+* **Bit rate.** `Stream::bitrate` is what the way to the server and on to the listeners can carry, between `Limits::video_floor` and `video_ceiling` (0.1 and 8 Mbit/s; it starts at 1 Mbit/s). It falls fast and rises slowly, about 8 % a second. The slowest fifth of the listeners is left out, see [the design](../../docs/framework.md#bit-rate). The server has to be new enough, else only the way to the server counts.
+* **Frames that build on others.** Send them with `push_video` and nobody is shown a delta frame whose reference is missing. Answer `KeyFrameWanted` with a key frame. Plain `push` works as before.
+* **Quality.** `Node::quality(peer)`, or `server_quality` on a client, gives round trip, its variation, loss and drops of the last five seconds, and a grade: good, fair or poor. `Event::Quality` says when the grade changes. Loss is of what this side sends, so a client that only watches learns little from it.
+* **Incoming streams.** `room.stream_stats(member, stream)` counts frames played, late, lost and held back, and gives the delay of the jitter buffer.
 
 ## Files, pictures and everything else that is large
 
@@ -144,5 +172,6 @@ It has the limits of the engine: experimental, unaudited, and never tested on a 
 | `pipes.rs` | Bytes of any number, and how much of them is on the way |
 | `streams.rs` | Voice and video frames that arrive in time or not at all |
 | `jitter.rs` | Plays voice evenly although it arrives unevenly |
+| `bitrate.rs`, `quality.rs`, `video.rs` | The advised bit rate, the grade of a connection, and frames that build on each other |
 
 A part sees a peer from `came` to `gone`, and only in between. Returning `Violation` disconnects the peer that sent the message.

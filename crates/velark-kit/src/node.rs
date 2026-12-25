@@ -166,6 +166,13 @@ impl Waiting {
     /// Returns a peer that has to go because it filled its share, or because it holds the
     /// most when all together is too much. What it sent goes with it.
     fn push(&mut self, cause: Option<PeerId>, event: Event) -> Option<PeerId> {
+        // Only the newest word of its kind is of use. Most kinds need no look at the rest.
+        if event.only_newest_counts()
+            && let Some(i) = (self.events.iter()).position(|q| event.replaces(&q.event))
+            && let Some(old) = self.events.remove(i)
+        {
+            self.forget(&old);
+        }
         match event {
             // Not everything of this session has been told. So it is not current, and what
             // was still on its way would follow a gap.
@@ -366,7 +373,6 @@ impl Node {
         })
     }
 
-    #[cfg(test)]
     pub(crate) fn handle(&self) -> Handle {
         self.handle.clone()
     }
@@ -575,7 +581,12 @@ impl Driver {
             let behind = o.inbox.lock().losses > 0;
             self.hub.hold(behind);
         }
-        let wake = self.hub.tick(Instant::now());
+        let now = Instant::now();
+        if let Some(socket) = &mut self.socket {
+            let endpoint = socket.endpoint();
+            self.hub.measure(now, |conn| endpoint.stats(conn));
+        }
+        let wake = self.hub.tick(now);
         self.act().await?;
         // What became due in `tick` must not wait for the next thing to happen.
         if let Some(o) = &outside {
@@ -735,7 +746,7 @@ impl Driver {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{rooms::RoomError, state::StateError};
+    use crate::{FrameKind, Quality, StreamKind, rooms::RoomError, state::StateError};
 
     #[track_caller]
     fn soon<T>(f: impl Future<Output = T>) -> impl Future<Output = T> {
@@ -1235,6 +1246,17 @@ mod tests {
         assert_eq!(opened.err(), Some(crate::StreamError::Closed));
         let routed = room.route(new.me().await.unwrap(), crate::Route::Everyone);
         assert_eq!(routed.await, Err(crate::StreamError::Closed));
+        // The meter belongs to the new session, and looks four times a second.
+        soon(async {
+            while client
+                .server_quality()
+                .await
+                .is_none_or(|q| q.round_trip.is_zero())
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
         new.send(b"new").await.unwrap();
         until(&mut server, |e| matches!(e, Event::Message { .. })).await;
     }
@@ -1362,5 +1384,48 @@ mod tests {
         let held = back.unwrap().get(1).await.unwrap();
         assert_eq!(held.as_deref(), Some(&b"new"[..]));
         assert_eq!(told, held, "the value is there and was never reported");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn video_and_the_quality_of_the_way_over_real_sockets() {
+        let (mut server, mut client, _) = pair().await;
+        let (room, _served) = tokio::join!(soon(client.join("a", b"")), let_in(&mut server));
+        let camera = room.unwrap().open_stream(StreamKind::Video).await.unwrap();
+        assert!(camera.bitrate() >= Limits::default().video_floor);
+        camera
+            .push_video(Duration::ZERO, FrameKind::Key, &[0; 1000])
+            .unwrap();
+        // The counters are looked at four times a second.
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        let quality = soon(client.server_quality()).await.unwrap();
+        assert!(quality.round_trip > Duration::ZERO);
+        // Neither side ended the session over what the other said.
+        let ended = |e: &Event| matches!(e, Event::Disconnected { .. });
+        for node in [&mut server, &mut client] {
+            while let Ok(event) = timeout(Duration::from_millis(100), node.next()).await {
+                assert!(!ended(&event.unwrap()));
+            }
+        }
+    }
+
+    #[test]
+    fn only_the_newest_quality_of_a_peer_waits() {
+        let mut waiting = Waiting::new(Role::Server);
+        let said = |peer, loss| {
+            let quality = Quality {
+                loss,
+                ..Quality::default()
+            };
+            Event::Quality {
+                peer: PeerId(peer),
+                quality,
+            }
+        };
+        for (peer, loss) in [(1, 1), (2, 2), (1, 3)] {
+            waiting.push(None, said(peer, loss));
+        }
+        assert_eq!(waiting.pop(), Some(said(2, 2)));
+        assert_eq!(waiting.pop(), Some(said(1, 3)));
+        assert_eq!((waiting.pop(), waiting.bytes), (None, 0));
     }
 }

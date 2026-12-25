@@ -105,10 +105,13 @@ bytes. A `serde` feature adds typed helpers on top and does not change the forma
 largest room message accepted (4), most calls in flight accepted (2). Peers use the lower
 version and the features both have. Without a common version the session closes with a code
 that says so. Fields that a later version adds at the end are ignored. Feature bit 2 says that
-a node knows pipes and their channel, and bit 3 the same for streams of data, see below. A kind that a peer does not know ends its
-session, so it is only sent what it has the bit for. Bit 4 says that a client dials again when
-a server stops. A server that stops closes such sessions with code `0xff04`, and others with 0
-as before, since they would take the new code for a violation.
+a node knows pipes and their channel, and bit 3 the same for streams of data, see below. Bit 0,
+video feedback, is for the message kinds `0x44`, `0x45`, `0x4c`, `0x4d` and `0x4e`. A kind that
+a peer does not know ends its session, so it is only sent what it has the bit for. An older
+listener gets chained frames as plain video (`0x4b`), and a client of an older server sends
+them as plain video (`0x43`). Bit 4 says that a client dials again when a server stops. A server
+that stops closes such sessions with code `0xff04`, and others with 0 as before, since they
+would take the new code for a violation.
 
 **Welcome** answers a hello and is empty. A peer sends nothing else before the welcome,
 because channels do not wait for each other: a call could overtake a hello that got lost.
@@ -162,6 +165,75 @@ microseconds (8) and one encoded unit. Receivers play voice through a jitter buf
 never waits longer than its limit. A stream is voice (kind 0), video (1) or data (2). Data is
 handed over as it comes, and has the message kinds `0x46` from a client and `0x4f` from the
 server, on channel 8. Nothing about such a stream is sent to a peer without feature bit 3.
+
+For video that says what its frames need, and what the server says about it:
+
+| Kind byte | Message | Channel | Layout after the kind byte |
+| ---: | --- | ---: | --- |
+| `0x44` | chained video frame | 5 | as `0x43`, then before the data: number it needs (4), kind (1: 0 key, 1 delta, 2 disposable) |
+| `0x4c` | chained video frame, from the server | 5 | as `0x4b`, then before the data the same |
+| `0x45` | a key frame is needed | 2 | room (2), stream (2), member (4) |
+| `0x4d` | a key frame is wanted, from the server | 2 | room (2), stream (2) |
+| `0x4e` | bit rate, from the server | 2 | room (2), stream (2), bits a second (4) |
+
+## Bit rate
+
+Each leg is judged by whoever sends on it, from the counters of the engine (`Stats`), four
+times a second: a client for its way to the server, the server for its way to each client.
+Nobody reports about itself, so there is no report to forge.
+
+* **Signs of too much** are messages that the engine dropped because they grew old or did not
+  fit (two at once, or in two samples running), and a round trip more than 60 ms plus a quarter
+  above the shortest of the last 20 s. Loss is not a sign: on a noisy link the engine repairs
+  it and keeps sending, and where loss does come from a queue the engine holds back, which
+  shows as drops.
+* **Down** by 15 to 40 %, at most once a second. **Up** by 8 % a second, at least 50 kbit/s,
+  only when quiet and when at least half of the rate is in use. Two cuts for delay alone that
+  change nothing mean that the path got longer, and the new delay is accepted.
+* **For each video stream** the server takes what each listener can carry, divided by the
+  number of video streams that the listener gets, leaves out the slowest fifth (rounded up),
+  and takes the lowest of the rest. With two listeners the slower one counts, but not below a
+  quarter of the faster. One listener decides alone. It tells the sender every half second if
+  this moved by more than 5 %. The client takes the lower of that and its own way, shared by
+  its video streams.
+* **The listener that is left out** gets every frame as before, and its engine drops what does
+  not fit. With chained frames it is shown only what it can decode, which may be nothing. Its
+  requests for key frames are not passed on while it takes less than half of what there is.
+* **Chained frames.** The receiver shows a delta only after the frame that it names. One that
+  overtook waits up to 120 ms, at most 8 frames and 384 KiB a stream. After that the receiver
+  asks for a key frame, at most twice a second and only while frames still come. The server
+  passes on at most one request per stream each half second, from someone who hears it.
+
+**What a hostile client can do.** It can make the server believe that its own way is bad, by
+acknowledging late or not at all. Among three or more listeners that changes nothing unless
+more than a fifth join in. Of two it can take the rate down to a quarter of what the other
+could have, and as the only listener to the floor, which is no more than it could ask of a
+camera that is only for itself. One key may open 4 sessions (`sessions_per_key`), so a single
+listener with several sessions counts several times. It can make a sender produce two key
+frames a second. The server keeps one estimate per session and a few numbers per stream.
+
+**Measured** in the simulator with `cargo test -p velark-kit --lib video_sim -- --ignored
+--nocapture table`: 30 frames a second at up to 1.5 Mbit/s, a key frame each second, links of
+4 Mbit/s with 64 KiB of queue, 40 s, mean of 3 seeds. A frame counts if it could be decoded
+within 400 ms of its capture. The number in brackets is the kbit/s of those frames. Runs
+differ, since the keys are random: by a few points, and by about 12 in the advised row of loss.
+
+| Trouble | `push` at 1.5 Mbit/s | `push_video` at 1.5 Mbit/s | `push_video` at the advised rate |
+| --- | --- | --- | --- |
+| Sender falls to 30 % for 20 s | 48 % (729) | 50 % (762) | 90 % (1131) |
+| Listeners fall to 30 % for 20 s | 49 % (748) | 51 % (778) | 95 % (1122) |
+| 5 % loss, no queue | 3 % (107) | 54 % (930) | 70 % (826) |
+| Path 150 ms longer | 73 % (1114) | 77 % (1169) | 85 % (655) |
+| One of four at 0.6 Mbit/s: that one | 0 % | 0 % | 0 % |
+| and the other three | 100 % (1500) | 100 % (1500) | 100 % (1500) |
+
+What this shows and what it does not:
+
+* The advised rate trades picture quality for frames. After a longer path it gave up 44 % of
+  the bits for 8 % more frames, and the rate climbs back slowly.
+* Chained frames alone help against loss and hardly against anything else.
+* This is a model with one bottleneck per direction, no other traffic and frames of a made-up
+  encoder. Nothing was tried on a real network.
 
 ## Losing the connection
 

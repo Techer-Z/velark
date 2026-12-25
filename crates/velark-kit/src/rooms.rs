@@ -1399,6 +1399,10 @@ impl Part for Rooms {
 mod reconnect_sim;
 
 #[cfg(test)]
+#[path = "video_sim.rs"]
+mod video_sim;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::{StateError, StreamError, StreamId, StreamKind, streams::Route};
