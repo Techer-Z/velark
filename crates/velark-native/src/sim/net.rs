@@ -96,6 +96,8 @@ pub struct Net {
     pub worst_queue: Duration,
     pub packets: Vec<u64>,
     pub bytes: Vec<u64>,
+    /// How many packets of each length every end has sent.
+    pub lengths: Vec<BTreeMap<usize, u64>>,
     /// Packets dropped by the bottleneck queue, per sending end.
     pub overflowed: Vec<u64>,
     pub inbox: Vec<Vec<Got>>,
@@ -116,6 +118,7 @@ impl Net {
             worst_queue: Duration::ZERO,
             packets: vec![],
             bytes: vec![],
+            lengths: vec![],
             overflowed: vec![],
             inbox: vec![],
         };
@@ -135,6 +138,7 @@ impl Net {
                 idle: Duration::from_secs(15),
                 keepalive: None,
                 max_datagram: 1452,
+                padding: 0,
                 session_queue_bytes: usize::MAX,
             };
             End::Conn(Box::new(Connection::new(
@@ -156,6 +160,7 @@ impl Net {
         self.ends.push(end);
         self.packets.push(0);
         self.bytes.push(0);
+        self.lengths.push(BTreeMap::new());
         self.overflowed.push(0);
         self.inbox.push(vec![]);
     }
@@ -187,6 +192,7 @@ impl Net {
         let way = from % 2;
         self.packets[from] += 1;
         self.bytes[from] += packet.len() as u64;
+        *self.lengths[from].entry(packet.len()).or_default() += 1;
         let mut leave = self.now;
         if let Some(rate) = self.link.rate {
             let wait = self.busy[way].saturating_duration_since(self.now);

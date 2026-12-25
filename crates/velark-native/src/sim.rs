@@ -642,6 +642,42 @@ fn datagrams_grow_again_after_a_blackout() {
     assert_eq!(feed(&mut net, Duration::from_secs(4)), 1452);
 }
 
+/// Voice that varies its bitrate, with sums, retransmissions and small reliable messages.
+#[test]
+fn padding_hides_how_long_messages_are() {
+    let channels = [
+        ChannelConfig::unordered(1).max_age((150 * MS).into()),
+        ChannelConfig::reliable(2),
+    ];
+    let link = Link {
+        loss: Loss::Random(10.0),
+        ..Link::clean(20 * MS)
+    };
+    for padding in [0, 256] {
+        let mut net = Net::new(&channels, link, 8);
+        net.conn(0).tuning.padding = padding;
+        for i in 0..3000 {
+            net.send(0, 1, &numbered(i, 20 + i as usize * 7 % 80));
+            if i % 10 == 0 {
+                net.send(0, 2, &numbered(i, 4 + i as usize % 50));
+            }
+            net.run_for(20 * MS);
+        }
+        net.run_for(Duration::from_secs(1));
+        let of = |channel| net.inbox[1].iter().filter(|m| m.channel == channel).count();
+        assert!(of(1) > 2990 && of(2) == 300, "{} {}", of(1), of(2));
+        let before = net.packets.clone();
+        net.run_for(Duration::from_secs(5));
+        assert_eq!(net.packets, before, "padding must not cause traffic");
+        // Shorter ones carry no message, such as probes and acknowledgements.
+        let lengths: Vec<_> = net.lengths[0].range(48..).collect();
+        match padding {
+            0 => assert!(lengths.len() > 80, "{lengths:?}"),
+            _ => assert!(lengths.iter().all(|(len, _)| **len % padding == 0)),
+        }
+    }
+}
+
 #[test]
 fn broken_repairs_are_cut_off() {
     let channels = [ChannelConfig::unordered(1), ChannelConfig::reliable(2)];

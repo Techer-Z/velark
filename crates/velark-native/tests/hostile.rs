@@ -420,6 +420,9 @@ fn bad_configuration_is_rejected() {
     let mut config = Config::new(identity(), channels());
     config.idle_timeout = Duration::from_secs(3600);
     assert!(Endpoint::new(now, config).is_err());
+    let mut config = Config::new(identity(), channels());
+    config.padding = 1201;
+    assert!(Endpoint::new(now, config).is_err());
     for size in [1199, MAX_DATAGRAM + 1] {
         let mut config = Config::new(identity(), channels());
         config.max_datagram = size;

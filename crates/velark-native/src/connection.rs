@@ -113,6 +113,8 @@ pub(crate) struct Tuning {
     pub keepalive: Option<Duration>,
     /// Largest datagram to try, once `Connection::allow_large` says so.
     pub max_datagram: usize,
+    /// Datagrams with messages grow to a multiple of this, unless it is 0.
+    pub padding: usize,
 }
 
 /// The session must end with this reason.
@@ -539,6 +541,8 @@ impl Connection {
             let reserved = frame.header_len(false) + payload.len();
             extra = self.write_sums(now, &mut w, reserved, false);
         }
+        // The last frame has no length, so padding goes in front.
+        extra += self.pad(&mut w, frame.header_len(false) + payload.len());
         let from = w.at;
         frame.write_last(&mut w);
         let end = w.at;
@@ -574,6 +578,20 @@ impl Connection {
     /// Primary traffic earns the right to send as many redundant bytes.
     fn credit(&mut self, primary: usize) {
         self.credit = (self.credit + primary + PACKET_CREDIT).min(MAX_CREDIT);
+    }
+
+    /// Fill up a packet that will hold `more` bytes besides, to hide how long its messages
+    /// are. Returns the bytes added.
+    #[inline(always)]
+    fn pad(&self, w: &mut Writer<'_>, more: usize) -> usize {
+        let (step, end) = (self.tuning.padding, w.at + more);
+        if step == 0 || end >= PLAIN_END {
+            return 0;
+        }
+        let len = (end + TAG).next_multiple_of(step).min(PLAIN_END + TAG) - TAG - end;
+        w.buf[w.at..w.at + len].fill(F_PING);
+        w.at += len;
+        len
     }
 
     /// Write sums over earlier small frames, as far as they are owed and fit next to
@@ -789,6 +807,7 @@ impl Connection {
                     redundant += self.write_sums(now, &mut w, 0, false);
                 }
                 self.credit(w.at - redundant);
+                self.pad(&mut w, 0);
             }
         } else if ack_due {
             self.write_ack(now, &mut w);
@@ -797,6 +816,8 @@ impl Connection {
             if self.recovery.can_send(now) && self.write_sums(now, &mut w, MAX_ACK + 6, true) > 0 {
                 self.write_ack(now, &mut w);
                 w.put(&[F_LAZY]);
+                // A sum is as long as the longest message in it.
+                self.pad(&mut w, 0);
                 (eliciting, lazy) = (true, true);
             } else {
                 self.shield.postpone(now);
