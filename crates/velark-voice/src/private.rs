@@ -8,7 +8,10 @@
 //! hand them over in what is left of the handshake: who left cannot read what follows, not
 //! even together with the room.
 //!
-//! What the room still learns: the names, who sends when, and how much. What it can still do:
+//! Files go the same way, with keys that follow from those of the chat.
+//!
+//! What the room still learns: the names, who sends when, and how much, also of files and to
+//! whom. What it can still do:
 //! hold things back. Who has the invite can pose as somebody else who has it, if they are also
 //! the room.
 use ring::{
@@ -37,6 +40,13 @@ const KEYS: u8 = 3;
 const SAID: u8 = 4;
 /// New keys, sealed for each of those who are still here.
 const FRESH: u8 = 5;
+/// About files, for one member or for all. The room passes it on to whom it is for only.
+const FILE: u8 = 6;
+/// Asks the room whether it does, since older ones give everything to everybody.
+const ASK: u8 = 7;
+const CAN: u8 = 8;
+/// Instead of a member, since this is the number of the room itself.
+pub(crate) const ALL: u32 = 0;
 /// Epoch and count before what is sealed, and the tag behind it.
 const HEAD: usize = 8;
 const TAG: usize = 16;
@@ -127,6 +137,10 @@ impl Chain {
         };
         Self::new(root, self.epoch.wrapping_add(steps), self.count)
     }
+    /// The keys for what is about files while this one lasts.
+    fn files(&self) -> Self {
+        Self::new(derive(&self.root, b"files"), self.epoch, 0)
+    }
     fn write(&self, to: &mut Vec<u8>) {
         to.extend(*self.root);
         to.extend(self.epoch.to_be_bytes());
@@ -144,8 +158,9 @@ impl Chain {
         nonce[..4].copy_from_slice(&count.to_be_bytes());
         Nonce::assume_unique_for_key(nonce)
     }
-    /// Adds the head and the sealed body. Nothing once all counts are used.
-    fn seal(&mut self, to: &mut Vec<u8>, body: &[u8]) -> Option<()> {
+    /// Adds the head and the sealed body. Nothing once all counts are used. `about` is not sent,
+    /// but has to be the same where it is opened.
+    fn seal(&mut self, to: &mut Vec<u8>, body: &[u8], about: &[u8]) -> Option<()> {
         let count = self.count;
         self.count = count.checked_add(1)?;
         to.extend(self.epoch.to_be_bytes());
@@ -155,13 +170,13 @@ impl Chain {
         let sealed = &mut to[start..];
         let tag = self
             .seal
-            .seal_in_place_separate_tag(Self::nonce(count), Aad::empty(), sealed)
+            .seal_in_place_separate_tag(Self::nonce(count), Aad::from(about), sealed)
             .ok()?;
         to.extend(tag.as_ref());
         Some(())
     }
     /// The body and how many before it never came. Nothing if it is not genuine, or old.
-    fn open(&mut self, data: &[u8]) -> Option<(Vec<u8>, u32)> {
+    fn open(&mut self, data: &[u8], about: &[u8]) -> Option<(Vec<u8>, u32)> {
         let (first, sealed) = data.split_first_chunk::<HEAD>()?;
         let [epoch, count] = head(first);
         let missed = count.checked_sub(self.count)?;
@@ -172,7 +187,7 @@ impl Chain {
         let later = (steps > 0).then(|| self.later(steps));
         let seal = later.as_ref().map_or(&self.seal, |chain| &chain.seal);
         let mut body = sealed.to_vec();
-        let opened = seal.open_in_place(Self::nonce(count), Aad::empty(), &mut body);
+        let opened = seal.open_in_place(Self::nonce(count), Aad::from(about), &mut body);
         let length = opened.ok()?.len();
         body.truncate(length);
         // Only now is it known to be genuine.
@@ -193,12 +208,15 @@ fn head(bytes: &[u8; HEAD]) -> [u32; 2] {
 struct Chains {
     chat: Chain,
     voice: Chain,
+    /// About files. It follows from `chat`, and is made when it is needed.
+    files: Option<Chain>,
 }
 impl Chains {
     fn new() -> Option<Self> {
         Some(Self {
             chat: Self::random(0, 0)?,
             voice: Self::random(0, 0)?,
+            files: None,
         })
     }
     fn random(epoch: u32, count: u32) -> Option<Chain> {
@@ -222,8 +240,36 @@ impl Chains {
         let chains = Self {
             chat: Chain::read(chat),
             voice: Chain::read(voice),
+            files: None,
         };
         Some((chains, rest))
+    }
+    fn seal_file(&mut self, to: &mut Vec<u8>, body: &[u8], about: &[u8]) -> Option<()> {
+        // No new keys could be drawn after somebody left: see `renew`.
+        if self.chat.count == u32::MAX {
+            return None;
+        }
+        let files = match self.files.take() {
+            Some(files) if files.epoch == self.chat.epoch => files,
+            _ => self.chat.files(),
+        };
+        self.files.insert(files).seal(to, body, about)
+    }
+    fn open_file(&mut self, data: &[u8], about: &[u8]) -> Option<Vec<u8>> {
+        let [epoch, _] = head(data.first_chunk()?);
+        if let Some(files) = self.files.as_mut().filter(|files| files.epoch >= epoch) {
+            // It cannot be older: that would only open with keys that are gone.
+            let same = files.epoch == epoch;
+            return same.then(|| files.open(data, about))?.map(|(body, _)| body);
+        }
+        let steps = epoch.checked_sub(self.chat.epoch)?;
+        if steps > MOST_STEPS {
+            return None;
+        }
+        let mut files = self.chat.later(steps).files();
+        let (body, _) = files.open(data, about)?;
+        self.files = Some(files);
+        Some(body)
     }
     fn next(&mut self) {
         self.chat = self.chat.later(1);
@@ -269,7 +315,7 @@ impl Friend {
         Some(())
     }
     fn hear(&mut self, frame: &[u8]) -> Option<Vec<u8>> {
-        if let Some((body, _)) = self.chains.voice.open(frame) {
+        if let Some((body, _)) = self.chains.voice.open(frame, &[]) {
             self.before = None;
             return Some(body);
         }
@@ -278,7 +324,7 @@ impl Friend {
             self.before = None;
             return None;
         }
-        old.open(frame).map(|(body, _)| body)
+        old.open(frame, &[]).map(|(body, _)| body)
     }
 }
 
@@ -310,6 +356,8 @@ pub enum Got {
         /// How many messages of theirs before this one were held back.
         missed: u32,
     },
+    /// About files, for us.
+    File(Vec<u8>),
     /// Not genuine, or of somebody without the secret.
     Refused,
 }
@@ -441,8 +489,16 @@ impl Private {
             return Got::Refused;
         };
         // Everybody gets all of them.
-        if u32::from_be_bytes(*to) != self.me {
+        let all = kind == FILE && u32::from_be_bytes(*to) == ALL;
+        if u32::from_be_bytes(*to) != self.me && !all {
             return Got::Handshake(None);
+        }
+        if kind == FILE {
+            let Some(Peer::Met(friend)) = self.peers.get_mut(&from) else {
+                return Got::Refused;
+            };
+            let body = friend.chains.open_file(rest, to);
+            return body.map_or(Got::Refused, Got::File);
         }
         let step = match kind {
             HELLO => self.answer(from, rest).map(Some),
@@ -457,7 +513,7 @@ impl Private {
         let Some(Peer::Met(friend)) = self.peers.get_mut(&from) else {
             return None;
         };
-        let (body, missed) = friend.chains.chat.open(sealed)?;
+        let (body, missed) = friend.chains.chat.open(sealed, &[])?;
         Some(Got::Said {
             name: friend.name.clone(),
             body,
@@ -532,13 +588,21 @@ impl Private {
     /// A message for everybody here.
     pub fn say(&mut self, text: &[u8]) -> Option<Vec<u8>> {
         let mut out = vec![MARK, SAID];
-        self.ours.chat.seal(&mut out, text)?;
+        self.ours.chat.seal(&mut out, text, &[])?;
+        Some(out)
+    }
+    /// Something about files, for one member or for `ALL`.
+    pub(crate) fn tell(&mut self, to: u32, body: &[u8]) -> Option<Vec<u8>> {
+        let to = to.to_be_bytes();
+        let mut out = vec![MARK, FILE];
+        out.extend(to);
+        self.ours.seal_file(&mut out, body, &to)?;
         Some(out)
     }
     /// A frame of voice for everybody here.
     pub fn talk(&mut self, frame: &[u8]) -> Option<Vec<u8>> {
         let mut out = Vec::with_capacity(frame.len() + EXTRA);
-        self.ours.voice.seal(&mut out, frame)?;
+        self.ours.voice.seal(&mut out, frame, &[])?;
         Some(out)
     }
     /// A frame of voice of somebody.
@@ -553,6 +617,32 @@ impl Private {
 /// Says nothing, but shows who lacks the secret that the room is private.
 pub(crate) fn notice() -> [u8; 2] {
     [MARK, 0]
+}
+
+/// Where a room has to pass a message on to.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Route {
+    Others,
+    One(u32),
+    /// Nowhere: the sender wants `can_route` in return.
+    Asked,
+}
+pub(crate) fn route(body: &[u8]) -> Route {
+    match body {
+        [MARK, ASK] => Route::Asked,
+        [MARK, FILE, a, b, c, d, ..] => match u32::from_be_bytes([*a, *b, *c, *d]) {
+            ALL => Route::Others,
+            member => Route::One(member),
+        },
+        _ => Route::Others,
+    }
+}
+/// Asks the room whether it knows `route`.
+pub(crate) fn ask_route() -> [u8; 2] {
+    [MARK, ASK]
+}
+pub(crate) fn can_route() -> [u8; 2] {
+    [MARK, CAN]
 }
 
 /// Whether this comes from somebody in a private room, for who is there without the secret.

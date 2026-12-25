@@ -44,7 +44,8 @@ anything. EVERYBODY in that network can then see your room and enter it: use it 
 in a cafe. Without it, only who has your invite learns of the room.
 
 In the room, a line is chat. /mute turns your microphone off and on, /who lists who is
-there, /quit leaves.
+there, /quit leaves. /send <file> offers a file, and /get <number> saves one that is
+offered, in the folder you started in. /stop <number> ends either.
 
 The key of the room is kept in the file velark-voice.key of the folder you start it in, so
 the others can use the same line again. Whoever has that file can pose as your room.
@@ -176,7 +177,7 @@ async fn run() -> Result<(), Failure> {
     let nearby = take_flag(&mut args, "--nearby")?;
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let print: Tell = Arc::new(|news| match news {
-        News::Heard(_) => {}
+        News::Heard(_) | News::FileMoves { .. } => {}
         News::Microphone(true) => println!("{news}, /mute turns it off"),
         news => println!("{news}"),
     });

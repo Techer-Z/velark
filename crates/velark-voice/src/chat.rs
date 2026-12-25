@@ -1,7 +1,8 @@
 //! The server and the client of the voice chat.
 use crate::{
     device::Captured,
-    private::{self, Got, Private, Secret},
+    files::{Disk, Files, Out, size_text},
+    private::{self, Got, Private, Route, Secret},
     process::{Gate, Processor},
     reach,
     sound::{FRAME, Mixer, Packer, unpack},
@@ -12,6 +13,7 @@ use std::{
     error::Error,
     fmt,
     net::SocketAddr,
+    path::PathBuf,
     sync::{Arc, Mutex, MutexGuard},
     time::{Duration, Instant},
 };
@@ -80,6 +82,29 @@ pub enum News {
         name: String,
         code: String,
     },
+    /// Somebody offers a file, or we do. `Wish::Get` and `Wish::Stop` take the number.
+    Offered {
+        number: u32,
+        from: String,
+        name: String,
+        size: u64,
+    },
+    /// So much of a file is here.
+    FileMoves {
+        number: u32,
+        done: u64,
+        size: u64,
+    },
+    Saved {
+        number: u32,
+        path: PathBuf,
+    },
+    /// It is not coming, or no longer. `gone` if it cannot be asked for again either.
+    FileOver {
+        number: u32,
+        why: String,
+        gone: bool,
+    },
     /// Anything else worth knowing.
     Note(String),
 }
@@ -135,6 +160,25 @@ impl fmt::Display for News {
                 "* everybody in this network can find the room as {name} and enter it. Its \
                  code is {code}"
             ),
+            Self::Offered {
+                number,
+                from,
+                name,
+                size,
+            } => write!(
+                f,
+                "* {from} offers {name} ({}): /get {number} saves it here, /stop {number} ends \
+                 that",
+                size_text(*size)
+            ),
+            Self::FileMoves { number, done, size } => {
+                let percent = 100 * done / (*size).max(1);
+                write!(f, "* file {number}: {percent} %")
+            }
+            Self::Saved { number, path } => {
+                write!(f, "* file {number} is saved as {}", path.display())
+            }
+            Self::FileOver { number, why, .. } => write!(f, "* file {number}: {why}"),
             Self::Note(text) => f.write_str(text),
         }
     }
@@ -154,6 +198,12 @@ pub enum Wish {
     Volume(String, f32),
     /// Let the friend with this code in, see `News::Door`. Only for who opened the room.
     LetIn(String),
+    /// Offer this file to everybody here. Only in a private room.
+    Offer(PathBuf),
+    /// Save the file with this number, see `News::Offered`, in this folder.
+    Get(u32, PathBuf),
+    /// Stop getting it, or no longer offer it if it is ours.
+    Stop(u32),
     /// A command that does not exist.
     Help,
     Leave,
@@ -165,6 +215,19 @@ impl From<&str> for Wish {
             "/quit" => Self::Leave,
             "/who" => Self::Who,
             "/mute" => Self::Mute,
+            line if line.starts_with("/send ") => {
+                // As a terminal writes the path of a file that is dropped on it.
+                let path = line["/send ".len()..].trim().trim_matches(['"', '\'']);
+                Self::Offer(path.into())
+            }
+            line if line.starts_with("/get ") => match line["/get ".len()..].trim().parse() {
+                Ok(number) => Self::Get(number, ".".into()),
+                Err(_) => Self::Help,
+            },
+            line if line.starts_with("/stop ") => match line["/stop ".len()..].trim().parse() {
+                Ok(number) => Self::Stop(number),
+                Err(_) => Self::Help,
+            },
             line if line.starts_with('/') => Self::Help,
             line => Self::Say(line.into()),
         }
@@ -214,7 +277,7 @@ fn unseen(c: char) -> bool {
 }
 
 /// Text from another computer, without what could steer a terminal.
-fn clean(text: &[u8]) -> String {
+pub(crate) fn clean(text: &[u8]) -> String {
     let text = String::from_utf8_lossy(text);
     text.chars()
         .filter(|c| !c.is_control() && !turns(*c))
@@ -285,8 +348,12 @@ pub async fn serve(mut node: Node, say: Say) -> Result<(), Failure> {
                 }
             }
             Event::Message { room, from, body } => {
-                // The room may have ended.
-                let _ = room.send_to_others(from, &body).await;
+                // The room may have ended, or who it is for may be gone.
+                let _ = match private::route(&body) {
+                    Route::Others => room.send_to_others(from, &body).await,
+                    Route::One(member) => room.pass_on(from, member.into(), &body).await,
+                    Route::Asked => room.send_to(from, &private::can_route()).await,
+                };
             }
             _ => {}
         }
@@ -326,6 +393,12 @@ struct Client {
     hidden: BTreeMap<u32, Option<Instant>>,
     /// What came with keys before the room told of the name, and until when it waits for it.
     unlisted: VecDeque<(MemberId, Instant, String)>,
+    files: Files,
+    /// Whether the room passes a file on only to whom it is for.
+    routes: bool,
+    /// Files to offer once it has said so, and how long we wait for that.
+    to_offer: Vec<PathBuf>,
+    answer_due: Option<Instant>,
     /// Whether the user knows that the room is private and we lack the secret.
     told: bool,
     tell: Tell,
@@ -458,6 +531,7 @@ impl Client {
             .values()
             .copied()
             .chain(self.patience)
+            .chain(self.answer_due)
             .chain(unlisted)
             .chain(self.hidden.values().copied().flatten())
             .min()
@@ -467,6 +541,13 @@ impl Client {
     async fn settle(&mut self) {
         let now = Instant::now();
         self.release(|_, until| until <= now);
+        if self.answer_due.take_if(|until| *until <= now).is_some() {
+            self.to_offer.clear();
+            self.note(
+                "* no file was offered: the program of who opened the room is too old for it. \
+                 They need the newest one.",
+            );
+        }
         let open = self.lock.as_ref().and_then(|lock| lock.open.as_ref());
         let strangers: BTreeSet<u32> =
             open.map_or_else(Default::default, |open| open.strangers().collect());
@@ -533,6 +614,44 @@ impl Client {
         }
     }
 
+    async fn offer(&mut self, path: PathBuf) {
+        let Some(lock) = &self.lock else {
+            self.note("* files can only be sent in a room that is end-to-end encrypted");
+            return;
+        };
+        let nobody = lock
+            .open
+            .as_ref()
+            .is_none_or(|o| o.holders().next().is_none());
+        if nobody {
+            self.note("* nobody is here yet to send a file to");
+        } else if self.routes {
+            self.files.look_at(path);
+        } else {
+            self.to_offer.push(path);
+            if self.answer_due.is_none() {
+                self.answer_due = Some(Instant::now() + SETTLE);
+                let _ = self.room.send(&private::ask_route()).await;
+            }
+        }
+    }
+
+    /// Send and tell what the files bring about.
+    async fn hand_out(&mut self) {
+        for out in self.files.take_out() {
+            match out {
+                Out::Tell(news) => (self.tell)(news),
+                Out::Send(to, body) => {
+                    let open = self.lock.as_mut().and_then(|lock| lock.open.as_mut());
+                    if let Some(sealed) = open.and_then(|open| open.tell(to, &body)) {
+                        // If the session is gone, so are the files.
+                        let _ = self.room.send(&sealed).await;
+                    }
+                }
+            }
+        }
+    }
+
     async fn say(&mut self, text: String) {
         let sent = match &mut self.lock {
             _ if text.len() > MOST_TEXT => Err("it is too long".into()),
@@ -566,7 +685,19 @@ impl Client {
             return;
         };
         let Some(open) = &mut lock.open else { return };
+        if from == MemberId::SERVER && body == private::can_route() {
+            self.routes = true;
+            self.answer_due = None;
+            for path in std::mem::take(&mut self.to_offer) {
+                self.files.look_at(path);
+            }
+            return;
+        }
         match open.receive(from.get(), &body) {
+            Got::File(body) => {
+                let name = self.name_of(from);
+                self.files.receive(from.get(), &name, &body, Instant::now());
+            }
             Got::Handshake(reply) => {
                 self.check_name(from.get());
                 self.hand_over(reply).await;
@@ -705,6 +836,7 @@ impl Client {
             Event::MemberJoined { member, .. } => self.meet(member.get()).await,
             Event::MemberLeft { member, .. } => {
                 self.release(|of, _| of == member);
+                self.files.left(member.get());
                 let open = self.lock.as_mut().and_then(|lock| lock.open.as_mut());
                 if let Some(open) = open {
                     let fresh = open.left(member.get());
@@ -746,6 +878,9 @@ impl Client {
             Event::Disconnected { reconnecting, .. } => {
                 self.voice = None;
                 self.voices().clear();
+                self.files.clear();
+                (self.routes, self.answer_due) = (false, None);
+                self.to_offer.clear();
                 self.due.clear();
                 self.named.clear();
                 self.posing.clear();
@@ -812,7 +947,12 @@ impl Client {
                 }
             }
             Wish::LetIn(_) => self.note("* only who opened the room can let others in"),
-            Wish::Help => self.note("* commands: /mute, /who, /quit"),
+            Wish::Offer(path) => self.offer(path).await,
+            Wish::Get(number, folder) => self.files.get(number, folder),
+            Wish::Stop(number) => self.files.stop(number),
+            Wish::Help => self.note(
+                "* commands: /mute, /who, /send <file>, /get <number>, /stop <number>, /quit",
+            ),
             Wish::Say(text) if text.trim().is_empty() => {}
             Wish::Say(text) => {
                 let text = text.trim().to_owned();
@@ -875,7 +1015,12 @@ pub async fn join(
     tell(News::Entered(visit.name.into()));
     tell(News::Private(lock.is_some()));
     let mut mic = ready();
+    let (disk, mut done) = mpsc::unbounded_channel::<Disk>();
     let mut client = Client {
+        files: Files::new(disk),
+        routes: false,
+        to_offer: vec![],
+        answer_due: None,
         me: visit.name.into(),
         room,
         lock,
@@ -903,6 +1048,7 @@ pub async fn join(
     client.meet_all().await;
     client.unmute().await;
     loop {
+        client.hand_out().await;
         let sound = async {
             match &mut mic {
                 Some(mic) => mic.recv().await,
@@ -918,6 +1064,7 @@ pub async fn join(
         };
         tokio::select! {
             () = settled => client.settle().await,
+            Some(done) = done.recv() => client.files.disk(done, visit.name, Instant::now()),
             wish = wishes.recv() => match wish {
                 Some(wish) => if !client.wish(wish).await {
                     break;
@@ -953,6 +1100,8 @@ mod tests {
         task::JoinHandle,
         time::{MissedTickBehavior, interval, sleep, timeout},
     };
+
+    mod files;
 
     #[derive(Clone, Default)]
     struct Log(Arc<Mutex<Vec<String>>>);

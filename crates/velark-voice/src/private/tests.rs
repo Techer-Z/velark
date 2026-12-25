@@ -47,7 +47,7 @@ impl Room {
                         assert_eq!(missed, 0);
                         self.said.push((me, name, String::from_utf8(body).unwrap()));
                     }
-                    Got::Refused => {}
+                    Got::File(_) | Got::Refused => {}
                 }
             }
             self.seen.push((from, body));
@@ -180,7 +180,10 @@ fn who_left_cannot_read_on_not_even_with_the_room() {
     };
     let mut forged = vec![MARK, SAID];
     ann.chains.chat.count += 9;
-    ann.chains.chat.seal(&mut forged, b"send money").unwrap();
+    ann.chains
+        .chat
+        .seal(&mut forged, b"send money", &[])
+        .unwrap();
     let ben = room.here.get_mut(&2).unwrap();
     assert_eq!(ben.receive(1, &forged), Got::Refused);
     // Whoever comes then understands all.
@@ -425,9 +428,9 @@ fn someone_silent_is_still_understood_after_many_came() {
 fn a_count_is_never_used_twice() {
     let mut chain = Chain::new(Key::default(), 0, u32::MAX - 1);
     let mut out = vec![];
-    assert!(chain.seal(&mut out, b"last").is_some());
+    assert!(chain.seal(&mut out, b"last", &[]).is_some());
     let length = out.len();
-    assert!(chain.seal(&mut out, b"one too many").is_none());
+    assert!(chain.seal(&mut out, b"one too many", &[]).is_none());
     assert_eq!(out.len(), length);
 }
 
@@ -542,7 +545,7 @@ impl Server {
                         None
                     }
                     // Keys and words of a friend are never to be refused.
-                    Got::Refused => {
+                    Got::File(_) | Got::Refused => {
                         assert!(!met || body[1] == HELLO, "refused kind {}", body[1]);
                         None
                     }
@@ -650,4 +653,70 @@ fn a_hello_passed_on_after_its_sender_left_gets_no_keys() {
     ben.left(1);
     assert_eq!(ben.receive(1, &hello), Got::Refused);
     assert_eq!(ben.holders().count(), 0);
+}
+
+#[test]
+fn what_is_about_files_is_only_for_whom_it_is_for() {
+    let mut room = pair();
+    room.enter(person(3, "eve"));
+    let ann = room.here.get_mut(&1).unwrap();
+    let (one, all) = (ann.tell(2, b"for ben"), ann.tell(ALL, b"for all"));
+    let (one, all) = (one.unwrap(), all.unwrap());
+    assert_eq!((route(&one), route(&all)), (Route::One(2), Route::Others));
+    let mut hears = |who: u32, body: &[u8]| room.here.get_mut(&who).unwrap().receive(1, body);
+    assert_eq!(hears(3, &one), Got::Handshake(None));
+    // The room cannot send it to somebody else instead, change it, or repeat it.
+    let mut other = one.clone();
+    other[5] = 3;
+    assert_eq!(hears(3, &other), Got::Refused);
+    let mut changed = one.clone();
+    *changed.last_mut().unwrap() ^= 1;
+    assert_eq!(hears(2, &changed), Got::Refused);
+    assert_eq!(hears(2, &one), Got::File(b"for ben".into()));
+    assert_eq!(hears(2, &one), Got::Refused);
+    for who in [2, 3] {
+        assert_eq!(hears(who, &all), Got::File(b"for all".into()));
+    }
+    // Chat goes on, and nothing of it seems held back.
+    assert_eq!(room.say(1, "hello").len(), 2);
+}
+
+#[test]
+fn who_left_or_comes_later_gets_nothing_of_a_file() {
+    let mut room = pair();
+    room.enter(person(3, "eve"));
+    let send = |room: &mut Room| room.here.get_mut(&1).unwrap().tell(ALL, b"part").unwrap();
+    let early = send(&mut room);
+    // Nothing is said in between, so these keys follow from the chat alone.
+    room.enter(person(4, "kim"));
+    let kim = room.here.get_mut(&4).unwrap();
+    assert_eq!(kim.receive(1, &early), Got::Refused);
+    let before = send(&mut room);
+    let mut eve = room.leave(3);
+    let after = send(&mut room);
+    assert_eq!(eve.receive(1, &before), Got::File(b"part".into()));
+    assert_eq!(eve.receive(1, &after), Got::Refused);
+    for who in [2, 4] {
+        let person = room.here.get_mut(&who).unwrap();
+        assert_eq!(person.receive(1, &after), Got::File(b"part".into()));
+        assert_eq!(person.receive(1, &before), Got::Refused, "of before");
+    }
+}
+
+#[test]
+fn a_key_for_files_is_never_used_twice_for_the_same_count() {
+    let mut room = pair();
+    let ann = room.here.get_mut(&1).unwrap();
+    let mut heads = std::collections::BTreeSet::new();
+    for step in 0..30 {
+        assert!(heads.insert(ann.tell(2, b"x").unwrap()[6..6 + HEAD].to_vec()));
+        match step % 3 {
+            0 => ann.ours.next(),
+            1 => ann.ours.renew(),
+            _ => {}
+        }
+    }
+    // Without new keys after somebody left, nothing goes out any more.
+    ann.ours.chat.count = u32::MAX;
+    assert_eq!(ann.tell(2, b"x"), None);
 }
