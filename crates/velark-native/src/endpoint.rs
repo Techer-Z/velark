@@ -22,6 +22,8 @@ use zeroize::Zeroizing;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const HANDSHAKE_RETRY: Duration = Duration::from_millis(250);
+/// The longest pause between two tries. If it kept doubling, five would be all.
+const HANDSHAKE_SLOWEST: Duration = Duration::from_millis(500);
 /// Seconds after a dial's message arrived in which another INIT of it may be valid: the
 /// client can ask for cookies until its handshake times out, and one lasts 10 seconds.
 const DIAL_LIFETIME: u32 = 20;
@@ -1229,7 +1231,7 @@ impl Entry {
             Kind::Dialing(d) if d.deadline <= now => Err(LATE),
             Kind::Dialing(d) => {
                 d.due = true;
-                d.retry = d.retry * 2;
+                d.retry = (d.retry * 2).min(HANDSHAKE_SLOWEST);
                 d.retry_at = now + d.retry;
                 Ok(())
             }
@@ -1251,7 +1253,6 @@ mod tests {
         let config = Config::new(Identity::generate().unwrap(), vec![]);
         let mut endpoint = Endpoint::new(start, config).unwrap();
         let key = Identity::generate().unwrap().public();
-        let addr = |port| SocketAddr::from(([127, 0, 0, 1], port));
         let offset = |i| time::Duration::from_micros(i as u64);
         let mut out = [0; MAX_DATAGRAM];
         let mut ids = vec![];
@@ -1288,6 +1289,56 @@ mod tests {
             assert_eq!(endpoint.poll_transmit(at, &mut out).unwrap().1, addr(port));
             assert!(endpoint.poll_transmit(at, &mut out).is_none());
         }
+    }
+
+    #[test]
+    fn a_dial_gets_through_where_much_is_lost() {
+        let start = time::Instant::now();
+        let mut dice = crate::sim::net::Rng(77);
+        let delay = time::Duration::from_millis(40);
+        let (client, server) = (addr(1), addr(2));
+        let mut failed = 0;
+        for _ in 0..2000 {
+            let (c, s) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+            let to = s.public();
+            let config = Config::new(s, vec![]).allow(c.public());
+            let config = [Config::new(c, vec![]), config];
+            let mut ends = config.map(|c| Endpoint::new(start, c).unwrap());
+            ends[0].connect(start, server, to).unwrap();
+            let mut wire = std::collections::VecDeque::<(time::Instant, usize, Vec<u8>)>::new();
+            let (mut now, mut met) = (start, [false; 2]);
+            while met != [true; 2] && now < start + time::Duration::from_secs(6) {
+                let mut out = [0; MAX_DATAGRAM];
+                let mut leaving = vec![];
+                while wire.front().is_some_and(|(at, ..)| *at <= now) {
+                    let (_, to, mut data) = wire.pop_front().unwrap();
+                    let from = [server, client][to];
+                    let hear = |e: Event<'_>| met[to] |= matches!(e, Event::Connected { .. });
+                    if let Some(n) = ends[to].receive(now, from, &mut data, &mut out, hear) {
+                        leaving.push((1 - to, out[..n].to_vec()));
+                    }
+                }
+                for (i, end) in ends.iter_mut().enumerate() {
+                    end.on_timeout(now, |_| {});
+                    while let Some((n, _)) = end.poll_transmit(now, &mut out) {
+                        leaving.push((1 - i, out[..n].to_vec()));
+                    }
+                }
+                for (to, data) in leaving {
+                    if !dice.chance(30.0) {
+                        wire.push_back((now + delay, to, data));
+                    }
+                }
+                now += time::Duration::from_millis(5);
+            }
+            failed += u32::from(met != [true; 2]);
+        }
+        println!("30 % loss: {failed} of 2000 dials failed");
+        assert!(failed <= 10, "{failed} of 2000 dials failed");
+    }
+
+    fn addr(port: u16) -> SocketAddr {
+        ([127, 0, 0, 1], port).into()
     }
 
     /// More tokens are used than the server can remember. None of them may work again.
