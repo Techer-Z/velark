@@ -11,7 +11,7 @@ use crate::{
     bitrate::{Estimator, for_listeners},
     event::Event,
     handle::{Handle, Room},
-    hello::{Agreed, Limits, VIDEO_FEEDBACK},
+    hello::{Agreed, DATA, Limits, VIDEO_FEEDBACK},
     jitter::{Frame, Jitter, newer},
     part::{MemberId, Membership, Out, Part, PeerId, Role, RoomId, Violation},
     video::{Chain, FrameKind},
@@ -34,6 +34,8 @@ const VIDEO: u8 = 0x43;
 /// A video frame that says what it needs.
 const CHAINED: u8 = 0x44;
 const NEED_KEY: u8 = 0x45;
+/// Only with a peer that has `DATA`, as `HEARD_DATA` and all else about such a stream.
+const QUICK: u8 = 0x46;
 // From the server. Kinds of their own, so that neither can pass for the other.
 const OPENED: u8 = 0x48;
 const CLOSED: u8 = 0x49;
@@ -43,12 +45,14 @@ const HEARD_VIDEO: u8 = 0x4b;
 const HEARD_CHAINED: u8 = 0x4c;
 const KEY_WANTED: u8 = 0x4d;
 const BITRATE: u8 = 0x4e;
+const HEARD_DATA: u8 = 0x4f;
 
 /// Kind, room, member, stream, number and capture time of a relayed frame.
 const HEADER: usize = 1 + 2 + 4 + 2 + 4 + 8;
 /// What fits the voice and video channels once the server has added its header.
 const MAX_VOICE: usize = 2 * 1024 - HEADER;
 const MAX_VIDEO: usize = 256 * 1024 - HEADER;
+const MAX_DATA: usize = 16 * 1024 - HEADER;
 /// What a chained frame needs beside: the number of the frame it builds on, and its kind.
 const CHAIN: usize = 4 + 1;
 /// How often the server works out what the listeners can take.
@@ -97,24 +101,31 @@ pub enum StreamKind {
     Voice,
     /// Frames of at most 256 KiB less 21 bytes. The newest wins and nothing waits.
     Video,
+    /// Anything else that is only of use at once, in pieces of at most 16 KiB less 21 bytes:
+    /// positions, pointers, input, sensors. Every piece that arrives is handed over at once
+    /// and once, also after a later one. `Frame::number` tells the order.
+    Data,
 }
 impl StreamKind {
     fn max_frame(self) -> usize {
         match self {
             Self::Voice => MAX_VOICE,
             Self::Video => MAX_VIDEO,
+            Self::Data => MAX_DATA,
         }
     }
     fn byte(self) -> u8 {
         match self {
             Self::Voice => 0,
             Self::Video => 1,
+            Self::Data => 2,
         }
     }
     fn from_byte(byte: u8) -> Option<Self> {
         match byte {
             0 => Some(Self::Voice),
             1 => Some(Self::Video),
+            2 => Some(Self::Data),
             _ => None,
         }
     }
@@ -122,6 +133,7 @@ impl StreamKind {
         match self {
             Self::Voice => Channel::Voice,
             Self::Video => Channel::Video,
+            Self::Data => Channel::Data,
         }
     }
 }
@@ -144,6 +156,8 @@ pub enum Route {
 pub enum StreamError {
     /// This client is not in the room, or this is a server.
     NotInRoom,
+    /// The server has a version that does not know this kind.
+    Unsupported,
     /// As many streams are open as `Limits::streams` allows.
     TooMany,
     /// Streams were opened too often. Try again in a second.
@@ -491,6 +505,8 @@ pub(crate) struct Streams {
     lingering: BTreeSet<(Instant, PeerId, u16)>,
     /// Clients that have `VIDEO_FEEDBACK`.
     modern: BTreeSet<PeerId>,
+    /// Those that know streams of data. Nobody else is told of one.
+    quick: BTreeSet<PeerId>,
     listeners: BTreeMap<PeerId, Listener>,
     advise_at: Option<Instant>,
 
@@ -531,6 +547,7 @@ impl Streams {
             incoming: BTreeMap::new(),
             closed: VecDeque::new(),
             modern: BTreeSet::new(),
+            quick: BTreeSet::new(),
             listeners: BTreeMap::new(),
             advise_at: None,
             feedback: false,
@@ -559,6 +576,9 @@ impl Streams {
         out: &mut Out,
     ) -> Result<(StreamId, Over, Arc<AtomicU64>), StreamError> {
         let &(server, _) = self.rooms.get(&room).ok_or(StreamError::NotInRoom)?;
+        if !self.knows(server, kind) {
+            return Err(StreamError::Unsupported);
+        }
         self.sweep(out);
         if self.local.len() >= self.most {
             return Err(StreamError::TooMany);
@@ -612,6 +632,7 @@ impl Streams {
         let kind = match local.kind {
             StreamKind::Voice => VOICE,
             StreamKind::Video => VIDEO,
+            StreamKind::Data => QUICK,
         };
         let chain = chain.filter(|_| self.feedback);
         let mut message = Vec::with_capacity(17 + CHAIN + data.len());
@@ -654,6 +675,12 @@ impl Streams {
             }
             !over
         });
+    }
+
+    /// Whether this peer may hear of such a stream. Another kind than it knows would end its
+    /// session.
+    fn knows(&self, peer: PeerId, kind: StreamKind) -> bool {
+        kind != StreamKind::Data || self.quick.contains(&peer)
     }
 
     // ---- what a server does ----
@@ -714,9 +741,10 @@ impl Streams {
                 self.close_later(now, peer, room, id, out);
                 Ok(())
             }
-            VOICE | VIDEO | CHAINED => {
+            VOICE | VIDEO | CHAINED | QUICK => {
                 let media = match kind {
                     VOICE => StreamKind::Voice,
+                    QUICK => StreamKind::Data,
                     _ => StreamKind::Video,
                 };
                 let header = r.bytes(12).ok_or(Violation)?;
@@ -853,7 +881,7 @@ impl Streams {
             return;
         }
         for (&(_, other), m) in members_of(&self.members, room) {
-            if other != member {
+            if other != member && self.knows(m.peer, kind) {
                 out.send(m.peer, Channel::Messages, opened(room, member, id, kind));
             }
         }
@@ -915,7 +943,7 @@ impl Streams {
         }
         let (room, member) = (source.room, source.member);
         for (&(_, other), m) in members_of(&self.members, room) {
-            if other != member {
+            if other != member && self.knows(m.peer, source.kind) {
                 let mut message = vec![CLOSED];
                 message.extend(room.0.to_be_bytes());
                 message.extend(member.0.to_be_bytes());
@@ -995,11 +1023,13 @@ impl Streams {
         let plain = match kind {
             StreamKind::Voice => HEARD_VOICE,
             StreamKind::Video => HEARD_VIDEO,
+            StreamKind::Data => HEARD_DATA,
         };
         let (mut old, mut new) = (None, None);
         // One copy for every listener.
         for (&(_, other), m) in members_of(&self.members, room) {
-            if other == member || heard_by.as_ref().is_some_and(|l| !l.contains(&other)) {
+            let deaf = kind == StreamKind::Data && !self.quick.contains(&m.peer);
+            if other == member || deaf || heard_by.as_ref().is_some_and(|l| !l.contains(&other)) {
                 continue;
             }
             let listener = self.listeners.get_mut(&m.peer);
@@ -1228,7 +1258,7 @@ impl Streams {
                 continue;
             };
             for (&id, s) in &speaker.sources {
-                if s.room == room && !s.muted {
+                if s.room == room && !s.muted && self.knows(peer, s.kind) {
                     out.send(peer, Channel::Messages, opened(room, other, id, s.kind));
                 }
             }
@@ -1270,9 +1300,10 @@ impl Streams {
                     self.finish(now, key);
                 }
             }
-            HEARD_VOICE | HEARD_VIDEO | HEARD_CHAINED => {
+            HEARD_VOICE | HEARD_VIDEO | HEARD_CHAINED | HEARD_DATA => {
                 let media = match kind {
                     HEARD_VOICE => StreamKind::Voice,
+                    HEARD_DATA => StreamKind::Data,
                     _ => StreamKind::Video,
                 };
                 let number = r.u32().ok_or(Violation)?;
@@ -1310,7 +1341,8 @@ impl Streams {
                     for frame in show {
                         stream.hand_over(key, media, frame, out);
                     }
-                } else if stream.last.is_none_or(|n| newer(number, n)) {
+                } else if media == StreamKind::Data || stream.last.is_none_or(|n| newer(number, n))
+                {
                     stream.hand_over(key, media, frame, out);
                 } else {
                     stream.stats.late += 1;
@@ -1482,6 +1514,12 @@ impl Incoming {
     /// Give one frame to the application and count what was passed over.
     fn hand_over(&mut self, key: Key, kind: StreamKind, frame: Frame, out: &mut Out) {
         if let Some(last) = self.last {
+            if !newer(frame.number, last) {
+                // Data that was overtaken, and counted as lost by what did that.
+                self.stats.lost = self.stats.lost.saturating_sub(1);
+                self.stats.played += 1;
+                return out.event(heard(self.room.clone(), key, kind, frame));
+            }
             let gap = frame.number.wrapping_sub(last).wrapping_sub(1);
             // A huge one is a sender that jumped, not so many frames.
             self.stats.lost += u64::from(gap.min(1000));
@@ -1525,6 +1563,9 @@ fn closed(room: Room, (_, from, stream): Key) -> Event {
 
 impl Part for Streams {
     fn came(&mut self, _now: Instant, peer: PeerId, agreed: &Agreed, _out: &mut Out) {
+        if agreed.features & DATA != 0 {
+            self.quick.insert(peer);
+        }
         let modern = agreed.features & VIDEO_FEEDBACK != 0;
         match self.role {
             Role::Server if modern => {
@@ -1565,6 +1606,7 @@ impl Part for Streams {
         }
     }
     fn gone(&mut self, _now: Instant, peer: PeerId, out: &mut Out) {
+        self.quick.remove(&peer);
         match self.role {
             Role::Server => {
                 let rooms: Vec<_> = (self
@@ -1628,7 +1670,14 @@ mod tests {
     }
     impl Call {
         fn new(seed: u64, clients: usize, link: Link) -> Self {
+            Self::with_old(seed, clients, link, &[])
+        }
+        /// The nodes in `old` are from before there were any features.
+        fn with_old(seed: u64, clients: usize, link: Link, old: &[usize]) -> Self {
             let mut w = World::new(seed, clients, link);
+            for &i in old {
+                w.nodes[i].hub.without_features();
+            }
             let connected = |e: &Event| match e {
                 Event::Connected { peer, .. } => Some(*peer),
                 _ => None,
@@ -1765,6 +1814,107 @@ mod tests {
         took.sort();
         let percent = 100.0 * played.len() as f64 / f64::from(frames);
         (percent, took[took.len() - 1], took[took.len() / 2])
+    }
+
+    #[test]
+    fn data_is_handed_over_at_once_and_every_piece_once() {
+        for seed in 1..=20 {
+            let mut call = Call::new(seed, 3, Link::bad(5));
+            let stream = call.open(1, StreamKind::Data);
+            let mut sent = vec![];
+            for i in 0..500 {
+                sent.push(call.w.now);
+                call.push(1, &stream, i, Duration::ZERO);
+                call.run(4 * MS);
+            }
+            call.run(Duration::from_secs(1));
+            for listener in [2, 3] {
+                let got = call.frames(listener);
+                let mut numbers: Vec<_> = got.iter().map(|g| g.0).collect();
+                assert!(!numbers.is_sorted(), "nothing was overtaken");
+                numbers.sort();
+                numbers.dedup();
+                assert_eq!(numbers.len(), got.len(), "seed {seed}: one came twice");
+                // Both legs lose some, and little of that comes a second time.
+                assert!(got.len() >= 430, "seed {seed}: {} of 500", got.len());
+                let mut took: Vec<_> = got.iter().map(|&(n, at)| at - sent[n as usize]).collect();
+                took.sort();
+                // Two legs of 20 to 60 ms, and no waiting for anything.
+                let median = took[took.len() / 2];
+                assert!(median < 90 * MS, "seed {seed}: {median:?}");
+                let key = (ROOM, member(1), stream.0.0);
+                let stats = call.with(listener, |s, _, _| s.stats(key)).unwrap();
+                assert_eq!(stats.played, got.len() as u64);
+                let newest = u64::from(*numbers.last().unwrap()) + 1;
+                let first = u64::from(got[0].0);
+                let missing = newest - stats.played;
+                assert!(
+                    stats.lost.abs_diff(missing) <= first,
+                    "{stats:?}, {missing} missing"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn who_does_not_know_data_hears_nothing_of_it() {
+        // Node 2 is old. Node 3 joins later and is old as well.
+        let mut call = Call::with_old(5, 4, Link::good(), &[2, 3]);
+        call.moved(3, false);
+        let mic = call.open(1, StreamKind::Voice);
+        let stream = call.open(1, StreamKind::Data);
+        for i in 0..20 {
+            call.push(1, &stream, i, Duration::ZERO);
+            call.push(1, &mic, i, i * 20 * MS);
+            call.run(20 * MS);
+        }
+        call.join(3);
+        call.run(200 * MS);
+        call.with(1, |s, _, out| s.close(stream.0, &stream.1, out));
+        call.run(Duration::from_secs(2));
+        let opened = |call: &Call, i| {
+            call.count(i, |e| {
+                matches!(
+                    e,
+                    Event::StreamOpened {
+                        kind: StreamKind::Data,
+                        ..
+                    }
+                )
+            })
+        };
+        assert_eq!([0, 2, 3, 4].map(|i| opened(&call, i)), [1, 0, 0, 1]);
+        let quick = |e: &Event| {
+            matches!(
+                e,
+                Event::Stream {
+                    kind: StreamKind::Data,
+                    ..
+                }
+            )
+        };
+        assert_eq!([2, 3, 4].map(|i| call.count(i, quick)), [0, 0, 20]);
+        let voice = |e: &Event| {
+            matches!(
+                e,
+                Event::Stream {
+                    kind: StreamKind::Voice,
+                    ..
+                }
+            )
+        };
+        assert_eq!(call.count(2, voice), 20);
+        assert_eq!(call.w.nodes[0].hub.sessions(), 4, "somebody was put out");
+        // An old server says so at once.
+        let mut call = Call::with_old(6, 1, Link::good(), &[0]);
+        let opened = call.with(1, |s, now, out| s.open(now, ROOM, StreamKind::Data, out));
+        assert_eq!(opened.map(|_| ()).unwrap_err(), StreamError::Unsupported);
+        call.with(1, |s, now, out| {
+            s.open(now, ROOM, StreamKind::Voice, out).map(|_| ())
+        })
+        .unwrap();
+        call.run(Duration::from_secs(1));
+        assert_eq!(call.w.nodes[0].hub.sessions(), 1);
     }
 
     /// Two legs of 20 ms each.
@@ -2116,7 +2266,7 @@ mod tests {
         let cases: [&[Vec<u8>]; 9] = [
             &[open(0, 0)],
             &[open(2, 0), open(2, 0)],
-            &[open(1, 2)],
+            &[open(1, 3)],
             &[bytes(&[&open(1, 0), &[0]])],
             &[close(1)],
             &[open(1, 0), close(2)],

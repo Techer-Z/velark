@@ -91,6 +91,7 @@ declares these for every session. Applications do not use the engine's channels 
 | 5 | unordered, 250 ms | 96 | Video frames |
 | 6 | reliable | 160 | Large state snapshots |
 | 7 | reliable | 192 | Pipes, only with a peer that has feature bit 2 |
+| 8 | unordered, 150 ms | 40 | Frames of data, only with a peer that has feature bit 3 |
 
 * **State does not use a `latest` channel.** Such a channel keeps one message, so a
   newer value of one key would throw away the value of another. State has versions of its own.
@@ -109,8 +110,8 @@ state that one room may hold. Peers use the lower
 version and the features both have. Without a common version the session closes with a code
 that says so. Fields that a later version adds at the end are ignored.
 
-Bit 1 says that the peer accepts 512 segments of room messages at once, and bit 2 that it
-knows pipes and their channel, see below. Bit 0 is video feedback: the message kinds `0x44`, `0x45`, `0x4c`, `0x4d`
+Bit 1 says that the peer accepts 512 segments of room messages at once, bit 2 that it
+knows pipes and their channel, and bit 3 the same for streams of data, see below. Bit 0 is video feedback: the message kinds `0x44`, `0x45`, `0x4c`, `0x4d`
 and `0x4e` below. A kind that a peer does not know ends its session, so they are sent only
 to a peer that has the bit. So the version stays 1: a node from before them is never sent
 one. An older listener gets chained frames as plain video (`0x4b`), and a client of an older
@@ -184,7 +185,8 @@ that takes 150 ms longer than the shortest time of the last 20 to 40 seconds. So
 stay short, and pipes take turns by the message.
 
 **Streams.** Only clients open them. The client gives each a stream id (2), from 1 upwards, not
-used again in the session. A kind (1) is 0 for voice and 1 for video.
+used again in the session. A kind (1) is 0 for voice, 1 for video and 2 for data. Nothing about
+a stream of data is sent to a peer without feature bit 3.
 
 | Kind byte | Message | Channel | Layout after the kind byte |
 | ---: | --- | ---: | --- |
@@ -202,8 +204,10 @@ used again in the session. A kind (1) is 0 for voice and 1 for video.
 | `0x45` | a key frame is needed | 2 | room (2), stream (2), member (4) |
 | `0x4d` | a key frame is wanted, from the server | 2 | room (2), stream (2) |
 | `0x4e` | bit rate, from the server | 2 | room (2), stream (2), bits a second (4) |
+| `0x46` | data frame | 8 | as `0x42` |
+| `0x4f` | data frame, from the server | 8 | as `0x4a` |
 
-`0x40` to `0x45` go from client to server. The server stamps the member id of the sender. Each
+`0x40` to `0x46` go from client to server. The server stamps the member id of the sender. Each
 kind is valid on its channel only. The capture time is in microseconds of the sender's clock,
 from an arbitrary start, so only differences mean anything. The frame number wraps around.
 
@@ -212,7 +216,7 @@ it belongs to. Frames do not: one may arrive before its open, which creates the 
 after its close. Frames for a room that the receiver is not in are ignored.
 
 * **Linger.** After a close, server and receiver each take late frames for 250 ms, then none.
-* **Frame size.** Voice data up to 2027 bytes, video data up to 256 KiB less 21 bytes.
+* **Frame size.** Voice data up to 2027 bytes, data up to 16 KiB less 21 bytes, video data up to 256 KiB less 21 bytes.
 * **Ration.** Of each client the server relays 1000 frames a second (1000 at once) and 8 MB of
   relayed messages a second (4 MB at once), over all its streams. The rest is dropped.
 * **Opens.** A client opens 16 at once and then one a second. The server announces 48 at once
@@ -222,7 +226,8 @@ after its close. Frames for a room that the receiver is not in are ignored.
   one silent for longest to make room. A voice stream holds at most 64 frames and 64 KiB.
 * **Playout.** The jitter buffer covers 95 in a hundred recent frames. A frame plays at most
   150 ms after it arrived, and at most 150 ms after the fastest recent path could have brought
-  it. Video is not delayed, and a frame older than one shown is dropped.
+  it. Video is not delayed, and a frame older than one shown is dropped. Data is not delayed
+  either, and nothing of it is dropped on arrival.
 
 ## Bit rate
 

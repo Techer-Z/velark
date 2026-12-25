@@ -171,7 +171,7 @@ impl Hub {
         let (&kind, body) = message.split_first().ok_or(Violation)?;
         // A node of before these does not know the kinds.
         #[cfg(test)]
-        if self.hello.features == 0 && matches!(kind, 0x44 | 0x45 | 0x4c | 0x4d | 0x4e | 0x50..) {
+        if self.hello.features == 0 && matches!(kind, 0x44 | 0x45 | 0x46 | 0x4c | 0x4d | 0x4e..) {
             return Err(Violation);
         }
         let area = Area::of(kind, channel).ok_or(Violation)?;
@@ -304,7 +304,10 @@ impl Hub {
     /// offered again until acknowledged, so those channels tolerate a full queue.
     pub fn refused(&mut self, conn: ConnId, channel: Channel, error: SendError) {
         if error == SendError::Full
-            && matches!(channel, Channel::Voice | Channel::Video | Channel::State)
+            && matches!(
+                channel,
+                Channel::Voice | Channel::Video | Channel::State | Channel::Data
+            )
         {
             return;
         }
