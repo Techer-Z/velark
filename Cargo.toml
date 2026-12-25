@@ -4,6 +4,16 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT"
 publish = false
+# Handshakes are many times slower unoptimised, too slow for tests with thousands.
+[profile.dev.package.curve25519-dalek]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3
+[profile.dev.package.chacha20]
+opt-level = 3
+[profile.dev.package.poly1305]
+opt-level = 3
+
 [dependencies]
 bytes = "1"
 quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring", "bloom"] }
