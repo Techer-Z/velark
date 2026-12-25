@@ -149,7 +149,7 @@ acceptable.
 * An unknown INIT version is ignored. The number and the prologue change with every
   incompatible change of the format, so ends that differ time out instead of misreading
   each other.
-* The client retries INIT after 250 ms, doubling, and gives up after 5 seconds.
+* The client retries INIT after 250 ms, then every 500 ms, and gives up after 5 seconds.
   The server recognizes retries by source address including port, client id and
   nonce. It repeats the stored RESPONSE while that session is half-open.
 
