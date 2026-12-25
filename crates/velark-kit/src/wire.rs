@@ -24,6 +24,11 @@ pub(crate) const MAX_ROOM_MESSAGE: usize = 64 * 1024;
 /// Room messages that may be on the way to one peer. The session ends when they are more.
 pub(crate) const MESSAGES_WAITING: usize = 1 << 20;
 
+/// Segments of room messages that every version takes, and those that a peer with
+/// `hello::LONG_WAYS` takes: enough for 45 Mbit/s at 100 ms.
+const USUAL: usize = 128;
+pub(crate) const MANY: usize = 512;
+
 /// Both sides must use the same.
 pub(crate) fn channels() -> Vec<ChannelConfig> {
     use Channel::*;
@@ -37,7 +42,9 @@ pub(crate) fn channels() -> Vec<ChannelConfig> {
         reliable(Messages)
             .max_message(MAX_ROOM_MESSAGE)
             .priority(64)
-            .queue_bytes(MESSAGES_WAITING),
+            .queue_bytes(MESSAGES_WAITING)
+            .window(USUAL)
+            .accept(MANY),
         unordered(Voice, 150)
             .max_message(2 * KB)
             .priority(16)
