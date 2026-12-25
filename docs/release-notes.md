@@ -6,15 +6,16 @@ Ready-made programs. No Rust needed.
 
 If in doubt, wear headphones. The README in the package says more.
 
-## New in 0.6.0
+## New in 0.7.0
 
-* **Send files**, up to 1 GiB, with the **File** button or by dropping them on the window. They are end-to-end encrypted and only go to who presses **Save**. Voice and chat keep working meanwhile.
-* **Plug your headset in or out in a call**, and the sound goes on by itself. Before, it was gone until you joined again.
-* **Mute everyone**, with Ctrl+D or Cmd+D, and `/deaf` in the terminal.
-* A short, quiet chime when somebody comes, leaves, or writes while you look elsewhere. It can be switched off under **Sound**.
-* Fixed: an invite broken over two lines was refused, a link that ends in a bracket led to the wrong place, "AirPods" could pick "AirPods Max", a room could slow the window down with thousands of made-up people, and buttons lay over each other in a small window.
+Nothing new to click this time. The engine below got sturdier:
 
-**Everybody needs 0.6.0 to send and get files**, also who opened the room. Talking and writing works with 0.5.0. Invites stay the same.
+* **A lost sound packet can no longer use up memory for good.** On a bad line that could end the connection.
+* **Files keep their speed when a VPN starts or the network changes.** Between computers near each other they could drop to a twentieth of it, and stay there.
+* **The engine no longer takes a fast line for a slow one** when a program sends now and then. It waited longer than needed before it sent lost packets again.
+* **Late sound is skipped sooner on a line that is too slow**, and equally important kinds of data take turns instead of waiting for each other.
+
+It works together with 0.6.0, and invites stay the same. To send and get files, everybody needs 0.6.0 or newer.
 
 If you come from a version before 0.5.0: private rooms need a new invite, and older programs refuse it.
 
