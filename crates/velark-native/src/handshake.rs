@@ -398,6 +398,10 @@ impl<K: Copy + Eq + Hash> Spent<K> {
             order: VecDeque::new(),
         }
     }
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.order.len()
+    }
     pub fn contains(&self, key: &K) -> bool {
         self.known.contains(key)
     }
