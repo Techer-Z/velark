@@ -194,7 +194,8 @@ packets dropped by the full queue.
   the share of a single Reno flow, before it was 2.3 times. The two keep that queue full all
   the time, so no loss stands out from the rest.
 * **Weakness: large queues.** With 200 ms of queue Reno fills it, and this sender,
-  which avoids delay, gets less than its share.
+  which avoids delay, gets less than its share. Later versions compete there, see
+  [protocol.md](protocol.md#loss-detection-congestion-and-pacing).
 * **Unknown: links whose random losses come with delay**, such as Wi-Fi that repeats a
   packet several times before it gives up. Such losses can pass for a full queue and
   slow the sender down. The simulation has no such link.
