@@ -231,7 +231,7 @@ impl Net {
             let clump = self.link.clump.as_nanos();
             if clump > 0 {
                 let over = at.saturating_duration_since(self.start).as_nanos() % clump;
-                at += Duration::from_nanos((clump - over) as u64);
+                at += Duration::from_nanos(clump - over);
             }
             self.order += 1;
             self.flying

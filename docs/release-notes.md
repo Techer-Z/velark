@@ -6,10 +6,11 @@ Ready-made programs. No Rust needed.
 
 If in doubt, wear headphones. The README in the package says more.
 
-## New in 0.9.0
+## New in 0.10.0
 
-* **Files go up to three times as fast on fast lines over long distances.** On a line of 50 Mbit/s with a round trip of 100 ms: 35 Mbit/s, 13 before. Everybody involved needs 0.9.0 for that. Ordinary lines were full before and still are.
-* **The engine below is better with large data**, for those who build on it: it gets its share next to other downloads, a transfer that is alone no longer keeps the buffer of a slow line full, and fewer packets are taken for lost that were only late.
+* **Windows 11 no longer slows programs down that have no visible window.** It took the precise clock away from them after about three seconds. By what Microsoft writes that includes a minimised window, though only programs without any were measured. Files then crawled: on a line of 20 Mbit/s they went at about 6, and now at 19. All timing in a call runs on the same clock.
+* **Files go through pipes**, up to 2.7 times as fast on fast or long lines: 90 Mbit/s of 100 with a round trip of 50 ms, 60 before. While such a file fills the line, chat takes a little longer, 72 ms where it was 30. Everybody involved and the room need 0.10.0 for that. With older ones files go as before.
+* **The engine below** has pipes for any amount of data, and small data that goes at once or not at all, for those who build on it.
 
 These were measured in simulations and on one computer, not between two homes.
 
