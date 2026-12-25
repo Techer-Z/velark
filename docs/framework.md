@@ -191,7 +191,7 @@ Step 0 comes first and alone. After it, A to D touch separate files and can run 
 | Step | Files | Done when |
 | --- | --- | --- |
 | 0. Skeleton | `lib.rs`, `node.rs`, `hub.rs`, `part.rs`, `wire.rs`, `hello.rs`, `sim.rs` | Done. Two nodes say hello over real sockets and in simulation, and refuse a wrong version |
-| A. Rooms | `rooms.rs` | Join, refuse, leave, relay. A forged member id ends the session |
+| A. Rooms | `rooms.rs` | Done. Join, refuse, leave, relay. A forged member id ends the session |
 | B. State | `state.rs` | 100 members converge at 20 % loss. A late joiner gets a snapshot |
 | C. Calls | `calls.rs` | At most once under loss, repeats and reconnects. Deadlines and `Unknown` work |
 | D. Voice | `streams.rs` | Frames play in order at 10 % loss, and none late |

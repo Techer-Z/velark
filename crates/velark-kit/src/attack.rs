@@ -1,0 +1,132 @@
+//! What one member does must not cost another their session.
+use crate::{Event, Identity, JoinError, Limits, MemberId, Node, Reason, Room, RoomError};
+use std::{net::Ipv4Addr, time::Duration};
+use tokio::time::{sleep, timeout};
+
+async fn soon<T>(f: impl Future<Output = T>) -> T {
+    timeout(Duration::from_secs(20), f).await.expect("stuck")
+}
+/// A server and one client for each of `limits`.
+async fn nodes(server: Limits, limits: &[Limits]) -> (Node, Vec<Node>) {
+    let ids: Vec<_> = limits
+        .iter()
+        .map(|_| Identity::generate().unwrap())
+        .collect();
+    let keys: Vec<_> = ids.iter().map(Identity::public).collect();
+    let id = Identity::generate().unwrap();
+    let key = id.public();
+    let local = (Ipv4Addr::LOCALHOST, 0).into();
+    let server = Node::listen(local, id, keys, server).await.unwrap();
+    let mut clients = vec![];
+    for (id, limits) in ids.into_iter().zip(limits) {
+        let c = Node::connect(server.local_addr(), key, id, *limits);
+        clients.push(soon(c).await.unwrap());
+    }
+    (server, clients)
+}
+/// The room as the server and as the client has it, and the member id.
+async fn enter(server: &mut Node, client: &Node) -> (Room, Room, MemberId) {
+    let (mine, theirs) = tokio::join!(soon(client.join("a", b"")), async {
+        loop {
+            if let Event::JoinRequest(ask) = soon(server.next()).await.unwrap() {
+                return ask.accept().await.unwrap();
+            }
+        }
+    });
+    let mine = mine.unwrap();
+    let me = mine.me().await.unwrap();
+    (theirs, mine, me)
+}
+/// What a node hears until it is quiet for a while.
+async fn drain(node: &mut Node) -> Vec<Event> {
+    let mut all = vec![];
+    while let Ok(Ok(e)) = timeout(Duration::from_millis(700), node.next()).await {
+        all.push(e);
+    }
+    all
+}
+fn lost(events: &[Event]) -> Option<Reason> {
+    events.iter().find_map(|e| match e {
+        Event::Disconnected { reason, .. } => Some(*reason),
+        _ => None,
+    })
+}
+fn messages(events: &[Event]) -> usize {
+    events
+        .iter()
+        .filter(|e| matches!(e, Event::Message { .. }))
+        .count()
+}
+
+#[tokio::test]
+async fn a_burst_from_the_server_app_does_not_drop_members() {
+    let (mut server, mut c) = nodes(Limits::default(), &[Limits::default()]).await;
+    let (room, ..) = enter(&mut server, &c[0]).await;
+    for _ in 0..8 {
+        let _ = room.send(&[1; 60_000]).await;
+    }
+    let heard = drain(&mut c[0]).await;
+    assert_eq!((lost(&heard), messages(&heard)), (None, 8));
+}
+
+#[tokio::test]
+async fn what_one_member_says_does_not_drop_another() {
+    let l = Limits::default();
+    let (mut server, mut c) = nodes(l, &[l, l]).await;
+    let (_, talker, _) = enter(&mut server, &c[0]).await;
+    enter(&mut server, &c[1]).await;
+    drain(&mut server).await;
+    // The server application is busy for a moment.
+    for _ in 0..3 {
+        for _ in 0..4 {
+            talker.send(&[1; 60_000]).await.unwrap();
+        }
+        sleep(Duration::from_millis(300)).await;
+    }
+    // Now it catches up, with the loop of the design.
+    while let Ok(Ok(e)) = timeout(Duration::from_millis(500), server.next()).await {
+        if let Event::Message { room, from, body } = e {
+            room.send_to_others(from, &body).await.unwrap();
+        }
+    }
+    let heard = drain(&mut c[1]).await;
+    assert_eq!(lost(&heard), None, "{} of 12 arrived", messages(&heard));
+}
+
+#[tokio::test]
+async fn a_client_that_sends_ten_large_messages_stays() {
+    let (mut server, mut c) = nodes(Limits::default(), &[Limits::default()]).await;
+    let (_, room, _) = enter(&mut server, &c[0]).await;
+    for _ in 0..10 {
+        let _ = room.send(&[1; 60_000]).await;
+    }
+    let at_server = drain(&mut server).await;
+    let at_client = drain(&mut c[0]).await;
+    assert_eq!((lost(&at_client), messages(&at_server)), (None, 10));
+}
+
+#[tokio::test]
+async fn a_member_that_takes_little_does_not_silence_the_others() {
+    let l = Limits::default();
+    let mut small = l;
+    small.message = 10;
+    let (mut server, mut c) = nodes(l, &[l, l, small]).await;
+    let (room, _, speaker) = enter(&mut server, &c[0]).await;
+    enter(&mut server, &c[1]).await;
+    let kept_out = soon(c[2].join("a", b"")).await.map(|_| ());
+    assert_eq!(kept_out, Err(JoinError::LimitsTooSmall));
+    let sent = room.send_to_others(speaker, &[1; 100]).await;
+    let heard = messages(&drain(&mut c[1]).await);
+    assert_eq!((sent, heard), (Ok::<_, RoomError>(()), 1));
+}
+
+#[tokio::test]
+async fn closing_delivers_what_was_sent_before() {
+    let (mut server, mut c) = nodes(Limits::default(), &[Limits::default()]).await;
+    let (_, room, _) = enter(&mut server, &c[0]).await;
+    for _ in 0..3 {
+        room.send(&[1; 60_000]).await.unwrap();
+    }
+    soon(c.pop().unwrap().close()).await;
+    assert_eq!(messages(&drain(&mut server).await), 3);
+}
