@@ -759,6 +759,40 @@ fn session_queue_is_shared_and_released_by_acks() {
     assert_eq!(delivered, [1, 6]);
 }
 
+/// A lost message that nothing can bring back in time must not hold its space for good.
+#[test]
+fn an_expired_message_makes_room_for_other_channels() {
+    let age = (150 * MS).into();
+    let channels = [
+        ChannelConfig::unordered(1).max_age(age),
+        ChannelConfig::reliable(2),
+    ];
+    let mut net = Net::new(&channels, Link::clean(50 * MS), 4);
+    net.conn(0).tuning.session_queue_bytes = 4096;
+    assert!(net.send(0, 2, &numbered(0, 10)));
+    net.run_for(500 * MS);
+    net.link.loss = Loss::Random(100.0);
+    assert!(net.send(0, 1, &numbered(1, 1000)));
+    net.link.loss = Loss::Random(0.0);
+    for i in 2..8 {
+        net.run_for(5 * MS);
+        assert!(net.send(0, 2, &numbered(i, 10)));
+    }
+    net.run_for(Duration::from_secs(5));
+    assert!(net.inbox[1].iter().all(|m| m.number != 1));
+    assert!(net.send(0, 2, &numbered(9, 4000)));
+
+    // Nor may it stay while its own channel goes on.
+    net.run_for(500 * MS);
+    for i in 10..30 {
+        net.link.loss = Loss::Random(if i == 12 { 100.0 } else { 0.0 });
+        assert!(net.send(0, 1, &numbered(i, 100)));
+        net.run_for(20 * MS);
+    }
+    net.run_for(500 * MS);
+    assert_eq!(net.conn(0).stats().queued_bytes, 0);
+}
+
 #[test]
 fn replacing_media_only_reclaims_its_own_budget() {
     for media in [ChannelConfig::latest(7), ChannelConfig::unordered(7)] {
