@@ -737,7 +737,7 @@ mod with_tokio {
                     .endpoint
                     .receive_at(now, from, datagram, &mut core.tx, &mut *sink);
                 if let Some(n) = reply {
-                    // Only handshakes are answered here. A full buffer loses one.
+                    // Only handshakes and lost goodbyes are answered here. A full buffer loses one.
                     lossy(socket.try_send_to(&core.tx[..n], from));
                 }
             })
