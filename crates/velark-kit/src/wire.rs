@@ -1,4 +1,5 @@
 //! Channels, message kinds, reading and writing.
+use crate::pipes::{CHUNK, MOST_WINDOW};
 use std::time::Duration;
 use velark_native::ChannelConfig;
 
@@ -16,6 +17,8 @@ pub(crate) enum Channel {
     Video = 5,
     /// Large state snapshots.
     Bulk = 6,
+    /// Pipes, only with a peer that has `hello::PIPES`.
+    Pipes = 7,
 }
 
 /// Largest room message with its header.
@@ -23,6 +26,12 @@ pub(crate) const MAX_ROOM_MESSAGE: usize = 64 * 1024;
 
 /// Room messages that may be on the way to one peer. The session ends when they are more.
 pub(crate) const MESSAGES_WAITING: usize = 1 << 20;
+
+/// The same for pipes, which keep below it by themselves.
+const PIPES_WAITING: usize = 1 << 20;
+const _: () = assert!(MOST_WINDOW < PIPES_WAITING);
+/// All channels together.
+pub(crate) const SESSION_WAITING: usize = 2 << 20;
 
 /// Both sides must use the same.
 pub(crate) fn channels() -> Vec<ChannelConfig> {
@@ -51,6 +60,12 @@ pub(crate) fn channels() -> Vec<ChannelConfig> {
             .priority(96)
             .queue_bytes(512 * KB),
         reliable(Bulk).max_message(MAX_ROOM_MESSAGE).priority(160),
+        // Enough segments for 45 Mbit/s at 100 ms.
+        reliable(Pipes)
+            .max_message(CHUNK + 5)
+            .priority(192)
+            .queue_bytes(PIPES_WAITING)
+            .window(512),
     ]
 }
 
@@ -62,6 +77,7 @@ pub(crate) enum Area {
     State,
     Calls,
     Streams,
+    Pipes,
 }
 impl Area {
     /// The area of a kind, if it may arrive on this channel.
@@ -76,6 +92,9 @@ impl Area {
             (4, 2) if matches!(kind, 0x40 | 0x41 | 0x48 | 0x49) => Self::Streams,
             (4, 3) if matches!(kind, 0x42 | 0x4a) => Self::Streams,
             (4, 5) if matches!(kind, 0x43 | 0x4b) => Self::Streams,
+            // What the reader says does not wait behind data that goes the same way.
+            (5, 7) if kind <= 0x53 => Self::Pipes,
+            (5, 1) if (0x54..=0x57).contains(&kind) => Self::Pipes,
             _ => return None,
         })
     }
@@ -115,7 +134,7 @@ mod tests {
     fn channels_have_the_ids_and_limits_that_the_design_promises() {
         let all = channels();
         let ids: Vec<_> = all.iter().map(|c| c.id).collect();
-        assert_eq!(ids, [0, 1, 2, 3, 4, 5, 6]);
+        assert_eq!(ids, [0, 1, 2, 3, 4, 5, 6, 7]);
         let identity = velark_native::Identity::generate().unwrap();
         let config = velark_native::Config::new(identity, all);
         let held = config.receive_memory_per_session();
@@ -140,6 +159,10 @@ mod tests {
             };
             assert_eq!(on, expected, "{kind:#x}");
         }
-        assert!((0..=255).all(|channel| Area::of(0x50, channel).is_none()));
+        assert_eq!(Area::of(0x51, Channel::Pipes as u8), Some(Area::Pipes));
+        assert_eq!(Area::of(0x51, Channel::Calls as u8), None);
+        assert_eq!(Area::of(0x57, Channel::Calls as u8), Some(Area::Pipes));
+        assert_eq!(Area::of(0x57, Channel::Pipes as u8), None);
+        assert!((0..=255).all(|channel| Area::of(0x60, channel).is_none()));
     }
 }

@@ -6,8 +6,10 @@ use std::time::Duration;
 const VERSION: u16 = 1;
 /// The oldest version this one can still speak.
 const OLDEST: u16 = 1;
-/// Optional abilities, one bit each. There are none yet.
-const FEATURES: u32 = 0;
+/// It knows pipes and their channel.
+pub(crate) const PIPES: u32 = 4;
+/// Optional abilities, one bit each.
+const FEATURES: u32 = PIPES;
 /// How long a session may last without agreement.
 pub(crate) const PATIENCE: Duration = Duration::from_secs(10);
 

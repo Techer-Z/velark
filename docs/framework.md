@@ -86,7 +86,8 @@ declares these for every session. Applications do not use the engine's channels 
 | 3 | unordered, 150 ms | 16 | Voice frames |
 | 4 | unordered, 200 ms | 48 | State updates and their acknowledgements |
 | 5 | unordered, 250 ms | 96 | Video frames |
-| 6 | reliable | 160 | Large state snapshots, later files |
+| 6 | reliable | 160 | Large state snapshots |
+| 7 | reliable | 192 | Pipes, only with a peer that has feature bit 2 |
 
 * **State does not use a `latest` channel.** Such a channel keeps one message, so a
   newer value of one key would throw away the value of another. State has versions of its own.
@@ -102,7 +103,9 @@ bytes. A `serde` feature adds typed helpers on top and does not change the forma
 **Hello**, first message on channel 0 in both directions: kit version (2), feature bits (4),
 largest room message accepted (4), most calls in flight accepted (2). Peers use the lower
 version and the features both have. Without a common version the session closes with a code
-that says so. Fields that a later version adds at the end are ignored.
+that says so. Fields that a later version adds at the end are ignored. Feature bit 2 says that
+a node knows pipes and their channel, see below. A kind that a peer does not know ends its
+session, so it is only sent what it has the bit for.
 
 **Welcome** answers a hello and is empty. A peer sends nothing else before the welcome,
 because channels do not wait for each other: a call could overtake a hello that got lost.
@@ -126,6 +129,30 @@ behind the oldest remembered removal, gets a full snapshot on channel 6.
 milliseconds (4), and up to 60,000 bytes. An answer holds the id, a status and a body. The
 server drops requests whose time ran out before they started, and says so. A cancelled call
 may still have run.
+
+**Pipes.** Either side opens them. The writer gives each an id (4), which only rises in a
+session. Every message of the first four kinds and every answer but `0x57` begins with it.
+
+| Kind byte | Message | From | Channel | Layout after the id |
+| ---: | --- | --- | ---: | --- |
+| `0x50` | open | writer | 7 | label, up to 1024 bytes |
+| `0x51` | data | writer | 7 | 1 to 16,384 bytes |
+| `0x52` | end: this was all | writer | 7 | |
+| `0x53` | cut: the rest will not come | writer | 7 | |
+| `0x54` | grant | reader | 1 | how many bytes the writer may send in all (8) |
+| `0x55` | done: the application has read it all | reader | 1 | |
+| `0x56` | stop | reader | 1 | code (2) |
+| `0x57` | seen | reader | 1 | in place of the id: bytes (4) that arrived since the last one |
+
+A pipe begins with a grant of 640 KiB, so data follows its open at once. At most 4 pipes of
+one writer are open. One is open until its cut, done or stop, and what comes for it after a
+stop is ignored. More pipes, more data than granted, and data after the end are violations.
+
+A grant says what the application has read, `seen` what has arrived on the channel, whatever
+pipe it belongs to. For that every message counts with its kind byte, as 1024 bytes at least,
+and `seen` is sent once 16 KiB are reached. The writer has at most 640 KiB unseen, and less if
+that takes 150 ms longer than the shortest time of the last 20 to 40 seconds. So the queues
+stay short, and pipes take turns by the message.
 
 **Streams.** A frame holds a stream id (2), a frame number (4), a capture time in
 microseconds (8) and one encoded unit. Receivers play voice through a jitter buffer that

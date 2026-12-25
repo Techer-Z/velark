@@ -246,3 +246,64 @@ async fn limits_of_zero_refuse_things_and_break_nothing() {
     let joined = soon(c[0].join("a", b"")).await.map(|_| ());
     assert_eq!(joined, Err(JoinError::Full));
 }
+
+/// Over real sockets, through a server that passes it on as it comes, with a slow reader.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pipe_goes_through_a_server_to_somebody_else() {
+    let (mut server, mut clients) = nodes(Limits::default(), &[Limits::default(); 2]).await;
+    let mut peers = vec![];
+    while peers.len() < 2 {
+        if let Event::Connected { peer, key } = soon(server.next()).await.unwrap() {
+            peers.push((peer, key));
+        }
+    }
+    let data: Vec<u8> = (0..3_000_000u32).flat_map(u32::to_be_bytes).collect();
+    let mut up = soon(clients[0].open_pipe(b"a picture")).await.unwrap();
+    let bytes = data.clone();
+    let sent = tokio::spawn(async move {
+        up.write(&bytes).await?;
+        up.finish().await
+    });
+    let offer = loop {
+        if let Event::Pipe(offer) = soon(server.next()).await.unwrap() {
+            break offer;
+        }
+    };
+    let to = peers.iter().find(|p| p.0 != offer.peer()).unwrap().0;
+    let mut down = soon(server.open_pipe_to(to, offer.label())).await.unwrap();
+    let mut reader = offer.accept().unwrap();
+    let passed = tokio::spawn(async move {
+        while let Some(chunk) = reader.read().await? {
+            down.write(&chunk).await?;
+        }
+        down.finish().await
+    });
+    let mut reader = loop {
+        if let Event::Pipe(offer) = soon(clients[1].next()).await.unwrap() {
+            assert_eq!(offer.label(), b"a picture");
+            break offer.accept().unwrap();
+        }
+    };
+    let mut all = vec![];
+    while let Some(chunk) = soon(reader.read()).await.unwrap() {
+        if all.is_empty() {
+            sleep(Duration::from_millis(500)).await;
+        }
+        all.extend(chunk);
+    }
+    assert!(all == data, "{} of {} bytes", all.len(), data.len());
+    assert_eq!(soon(sent).await.unwrap(), Ok(()));
+    assert_eq!(soon(passed).await.unwrap(), Ok(()));
+    // The node goes while somebody still writes.
+    let mut up = soon(clients[0].open_pipe(b"")).await.unwrap();
+    let endless = tokio::spawn(async move {
+        loop {
+            if let Err(e) = up.write(&[0; 10_000]).await {
+                return e;
+            }
+        }
+    });
+    sleep(Duration::from_millis(100)).await;
+    clients.remove(0).close().await;
+    assert_eq!(soon(endless).await.unwrap(), crate::PipeError::Lost);
+}

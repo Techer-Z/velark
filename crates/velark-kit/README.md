@@ -37,6 +37,42 @@ guest.close().await;
 # }
 ```
 
+## Files, pictures and everything else that is large
+
+A room message holds 64,000 bytes and a call 60,000. For more there are pipes. A pipe carries bytes of any number between a client and the server, either way, while you still make them or read them.
+
+```rust,no_run
+use velark_kit::{Event, Node};
+
+# async fn example(client: Node, mut server: Node) -> Result<(), Box<dyn std::error::Error>> {
+// One side writes. `write` waits while the network or the reader is slower.
+let mut pipe = client.open_pipe(b"holiday.jpg").await?;
+pipe.write(&[0; 5_000_000]).await?;
+pipe.finish().await?; // The other application has read all of it.
+
+// The other side reads, or says no with `offer.refuse(code)`.
+if let Event::Pipe(offer) = server.next().await? {
+    let name = String::from_utf8_lossy(offer.label()).into_owned();
+    let mut reader = offer.accept().ok_or("answered before")?;
+    while let Some(bytes) = reader.read().await? {
+        println!("{} more bytes of {name}", bytes.len());
+    }
+}
+# Ok(())
+# }
+```
+
+* **All or an error.** `read` returns `None` only after the last byte. If the writer goes away before `finish`, it is an error, so half a file never looks like a whole one.
+* **Everything else goes first.** Voice, calls, messages and state do not wait behind a pipe in the sender. What a slow line has already taken, they do wait for, so a pipe has less on the way when it takes longer to arrive.
+* **A slow reader holds up only its own pipe**, and the peer makes us hold at most 640 KiB for each. Four run at once between two peers in each direction, and up to 60 more wait for their turn.
+* **To another client** it goes through the server, which opens a second pipe with `open_pipe_to` and writes what it reads. It then goes as fast as the slower of the two.
+* A pipe ends with its session. To go on after a lost connection, open a new one and say in the label where to start.
+* `open_pipe` fails with `Unsupported` if the peer is older than pipes.
+
+Simulated, one pipe on a line without loss: 9.2 of 10 Mbit/s at a round trip of 40 ms, 47 of 50 at 20 ms, 38 of 50 at 100 ms.
+
+## What to expect
+
 It has the limits of the engine: experimental, unaudited, and never tested on a real network.
 
 ## For those who build the parts
@@ -52,6 +88,7 @@ It has the limits of the engine: experimental, unaudited, and never tested on a 
 | `rooms.rs` | Joining, leaving, and messages to everyone in a room |
 | `calls.rs` | Requests with an answer, which run at most once |
 | `state.rs` | Values that every member of a room ends up with |
+| `pipes.rs` | Bytes of any number, and how much of them is on the way |
 | `streams.rs` | Voice and video frames that arrive in time or not at all |
 | `jitter.rs` | Plays voice evenly although it arrives unevenly |
 
