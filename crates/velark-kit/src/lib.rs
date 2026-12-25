@@ -24,6 +24,7 @@ pub use hello::Limits;
 pub use node::{Error, Node};
 pub use part::{MemberId, PeerId, RoomId};
 pub use rooms::{JoinError, JoinRequest, RoomError};
+pub use state::StateError;
 pub use velark_native::{Identity, PublicKey};
 
 #[cfg(test)]

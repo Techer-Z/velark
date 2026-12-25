@@ -37,6 +37,12 @@ pub enum Event {
     /// Client only: the server put us out of the room. The end of the session is not
     /// reported like this, `Disconnected` says it.
     Removed { room: Room, code: u8 },
+    /// A value of a room changed. `None` means that the key was removed.
+    State {
+        room: Room,
+        key: u32,
+        value: Option<Vec<u8>>,
+    },
     /// A peer asks for something. See `Call`.
     Call(Call),
 }
@@ -47,7 +53,8 @@ impl Event {
             Self::Message { room, .. }
             | Self::MemberJoined { room, .. }
             | Self::MemberLeft { room, .. }
-            | Self::Removed { room, .. } => Some(room.id),
+            | Self::Removed { room, .. }
+            | Self::State { room, .. } => Some(room.id),
             Self::Connected { .. }
             | Self::Disconnected { .. }
             | Self::JoinRequest(_)
@@ -59,6 +66,7 @@ impl Event {
         match self {
             Self::JoinRequest(ask) => 256 + ask.room().len() + ask.ticket().len(),
             Self::Message { body, .. } => body.len(),
+            Self::State { value, .. } => value.as_ref().map_or(0, Vec::len),
             Self::Call(call) => 128 + call.body().len(),
             _ => 0,
         }
@@ -71,7 +79,8 @@ impl Event {
             Self::Message { room, .. }
             | Self::MemberJoined { room, .. }
             | Self::MemberLeft { room, .. }
-            | Self::Removed { room, .. } => room.handle = handle.clone(),
+            | Self::Removed { room, .. }
+            | Self::State { room, .. } => room.handle = handle.clone(),
             _ => {}
         }
     }

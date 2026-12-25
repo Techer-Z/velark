@@ -2,7 +2,7 @@
 
 A framework on top of [`velark-native`](../velark-native/README.md) for applications in which several people share something live. The [design](../../docs/framework.md) describes the whole plan.
 
-**Rooms and calls are built, the rest is not.** Nodes connect, agree on a version and notice when the other side leaves. Clients join rooms and talk in them, and both sides can ask each other for something and get an answer. State and streams are empty places in the code, and a peer that uses them is disconnected.
+**Rooms, calls and shared state are built, streams are not.** Nodes connect, agree on a version and notice when the other side leaves. Clients join rooms and talk in them, and both sides can ask each other for something and get an answer. The server gives a room values, and every member ends up with them. Streams are an empty place in the code, and a peer that uses them is disconnected.
 
 ```rust,no_run
 use velark_kit::{Event, Identity, Limits, Node};
@@ -51,6 +51,7 @@ It has the limits of the engine: experimental, unaudited, and never tested on a 
 | `sim.rs` | Runs several hubs over a simulated network that loses and reorders. For tests |
 | `rooms.rs` | Joining, leaving, and messages to everyone in a room |
 | `calls.rs` | Requests with an answer, which run at most once |
-| `state.rs`, `streams.rs` | One part each, still empty |
+| `state.rs` | Values that every member of a room ends up with |
+| `streams.rs` | Still empty |
 
 A part sees a peer from `came` to `gone`, and only in between. Returning `Violation` disconnects the peer that sent the message.
