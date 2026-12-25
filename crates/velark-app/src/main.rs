@@ -4,7 +4,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod chimes;
 mod engine;
+mod files;
 mod ptt;
 mod settings;
 mod sound_check;

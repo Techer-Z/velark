@@ -1,10 +1,11 @@
 //! The server and the client of the voice chat.
 use crate::{
     device::Captured,
-    private::{self, Got, Private, Secret},
+    files::{Disk, Files, Out, size_text},
+    private::{self, Got, Private, Route, Secret},
     process::{Gate, Processor},
     reach,
-    sound::{FRAME, Mixer, Packer, unpack},
+    sound::{Chime, FRAME, Mixer, Packer, unpack},
     talk::Switch,
 };
 use std::{
@@ -12,6 +13,7 @@ use std::{
     error::Error,
     fmt,
     net::SocketAddr,
+    path::PathBuf,
     sync::{Arc, Mutex, MutexGuard},
     time::{Duration, Instant},
 };
@@ -53,6 +55,8 @@ pub enum News {
     Who(Vec<String>),
     /// Whether our microphone is on.
     Microphone(bool),
+    /// Whether all voices are silenced for us, see `Wish::Deaf`.
+    Deaf(bool),
     /// We lost the server. `again` if we dial again by ourselves.
     Lost {
         again: bool,
@@ -80,6 +84,29 @@ pub enum News {
         name: String,
         code: String,
     },
+    /// Somebody offers a file, or we do. `Wish::Get` and `Wish::Stop` take the number.
+    Offered {
+        number: u32,
+        from: String,
+        name: String,
+        size: u64,
+    },
+    /// So much of a file is here.
+    FileMoves {
+        number: u32,
+        done: u64,
+        size: u64,
+    },
+    Saved {
+        number: u32,
+        path: PathBuf,
+    },
+    /// It is not coming, or no longer. `gone` if it cannot be asked for again either.
+    FileOver {
+        number: u32,
+        why: String,
+        gone: bool,
+    },
     /// Anything else worth knowing.
     Note(String),
 }
@@ -101,6 +128,10 @@ impl fmt::Display for News {
             Self::Who(names) => write!(f, "* here: {}", names.join(", ")),
             Self::Microphone(true) => f.write_str("* your microphone is on"),
             Self::Microphone(false) => f.write_str("* your microphone is off"),
+            Self::Deaf(true) => {
+                f.write_str("* everybody is silent for you and you are muted, /deaf ends that")
+            }
+            Self::Deaf(false) => f.write_str("* you hear the others again"),
             Self::Lost { again: true } => f.write_str("* lost the server, dialing again"),
             Self::Lost { again: false } => f.write_str("* lost the server"),
             Self::Back => f.write_str("* back in the room"),
@@ -135,6 +166,25 @@ impl fmt::Display for News {
                 "* everybody in this network can find the room as {name} and enter it. Its \
                  code is {code}"
             ),
+            Self::Offered {
+                number,
+                from,
+                name,
+                size,
+            } => write!(
+                f,
+                "* {from} offers {name} ({}): /get {number} saves it here, /stop {number} ends \
+                 that",
+                size_text(*size)
+            ),
+            Self::FileMoves { number, done, size } => {
+                let percent = 100 * done / (*size).max(1);
+                write!(f, "* file {number}: {percent} %")
+            }
+            Self::Saved { number, path } => {
+                write!(f, "* file {number} is saved as {}", path.display())
+            }
+            Self::FileOver { number, why, .. } => write!(f, "* file {number}: {why}"),
             Self::Note(text) => f.write_str(text),
         }
     }
@@ -146,6 +196,11 @@ pub enum Wish {
     Say(String),
     /// Turn the microphone on or off, whichever it is not.
     Mute,
+    /// Silence everybody and turn our microphone off, or go back to how it was before.
+    /// `Mute` meanwhile also goes back, with the microphone on.
+    Deaf,
+    /// Sound a chime on this computer. The others do not hear it.
+    Ring(Chime),
     /// Push to talk: whether the key is held. `true` counts for half a second and is to be
     /// said again while it lasts. Muted stays muted. Without push to talk it does nothing.
     Talk(bool),
@@ -154,6 +209,12 @@ pub enum Wish {
     Volume(String, f32),
     /// Let the friend with this code in, see `News::Door`. Only for who opened the room.
     LetIn(String),
+    /// Offer this file to everybody here. Only in a private room.
+    Offer(PathBuf),
+    /// Save the file with this number, see `News::Offered`, in this folder.
+    Get(u32, PathBuf),
+    /// Stop getting it, or no longer offer it if it is ours.
+    Stop(u32),
     /// A command that does not exist.
     Help,
     Leave,
@@ -165,6 +226,20 @@ impl From<&str> for Wish {
             "/quit" => Self::Leave,
             "/who" => Self::Who,
             "/mute" => Self::Mute,
+            "/deaf" => Self::Deaf,
+            line if line.starts_with("/send ") => {
+                // As a terminal writes the path of a file that is dropped on it.
+                let path = line["/send ".len()..].trim().trim_matches(['"', '\'']);
+                Self::Offer(path.into())
+            }
+            line if line.starts_with("/get ") => match line["/get ".len()..].trim().parse() {
+                Ok(number) => Self::Get(number, ".".into()),
+                Err(_) => Self::Help,
+            },
+            line if line.starts_with("/stop ") => match line["/stop ".len()..].trim().parse() {
+                Ok(number) => Self::Stop(number),
+                Err(_) => Self::Help,
+            },
             line if line.starts_with('/') => Self::Help,
             line => Self::Say(line.into()),
         }
@@ -183,6 +258,9 @@ const HEARD_EVERY: Duration = Duration::from_millis(100);
 const SETTLE: Duration = Duration::from_secs(5);
 /// The most messages that wait for the room to tell who sent them.
 const MOST_UNLISTED: usize = 32;
+/// The most names taken from a room. Twice what a room holds, for names that are still of
+/// before after coming back. Every name is a row in the window.
+const MOST_PEOPLE: usize = 512;
 /// The longest message in bytes. The room takes a little more, for what encryption adds.
 const MOST_TEXT: usize = 60_000;
 /// The code of the kick for a member that has come back as a new one.
@@ -199,7 +277,7 @@ fn turns(c: char) -> bool {
 }
 
 /// Characters that show as nothing, with which two names would look the same.
-fn unseen(c: char) -> bool {
+pub(crate) fn unseen(c: char) -> bool {
     turns(c)
         || matches!(
             c,
@@ -214,7 +292,7 @@ fn unseen(c: char) -> bool {
 }
 
 /// Text from another computer, without what could steer a terminal.
-fn clean(text: &[u8]) -> String {
+pub(crate) fn clean(text: &[u8]) -> String {
     let text = String::from_utf8_lossy(text);
     text.chars()
         .filter(|c| !c.is_control() && !turns(*c))
@@ -285,8 +363,12 @@ pub async fn serve(mut node: Node, say: Say) -> Result<(), Failure> {
                 }
             }
             Event::Message { room, from, body } => {
-                // The room may have ended.
-                let _ = room.send_to_others(from, &body).await;
+                // The room may have ended, or who it is for may be gone.
+                let _ = match private::route(&body) {
+                    Route::Others => room.send_to_others(from, &body).await,
+                    Route::One(member) => room.pass_on(from, member.into(), &body).await,
+                    Route::Asked => room.send_to(from, &private::can_route()).await,
+                };
             }
             _ => {}
         }
@@ -326,6 +408,12 @@ struct Client {
     hidden: BTreeMap<u32, Option<Instant>>,
     /// What came with keys before the room told of the name, and until when it waits for it.
     unlisted: VecDeque<(MemberId, Instant, String)>,
+    files: Files,
+    /// Whether the room passes a file on only to whom it is for.
+    routes: bool,
+    /// Files to offer once it has said so, and how long we wait for that.
+    to_offer: Vec<PathBuf>,
+    answer_due: Option<Instant>,
     /// Whether the user knows that the room is private and we lack the secret.
     told: bool,
     tell: Tell,
@@ -348,6 +436,8 @@ struct Client {
     has_mic: bool,
     /// Mute and push to talk.
     switch: Switch,
+    /// While deafened: whether we were muted before.
+    deaf: Option<bool>,
 }
 impl Client {
     fn voices(&self) -> MutexGuard<'_, Mixer<(MemberId, StreamId)>> {
@@ -458,6 +548,8 @@ impl Client {
             .values()
             .copied()
             .chain(self.patience)
+            .chain(self.answer_due)
+            .chain(self.files.next_tick())
             .chain(unlisted)
             .chain(self.hidden.values().copied().flatten())
             .min()
@@ -467,6 +559,14 @@ impl Client {
     async fn settle(&mut self) {
         let now = Instant::now();
         self.release(|_, until| until <= now);
+        self.files.tick(now);
+        if self.answer_due.take_if(|until| *until <= now).is_some() {
+            self.to_offer.clear();
+            self.note(
+                "* no file was offered: the program of who opened the room is too old for it. \
+                 They need the newest one.",
+            );
+        }
         let open = self.lock.as_ref().and_then(|lock| lock.open.as_ref());
         let strangers: BTreeSet<u32> =
             open.map_or_else(Default::default, |open| open.strangers().collect());
@@ -533,6 +633,44 @@ impl Client {
         }
     }
 
+    async fn offer(&mut self, path: PathBuf) {
+        let Some(lock) = &self.lock else {
+            self.note("* files can only be sent in a room that is end-to-end encrypted");
+            return;
+        };
+        let nobody = lock
+            .open
+            .as_ref()
+            .is_none_or(|o| o.holders().next().is_none());
+        if nobody {
+            self.note("* nobody is here yet to send a file to");
+        } else if self.routes {
+            self.files.look_at(path);
+        } else {
+            self.to_offer.push(path);
+            if self.answer_due.is_none() {
+                self.answer_due = Some(Instant::now() + SETTLE);
+                let _ = self.room.send(&private::ask_route()).await;
+            }
+        }
+    }
+
+    /// Send and tell what the files bring about.
+    async fn hand_out(&mut self) {
+        for out in self.files.take_out() {
+            match out {
+                Out::Tell(news) => (self.tell)(news),
+                Out::Send(to, body) => {
+                    let open = self.lock.as_mut().and_then(|lock| lock.open.as_mut());
+                    if let Some(sealed) = open.and_then(|open| open.tell(to, &body)) {
+                        // If the session is gone, so are the files.
+                        let _ = self.room.send(&sealed).await;
+                    }
+                }
+            }
+        }
+    }
+
     async fn say(&mut self, text: String) {
         let sent = match &mut self.lock {
             _ if text.len() > MOST_TEXT => Err("it is too long".into()),
@@ -566,7 +704,19 @@ impl Client {
             return;
         };
         let Some(open) = &mut lock.open else { return };
+        if from == MemberId::SERVER && body == private::can_route() {
+            self.routes = true;
+            self.answer_due = None;
+            for path in std::mem::take(&mut self.to_offer) {
+                self.files.look_at(path);
+            }
+            return;
+        }
         match open.receive(from.get(), &body) {
+            Got::File(body) => {
+                let name = self.name_of(from);
+                self.files.receive(from.get(), &name, &body, Instant::now());
+            }
             Got::Handshake(reply) => {
                 self.check_name(from.get());
                 self.hand_over(reply).await;
@@ -614,6 +764,27 @@ impl Client {
             // `Rejoined` tries again.
             Err(StreamError::Closed) => {}
             Err(e) => self.note(format!("* the others cannot hear you: {e}")),
+        }
+    }
+
+    async fn toggle_mute(&mut self) {
+        self.switch.toggle_mute(Instant::now());
+        if self.voice.is_none() {
+            self.unmute().await;
+        }
+        (self.tell)(News::Microphone(!self.switch.muted()));
+    }
+
+    /// Deafen, or end it and leave the microphone as it was before.
+    async fn toggle_deaf(&mut self) {
+        let before = self.deaf.take();
+        if before.is_none() {
+            self.deaf = Some(self.switch.muted());
+        }
+        self.voices().deafen(before.is_none());
+        (self.tell)(News::Deaf(before.is_none()));
+        if self.has_mic && self.switch.muted() != before.unwrap_or(true) {
+            self.toggle_mute().await;
         }
     }
 
@@ -705,6 +876,7 @@ impl Client {
             Event::MemberJoined { member, .. } => self.meet(member.get()).await,
             Event::MemberLeft { member, .. } => {
                 self.release(|of, _| of == member);
+                self.files.left(member.get());
                 let open = self.lock.as_mut().and_then(|lock| lock.open.as_mut());
                 if let Some(open) = open {
                     let fresh = open.left(member.get());
@@ -718,7 +890,7 @@ impl Client {
                 key,
                 value: Some(name),
                 ..
-            } => {
+            } if self.names.len() < MOST_PEOPLE || self.names.contains_key(&key) => {
                 // A server that keeps to the rules has none that is longer.
                 let name: String = clean(&name).chars().take(32).collect();
                 // Who comes back has the old place for a moment longer.
@@ -746,6 +918,9 @@ impl Client {
             Event::Disconnected { reconnecting, .. } => {
                 self.voice = None;
                 self.voices().clear();
+                self.files.clear();
+                (self.routes, self.answer_due) = (false, None);
+                self.to_offer.clear();
                 self.due.clear();
                 self.named.clear();
                 self.posing.clear();
@@ -796,13 +971,14 @@ impl Client {
             }
             Wish::Who => (self.tell)(News::Who(self.who())),
             Wish::Mute if !self.has_mic => self.note("* you have no microphone"),
-            Wish::Mute => {
-                self.switch.toggle_mute(Instant::now());
-                if self.voice.is_none() {
-                    self.unmute().await;
-                }
-                (self.tell)(News::Microphone(!self.switch.muted()));
+            // Who unmutes wants to talk, and so to hear the answer.
+            Wish::Mute if self.deaf.is_some() => {
+                self.deaf = Some(false);
+                self.toggle_deaf().await;
             }
+            Wish::Mute => self.toggle_mute().await,
+            Wish::Deaf => self.toggle_deaf().await,
+            Wish::Ring(chime) => self.voices().ring(chime),
             Wish::Talk(true) => self.switch.hold(Instant::now()),
             Wish::Talk(false) => self.switch.release(Instant::now()),
             Wish::Volume(name, volume) => {
@@ -812,7 +988,13 @@ impl Client {
                 }
             }
             Wish::LetIn(_) => self.note("* only who opened the room can let others in"),
-            Wish::Help => self.note("* commands: /mute, /who, /quit"),
+            Wish::Offer(path) => self.offer(path).await,
+            Wish::Get(number, folder) => self.files.get(number, folder),
+            Wish::Stop(number) => self.files.stop(number),
+            Wish::Help => self.note(
+                "* commands: /mute, /deaf, /who, /send <file>, /get <number>, /stop <number>, \
+                 /quit",
+            ),
             Wish::Say(text) if text.trim().is_empty() => {}
             Wish::Say(text) => {
                 let text = text.trim().to_owned();
@@ -875,7 +1057,12 @@ pub async fn join(
     tell(News::Entered(visit.name.into()));
     tell(News::Private(lock.is_some()));
     let mut mic = ready();
+    let (disk, mut done) = mpsc::unbounded_channel::<Disk>();
     let mut client = Client {
+        files: Files::new(disk),
+        routes: false,
+        to_offer: vec![],
+        answer_due: None,
         me: visit.name.into(),
         room,
         lock,
@@ -899,10 +1086,12 @@ pub async fn join(
         started,
         has_mic: mic.is_some(),
         switch: Switch::new(visit.push_to_talk, Instant::now()),
+        deaf: None,
     };
     client.meet_all().await;
     client.unmute().await;
     loop {
+        client.hand_out().await;
         let sound = async {
             match &mut mic {
                 Some(mic) => mic.recv().await,
@@ -918,6 +1107,7 @@ pub async fn join(
         };
         tokio::select! {
             () = settled => client.settle().await,
+            Some(done) = done.recv() => client.files.disk(done, visit.name, Instant::now()),
             wish = wishes.recv() => match wish {
                 Some(wish) => if !client.wish(wish).await {
                     break;
@@ -953,6 +1143,8 @@ mod tests {
         task::JoinHandle,
         time::{MissedTickBehavior, interval, sleep, timeout},
     };
+
+    mod files;
 
     #[derive(Clone, Default)]
     struct Log(Arc<Mutex<Vec<String>>>);
@@ -1094,6 +1286,23 @@ mod tests {
                 (heard.iter().map(|s| s * s).sum::<f32>() / n).sqrt(),
             )
         }
+        /// Listen until the tones marked in `loud` come in loud, for up to 20 s: a busy
+        /// computer stutters, which makes a tone fainter for a moment. A tone that is not
+        /// marked must not be heard in any of the seconds listened to.
+        async fn hears(&self, loud: [bool; 2]) {
+            let tones = [400.0, 1000.0];
+            let (mut last, start) = (([0.0; 2], 0.0), Instant::now());
+            while start.elapsed() < Duration::from_secs(20) {
+                last = self.listen(tones).await;
+                for (volume, loud) in last.0.iter().zip(loud) {
+                    assert!(loud || *volume < 0.02, "heard what it must not: {last:?}");
+                }
+                if last.0.iter().zip(loud).all(|(v, loud)| !loud || *v > 0.17) {
+                    return;
+                }
+            }
+            panic!("never loud enough {loud:?}: {last:?}");
+        }
     }
 
     #[tokio::test]
@@ -1116,11 +1325,12 @@ mod tests {
         }
         sleep(Duration::from_millis(500)).await;
         let tones = [400.0, 1000.0];
-        let (a, b, e) = tokio::join!(ann.listen(tones), ben.listen(tones), eve.listen(tones));
         // 8000 of 32768. Nobody hears themselves.
-        assert!(a.0[0] < 0.02 && a.0[1] > 0.17, "ann {a:?}");
-        assert!(b.0[0] > 0.17 && b.0[1] < 0.02, "ben {b:?}");
-        assert!(e.0[0] > 0.17 && e.0[1] > 0.17, "eve {e:?}");
+        tokio::join!(
+            ann.hears([false, true]),
+            ben.hears([true, false]),
+            eve.hears([true, true])
+        );
 
         ann.typed.send("/mute".into()).await.unwrap();
         ann.log.wait("microphone is off").await;
@@ -1134,8 +1344,7 @@ mod tests {
         ann.typed.send("/mute".into()).await.unwrap();
         ann.log.wait("microphone is on").await;
         sleep(Duration::from_millis(500)).await;
-        let again = ben.listen(tones).await;
-        assert!(again.0[0] > 0.17, "ben {again:?}");
+        ben.hears([true, false]).await;
 
         ann.typed.send("/quit".into()).await.unwrap();
         ann.task.await.unwrap().unwrap();
@@ -1244,6 +1453,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn deafened_nobody_is_heard_either_way_and_mute_comes_back_as_it_was() {
+        let (addr, key, _server) = a_room().await;
+        let ann = enter(addr, key, "ann", Some(400.0));
+        let ben = enter(addr, key, "ben", Some(1000.0));
+        ben.log.wait("* ann is here").await;
+        ann.log.wait("* ben is here").await;
+        ben.hears([true, false]).await;
+
+        ben.typed.send("/deaf".into()).await.unwrap();
+        ben.log.wait("silent for you").await;
+        ben.log.wait("microphone is off").await;
+        assert!(loudness(&ann).await < 0.01, "ann hears who is deafened");
+        // What played here before fades out first.
+        ben.listen([400.0, 1000.0]).await;
+        let heard = ben.listen([400.0, 1000.0]).await;
+        assert!(heard.1 < 0.001, "deafened, and hears {heard:?}");
+
+        ben.typed.send("/deaf".into()).await.unwrap();
+        ben.log.wait("hear the others again").await;
+        ben.hears([true, false]).await;
+        ann.hears([false, true]).await;
+
+        // Muted before, muted after.
+        for wish in [Wish::Mute, Wish::Deaf, Wish::Deaf] {
+            ben.typed.send(wish).await.unwrap();
+        }
+        ben.typed.send(Wish::Who).await.unwrap();
+        ben.log.wait("* here: ").await;
+        ben.hears([true, false]).await;
+        assert!(loudness(&ann).await < 0.01, "undeafening unmuted");
+
+        // Unmuting while deafened ends both.
+        ben.typed.send(Wish::Deaf).await.unwrap();
+        ben.typed.send(Wish::Mute).await.unwrap();
+        ben.hears([true, false]).await;
+        ann.hears([false, true]).await;
+    }
+
+    #[tokio::test]
+    async fn a_chime_sounds_here_and_not_for_the_others() {
+        let (addr, key, _server) = a_room().await;
+        // With the cleaning, which gets what was played.
+        let ann = enter_as(addr, key, "ann", None, false);
+        let ben = enter(addr, key, "ben", None);
+        ben.log.wait("* ann is here").await;
+        ann.log.wait("* ben is here").await;
+        ann.typed.send(Wish::Ring(Chime::Joined)).await.unwrap();
+        let tones = [400.0, 1000.0];
+        let (a, b) = tokio::join!(ann.listen(tones), ben.listen(tones));
+        assert!(a.1 > 0.005, "no chime: {a:?}");
+        assert!(b.1 < 0.001, "ben heard it: {b:?}");
+    }
+
+    #[tokio::test]
     async fn mute_pressed_over_and_over_leaves_the_microphone_working() {
         let identity = Identity::generate().unwrap();
         let key = identity.public();
@@ -1262,12 +1525,7 @@ mod tests {
         ann.typed.send("done".into()).await.unwrap();
         ben.log.wait("ann: done").await;
         sleep(Duration::from_millis(500)).await;
-        let heard = ben.listen([400.0, 1000.0]).await;
-        assert!(
-            heard.0[0] > 0.17,
-            "{heard:?} {:?}",
-            ann.log.0.lock().unwrap()
-        );
+        ben.hears([true, false]).await;
     }
 
     #[test]
@@ -1600,14 +1858,14 @@ mod tests {
         assert!(loudness(&ben).await < 0.01, "heard without the key");
 
         let held = hold(&ann);
-        assert!(loudness(&ben).await > 0.17, "not heard with the key");
+        ben.hears([true, false]).await;
 
         // Muted, the key does nothing; unmuted while still held, it works again.
         ann.typed.send(Wish::Mute).await.unwrap();
         ann.log.wait("microphone is off").await;
         assert!(loudness(&ben).await < 0.01, "heard while muted");
         ann.typed.send(Wish::Mute).await.unwrap();
-        assert!(loudness(&ben).await > 0.17, "not heard after unmuting");
+        ben.hears([true, false]).await;
 
         held.abort();
         ann.typed.send(Wish::Talk(false)).await.unwrap();
@@ -1651,6 +1909,34 @@ mod tests {
             }
         });
         (addr, key, seen)
+    }
+
+    #[tokio::test]
+    async fn a_room_cannot_fill_the_list_of_people_without_end() {
+        let identity = Identity::generate().unwrap();
+        let key = identity.public();
+        let mut node = listen("127.0.0.1:0".parse().unwrap(), identity)
+            .await
+            .unwrap();
+        let addr = node.local_addr();
+        tokio::spawn(async move {
+            while let Ok(event) = node.next().await {
+                if let Event::JoinRequest(ask) = event {
+                    let (room, _) = ask.accept().await.unwrap();
+                    for n in 0..MOST_PEOPLE as u32 + 200 {
+                        room.set(1000 + n, format!("g{n}").as_bytes())
+                            .await
+                            .unwrap();
+                    }
+                }
+            }
+        });
+        let ann = enter(addr, key, "ann", None);
+        ann.log.wait("* g511 is here").await;
+        sleep(Duration::from_secs(1)).await;
+        let log = ann.log.0.lock().unwrap();
+        let told = log.iter().filter(|l| l.ends_with(" is here")).count();
+        assert_eq!(told, MOST_PEOPLE);
     }
 
     #[tokio::test]
@@ -1739,10 +2025,8 @@ mod tests {
         ann.log.wait("ben: the treasure is under the oak").await;
         ann.typed.send("on my way".into()).await.unwrap();
         ben.log.wait("ann: on my way").await;
-        let tones = [400.0, 1000.0];
         sleep(Duration::from_millis(500)).await;
-        let (a, b) = tokio::join!(ann.listen(tones), ben.listen(tones));
-        assert!(a.0[1] > 0.17 && b.0[0] > 0.17, "{a:?} {b:?}");
+        tokio::join!(ann.hears([false, true]), ben.hears([true, false]));
         let seen = seen.lock().unwrap();
         for word in ["treasure", "on my way", "anybody"] {
             assert!(!seen.windows(word.len()).any(|w| w == word.as_bytes()));
@@ -1776,7 +2060,7 @@ mod tests {
         let tones = [400.0, 1000.0];
         let (a, b) = tokio::join!(ann.listen(tones), ben.listen(tones));
         assert!(a.1 < 0.001 && b.1 < 0.001, "{a:?} {b:?}");
-        assert!(mia.listen(tones).await.0[0] > 0.17);
+        mia.hears([true, false]).await;
         for person in [&ann, &ben, &mia] {
             let log = person.log.0.lock().unwrap();
             let bad = |l: &&String| l.contains("friends only") || l.contains("let me in");
@@ -1804,7 +2088,7 @@ mod tests {
         ben.log.wait("ann: here again").await;
         ben.typed.send("welcome back".into()).await.unwrap();
         ann.log.wait("ben: welcome back").await;
-        assert!(loudness(&ben).await > 0.17);
+        ben.hears([true, false]).await;
         let seen = seen.lock().unwrap();
         for word in ["void", "again", "welcome"] {
             assert!(!seen.windows(word.len()).any(|w| w == word.as_bytes()));
@@ -1855,7 +2139,7 @@ mod tests {
         let ben = enter(addr, key, "ben", None);
         ann.log.wait("* ben is here").await;
         let held = hold(&ann);
-        assert!(loudness(&ben).await > 0.17);
+        ben.hears([true, false]).await;
 
         // Let go while the connection is down.
         cut.store(true, Ordering::Relaxed);
@@ -1867,10 +2151,7 @@ mod tests {
         assert!(loudness(&ben).await < 0.01, "heard after coming back");
 
         let held = hold(&ann);
-        assert!(
-            loudness(&ben).await > 0.17,
-            "the key is dead after coming back"
-        );
+        ben.hears([true, false]).await;
         held.abort();
     }
 }

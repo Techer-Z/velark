@@ -5,13 +5,14 @@ use crate::{
     device,
     door::{self, Door, NoDoor, Way},
     invite::{self, Invite},
+    keep::keep,
     nearby::{self, Known, Room},
     private::Secret,
     reach,
 };
 use std::{
     collections::HashMap,
-    future::Future,
+    future::{Future, pending},
     net::{Ipv4Addr, SocketAddr},
     path::Path,
     pin::pin,
@@ -23,7 +24,10 @@ use std::{
 };
 use tokio::{
     net::UdpSocket,
-    sync::mpsc::{self, Receiver, error::TrySendError},
+    sync::{
+        mpsc::{self, Receiver, error::TrySendError},
+        oneshot,
+    },
     task::JoinHandle,
     time::sleep,
 };
@@ -588,28 +592,43 @@ async fn talk(
     entered: impl FnOnce(),
 ) -> Result<(), Failure> {
     let voices = Voices::default();
-    let mut open = vec![];
+    let (frames, mic) = mpsc::channel(8);
+    let play = || device::play_on(voices.clone(), wanted.speakers.as_deref());
+    let record = || device::record_on(frames.clone(), wanted.mic.as_deref());
+    let (opened, both) = oneshot::channel();
     let ready = || {
         entered();
-        match device::play(voices.clone(), wanted.speakers.as_deref(), &tell) {
-            Ok(stream) => open.push(stream),
-            Err(e) => note(&tell, format!("* no speakers, you will hear nothing: {e}")),
-        }
-        let (frames, mic) = mpsc::channel(8);
-        match device::record(frames, wanted.mic.as_deref(), &tell) {
-            Ok(stream) => {
-                open.push(stream);
-                tell(News::Microphone(true));
-                Some(mic)
-            }
-            Err(e) => {
-                let text = format!("* no microphone, you can only listen and type: {e}");
-                note(&tell, text);
-                None
-            }
-        }
+        let speakers = play()
+            .inspect_err(|e| note(&tell, format!("* no speakers, you will hear nothing: {e}")));
+        let microphone = record().inspect_err(|e| {
+            let text = format!("* no microphone, you can only listen and type: {e}");
+            note(&tell, text);
+        });
+        let has_mic = microphone.is_ok();
+        let _ = opened.send((speakers.ok(), microphone.ok()));
+        has_mic.then(|| {
+            tell(News::Microphone(true));
+            mic
+        })
     };
-    join(visit, voices.clone(), ready, wishes, tell.clone()).await
+    let kept = async {
+        let Ok((speakers, microphone)) = both.await else {
+            return pending().await;
+        };
+        let speakers = keep("your speakers", speakers, play, &tell);
+        let microphone = async {
+            match microphone {
+                Some(open) => keep("your microphone", Some(open), record, &tell).await,
+                // The call goes on without one: see `join`.
+                None => pending().await,
+            }
+        };
+        tokio::join!(speakers, microphone).0
+    };
+    tokio::select! {
+        done = join(visit, voices.clone(), ready, wishes, tell.clone()) => done,
+        never = kept => match never {},
+    }
 }
 
 #[cfg(test)]

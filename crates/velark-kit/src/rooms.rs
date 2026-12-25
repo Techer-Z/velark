@@ -361,6 +361,17 @@ impl Room {
         self.run(move |rooms, id, out| rooms.send_to_others(id, from, &body, out))
             .await
     }
+    /// Server only: pass on what `from` said to one other member, under its name.
+    pub async fn pass_on(
+        &self,
+        from: MemberId,
+        to: MemberId,
+        body: &[u8],
+    ) -> Result<(), RoomError> {
+        let body = body.to_vec();
+        self.run(move |rooms, id, out| rooms.pass_on(id, from, to, &body, out))
+            .await
+    }
     /// Client only. Events of the room that still wait are dropped. After a lost session and
     /// before `Rejoined`, this stops the room from being joined again.
     pub async fn leave(&self) -> Result<(), RoomError> {
@@ -1029,6 +1040,23 @@ impl Rooms {
         self.relay(id, from, body, |m| m != from, out)
     }
 
+    fn pass_on(
+        &mut self,
+        id: RoomId,
+        from: MemberId,
+        to: MemberId,
+        body: &[u8],
+        out: &mut Out,
+    ) -> Result<(), RoomError> {
+        self.only(Role::Server)?;
+        let room = self.server.rooms.get(&id).ok_or(RoomError::Gone)?;
+        let never = from == MemberId::SERVER || from.0 >= room.next_member;
+        if never || from == to || !room.members.contains_key(&to) {
+            return Err(RoomError::NoSuchMember);
+        }
+        self.relay(id, from, body, |m| m == to, out)
+    }
+
     // ---- client: what the application asks ----
 
     fn join(&mut self, name: String, ticket: &[u8], out: &mut Out) -> Result<Answer, JoinError> {
@@ -1658,6 +1686,11 @@ mod tests {
             with(&mut w, 0, |r, out| r.send_to_others(room, a, b"hi", out)).unwrap();
             with(&mut w, 0, |r, out| r.send(room, b"all", out)).unwrap();
             with(&mut w, 0, |r, out| r.send_to(room, a, b"you", out)).unwrap();
+            with(&mut w, 0, |r, out| r.pass_on(room, a, b, b"psst", out)).unwrap();
+            for (from, to) in [(a, a), (MemberId::SERVER, b), (a, MemberId(99))] {
+                let sent = with(&mut w, 0, |r, out| r.pass_on(room, from, to, b"x", out));
+                assert_eq!(sent, Err(RoomError::NoSuchMember));
+            }
             settle(&mut w);
             let to_a = messages(&events(&mut w, 1));
             assert_eq!(
@@ -1667,7 +1700,11 @@ mod tests {
             let to_b = messages(&events(&mut w, 2));
             assert_eq!(
                 to_b,
-                [(room.0, a.0, b"hi".to_vec()), (room.0, 0, b"all".to_vec())]
+                [
+                    (room.0, a.0, b"hi".to_vec()),
+                    (room.0, 0, b"all".to_vec()),
+                    (room.0, a.0, b"psst".to_vec())
+                ]
             );
 
             with(&mut w, 1, |r, out| r.leave(room, None, out)).unwrap();

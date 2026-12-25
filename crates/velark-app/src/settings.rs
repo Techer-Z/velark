@@ -33,6 +33,8 @@ pub struct Settings {
     pub last: Option<String>,
     /// The name of the key for push to talk. Whether it is used is in `devices`.
     pub talk_key: Option<String>,
+    /// No chimes. Asked this way round so that they are on unless turned off.
+    pub quiet: bool,
 }
 impl Settings {
     /// Starts afresh if there is no file, and skips lines that make no sense.
@@ -49,6 +51,7 @@ impl Settings {
                 "raw" => settings.devices.raw = value == "yes",
                 "talk" => settings.devices.push_to_talk = value == "hold",
                 "key" => settings.talk_key = Some(value),
+                "sounds" => settings.quiet = value == "off",
                 _ => {}
             }
         }
@@ -68,6 +71,7 @@ impl Settings {
         };
         lines.push(("talk", talk));
         lines.extend(self.talk_key.as_deref().map(|k| ("key", k)));
+        lines.push(("sounds", if self.quiet { "off" } else { "on" }));
         let text: String = lines
             .iter()
             // The name of a device could be anything.
@@ -78,7 +82,13 @@ impl Settings {
         // Whoever reads the invite can enter that room.
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        options.open(folder.join(FILE))?.write_all(text.as_bytes())
+        // Beside it first: a crash or a full disk in the middle leaves the old ones.
+        let new = folder.join(format!("{FILE}.new"));
+        let mut file = options.open(&new)?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(new, folder.join(FILE))
     }
 }
 
@@ -98,6 +108,7 @@ mod tests {
         settings.last = Some("vlk0".into());
         settings.devices.push_to_talk = true;
         settings.talk_key = Some("Caps Lock".into());
+        settings.quiet = true;
         settings.save(&folder).unwrap();
         let back = Settings::load(&folder);
         assert_eq!(back.name, "ann");
@@ -106,7 +117,26 @@ mod tests {
         assert!(back.devices.speakers.is_none() && !back.devices.raw);
         assert!(back.devices.push_to_talk);
         assert_eq!(back.talk_key.as_deref(), Some("Caps Lock"));
+        assert!(back.quiet);
+        // From before there were chimes.
+        fs::write(folder.join(FILE), "name=ann\nraw=no\n").unwrap();
+        assert!(!Settings::load(&folder).quiet);
         fs::write(folder.join(FILE), b"\xff\xfe nonsense").unwrap();
         assert_eq!(Settings::load(&folder).name, "");
+    }
+
+    #[test]
+    fn what_cannot_be_saved_leaves_the_old_ones() {
+        let folder = crate::engine::tests::fresh_folder("settings-kept");
+        let mut settings = Settings {
+            name: "ann".into(),
+            ..Default::default()
+        };
+        settings.save(&folder).unwrap();
+        // As if there was no room for the new ones.
+        fs::create_dir(folder.join(format!("{FILE}.new"))).unwrap();
+        settings.name = "ben".into();
+        assert!(settings.save(&folder).is_err());
+        assert_eq!(Settings::load(&folder).name, "ann");
     }
 }
