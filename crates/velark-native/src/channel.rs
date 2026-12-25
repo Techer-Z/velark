@@ -13,7 +13,9 @@ use std::collections::VecDeque;
 
 /// Largest accepted `max_message`.
 pub(crate) const MAX_MESSAGE: usize = 1024 * MAX_FRAGMENT;
-pub(crate) const MAX_RELIABLE_WINDOW: usize = 512;
+pub(crate) const MAX_RELIABLE_WINDOW: usize = 2048;
+/// Segments that may wait beyond the window, since empty messages take one too.
+const MAX_WAITING: usize = 4096;
 const SPARE_BUFFERS: usize = 32;
 /// Time to notice a loss and send again, beyond the round trip.
 const RETRY: Duration = Duration::from_millis(20);
@@ -46,7 +48,11 @@ pub struct ChannelConfig {
     /// Useful lifetime of an unreliable message. It is dropped after waiting this
     /// long locally, and not repaired if the repair would arrive later than this.
     pub max_age: Option<std::time::Duration>,
-    /// Reliable segments that may be unacknowledged, at most 512.
+    /// Reliable segments that may be unacknowledged, at most 2048. One carries 1120 to 1400
+    /// bytes, so a channel cannot send more than `window * 1400` bytes, or `queue_bytes` if
+    /// that is less, in one round trip. The 128 segments by default are enough for 14 Mbit/s
+    /// at 100 ms. The peer may have to hold as much, see
+    /// [`crate::Config::receive_memory_per_session`].
     pub window: usize,
     /// Whether a reliable message waits for those sent before it. On by default.
     pub ordered: bool,
@@ -428,7 +434,7 @@ impl Channel {
         let count = payload.len().div_ceil(self.segment).max(1);
         // Empty and tiny messages still cost a segment, so bound the count too.
         if self.queued + payload.len() > self.cfg.queue_bytes
-            || self.out.len() + count > self.cfg.window.max(count) + MAX_RELIABLE_WINDOW * 8
+            || self.out.len() + count > self.cfg.window.max(count) + MAX_WAITING
         {
             return false;
         }

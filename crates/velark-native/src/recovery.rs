@@ -21,7 +21,7 @@ const MTU: u64 = BASE_DATAGRAM as u64;
 const INITIAL_WINDOW: u64 = 10 * MTU;
 const MIN_WINDOW: u64 = 4 * MTU;
 /// Bounds sender bookkeeping for one connection.
-pub(crate) const MAX_TRACKED: usize = 1024;
+pub(crate) const MAX_TRACKED: usize = 1984;
 const MAX_WINDOW: u64 = MAX_TRACKED as u64 * MTU;
 /// Slots beyond `MAX_TRACKED` reserved for loss probes.
 const PROBE_SLOTS: usize = 16;
@@ -590,7 +590,10 @@ impl Recovery {
         let limited = self.in_flight * 2 >= self.window;
         let already = self.largest_acked;
         let (mut bytes, mut newest, mut late) = (0, None, false);
-        for p in &mut self.sent {
+        // It says nothing of older ones, and there can be many of those.
+        let oldest = largest.saturating_sub(64 * ACK_WORDS as u64 - 1);
+        let start = self.sent.partition_point(|p| p.pn < oldest);
+        for p in self.sent.range_mut(start..) {
             if p.pn > largest {
                 break;
             }
@@ -941,8 +944,10 @@ impl Recovery {
                 self.fast = self.fast * (31.0 / 32.0) + 1.0 / 32.0;
                 self.path_moved = true;
                 p.segments.iter().for_each(&mut lost);
-            } else if self.loss_time.is_none() {
+            } else {
+                // Those sent later have more time left.
                 self.loss_time = Some(p.at + wait);
+                break;
             }
         }
         self.forget(now);
