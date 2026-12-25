@@ -45,6 +45,10 @@ const FILE: u8 = 6;
 /// Asks the room whether it does, since older ones give everything to everybody.
 const ASK: u8 = 7;
 const CAN: u8 = 8;
+/// That we understand `codec`, for one member or for all. Older programs ignore it. It is not
+/// sealed: a room that lies about it makes us send what somebody cannot play, and it could as
+/// well pass nothing on.
+const HEARS: u8 = 9;
 /// Instead of a member, since this is the number of the room itself.
 pub(crate) const ALL: u32 = 0;
 /// Epoch and count before what is sealed, and the tag behind it.
@@ -358,6 +362,8 @@ pub enum Got {
     },
     /// About files, for us.
     File(Vec<u8>),
+    /// They understand `codec`, and maybe want to know whether we do.
+    Hears { asks: bool },
     /// Not genuine, or of somebody without the secret.
     Refused,
 }
@@ -466,6 +472,11 @@ impl Private {
             .map(|(member, _)| *member)
     }
 
+    /// Who was given our keys, and so can hear us.
+    pub fn listeners(&self) -> impl Iterator<Item = u32> {
+        self.peers.keys().copied().filter(|m| self.has_ours(*m))
+    }
+
     /// The name that belongs to the keys of this member.
     pub fn name(&self, member: u32) -> Option<&str> {
         match self.peers.get(&member)? {
@@ -489,9 +500,12 @@ impl Private {
             return Got::Refused;
         };
         // Everybody gets all of them.
-        let all = kind == FILE && u32::from_be_bytes(*to) == ALL;
+        let all = matches!(kind, FILE | HEARS) && u32::from_be_bytes(*to) == ALL;
         if u32::from_be_bytes(*to) != self.me && !all {
             return Got::Handshake(None);
+        }
+        if kind == HEARS {
+            return Got::Hears { asks: all };
         }
         if kind == FILE {
             let Some(Peer::Met(friend)) = self.peers.get_mut(&from) else {
@@ -630,12 +644,16 @@ pub(crate) enum Route {
 pub(crate) fn route(body: &[u8]) -> Route {
     match body {
         [MARK, ASK] => Route::Asked,
-        [MARK, FILE, a, b, c, d, ..] => match u32::from_be_bytes([*a, *b, *c, *d]) {
+        [MARK, FILE | HEARS, a, b, c, d, ..] => match u32::from_be_bytes([*a, *b, *c, *d]) {
             ALL => Route::Others,
             member => Route::One(member),
         },
         _ => Route::Others,
     }
+}
+/// Tells one member or `ALL` that we understand `codec`. Who hears it that way answers.
+pub(crate) fn hears(to: u32) -> Vec<u8> {
+    message(HEARS, to, &[])
 }
 /// Asks the room whether it knows `route`.
 pub(crate) fn ask_route() -> [u8; 2] {
