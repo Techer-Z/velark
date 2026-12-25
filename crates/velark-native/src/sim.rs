@@ -710,6 +710,50 @@ fn sums_cannot_smuggle_other_frames() {
     }
 }
 
+/// Every last fragment announces a message of its own, so each makes an older one give way.
+#[test]
+fn small_fragments_of_large_messages_are_cheap() {
+    const LARGEST: usize = 1024 * MAX_FRAGMENT;
+    let channel = ChannelConfig::unordered(1)
+        .max_message(LARGEST)
+        .queue_bytes(LARGEST);
+    let mut net = Net::new(&[channel], Link::clean(MS), 3);
+    let (now, mut seq) = (net.now, 0);
+    let mut took = vec![];
+    for _ in 0..20 {
+        let mut buf = [0; MAX_DATAGRAM];
+        let mut w = Writer {
+            buf: &mut buf,
+            at: 0,
+            end: MAX_DATAGRAM - 25,
+        };
+        while w.room() > 14 {
+            let shard = Shard::Data {
+                index: 1023,
+                count: 1024,
+            };
+            Data {
+                mode: 1,
+                channel: 1,
+                seq,
+                short: false,
+                shard: Some(shard),
+                more: false,
+                payload: b"x",
+            }
+            .write(&mut w, true);
+            seq += 1;
+        }
+        let n = w.at;
+        let start = std::time::Instant::now();
+        net.conn(0).process(now, &buf[..n], |_, _| {}).unwrap();
+        took.push(start.elapsed());
+    }
+    // The middle one, since a busy machine delays some.
+    took.sort();
+    assert!(took[10] < std::time::Duration::from_millis(3), "{took:?}");
+}
+
 /// A change of keys leaves out up to a million packet numbers, while packets and
 /// acknowledgements carry only the low bits of theirs.
 #[test]
