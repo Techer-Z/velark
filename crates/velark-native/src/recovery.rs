@@ -1021,6 +1021,8 @@ impl Recovery {
                 }
             };
             self.slow.add(lost);
+            let large = usize::from(p.bytes) > BASE_DATAGRAM;
+            self.larger.forget(p.pn, large, lost);
             if !lost {
                 self.fast *= 31.0 / 32.0;
             }
