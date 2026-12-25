@@ -132,7 +132,7 @@ impl Waiting {
             by_peer: HashMap::new(),
             most_by_peer: match role {
                 Role::Server => MOST_BY_PEER,
-                // There is only the server.
+                // There is only the server, and it may send whole rooms of state at once.
                 Role::Client => MOST_WAITING,
             },
             unseen: HashSet::new(),
