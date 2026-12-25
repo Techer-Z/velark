@@ -226,7 +226,10 @@ impl Node {
         let _ = self.handle.ask(|_| ()).await;
         let Self { alive, task, .. } = self;
         drop(alive);
-        let _ = task.await;
+        // `next` may have seen it end already, and it can be awaited only once.
+        if !task.is_finished() {
+            let _ = task.await;
+        }
     }
 }
 
@@ -453,6 +456,8 @@ mod tests {
                 assert!(matches!(soon(node.next()).await, Err(Error::Closed)));
             }
         }
+        soon(server.close()).await;
+        soon(client.close()).await;
     }
 
     #[test]

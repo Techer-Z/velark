@@ -12,6 +12,7 @@ use std::{
     net::{SocketAddr, UdpSocket},
     time,
 };
+use velark_timer::FineTimer;
 
 fn invalid(e: impl std::error::Error + Send + Sync + 'static) -> io::Error {
     io::Error::new(ErrorKind::InvalidInput, e)
@@ -83,6 +84,9 @@ type First<'a> = (Option<ResumeToken>, Option<(u8, &'a [u8])>);
 
 /// Buffers and state shared by both drivers.
 struct Core {
+    /// Protocol timers run for a few milliseconds. On the usual Windows tick of 15.6 ms,
+    /// acknowledgements leave so late that the sender takes delivered packets for lost.
+    _timer: FineTimer,
     endpoint: Endpoint,
     clock: Clock,
     /// The time, if it was read just before returning to the application.
@@ -104,6 +108,7 @@ impl Core {
     fn new(config: Config, local: SocketAddr) -> io::Result<Self> {
         let endpoint = Endpoint::new(time::Instant::now(), config).map_err(invalid)?;
         Ok(Self {
+            _timer: FineTimer::request(),
             clock: endpoint.clock(),
             endpoint,
             recent: None,
@@ -138,8 +143,19 @@ impl Core {
     }
     /// When silence will have lasted long enough to try another socket.
     fn rebind_at(&mut self) -> Instant {
-        let since = self.session.and_then(|id| self.endpoint.unanswered_at(id));
+        // A server that has sent no data may still wait for our first packet, and takes it
+        // from the address of the handshake only.
+        let heard = |id: &ConnId| {
+            let stats = self.endpoint.stats(*id);
+            stats.is_some_and(|s| s.packets_received > 0)
+        };
+        let since = self.session.filter(heard);
+        let since = since.and_then(|id| self.endpoint.unanswered_at(id));
         since.map_or(Instant::FAR, |t| self.rebind.due(t))
+    }
+    /// Where to rebind unasked. The old socket still holds its port.
+    fn elsewhere(&self) -> SocketAddr {
+        SocketAddr::new(self.local.ip(), 0)
     }
     fn rebound(&mut self) -> Instant {
         let now = time::Instant::now();
@@ -269,13 +285,14 @@ impl Socket {
         socket.connect(remote)?;
         socket.set_nonblocking(self.busy)?;
         self.socket = socket;
+        self.core.local = local;
         self.timeout = 0;
         let now = self.core.rebound();
         self.flush(now);
         Ok(())
     }
     /// Rebind by itself once the server has been silent for this long while
-    /// owing a reply, then with backoff. `None` disables it. Clients that
+    /// owing a reply, then with backoff. It keeps the local IP and takes any port. `None` disables it. Clients that
     /// bind port 0 start with one second, others with `None`.
     pub fn set_auto_rebind(&mut self, after: Option<time::Duration>) {
         self.core.set_auto_rebind(after);
@@ -285,7 +302,7 @@ impl Socket {
     fn attend(&mut self, now: Instant, sink: impl FnMut(Event<'_>)) {
         if self.core.timers(now, sink) {
             // Without any network this fails, and the next try comes later.
-            let _ = self.rebind(self.core.local);
+            let _ = self.rebind(self.core.elsewhere());
         }
         self.flush(now);
     }
@@ -334,7 +351,15 @@ impl Socket {
     ) -> io::Result<()> {
         let now = self.core.start();
         if !self.core.at_rest(now) {
-            self.attend(now, &mut sink);
+            let mut told = false;
+            self.attend(now, |e| {
+                told = true;
+                sink(e);
+            });
+            if told {
+                // The caller may be waiting for just this, and nothing else may ever come.
+                return Ok(());
+            }
         }
         if !self.busy {
             let until = self.core.deadline().saturating_duration_since(now);
@@ -398,6 +423,22 @@ fn is_quiet(e: &io::Error) -> bool {
     const WSAEMSGSIZE: i32 = 10040;
     const WSAENETRESET: i32 = 10052;
     if cfg!(windows) && matches!(e.raw_os_error(), Some(WSAEMSGSIZE | WSAENETRESET)) {
+        return true;
+    }
+    // Linux hands ICMP errors to connected sockets. EACCES, ENONET, EPROTO, EMSGSIZE,
+    // ENOPROTOOPT and EHOSTDOWN have no portable kind of their own. EMSGSIZE is the answer
+    // of a router to a probe for larger datagrams.
+    const ICMP: [i32; 6] = [13, 64, 71, 90, 92, 112];
+    if cfg!(any(target_os = "linux", target_os = "android"))
+        && e.raw_os_error().is_some_and(|code| ICMP.contains(&code))
+    {
+        return true;
+    }
+    // The same on systems with a BSD heritage: EMSGSIZE, ENOPROTOOPT and EHOSTDOWN.
+    const BSD: [i32; 3] = [40, 42, 64];
+    if cfg!(any(target_vendor = "apple", target_os = "freebsd"))
+        && e.raw_os_error().is_some_and(|code| BSD.contains(&code))
+    {
         return true;
     }
     matches!(
@@ -513,12 +554,13 @@ mod with_tokio {
             // Its options belong to one socket. A datagram it still held counts as lost.
             self.batch.restart(&socket);
             self.socket = socket;
+            self.core.local = local;
             let now = self.core.rebound();
             self.flush(now).await;
             Ok(())
         }
         /// Rebind by itself once the server has been silent for this long while
-        /// owing a reply, then with backoff. `None` disables it. Clients that
+        /// owing a reply, then with backoff. It keeps the local IP and takes any port. `None` disables it. Clients that
         /// bind port 0 start with one second, others with `None`.
         pub fn set_auto_rebind(&mut self, after: Option<time::Duration>) {
             self.core.set_auto_rebind(after);
@@ -534,7 +576,7 @@ mod with_tokio {
             async move {
                 if silent {
                     // Without any network this fails, and the next try comes later.
-                    let _ = self.rebind(self.core.local).await;
+                    let _ = self.rebind(self.core.elsewhere()).await;
                 }
                 self.flush(now).await;
             }
@@ -629,7 +671,7 @@ mod with_tokio {
                         core.endpoint
                             .receive_at(now, from, datagram, &mut core.tx, &mut sink);
                     if let Some(n) = reply {
-                        // Only handshakes are answered here. A full buffer loses one.
+                        // Only handshakes and lost goodbyes are answered here. A full buffer loses one.
                         lossy(socket.try_send_to(&core.tx[..n], from));
                     }
                 });
