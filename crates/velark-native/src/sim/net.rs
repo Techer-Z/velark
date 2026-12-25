@@ -48,6 +48,8 @@ pub struct Link {
     pub queue: Duration,
     /// Larger datagrams vanish.
     pub mtu: usize,
+    /// Hand over what has come only this often, all at once, as radios do.
+    pub clump: Duration,
 }
 impl Link {
     pub fn clean(delay: Duration) -> Self {
@@ -59,6 +61,7 @@ impl Link {
             rate: None,
             queue: Duration::ZERO,
             mtu: MAX_DATAGRAM,
+            clump: Duration::ZERO,
         }
     }
 }
@@ -224,7 +227,12 @@ impl Net {
                 0 => 0,
                 j => self.rng.next() % j,
             };
-            let at = leave + self.link.delay + Duration::from_nanos(jitter);
+            let mut at = leave + self.link.delay + Duration::from_nanos(jitter);
+            let clump = self.link.clump.as_nanos();
+            if clump > 0 {
+                let over = at.saturating_duration_since(self.start).as_nanos() % clump;
+                at += Duration::from_nanos((clump - over) as u64);
+            }
             self.order += 1;
             self.flying
                 .insert((at, self.order), (from ^ 1, packet.clone()));

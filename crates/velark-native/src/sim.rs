@@ -22,6 +22,7 @@ fn every_mode_keeps_its_promise_on_a_terrible_link() {
     ];
     for seed in 1..=12 {
         let link = Link {
+            clump: Duration::ZERO,
             mtu: MAX_DATAGRAM,
             delay: 20 * MS,
             jitter: 30 * MS,
