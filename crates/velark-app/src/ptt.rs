@@ -339,13 +339,22 @@ fn watch(mut keys: Box<dyn Keys>, mut pulse: Pulse, flags: &Flags, wake: &dyn Fn
 #[cfg(test)]
 pub mod tests {
     use super::*;
-    use std::sync::Mutex;
+    use std::sync::{Mutex, atomic::AtomicUsize};
 
     /// A keyboard of one key that the test presses.
     #[derive(Clone, Default)]
-    pub struct Finger(pub Arc<AtomicBool>);
+    pub struct Finger(pub Arc<AtomicBool>, Arc<AtomicUsize>);
+    impl Finger {
+        /// Wait until what is so now has been looked at and acted upon, however slow the
+        /// computer is. That is so once a look that began after this is over.
+        fn seen(&self) {
+            let before = self.1.load(Ordering::SeqCst);
+            until(|| self.1.load(Ordering::SeqCst) >= before + 2);
+        }
+    }
     impl Keys for Finger {
         fn down(&mut self) -> bool {
+            self.1.fetch_add(1, Ordering::SeqCst);
             self.0.load(Ordering::Relaxed)
         }
     }
@@ -423,18 +432,19 @@ pub mod tests {
         until(|| ptt.held());
         finger.0.store(false, Ordering::Relaxed);
         until(|| !ptt.held());
+        finger.seen();
         let heard = said.take();
         assert_eq!((heard.first(), heard.last()), (Some(&true), Some(&false)));
 
         // Pressed while writing in the chat box, it stays without effect until pressed anew.
         ptt.flags.writing.store(true, Ordering::Relaxed);
         finger.0.store(true, Ordering::Relaxed);
-        thread::sleep(Duration::from_millis(100));
+        finger.seen();
         ptt.flags.writing.store(false, Ordering::Relaxed);
-        thread::sleep(Duration::from_millis(100));
+        finger.seen();
         assert!(!ptt.held() && said.take().is_empty());
         finger.0.store(false, Ordering::Relaxed);
-        thread::sleep(Duration::from_millis(100));
+        finger.seen();
         finger.0.store(true, Ordering::Relaxed);
         until(|| ptt.held());
 

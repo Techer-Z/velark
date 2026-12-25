@@ -11,8 +11,12 @@ const OLDEST: u16 = 1;
 pub(crate) const VIDEO_FEEDBACK: u32 = 1;
 /// It accepts `MANY` segments of room messages.
 pub(crate) const LONG_WAYS: u32 = 2;
+/// It knows pipes and their channel.
+pub(crate) const PIPES: u32 = 4;
+/// It knows streams of data and their channel.
+pub(crate) const DATA: u32 = 8;
 /// Optional abilities, one bit each.
-const FEATURES: u32 = VIDEO_FEEDBACK | LONG_WAYS;
+const FEATURES: u32 = VIDEO_FEEDBACK | LONG_WAYS | PIPES | DATA;
 /// How long a session may last without agreement.
 pub(crate) const PATIENCE: Duration = Duration::from_secs(10);
 

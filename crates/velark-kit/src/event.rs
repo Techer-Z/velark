@@ -4,6 +4,7 @@ use crate::{
     handle::{Handle, Room},
     jitter::Frame,
     part::{MemberId, PeerId, RoomId},
+    pipes::PipeOffer,
     quality::Quality,
     rooms::{JoinError, JoinRequest},
     streams::{StreamId, StreamKind},
@@ -67,6 +68,9 @@ pub enum Event {
     // ---- calls ----
     /// A peer asks for something. See `Call`.
     Call(Call),
+    // ---- pipes ----
+    /// A peer wants to send bytes of any number. See `PipeOffer`.
+    Pipe(PipeOffer),
     // ---- streams ----
     /// A member started a stream. Always comes before its first frame.
     StreamOpened {
@@ -122,6 +126,7 @@ impl Event {
             | Self::Disconnected { .. }
             | Self::JoinRequest(_)
             | Self::Call(_)
+            | Self::Pipe(_)
             | Self::Quality { .. }
             | Self::RejoinFailed { .. } => None,
         }
@@ -158,6 +163,7 @@ impl Event {
             Self::Message { body, .. } => body.len(),
             Self::State { value, .. } => value.as_ref().map_or(0, Vec::len),
             Self::Call(call) => 128 + call.body().len(),
+            Self::Pipe(pipe) => 256 + pipe.label().len(),
             Self::Stream { frame, .. } => frame.data.len(),
             _ => 0,
         }
@@ -187,6 +193,9 @@ impl Event {
         // ---- calls ----
         if let Self::Call(call) = self {
             call.attach(handle);
+        }
+        if let Self::Pipe(pipe) = self {
+            pipe.attach(handle);
         }
     }
 }
