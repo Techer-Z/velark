@@ -18,6 +18,7 @@ fn every_mode_keeps_its_promise_on_a_terrible_link() {
         ChannelConfig::latest(2).priority(0),
         ChannelConfig::reliable(3).window(32),
         ChannelConfig::reliable(4),
+        ChannelConfig::reliable(5).window(32).ordered(false),
     ];
     for seed in 1..=12 {
         let link = Link {
@@ -32,7 +33,7 @@ fn every_mode_keeps_its_promise_on_a_terrible_link() {
         let mut net = Net::new(&channels, link, seed * 7919);
         for i in 0..300 {
             for end in [0, 1] {
-                for c in 1..=4u8 {
+                for c in 1..=5u8 {
                     let len = (net.rng.next() % if i % 10 == 0 { 9000 } else { 300 }) as usize;
                     assert!(net.send(end, c, &numbered(i, len)));
                 }
@@ -42,7 +43,7 @@ fn every_mode_keeps_its_promise_on_a_terrible_link() {
         // Goodput is low at 20 % loss, so allow time but insist on completion.
         let finished = |net: &mut Net| {
             [0, 1].iter().all(|&e: &usize| {
-                net.inbox[e].iter().filter(|m| m.channel >= 3).count() == 600
+                net.inbox[e].iter().filter(|m| m.channel >= 3).count() == 900
                     && net.conn(e).stats().bytes_in_flight == 0
             })
         };
@@ -68,6 +69,10 @@ fn every_mode_keeps_its_promise_on_a_terrible_link() {
             assert!(latest.len() > 10, "seed {seed}: {}", latest.len());
             assert_eq!(got(3), Vec::from_iter(0..300), "seed {seed}");
             assert_eq!(got(4), Vec::from_iter(0..300), "seed {seed}");
+            let mut loose = got(5);
+            assert!(!loose.is_sorted(), "seed {seed}");
+            loose.sort_unstable();
+            assert_eq!(loose, Vec::from_iter(0..300), "seed {seed}");
             let s = net.conn(end).stats();
             assert_eq!((s.forged, s.bytes_in_flight), (0, 0));
             assert!(s.replayed > 0 && s.packets_lost > 0);
@@ -218,6 +223,46 @@ fn a_gap_on_one_channel_does_not_delay_another() {
     assert_eq!(when(0), when(1));
 }
 
+/// The 95th percentile of the delay of 1000 bytes every 5 ms, and how many came late.
+fn delays(channel: ChannelConfig, loss: f64, seed: u64) -> (Duration, usize) {
+    let link = Link {
+        loss: Loss::Random(loss),
+        ..Link::clean(40 * MS)
+    };
+    let mut net = Net::new(&[channel.window(512)], link, seed);
+    let mut sent = vec![];
+    for i in 0..4000 {
+        sent.push(net.now);
+        assert!(net.send(0, 1, &numbered(i, 1000)));
+        net.run_for(5 * MS);
+    }
+    net.run_for(Duration::from_secs(5));
+    let inbox = net.inbox[1].iter();
+    let mut all: Vec<_> = inbox.map(|m| m.at - sent[m.number as usize]).collect();
+    assert_eq!(all.len(), 4000);
+    all.sort();
+    (all[3800], all.iter().filter(|d| **d > 60 * MS).count())
+}
+
+#[test]
+fn without_order_a_loss_delays_only_itself() {
+    let loose = || ChannelConfig::reliable(1).ordered(false);
+    for loss in [1.0, 5.0, 10.0] {
+        // Which packets get lost is chance, so one seed says little.
+        let late = |c: ChannelConfig| {
+            (5..9)
+                .map(|seed| delays(c.clone(), loss, seed).1)
+                .sum::<usize>()
+        };
+        let (before, after) = (late(ChannelConfig::reliable(1)), late(loose()));
+        println!("{loss} % loss: {before} late in order, {after} without");
+        assert!(after * 3 < before, "{loss}: {before} {after}");
+    }
+    // The first few wait for the congestion window to open.
+    let (usual, late) = delays(loose(), 0.0, 5);
+    assert!(usual == 40 * MS && late < 10, "{usual:?} {late}");
+}
+
 #[test]
 fn echo_uses_one_packet_per_message_and_no_waiting() {
     let mut net = Net::new(&[ChannelConfig::latest(1)], Link::clean(MS), 5);
@@ -298,6 +343,10 @@ fn authenticated_garbage_never_panics_or_grows_memory() {
         ChannelConfig::unordered(0).max_message(5000),
         ChannelConfig::latest(1).max_message(5000),
         ChannelConfig::reliable(2).max_message(5000).window(8),
+        ChannelConfig::reliable(3)
+            .max_message(5000)
+            .window(8)
+            .ordered(false),
     ];
     let mut rng = Rng(99);
     let (mut rejected, mut accepted) = (0, 0);
@@ -307,9 +356,10 @@ fn authenticated_garbage_never_panics_or_grows_memory() {
         for _ in 0..20 {
             let mut plain: Vec<u8> = (0..rng.next() % 60).map(|_| rng.next() as u8).collect();
             if let Some(kind) = plain.first_mut() {
-                const KINDS: [u8; 26] = [
+                const KINDS: [u8; 32] = [
                     1, 2, 3, 4, 5, 6, 7, 8, 0x10, 0x11, 0x12, 0x13, 0x14, 0x18, 0x20, 0x22, 0x24,
-                    0x28, 0x30, 0x31, 0x32, 0x38, 0x40, 0x41, 0x42, 0x43,
+                    0x28, 0x30, 0x31, 0x32, 0x38, 0x40, 0x41, 0x42, 0x43, 0x50, 0x52, 0x54, 0x5a,
+                    0x60, 0x62,
                 ];
                 let i = rng.next() as usize % (KINDS.len() + 1);
                 *kind = KINDS.get(i).copied().unwrap_or(*kind);
