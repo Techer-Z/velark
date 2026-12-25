@@ -1,6 +1,6 @@
 //! What one member does must not cost another their session.
 use crate::{Event, Identity, JoinError, Limits, MemberId, Node, Reason, Room, RoomError};
-use std::{net::Ipv4Addr, time::Duration};
+use std::{collections::BTreeMap, net::Ipv4Addr, time::Duration};
 use tokio::time::{sleep, timeout};
 
 async fn soon<T>(f: impl Future<Output = T>) -> T {
@@ -129,4 +129,89 @@ async fn closing_delivers_what_was_sent_before() {
     }
     soon(c.pop().unwrap().close()).await;
     assert_eq!(messages(&drain(&mut server).await), 3);
+}
+
+#[tokio::test]
+async fn state_larger_than_the_client_allows_does_not_end_its_session() {
+    let l = Limits::default();
+    let mut small = l;
+    small.state_keys = 10;
+    let (mut server, mut c) = nodes(l, &[l, small]).await;
+    let (room, ..) = enter(&mut server, &c[0]).await;
+    for key in 0..20 {
+        room.set(key, b"v").await.unwrap();
+    }
+    let kept_out = soon(c[1].join("a", b"")).await.map(|_| ());
+    assert_eq!(kept_out, Err(JoinError::LimitsTooSmall));
+    assert_eq!(lost(&drain(&mut c[1]).await), None);
+}
+
+#[tokio::test]
+async fn a_leave_and_join_does_not_bring_back_a_removed_key() {
+    let l = Limits::default();
+    let (mut server, mut c) = nodes(l, &[l, l]).await;
+    let (room, mine, _) = enter(&mut server, &c[0]).await;
+    enter(&mut server, &c[1]).await;
+    room.set(1, b"old").await.unwrap();
+    soon(async {
+        while mine.get(1).await.unwrap().is_none() {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    // Leave before the event was read; the application forgets the world.
+    mine.leave().await.unwrap();
+    let mut world = BTreeMap::new();
+    room.remove(1).await.unwrap();
+    let (_, mine, _) = enter(&mut server, &c[0]).await;
+    for e in drain(&mut c[0]).await {
+        if let Event::State { key, value, .. } = e {
+            match value {
+                Some(v) => world.insert(key, v),
+                None => world.remove(&key),
+            };
+        }
+    }
+    assert_eq!(mine.get(1).await.unwrap(), None);
+    assert!(world.is_empty(), "{world:?}");
+}
+
+#[tokio::test]
+async fn the_largest_state_limit_works() {
+    let l = Limits::default();
+    let mut most = l;
+    most.state_keys = usize::MAX;
+    let (mut server, c) = nodes(l, &[most]).await;
+    let (room, mine, _) = enter(&mut server, &c[0]).await;
+    sleep(Duration::from_millis(500)).await;
+    room.set(1, b"v").await.unwrap();
+    sleep(Duration::from_millis(500)).await;
+    assert_eq!(mine.get(1).await, Ok(Some(b"v".to_vec())));
+}
+
+#[tokio::test]
+async fn limits_of_zero_refuse_things_and_break_nothing() {
+    let none = Limits {
+        message: 0,
+        calls: 0,
+        state_keys: 0,
+        state_bytes: 0,
+        state_removals: 0,
+        state_rate: 0,
+        ..Limits::default()
+    };
+    let (mut server, c) = nodes(none, &[none]).await;
+    let (room, mine, _) = enter(&mut server, &c[0]).await;
+    assert_eq!(room.send(b"x").await, Err(RoomError::TooLarge));
+    assert_eq!(mine.send(b"x").await, Err(RoomError::TooLarge));
+    assert!(room.set(1, b"v").await.is_err());
+    let call = c[0].call(1, b"", Duration::from_secs(1));
+    assert!(soon(call).await.is_err());
+
+    let mut alone = none;
+    alone.rooms = 0;
+    alone.members = 0;
+    let (_server, c) = nodes(alone, &[alone]).await;
+    let joined = soon(c[0].join("a", b"")).await.map(|_| ());
+    assert_eq!(joined, Err(JoinError::Full));
 }

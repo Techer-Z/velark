@@ -18,7 +18,7 @@
 use crate::{
     event::Event,
     handle::{Back, Handle, Room},
-    hello::{Agreed, Limits},
+    hello::{Agreed, Limits, wire},
     part::{MemberId, Membership, Out, Part, PeerId, Role, RoomId, Violation},
     wire::{Channel, Reader},
 };
@@ -76,7 +76,7 @@ pub enum JoinError {
     BadName,
     /// The ticket is longer than 1024 bytes.
     TicketTooLarge,
-    /// We accept smaller messages than the server is set to use, see `Limits`.
+    /// We accept smaller messages or less state than the server is set to use, see `Limits`.
     LimitsTooSmall,
     /// The session has ended.
     Disconnected,
@@ -411,6 +411,8 @@ pub(crate) struct Rooms {
     most_members: usize,
     /// Largest message that we accept.
     message: usize,
+    /// Keys and bytes of state that we hold, as the hello says them.
+    state: (u32, u32),
     /// Fills events until `Event::attach` gives them the real one.
     unattached: Handle,
     /// Client only: too much is on the way, and these want to send more.
@@ -465,6 +467,7 @@ impl Rooms {
             most_rooms: limits.rooms.into(),
             most_members: usize::from(limits.members).min(MAX_MEMBERS),
             message: limits.message.min(64_000) as usize,
+            state: (wire(limits.state_keys), wire(limits.state_bytes)),
             unattached: Handle::new().0,
             congested: false,
             waiting: vec![],
@@ -1088,7 +1091,9 @@ impl Part for Rooms {
         match self.role {
             Role::Server => {
                 let state = Peer {
-                    too_small: (agreed.message as usize) < self.message,
+                    too_small: (agreed.message as usize) < self.message
+                        || agreed.state_keys < self.state.0
+                        || agreed.state_bytes < self.state.1,
                     pending: BTreeMap::new(),
                     rooms: BTreeMap::new(),
                 };
@@ -1734,18 +1739,24 @@ mod tests {
     fn a_client_that_takes_less_than_the_server_uses_is_kept_out_of_rooms() {
         let server = Limits {
             message: 100,
+            state_keys: 10,
+            state_bytes: 1000,
             ..Limits::default()
         };
-        let mut less = [server; 2];
+        let mut less = [server; 4];
         less[0].message = 99;
+        less[1].state_keys = 9;
+        less[2].state_bytes = 999;
         let mut w = world_with(1, Link::good(), server, &less);
-        let mut answer = ask(&mut w, 1, "r");
-        settle(&mut w);
-        let answer = answer.try_recv().unwrap();
-        assert_eq!(answer.err(), Some(JoinError::LimitsTooSmall));
+        for client in 1..=3 {
+            let mut answer = ask(&mut w, client, "r");
+            settle(&mut w);
+            let answer = answer.try_recv().unwrap();
+            assert_eq!(answer.err(), Some(JoinError::LimitsTooSmall), "{client}");
+        }
         assert!(requests(&mut w).is_empty(), "the application was asked");
         // Just as much is enough.
-        enter(&mut w, 2, "r");
+        enter(&mut w, 4, "r");
         assert!(alive(&w));
     }
 
@@ -1811,6 +1822,8 @@ mod tests {
             features: 0,
             message: 64_000,
             calls: 1,
+            state_keys: u32::MAX,
+            state_bytes: u32::MAX,
         };
         rooms.came(Instant::now(), PeerId(1), &agreed, &mut Out::default());
         rooms
