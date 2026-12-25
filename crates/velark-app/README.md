@@ -31,6 +31,9 @@ If your friends are not in your home, tick **Friends outside my home can join** 
 * Before you enter, check your sound under **Sound**. **Test my microphone** shows how loud you come in and says in words what it hears. **Hear myself** records 3 seconds and plays them back once, cleaned the same way as in a room, so you hear what your friends would. The microphone is only open while you test: **Stop**, closing the card, entering a room or a minute ends it.
 * Whoever opened the room ends it for everybody by leaving.
 * If the connection breaks, it dials again by itself.
+* The top left says when the connection is weak or bad. Rest the mouse on it to see how long the way takes and how much is lost. Whoever opened the room always sees **Connected**, since the room is on their computer.
+* If your microphone gives nothing but silence for the first ten seconds, the chat says so. Often it is muted, or the system keeps programs from using it.
+* **Something wrong with the last call?** After a call, **Copy report** on the start screen copies what happened: when the connection got worse, whether the router let friends in, and how much sound was recorded, sent and received. Paste it into a bug report. It holds no names, messages, invites or addresses, and is gone when you close the program.
 * The window cuts a chat message at 2000 characters and keeps about the last 100 kB of chat.
 
 ## First start

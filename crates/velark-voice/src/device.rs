@@ -6,6 +6,7 @@ use crate::{
 };
 use cpal::{
     Device, Error, ErrorKind, FromSample, SampleFormat, SizedSample, Stream, StreamConfig,
+    SupportedStreamConfig,
     traits::{DeviceTrait, HostTrait, StreamTrait},
 };
 use std::{
@@ -179,6 +180,28 @@ fn play_as<T: SizedSample + FromSample<f32>>(
         }
     };
     device.build_output_stream(config, wanted, failed, None)
+}
+
+/// What the devices that `record` and `play` would open work with, without their names.
+/// Opens none.
+pub fn formats(mic: Option<&str>, speakers: Option<&str>) -> String {
+    let host = cpal::default_host();
+    let microphones = || Ok(host.input_devices()?.collect());
+    let mic = choose(mic, host.default_input_device(), microphones)
+        .and_then(|device| device.default_input_config());
+    let all = || Ok(host.output_devices()?.collect());
+    let speakers = choose(speakers, host.default_output_device(), all)
+        .and_then(|device| device.default_output_config());
+    let say = |config: Result<SupportedStreamConfig, Error>| match config {
+        Ok(c) => format!(
+            "{} Hz, {} channels, {}",
+            c.sample_rate(),
+            c.channels(),
+            c.sample_format()
+        ),
+        Err(_) => "none".into(),
+    };
+    format!("microphone: {}; speakers: {}", say(mic), say(speakers))
 }
 
 /// The names of all microphones and all speakers, the usual one first. Opens none.
