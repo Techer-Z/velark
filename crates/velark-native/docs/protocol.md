@@ -263,7 +263,7 @@ number seen, including incomplete messages. Ignore numbers that cannot be
 reconstructed. A sender can always use 32 bits.
 
 * **Unordered** messages are each delivered at most once, in any order.
-  Drop numbers 960 or more behind the highest delivered.
+  Drop numbers 16320 or more behind the highest delivered.
 * **Latest** messages replace queued older ones, except one already partly sent.
   The receiver drops anything not newer than the last delivery.
 * **Reliable** senders may have `window` segments outstanding, including

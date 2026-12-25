@@ -533,7 +533,7 @@ pub(crate) struct Inbox {
     partials: Vec<Partial>,
     bytes: usize,
     /// Sequence numbers already delivered, or too old to tell.
-    seen: Window,
+    seen: Window<256>,
     newest: u64,
     /// Messages completed with the help of parity.
     pub rebuilt: u64,
