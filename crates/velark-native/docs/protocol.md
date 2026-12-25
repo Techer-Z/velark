@@ -437,7 +437,8 @@ initial window. It departs from it for interactive traffic on lossy links.
 
 All channels, reliable or not, obey the window. ACK-only and CLOSE packets do not.
 Receivers acknowledge every eighth packet, after 5 ms, or at once when a packet
-arrives out of sequence. Any packet that leaves earlier carries the acknowledgement.
+arrives out of sequence. A packet beyond the ordinary size counts as several. Any packet that
+leaves earlier carries the acknowledgement.
 
 If a sender expects a later packet to reveal the loss of this one, it marks it LAZY, and
 the acknowledgement may take 50 ms. That holds for packets with nothing but small
