@@ -77,6 +77,10 @@ pub struct Config {
     /// while a quarter of `max_half_open` or `max_sessions` waits for such clients, or the
     /// server is nearly full. Forged addresses can cost no more than that. 0 always asks.
     pub quick_handshakes_per_second: u32,
+    /// Hide the length of messages: datagrams of up to 1200 bytes that carry any grow to a
+    /// multiple of this. The length of encrypted voice depends on what is said, if its
+    /// bitrate varies. 0, the default, adds nothing. At most 1200. The peer need not know.
+    pub padding: usize,
     /// Between 1 ms and 60 s.
     pub idle_timeout: time::Duration,
     /// Send a probe after this much silence, 1 ms to 60 s. Keeps NAT bindings alive.
@@ -101,6 +105,7 @@ impl Config {
             max_strangers_per_host: 8,
             handshakes_per_second: 200,
             quick_handshakes_per_second: 50,
+            padding: 0,
             idle_timeout: time::Duration::from_secs(15),
             keepalive: Some(time::Duration::from_secs(5)),
             max_datagram: 1452,
@@ -126,6 +131,7 @@ impl Config {
         }
         if !(1..=0xffff).contains(&self.max_sessions)
             || !(BASE_DATAGRAM..=MAX_DATAGRAM).contains(&self.max_datagram)
+            || self.padding > BASE_DATAGRAM
             || self.idle_timeout < time::Duration::from_millis(1)
             || self.idle_timeout > MAX_IDLE
             || self
@@ -802,6 +808,7 @@ impl Endpoint {
             idle: self.config.idle_timeout.into(),
             keepalive: self.config.keepalive.map(Into::into),
             max_datagram: self.config.max_datagram,
+            padding: self.config.padding,
             session_queue_bytes: self.config.session_queue_bytes,
         }
     }
