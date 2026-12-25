@@ -10,6 +10,7 @@ pub mod door;
 mod drift;
 mod echo;
 mod fft;
+pub mod files;
 pub mod invite;
 mod level;
 pub mod nearby;
