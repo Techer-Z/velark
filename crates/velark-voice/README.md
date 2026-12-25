@@ -137,11 +137,22 @@ Anyone with an invite, or the address and the key, may enter, and an honest room
 
 ## How it works
 
-Sound is mono at 24 kHz in frames of 20 ms, packed to 4 bits a sample with IMA ADPCM: about 100 kbit/s for each voice, before headers. A codec like Opus would need a third of that or less, but also a C compiler setup. Every voice is mixed with its gaps filled, see above.
+Sound is mono at 24 kHz in frames of 20 ms. In a private room where everybody has 0.8.0 or newer it is packed with [Opus](https://opus-codec.org), by [`opus-pure`](https://crates.io/crates/opus-pure), which needs no C compiler: 64 kbit/s for each voice, or 40 with more than 4 listeners, before headers. Every frame has the same size, so that the size tells nothing of what is said. Otherwise it is IMA ADPCM with 4 bits a sample, 97 kbit/s, which older programs understand. Every voice is mixed with its gaps filled, see above.
+
+How far the sound is from the voice in dB, measured as above but over all of the speech, on 12 synthetic voices (`packing_report`):
+
+| Lost | IMA ADPCM, 97 kbit/s | Opus, 64 kbit/s | Opus, 40 kbit/s |
+|---|---|---|---|
+| nothing | 1.55 | 1.27 | 2.35 |
+| 3 % | 1.71 | 1.55 | 2.56 |
+| 10 % | 2.09 | 2.14 | 3.00 |
+
+Nobody has compared them by ear. Opus frames build on each other: if one of the first two of a word is lost for good, the voice is quieter for about 100 ms.
 
 | File | Holds |
 |---|---|
 | `sound.rs` | Rates, packing and mixing. No device and no network |
+| `codec.rs` | Opus |
 | `process.rs` | Puts the cleaning together and holds back silence |
 | `level.rs` | Even volume, and the limiter |
 | `conceal.rs` | Fills gaps, and fades voices in and out |

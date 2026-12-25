@@ -1,15 +1,16 @@
 //! The server and the client of the voice chat.
 use crate::{
+    codec::{Coder, Ear},
     device::Captured,
     files::{Disk, Files, Out, size_text},
     private::{self, Got, Private, Route, Secret},
     process::{Gate, Processor},
     reach,
-    sound::{Chime, FRAME, Mixer, Packer, unpack},
+    sound::{Chime, FRAME, Mixer, PACKED, Packer, unpack},
     talk::Switch,
 };
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque, hash_map::Entry},
     error::Error,
     fmt,
     net::SocketAddr,
@@ -391,6 +392,8 @@ impl Lock {
     }
 }
 
+type Sound = [i16; FRAME];
+
 struct Client {
     me: String,
     room: Room,
@@ -430,6 +433,11 @@ struct Client {
     /// the kit rations how often streams are opened.
     voice: Option<Stream>,
     packer: Packer,
+    /// Packs smaller than `packer`, for those who understand it.
+    coder: Option<Coder>,
+    /// Who said so.
+    modern: BTreeSet<u32>,
+    ears: HashMap<(MemberId, StreamId), Ear>,
     /// What cleans the microphone, unless that is switched off.
     clean: Option<(Processor, Gate)>,
     started: Instant,
@@ -741,6 +749,14 @@ impl Client {
                 let until = Instant::now() + SETTLE;
                 self.unlisted.push_back((from, until, text));
             }
+            Got::Hears { asks } => {
+                if self.modern.len() < MOST_PEOPLE {
+                    self.modern.insert(from.get());
+                }
+                if asks {
+                    let _ = self.room.send(&private::hears(from.get())).await;
+                }
+            }
             // Who sends it was named by `settle`.
             Got::Refused => {}
         }
@@ -753,6 +769,41 @@ impl Client {
                  read the others. Ask for the new invite. What you write is not private.",
             );
         }
+    }
+
+    /// Only in a private room: elsewhere older programs would take it for the sign of one.
+    async fn tell_modern(&mut self) {
+        if self.lock.is_some() {
+            let _ = self.room.send(&private::hears(private::ALL)).await;
+        }
+    }
+
+    /// As small as everybody who can hear us understands it.
+    fn pack(&mut self, frame: &[i16; FRAME]) -> Vec<u8> {
+        let open = self.lock.as_ref().and_then(|lock| lock.open.as_ref());
+        if let Some(open) = open
+            && open.listeners().all(|m| self.modern.contains(&m))
+        {
+            let listeners = open.listeners().count();
+            if self.coder.is_none() {
+                self.coder = Coder::new();
+            }
+            let coder = self.coder.as_mut();
+            if let Some(small) = coder.and_then(|coder| coder.pack(frame, listeners)) {
+                return small;
+            }
+        }
+        self.packer.pack(frame).to_vec()
+    }
+    fn unpack(&mut self, from: (MemberId, StreamId), number: u32, data: &[u8]) -> Option<Sound> {
+        if self.lock.is_none() || data.len() == PACKED {
+            return unpack(data);
+        }
+        let ear = match self.ears.entry(from) {
+            Entry::Occupied(ear) => ear.into_mut(),
+            Entry::Vacant(place) => place.insert(Ear::new(number)?),
+        };
+        ear.unpack(number, data)
     }
 
     async fn unmute(&mut self) {
@@ -821,10 +872,10 @@ impl Client {
     }
 
     fn send(&mut self, at: Duration, frame: &[i16; FRAME]) {
-        let Some(voice) = self.voice.as_ref() else {
+        if self.voice.is_none() {
             return;
-        };
-        let mut packed = self.packer.pack(frame).to_vec();
+        }
+        let mut packed = self.pack(frame);
         if let Some(lock) = &mut self.lock {
             let Some(sealed) = lock.open.as_mut().and_then(|open| open.talk(&packed)) else {
                 return;
@@ -832,7 +883,9 @@ impl Client {
             packed = sealed;
         }
         // A frame that is not taken is a frame lost, which the listeners bridge.
-        if voice.push(at, &packed) == Err(StreamError::Closed) {
+        if self.voice.as_ref().map(|voice| voice.push(at, &packed))
+            == Some(Err(StreamError::Closed))
+        {
             self.voice = None;
         }
         let me = self.me.clone();
@@ -854,7 +907,9 @@ impl Client {
                         open.and_then(|open| open.hear(from.get(), &frame.data))
                     }
                 };
-                if let Some(sound) = data.and_then(|data| unpack(&data)) {
+                let number = frame.number;
+                let sound = data.and_then(|data| self.unpack((from, stream), number, &data));
+                if let Some(sound) = sound {
                     let name = self.known_name(from);
                     let volume = match &name {
                         Some(name) => self.volumes.get(name).copied().unwrap_or(1.0),
@@ -863,7 +918,7 @@ impl Client {
                         None => self.volumes.values().copied().fold(1.0, f32::min),
                     };
                     let mut voices = self.voices();
-                    voices.add((from, stream), frame.number, sound);
+                    voices.add((from, stream), number, sound);
                     voices.set_volume(&(from, stream), volume);
                     drop(voices);
                     if let Some(name) = name {
@@ -871,12 +926,16 @@ impl Client {
                     }
                 }
             }
-            Event::StreamClosed { from, stream, .. } => self.voices().remove(&(from, stream)),
+            Event::StreamClosed { from, stream, .. } => {
+                self.ears.remove(&(from, stream));
+                self.voices().remove(&(from, stream));
+            }
             Event::Message { from, body, .. } => self.message(from, body).await,
             Event::MemberJoined { member, .. } => self.meet(member.get()).await,
             Event::MemberLeft { member, .. } => {
                 self.release(|of, _| of == member);
                 self.files.left(member.get());
+                self.modern.remove(&member.get());
                 let open = self.lock.as_mut().and_then(|lock| lock.open.as_mut());
                 if let Some(open) = open {
                     let fresh = open.left(member.get());
@@ -918,6 +977,7 @@ impl Client {
             Event::Disconnected { reconnecting, .. } => {
                 self.voice = None;
                 self.voices().clear();
+                self.ears.clear();
                 self.files.clear();
                 (self.routes, self.answer_due) = (false, None);
                 self.to_offer.clear();
@@ -943,6 +1003,8 @@ impl Client {
                 }
                 (self.tell)(News::Back);
                 self.meet_all().await;
+                self.modern.clear();
+                self.tell_modern().await;
                 self.unmute().await;
             }
             Event::Resynced { .. } => {
@@ -1082,6 +1144,9 @@ pub async fn join(
         voices,
         voice: None,
         packer: Packer::default(),
+        coder: None,
+        modern: BTreeSet::new(),
+        ears: HashMap::new(),
         clean: (!visit.raw).then(Default::default),
         started,
         has_mic: mic.is_some(),
@@ -1089,6 +1154,7 @@ pub async fn join(
         deaf: None,
     };
     client.meet_all().await;
+    client.tell_modern().await;
     client.unmute().await;
     loop {
         client.hand_out().await;
@@ -1136,10 +1202,11 @@ pub async fn join(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sound::RATE;
+    use crate::{codec::FINE, sound::RATE};
     use std::sync::atomic::{AtomicBool, Ordering};
     use tokio::{
         net::UdpSocket,
+        sync::oneshot,
         task::JoinHandle,
         time::{MissedTickBehavior, interval, sleep, timeout},
     };
@@ -1703,6 +1770,73 @@ mod tests {
                 }
             }
         });
+    }
+
+    /// Somebody with the secret who does not say that they understand `codec`, until asked to.
+    /// Gives the length of each frame they hear.
+    fn older(
+        addr: SocketAddr,
+        key: PublicKey,
+    ) -> (mpsc::UnboundedReceiver<usize>, oneshot::Sender<()>) {
+        let (heard, lengths) = mpsc::unbounded_channel();
+        let (update, mut updated) = oneshot::channel();
+        tokio::spawn(async move {
+            let mut node = reach::connect(&[addr], None, key).await.unwrap();
+            let room = node.join(ROOM, b"old").await.unwrap();
+            let me = room.me().await.unwrap().get();
+            let mut open = Private::new(SECRET, key, "old", me).unwrap();
+            let mut old = true;
+            loop {
+                let event = tokio::select! {
+                    _ = &mut updated, if old => {
+                        old = false;
+                        room.send(&private::hears(private::ALL)).await.unwrap();
+                        continue;
+                    }
+                    event = node.next() => event.unwrap(),
+                };
+                match event {
+                    Event::MemberJoined { member, .. } => {
+                        if let Some(hello) = open.joined(member.get()) {
+                            room.send(&hello).await.unwrap();
+                        }
+                    }
+                    Event::Message { from, body, .. } => {
+                        if let Got::Handshake(Some(reply)) = open.receive(from.get(), &body) {
+                            room.send(&reply).await.unwrap();
+                        }
+                    }
+                    Event::Stream { from, frame, .. } => {
+                        if let Some(sound) = open.hear(from.get(), &frame.data) {
+                            let _ = heard.send(sound.len());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+        (lengths, update)
+    }
+
+    #[tokio::test]
+    async fn voices_are_small_once_everybody_understands_it() {
+        let (addr, key, _server) = a_room().await;
+        let ann = enter_private(addr, key, "ann", Some(400.0));
+        ann.log.wait("* ann is here").await;
+        let ben = enter_private(addr, key, "ben", None);
+        ben.hears([true, false]).await;
+        let (mut lengths, update) = older(addr, key);
+        for _ in 0..50 {
+            assert_eq!(lengths.recv().await, Some(PACKED), "it cannot play others");
+        }
+        ben.hears([true, false]).await;
+        update.send(()).unwrap();
+        let small = async { while lengths.recv().await != Some(FINE) {} };
+        timeout(Duration::from_secs(10), small).await.unwrap();
+        for _ in 0..50 {
+            assert_eq!(lengths.recv().await, Some(FINE));
+        }
+        ben.hears([true, false]).await;
     }
 
     #[tokio::test]

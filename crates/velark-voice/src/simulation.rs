@@ -1,11 +1,12 @@
 //! Rooms, speakers and talkers made of numbers, to try the cleaning on. Nothing here has
 //! heard a real room.
 use crate::{
+    codec::{Coder, Ear},
     conceal::Conceal,
     echo::Canceller,
     fft::{BLOCK, Fft, SIZE},
     process::{Gate, Processor},
-    sound::{FRAME, Mixer, RATE},
+    sound::{FRAME, Mixer, Packer, RATE, unpack},
     suppress::Suppressor,
 };
 use std::{f32::consts::TAU, ops::Range, time::Duration, time::Instant};
@@ -995,4 +996,59 @@ fn report() {
         times[times.len() * 99 / 100],
         times[times.len() - 1]
     );
+}
+
+// ---- packing ----
+
+/// Spectral distance over all speech, with lost frames filled as when played.
+fn packed(share: f32, listeners: Option<usize>, voices: u64) -> f32 {
+    let fft = Fft::default();
+    let (mut far, mut n) = (0.0, 0);
+    for seed in 0..voices {
+        let voice = unsteady(seed, &speech(100 + seed, 8 * SECOND, 0));
+        let lost = lost(seed + 1, voice.len() / FRAME, share, false);
+        let (mut packer, mut coder) = (Packer::default(), Coder::new().unwrap());
+        let mut ear = Ear::new(0).unwrap();
+        let mut got = vec![];
+        for (i, frame) in voice.as_chunks::<FRAME>().0.iter().enumerate() {
+            let frame = frame.map(|s| (s.clamp(-1.0, 1.0) * 32767.0) as i16);
+            let heard = match listeners {
+                None => unpack(&packer.pack(&frame)),
+                Some(listeners) => {
+                    let small = coder.pack(&frame, listeners).unwrap();
+                    (!lost[i])
+                        .then(|| ear.unpack(i as u32, &small))
+                        .unwrap_or(Some([0; FRAME]))
+                }
+            };
+            got.extend(heard.unwrap().map(|s| f32::from(s) / 32768.0));
+        }
+        let got = cover(&got, &lost, Cover::Pitch);
+        // What Opus adds as delay.
+        let late = if listeners.is_some() { 60 } else { 0 };
+        for at in (0..voice.len() - SIZE - late).step_by(BLOCK) {
+            let want = &voice[at..at + SIZE];
+            if energy(want) > FRAME as f32 * 1e-4 {
+                far += spectral_distance(&fft, want, &got[at + late..at + late + SIZE]);
+                n += 1;
+            }
+        }
+    }
+    far / n as f32
+}
+
+#[test]
+fn the_smaller_packing_is_no_farther_from_the_voice() {
+    let (plain, small) = (packed(0.0, None, 2), packed(0.0, Some(1), 2));
+    assert!(small < plain, "{small} dB, was {plain} dB");
+}
+
+/// `cargo test --release -p velark-voice packing_report -- --ignored --nocapture`
+#[test]
+#[ignore = "prints the numbers"]
+fn packing_report() {
+    for share in [0.0, 0.03, 0.1] {
+        let [plain, few, many] = [None, Some(1), Some(8)].map(|to| packed(share, to, 12));
+        println!("lost {share}: ADPCM {plain:.2}, 64 kbit/s {few:.2}, 40 kbit/s {many:.2} dB");
+    }
 }
