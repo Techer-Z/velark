@@ -150,7 +150,14 @@ impl Net {
     }
     /// A competing bulk flow. Returns the index of its receiving end.
     pub fn add_reno(&mut self) -> usize {
-        self.push(End::Reno(Reno::new(self.now)));
+        self.add_rival(false)
+    }
+    /// With `cubic` it grows as most systems do today.
+    pub fn add_rival(&mut self, cubic: bool) -> usize {
+        self.push(End::Reno(Reno {
+            cubic: cubic.then_some((self.now, 0.0)),
+            ..Reno::new(self.now)
+        }));
         self.push(End::RenoSink { bytes: 0 });
         let sink = self.ends.len() - 1;
         self.flush(sink - 1);
@@ -343,6 +350,8 @@ pub struct Reno {
     recover: u32,
     rtt: Duration,
     progress: Instant,
+    /// Since when it grows again and how large the window was before, as in RFC 9438.
+    cubic: Option<(Instant, f64)>,
 }
 impl Reno {
     fn new(now: Instant) -> Self {
@@ -354,6 +363,7 @@ impl Reno {
             recover: 0,
             rtt: 100 * MS,
             progress: now,
+            cubic: None,
         }
     }
     fn poll(&mut self, now: Instant) -> Option<Vec<u8>> {
@@ -373,7 +383,13 @@ impl Reno {
             self.window += if self.window < self.threshold {
                 1.0
             } else {
-                1.0 / self.window
+                let reno = 1.0 / self.window;
+                self.cubic.map_or(reno, |(since, top)| {
+                    let t = (now - since + self.rtt).as_secs_f64();
+                    let target = 0.4 * (t - (top * 0.3 / 0.4).cbrt()).powi(3) + top;
+                    let target = target.min(self.window * 1.5);
+                    ((target - self.window) / self.window).max(reno)
+                })
             };
         }
         while let Some((&first, _)) = self.flight.first_key_value()
@@ -382,7 +398,9 @@ impl Reno {
             self.flight.remove(&first);
             if first >= self.recover {
                 self.recover = self.next;
-                self.window = (self.window / 2.0).max(2.0);
+                let keep = if self.cubic.is_some() { 0.7 } else { 0.5 };
+                self.cubic = self.cubic.map(|_| (now, self.window));
+                self.window = (self.window * keep).max(2.0);
                 self.threshold = self.window;
             }
         }

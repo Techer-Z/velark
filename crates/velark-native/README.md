@@ -9,6 +9,8 @@ its list of known gaps, before relying on it for anything.
 * Mutual authentication with pinned X25519 keys (Noise IK through `snow`),
   AES-256-GCM through `ring`, automatic rekeying and replay protection.
 * Unordered, latest-wins and reliable-ordered channels that do not block each other.
+* Reliable without order, with `ChannelConfig::reliable(id).ordered(false)`: every message
+  arrives, and a lost one holds up nobody else. For events and parts of files.
 * Sessions survive a change of client address, such as Wi-Fi to mobile data. The
   new address is validated first.
 * Repair of lost messages while they are still useful: retransmission, Reed-Solomon
@@ -16,6 +18,9 @@ its list of known gaps, before relying on it for anything.
   congestion window.
   `ChannelConfig::repair(false)` turns it off per channel, `max_age` sets the deadline.
 * Bulk data fills the datagrams that the path carries, found by padded probes.
+  In one round trip a channel sends at most `window` segments of up to 1400 bytes, and at
+  most `queue_bytes`. The defaults suit messages. For large transfers over long paths raise
+  both, on both sides: `ChannelConfig::reliable(3).window(1024).queue_bytes(2 << 20)`.
 * Optionally the first message travels with the handshake, with weaker protection. See
   `Endpoint::connect_early` before using it.
 * A sans-I/O `Endpoint`, with thin blocking and Tokio drivers that add no

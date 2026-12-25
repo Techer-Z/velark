@@ -25,7 +25,9 @@ impl Pick {
     }
     fn channel(&mut self, id: u8) -> ChannelConfig {
         let window = self.of(&[4, 32, 256]);
-        let reliable = ChannelConfig::reliable(id).window(window);
+        let reliable = ChannelConfig::reliable(id)
+            .window(window)
+            .ordered(self.below(2) == 0);
         let kinds = [
             ChannelConfig::unordered(id),
             ChannelConfig::latest(id),
@@ -119,14 +121,22 @@ fn session(seed: u64) -> Result<(), String> {
         let channel = &channels[usize::from(*id) - 1];
         let got = net.inbox[end ^ 1].iter().filter(|m| m.channel == *id);
         let got: Vec<_> = got.map(|m| (m.number, m.len)).collect();
-        judge(channel.mode, sent, got).map_err(|e| format!("{channel:?} {e}"))?;
+        judge(channel, sent, got).map_err(|e| format!("{channel:?} {e}"))?;
     }
     Ok(())
 }
 fn died(net: &Net, e: &Fatal) -> String {
     format!("died after {:?}: {e:?}", net.now - net.start)
 }
-fn judge(mode: Mode, sent: &[(u32, usize)], got: Vec<(u32, usize)>) -> Result<(), String> {
+fn judge(
+    channel: &ChannelConfig,
+    sent: &[(u32, usize)],
+    mut got: Vec<(u32, usize)>,
+) -> Result<(), String> {
+    let mode = channel.mode;
+    if !channel.ordered {
+        got.sort_unstable();
+    }
     if mode == Mode::Reliable && got != sent {
         return Err(format!("delivered {} of {}", got.len(), sent.len()));
     }

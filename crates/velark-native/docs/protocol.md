@@ -224,6 +224,7 @@ value with bit 15 set. For example, 128 becomes `80 80`.
 | `1x` unordered | channel (1), number (4, or 2 if bit 3 of the type is set), optional fragment or parity header, optional length, bytes |
 | `2x` latest | same as unordered |
 | `3x` reliable | channel (1), segment number (4 or 2), optional length, bytes |
+| `5x`, `6x` reliable without order | same as reliable. `5x` starts a message, `6x` continues one |
 
 ACK starts with the word covering the highest number and the preceding 63,
 then works backwards in groups of 64. Each word is big endian. Short ACK
@@ -281,6 +282,11 @@ reconstructed. A sender can always use 32 bits.
   number. A segment at least `window` ahead of it is a violation. Retransmit
   under a fresh packet number with the original segment number. A gap delays
   only its own channel.
+* **Reliable without order** differs only for the receiver. It delivers a message once all of
+  its segments are there, from a `5x` to the first that does not continue. They stay in the
+  window until all before them have come, so a segment is a repeat if it is held or below
+  the first missing number. A message that starts within another one is a violation, at the
+  latest when its turn comes.
 
 Both peers need identical channel settings, agreed out of band. `repair` and
 `max_age` only affect the sender.
@@ -422,7 +428,9 @@ initial window. It departs from it for interactive traffic on lossy links.
   70 %, with the growth rate matched to that of a sender that halves.
 * **Delay.** The window stops growing at 25 ms of queueing over the 10-second
   minimum RTT and drains a standing queue. If the queue stays, somebody else is
-  filling it, and the sender stops yielding for ten seconds.
+  filling it, and the sender stops yielding for ten seconds. Meanwhile it grows as CUBIC
+  does (RFC 9438). If the queue becomes 50 ms longer than what the others kept, it drains
+  again, and gives that growth up if the addition was its own.
 * **Pacing** lets bursts of ten packets or 2 ms of data through. It does not apply
   while fewer than ten packets are in flight, so request and response traffic never
   waits for it. If bursts themselves cause loss, it tightens to two packets or 2 ms of data.
@@ -517,7 +525,7 @@ packet. Long-term private keys, the OS random source and both hosts are trusted.
   5.7 ms on a phone, for 128 fragments with half of them missing. Only an authenticated
   peer can cause it. The default 64 KiB `max_message` allows at most 60 fragments.
 * A peer decides what loss its sender sees. It can lie to raise the sender's rate
-  towards itself, limited by the 1024-packet window.
+  towards itself, limited by the window of 1984 packets.
 * An attacker who forges source addresses can use up the requests that are answered
   without a cookie. New clients then need a round trip more.
 * One host, or one IPv6 /64, gets at most a quarter of the handshakes allowed per second.
