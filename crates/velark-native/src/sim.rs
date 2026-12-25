@@ -735,3 +735,63 @@ fn sessions_outlive_many_key_changes_under_loss() {
         assert!(rtt < Some((60 * MS).into()), "{rtt:?}");
     }
 }
+
+#[test]
+fn session_queue_is_shared_and_released_by_acks() {
+    let channels = [ChannelConfig::reliable(9), ChannelConfig::reliable(2)];
+    let mut net = Net::new(&channels, Link::clean(10 * MS), 123);
+    net.conn(0).tuning.session_queue_bytes = 4096;
+    assert!(net.send(0, 9, &numbered(1, 96)));
+    assert!(net.send(0, 2, &numbered(2, 4000)));
+    assert_eq!(net.conn(0).stats().queued_bytes, 4096);
+    assert!(!net.send(0, 9, &numbered(3, 4)));
+    assert!(!net.send(0, 2, &numbered(4, 2000)));
+    assert!(net.send(1, 2, &numbered(5, 5000)));
+    net.run_for(500 * MS);
+    assert_eq!(net.conn(0).stats().queued_bytes, 0);
+    assert!(net.send(0, 9, &numbered(6, 4096)));
+    net.run_for(500 * MS);
+    let delivered: Vec<_> = net.inbox[1]
+        .iter()
+        .filter(|m| m.channel == 9)
+        .map(|m| m.number)
+        .collect();
+    assert_eq!(delivered, [1, 6]);
+}
+
+#[test]
+fn replacing_media_only_reclaims_its_own_budget() {
+    for media in [ChannelConfig::latest(7), ChannelConfig::unordered(7)] {
+        let channels = [media, ChannelConfig::reliable(0)];
+        let mut net = Net::new(&channels, Link::clean(10 * MS), 23);
+        net.conn(0).tuning.session_queue_bytes = 3000;
+        assert!(net.send(0, 0, &numbered(1, 1000)));
+        for n in 2..10 {
+            assert!(net.send(0, 7, &numbered(n, 2000)));
+            assert!(!net.send(0, 7, &numbered(n, 2001)));
+            assert_eq!(net.conn(0).stats().queued_bytes, 3000);
+        }
+        net.run_for(500 * MS);
+        assert!(net.inbox[1].iter().any(|m| m.number == 1));
+        assert!(net.inbox[1].iter().any(|m| m.number == 9));
+        assert_eq!(net.conn(0).stats().queued_bytes, 0);
+    }
+}
+
+#[test]
+fn only_direct_media_without_repair_can_bypass_a_full_queue() {
+    let channels = [
+        ChannelConfig::unordered(2).repair(false),
+        ChannelConfig::unordered(3),
+        ChannelConfig::reliable(4).repair(false),
+    ];
+    let mut net = Net::new(&channels, Link::clean(10 * MS), 21);
+    net.conn(0).tuning.session_queue_bytes = 0;
+    assert!(!net.send(0, 3, &numbered(1, 10)));
+    assert!(!net.send(0, 4, &numbered(2, 10)));
+    assert!(!net.send(0, 2, &numbered(3, 5000)));
+    assert!(net.send(0, 2, &numbered(4, 10)));
+    assert_eq!(net.conn(0).stats().queued_bytes, 0);
+    net.run_for(100 * MS);
+    assert_eq!(net.inbox[1].len(), 1);
+}

@@ -47,6 +47,12 @@ pub struct Config {
     /// Client keys allowed to connect. Empty means no inbound sessions.
     pub allowed_peers: HashSet<PublicKey>,
     pub channels: Vec<ChannelConfig>,
+    /// Outgoing payload bytes retained across all channels of one session, including
+    /// repair copies. Defaults to `usize::MAX` (only channel limits apply).
+    /// A send that cannot fit even after replacing unreliable messages on its own
+    /// channel returns [`SendError::Full`]. Set at least as high as the largest
+    /// message you want to queue. This is a local limit and needs no negotiation.
+    pub session_queue_bytes: usize,
     /// Sessions of every kind, including unfinished handshakes. At most 65535.
     pub max_sessions: usize,
     /// Inbound sessions whose client has not yet proved possession of the keys.
@@ -75,6 +81,7 @@ impl Config {
             identity,
             allowed_peers: HashSet::new(),
             channels,
+            session_queue_bytes: usize::MAX,
             max_sessions: 1024,
             max_half_open: 64,
             max_sessions_per_peer: 4,
@@ -421,6 +428,10 @@ impl Endpoint {
             {
                 return Err(SendError::TooLarge);
             }
+            // If refused, this message must fit the new session's empty queue.
+            if data.len() > self.config.session_queue_bytes {
+                return Err(SendError::Full);
+            }
         }
         let extension = Extension {
             token,
@@ -757,6 +768,7 @@ impl Endpoint {
             idle: self.config.idle_timeout.into(),
             keepalive: self.config.keepalive.map(Into::into),
             max_datagram: self.config.max_datagram,
+            session_queue_bytes: self.config.session_queue_bytes,
         }
     }
 

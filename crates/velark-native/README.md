@@ -49,6 +49,14 @@ loop {
 # }
 ```
 
+Set `config.session_queue_bytes = 1 << 20` before opening the socket to cap retained
+outgoing payloads at 1 MiB per session. Check `Stats::queued_bytes` to see current use.
+Reliable data awaiting acknowledgement and unreliable repair copies both count.
+A channel can replace its own unreliable data. It cannot evict another channel's data.
+Handle `SendError::Full` on any channel when the shared limit is enabled. Keep the bulk
+channel's own `queue_bytes` below the shared limit to leave space for controls.
+The limit excludes packet metadata, reusable buffers and incoming data.
+
 A server uses `Socket::listen` with `Config::allow` for each client key. Do no
 slow work in the event callback: hand payloads off instead.
 

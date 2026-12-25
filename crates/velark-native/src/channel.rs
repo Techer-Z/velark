@@ -269,6 +269,10 @@ impl Channel {
             cfg,
         }
     }
+    pub fn retained(&self) -> usize {
+        self.queued + self.outbox.retained()
+    }
+
     fn reliable(&self) -> bool {
         self.cfg.mode == Mode::Reliable
     }
