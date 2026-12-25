@@ -1,6 +1,7 @@
 //! The microphone and the speakers of this computer.
 use crate::{
     chat::{News, Tell},
+    keep::Open,
     sound::{Cutter, FRAME, Mixer, RATE, Resampler},
 };
 use cpal::{
@@ -18,19 +19,55 @@ use tokio::sync::mpsc;
 /// A frame and when it was complete.
 pub type Captured = (Instant, [i16; FRAME]);
 
+/// Whether the sound goes on after this.
+fn is_harmless(e: &Error) -> bool {
+    matches!(
+        e.kind(),
+        ErrorKind::DeviceChanged | ErrorKind::RealtimeDenied | ErrorKind::Xrun
+    )
+}
+
 /// Told once for each device: some systems repeat an error with every buffer.
-fn complain(tell: &Tell) -> impl FnMut(Error) + Send + 'static {
+pub fn complain(tell: &Tell) -> impl FnMut(Error) + Send + 'static {
     let mut tell = Some(tell.clone());
     move |e| {
-        // These do not stop the sound.
-        if !matches!(
-            e.kind(),
-            ErrorKind::DeviceChanged | ErrorKind::RealtimeDenied | ErrorKind::Xrun
-        ) && let Some(tell) = tell.take()
+        if !is_harmless(&e)
+            && let Some(tell) = tell.take()
         {
             tell(News::Note(format!("* sound: {e}")));
         }
     }
+}
+
+/// Hears of the end of a stream, for `keep`.
+fn ending() -> (impl FnMut(Error) + Send + 'static, mpsc::Receiver<()>) {
+    let (end, ended) = mpsc::channel(1);
+    let failed = move |e| {
+        if !is_harmless(&e) {
+            let _ = end.try_send(());
+        }
+    };
+    (failed, ended)
+}
+
+/// Like `play`, for `keep`.
+pub fn play_on<S: Source>(
+    mixer: Arc<Mutex<S>>,
+    part: Option<&str>,
+) -> Result<Open<Stream>, String> {
+    let (failed, ended) = ending();
+    let _stream = play(mixer, part, failed).map_err(|e| e.to_string())?;
+    Ok(Open { _stream, ended })
+}
+
+/// Like `record`, for `keep`.
+pub fn record_on(
+    frames: mpsc::Sender<Captured>,
+    part: Option<&str>,
+) -> Result<Open<Stream>, String> {
+    let (failed, ended) = ending();
+    let _stream = record(frames, part, failed).map_err(|e| e.to_string())?;
+    Ok(Open { _stream, ended })
 }
 
 /// Call `$run` with the type of the samples.
@@ -49,12 +86,12 @@ macro_rules! typed {
     };
 }
 
-/// Record until the stream is dropped. Frames that nobody takes in time are dropped.
+/// Record until the stream is dropped or has `failed`. Frames that nobody takes in time are dropped.
 /// `part` is a part of the name of a device, or `None` for the usual one.
 pub fn record(
     frames: mpsc::Sender<Captured>,
     part: Option<&str>,
-    tell: &Tell,
+    failed: impl FnMut(Error) + Send + 'static,
 ) -> Result<Stream, Error> {
     let host = cpal::default_host();
     let all = || Ok(host.input_devices()?.collect());
@@ -62,7 +99,7 @@ pub fn record(
     let config = device.default_input_config()?;
     let stream = typed!(
         config.sample_format(),
-        record_as(&device, config.into(), frames, tell)
+        record_as(&device, config.into(), frames, failed)
     )?;
     stream.play()?;
     Ok(stream)
@@ -72,7 +109,7 @@ fn record_as<T: SizedSample>(
     device: &Device,
     config: StreamConfig,
     frames: mpsc::Sender<Captured>,
-    tell: &Tell,
+    failed: impl FnMut(Error) + Send + 'static,
 ) -> Result<Stream, Error>
 where
     f32: FromSample<T>,
@@ -88,7 +125,7 @@ where
             });
         }
     };
-    device.build_input_stream(config, heard, complain(tell), None)
+    device.build_input_stream(config, heard, failed, None)
 }
 
 /// What the speakers can play: samples at `RATE`, one at a time.
@@ -101,11 +138,12 @@ impl<K: Hash + Eq + Send + 'static> Source for Mixer<K> {
     }
 }
 
-/// Play what is in the mixer, or another source, until the stream is dropped.
+/// Play what is in the mixer, or another source, until the stream is dropped or has
+/// `failed`.
 pub fn play<S: Source>(
     mixer: Arc<Mutex<S>>,
     part: Option<&str>,
-    tell: &Tell,
+    failed: impl FnMut(Error) + Send + 'static,
 ) -> Result<Stream, Error> {
     let host = cpal::default_host();
     let all = || Ok(host.output_devices()?.collect());
@@ -113,7 +151,7 @@ pub fn play<S: Source>(
     let config = device.default_output_config()?;
     let stream = typed!(
         config.sample_format(),
-        play_as(&device, config.into(), mixer, tell)
+        play_as(&device, config.into(), mixer, failed)
     )?;
     stream.play()?;
     Ok(stream)
@@ -123,7 +161,7 @@ fn play_as<T: SizedSample + FromSample<f32>>(
     device: &Device,
     config: StreamConfig,
     mixer: Arc<Mutex<impl Source>>,
-    tell: &Tell,
+    failed: impl FnMut(Error) + Send + 'static,
 ) -> Result<Stream, Error> {
     let mut resampler = Resampler::new(RATE, config.sample_rate);
     let channels = usize::from(config.channels.max(1));
@@ -140,7 +178,7 @@ fn play_as<T: SizedSample + FromSample<f32>>(
             all.fill(T::from_sample_(sample));
         }
     };
-    device.build_output_stream(config, wanted, complain(tell), None)
+    device.build_output_stream(config, wanted, failed, None)
 }
 
 /// The names of all microphones and all speakers, the usual one first. Opens none.
@@ -224,7 +262,7 @@ mod tests {
             mixer.lock().unwrap().add((), number, [0; FRAME]);
         }
         assert!(!mixer.lock().unwrap().is_dry());
-        let stream = play(mixer.clone(), None, &(Arc::new(|_| {}) as Tell)).unwrap();
+        let stream = play(mixer.clone(), None, |_| {}).unwrap();
         std::thread::sleep(Duration::from_secs(1));
         drop(stream);
         assert!(mixer.lock().unwrap().is_dry());
