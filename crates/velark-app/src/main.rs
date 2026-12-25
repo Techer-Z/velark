@@ -8,6 +8,7 @@ mod chimes;
 mod engine;
 mod files;
 mod ptt;
+mod report;
 mod settings;
 mod sound_check;
 

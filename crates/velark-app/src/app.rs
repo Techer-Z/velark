@@ -4,6 +4,7 @@ use crate::{
     engine::{Call, Engine, Order, Update, Wake},
     files::{self, Shared, State},
     ptt::{self, Chosen, Ptt, TalkKey},
+    report::{Report, percent},
     settings::Settings,
     sound_check::SoundCheck,
 };
@@ -22,7 +23,7 @@ use std::{
     time::{Duration, Instant},
 };
 use velark_voice::{
-    chat::{News, Wish, good_name},
+    chat::{Grade, Link, News, Wish, good_name},
     invite::{self, Invite},
     nearby::{self, Known, Room},
     session::Devices,
@@ -64,6 +65,8 @@ struct InRoom {
     private: bool,
     leaving: bool,
     lost: bool,
+    /// How good the connection was a moment ago.
+    link: Option<Link>,
     /// Who is here, and when we last heard them.
     people: BTreeMap<String, Option<Instant>>,
     lines: VecDeque<Line>,
@@ -228,7 +231,8 @@ impl InRoom {
             }
             News::Findable { name, code } => self.findable = Some((name, code)),
             News::Note(text) => self.say(None, sentence(&text)),
-            News::Who(_) => {}
+            News::Health(health) => self.link = health.link,
+            News::Who(_) | News::Sound(_) => {}
         }
         None
     }
@@ -301,6 +305,8 @@ pub struct App {
     room: Option<InRoom>,
     /// Why the last room ended or could not be entered.
     trouble: Option<String>,
+    /// How the last call went, and when it was copied.
+    report: Option<(Report, Option<Instant>)>,
     pasted: String,
     internet: bool,
     nearby: bool,
@@ -337,6 +343,7 @@ impl App {
             wake: Arc::new(move || ctx.request_repaint()),
             room: None,
             trouble: None,
+            report: None,
             pasted: String::new(),
             internet: false,
             nearby: false,
@@ -371,6 +378,13 @@ impl App {
         self.save();
         let me = self.settings.name.clone();
         let own = matches!(order, Order::Open { .. });
+        let what = match &order {
+            Order::Open { internet: true, .. } => "Opened a room for friends anywhere",
+            Order::Open { .. } => "Opened a room",
+            Order::Join(_) => "Joined with an invite",
+            Order::Enter(_) => "Joined a room nearby",
+        };
+        self.report = Some((Report::new(what, &self.settings.devices), None));
         // Known to the call from the start, or they would be heard before it is asked for.
         let mut devices = self.settings.devices.clone();
         devices.volumes = self.volumes.clone();
@@ -385,6 +399,7 @@ impl App {
             private: false,
             leaving: false,
             lost: false,
+            link: None,
             people: BTreeMap::new(),
             lines: VecDeque::new(),
             kept: 0,
@@ -449,12 +464,18 @@ impl App {
         while let Ok(update) = room.call.updates.try_recv() {
             match update {
                 Update::News(news) => {
+                    if let Some((report, _)) = &mut self.report {
+                        report.news(&news);
+                    }
                     if let Some(chime) = room.news(news) {
                         messages += usize::from(chime == Chime::Message);
                         room.ring(chime, away, !self.settings.quiet);
                     }
                 }
                 Update::Over(done) => {
+                    if let Some((report, _)) = &mut self.report {
+                        report.over(&done);
+                    }
                     self.trouble = done.err().map(|e| sentence(&e));
                     self.room = None;
                     return;
@@ -520,10 +541,39 @@ impl App {
                         self.join_a_room(ui, ready);
                         self.rooms_nearby(ui, ready);
                         self.sound(ui);
+                        self.last_call(ui);
                         ui.add_space(12.0);
                     });
                 });
             });
+        });
+    }
+
+    /// For when a call went wrong and somebody else is to find out why.
+    fn last_call(&mut self, ui: &mut Ui) {
+        let Some((report, copied)) = &mut self.report else {
+            return;
+        };
+        card(ui, |ui| {
+            ui.horizontal(|ui| {
+                let just = copied.is_some_and(|at| at.elapsed().as_secs() < 2);
+                let text = if just { "Copied" } else { "Copy report" };
+                if ui.button(text).clicked() {
+                    ui.ctx().copy_text(report.text());
+                    *copied = Some(Instant::now());
+                }
+                if just {
+                    ui.ctx().request_repaint_after(Duration::from_millis(500));
+                }
+                ui.label("Something wrong with the last call?");
+            });
+            ui.label(
+                RichText::new(
+                    "The report says how the connection and the sound were. It holds no names, \
+                     messages, invites or addresses, and goes nowhere by itself.",
+                )
+                .color(QUIET),
+            );
         });
     }
 
@@ -888,12 +938,23 @@ fn bar(ui: &mut Ui, room: &mut InRoom) -> bool {
 
 /// Whether we are connected, and who can listen.
 fn state(ui: &mut Ui, room: &InRoom) {
-    let (color, text) = match room.lost {
-        true => (AMBER, "Connecting again"),
-        false => (GREEN, "Connected"),
+    // Who opened the room is always close to it.
+    let link = room.link.filter(|_| !room.own);
+    let (color, text) = match link.map(|link| link.grade) {
+        _ if room.lost => (AMBER, "Connecting again"),
+        Some(Grade::Poor) => (RED, "Bad connection"),
+        Some(Grade::Fair) => (AMBER, "Weak connection"),
+        Some(Grade::Good) | None => (GREEN, "Connected"),
     };
     dot(ui, color);
-    ui.label(RichText::new(text).strong());
+    let shown = ui.label(RichText::new(text).strong());
+    if let Some(link) = link.filter(|_| !room.lost) {
+        shown.on_hover_text(format!(
+            "There and back takes {} ms. {} % of what you send is lost.",
+            link.round_trip.as_millis(),
+            percent(link.loss)
+        ));
+    }
     let (color, text, hint) = match room.private {
         true => (
             GREEN,
@@ -1587,6 +1648,49 @@ mod tests {
         click(&mut ann, "File");
         ann.run_steps(3);
         std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn a_bad_connection_shows_and_the_last_call_can_be_reported() {
+        let (mut ann, mut ben) = (window("Annabel"), window("Benedict"));
+        assert!(ben.query_by_label("Copy report").is_none(), "no call yet");
+        click(&mut ann, "Start");
+        wait(&mut [&mut ann], "Copy invite");
+        let invite = ann.state().room.as_ref().unwrap().invite.clone();
+        let invite = invite.unwrap().0;
+        ben.state_mut().pasted = invite.clone();
+        ben.run_steps(2);
+        click(&mut ben, "Join");
+        wait(&mut [&mut ben, &mut ann], "Annabel is quiet");
+        for (grade, text) in [
+            (Grade::Poor, "Bad connection"),
+            (Grade::Fair, "Weak connection"),
+            (Grade::Good, "Connected"),
+        ] {
+            ben.state_mut().room.as_mut().unwrap().link = Some(Link {
+                round_trip: Duration::from_millis(300),
+                loss: 50,
+                grade,
+            });
+            ben.step();
+            assert!(ben.query_by_label(text).is_some(), "{text}");
+        }
+        click(&mut ben, "Leave");
+        wait(&mut [&mut ben, &mut ann], "Copy report");
+        let text = ben.state().report.as_ref().unwrap().0.text();
+        for part in [
+            "Joined with an invite",
+            "in the room",
+            "somebody is here",
+            "left",
+        ] {
+            assert!(text.contains(part), "no {part:?} in {text}");
+        }
+        for secret in ["Annabel", "Benedict", "127.0.0.1", invite.as_str()] {
+            assert!(!text.contains(secret), "{secret:?} is in {text}");
+        }
+        click(&mut ben, "Copy report");
+        assert!(ben.query_by_label("Copied").is_some());
     }
 
     #[test]
