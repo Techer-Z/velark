@@ -280,7 +280,8 @@ Both peers need identical channel settings, agreed out of band. `repair` and
 `max_age` only affect the sender.
 
 Channels share one congestion controller and are served in strict priority
-order. A busy high-priority channel can therefore starve the rest.
+order. A busy high-priority channel can therefore starve the rest. Channels of
+equal priority take turns, packet by packet.
 
 ## Address changes
 

@@ -469,6 +469,39 @@ fn bulk_leaves_room_for_a_reno_flow() {
 }
 
 #[test]
+fn equal_channels_share_a_full_link() {
+    let link = Link {
+        rate: Some(1e6),
+        queue: 50 * MS,
+        ..Link::clean(10 * MS)
+    };
+    let channels = [
+        ChannelConfig::reliable(1),
+        ChannelConfig::unordered(2),
+        ChannelConfig::reliable(3),
+        ChannelConfig::reliable(4).priority(200),
+    ];
+    let mut net = Net::new(&channels, link, 5);
+    for i in 0..500 {
+        for channel in [1, 3, 4] {
+            while net.send(0, channel, &numbered(i, 4000)) {}
+        }
+        for _ in 0..5 {
+            net.send(0, 2, &numbered(i, 4000));
+        }
+        net.run_for(10 * MS);
+    }
+    let bytes = |channel| -> usize {
+        let of = net.inbox[1].iter().filter(|m| m.channel == channel);
+        of.map(|m| m.len).sum()
+    };
+    let shares = [1, 2, 3].map(bytes);
+    let (least, most) = (shares.iter().min().unwrap(), shares.iter().max().unwrap());
+    assert!(least * 4 > most * 3, "{shares:?}");
+    assert_eq!(bytes(4), 0, "a lower priority still waits");
+}
+
+#[test]
 fn a_blackout_ends_quickly_once_the_link_is_back() {
     let mut net = Net::new(&[ChannelConfig::reliable(1)], Link::clean(20 * MS), 3);
     net.send(0, 1, &numbered(0, 100));
