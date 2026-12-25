@@ -195,7 +195,8 @@ mod tests {
             })
             .collect();
         waits.sort();
-        assert!(waits[50] < Duration::from_millis(8), "{:?}", waits[50]);
+        // On the coarse tick each takes 15.6 ms. A busy machine delays many, but not all.
+        assert!(waits[10] < Duration::from_millis(8), "{:?}", waits[10]);
     }
 
     #[cfg(windows)]

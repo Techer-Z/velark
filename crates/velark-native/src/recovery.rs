@@ -324,6 +324,10 @@ impl Cubic {
             level,
         }
     }
+    /// The window before it was reduced, in bytes.
+    fn top(&self) -> u64 {
+        (self.top * MTU as f64) as u64
+    }
     /// The window to have at `at`, in bytes.
     fn target(&self, at: Instant) -> u64 {
         let t = at.saturating_duration_since(self.since).as_secs_f64() - self.back;
@@ -400,6 +404,9 @@ pub(crate) struct Recovery {
     contended: Option<Instant>,
     /// Only while that is set.
     cubic: Option<Cubic>,
+    /// The way back up after a loss of our own, by the same curve. One packet for each round
+    /// trip would take minutes on a long and fast path.
+    climb: Option<Cubic>,
     tokens: f64,
     refilled: Instant,
 
@@ -467,6 +474,7 @@ impl Recovery {
             drain: None,
             contended: None,
             cubic: None,
+            climb: None,
             tokens: INITIAL_WINDOW as f64,
             refilled: now,
             slow: Tally::default(),
@@ -760,7 +768,7 @@ impl Recovery {
         }
         let reduced = self.recovering_since == Some(now);
         if limited && !reduced {
-            self.grow(bytes);
+            self.grow(now, bytes);
             self.compete(now, bytes);
         }
         Ok(())
@@ -843,7 +851,7 @@ impl Recovery {
         recent.saturating_sub(self.min_rtt.0)
     }
 
-    fn grow(&mut self, bytes: u64) {
+    fn grow(&mut self, now: Instant, bytes: u64) {
         let least = self.recent.iter().min().copied().unwrap_or_default();
         let queue = least.saturating_sub(self.min_rtt.0);
         if self.window < self.threshold {
@@ -858,6 +866,11 @@ impl Recovery {
             let (earned, price) = (MTU * bytes * 53 + self.unspent, 100 * self.window);
             self.window += earned / price;
             self.unspent = earned % price;
+            // Only over an empty queue and up to what the path held. Beyond, it would fill it.
+            let empty = queue <= QUEUE_EVIDENCE && self.contended.is_none();
+            if let Some(climb) = self.climb.filter(|c| empty && self.window < c.top()) {
+                self.follow(climb, now, bytes);
+            }
         }
         self.window = self.window.min(MAX_WINDOW);
     }
@@ -867,6 +880,10 @@ impl Recovery {
         let Some(cubic) = self.cubic.filter(|_| self.drain.is_none()) else {
             return;
         };
+        self.follow(cubic, now, bytes);
+    }
+    /// Grow towards where the curve is a round trip later.
+    fn follow(&mut self, cubic: Cubic, now: Instant, bytes: u64) {
         // Spread over the round trip in which the acknowledgements come.
         let target = cubic.target(now + self.srtt.unwrap_or(INITIAL_RTT));
         let missing = target.min(self.window * 3 / 2).saturating_sub(self.window);
@@ -948,6 +965,12 @@ impl Recovery {
         self.window = (before * 7 / 10).max(floor);
         self.threshold = self.window;
         self.drain = None;
+        // What the path itself held: the rest was in the queue.
+        let share = self.min_rtt.0.as_secs_f64() / self.latest.max(self.min_rtt.0).as_secs_f64();
+        let held = (before as f64 * share) as u64;
+        // On a path that holds little, one packet for each round trip is quick enough.
+        self.climb =
+            (held > INITIAL_WINDOW).then(|| Cubic::new(now, held, self.window, Duration::ZERO));
         if let Some(cubic) = &mut self.cubic {
             *cubic = Cubic::new(now, before, self.window, cubic.level);
         }
@@ -1666,9 +1689,10 @@ mod tests {
     fn growth_does_not_depend_on_how_many_packets_an_ack_covers() {
         for (size, window) in [(1200, 200_000), (1200, 800_000), (100, 70_000)] {
             let grown = |packets: u64| {
-                let mut r = Recovery::new(Instant::now());
+                let t = Instant::now();
+                let mut r = Recovery::new(t);
                 (r.window, r.threshold) = (window, 1);
-                (0..8000 / packets).for_each(|_| r.grow(size * packets));
+                (0..8000 / packets).for_each(|_| r.grow(t, size * packets));
                 (r.window - window) as f64
             };
             let ratio = grown(1) / grown(100);
