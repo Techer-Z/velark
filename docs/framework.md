@@ -88,6 +88,7 @@ declares these for every session. Applications do not use the engine's channels 
 | 5 | unordered, 250 ms | 96 | Video frames |
 | 6 | reliable | 160 | Large state snapshots |
 | 7 | reliable | 192 | Pipes, only with a peer that has feature bit 2 |
+| 8 | unordered, 150 ms | 40 | Frames of data, only with a peer that has feature bit 3 |
 
 * **State does not use a `latest` channel.** Such a channel keeps one message, so a
   newer value of one key would throw away the value of another. State has versions of its own.
@@ -104,7 +105,7 @@ bytes. A `serde` feature adds typed helpers on top and does not change the forma
 largest room message accepted (4), most calls in flight accepted (2). Peers use the lower
 version and the features both have. Without a common version the session closes with a code
 that says so. Fields that a later version adds at the end are ignored. Feature bit 2 says that
-a node knows pipes and their channel, see below. A kind that a peer does not know ends its
+a node knows pipes and their channel, and bit 3 the same for streams of data, see below. A kind that a peer does not know ends its
 session, so it is only sent what it has the bit for.
 
 **Welcome** answers a hello and is empty. A peer sends nothing else before the welcome,
@@ -156,7 +157,9 @@ stay short, and pipes take turns by the message.
 
 **Streams.** A frame holds a stream id (2), a frame number (4), a capture time in
 microseconds (8) and one encoded unit. Receivers play voice through a jitter buffer that
-never waits longer than its limit.
+never waits longer than its limit. A stream is voice (kind 0), video (1) or data (2). Data is
+handed over as it comes, and has the message kinds `0x46` from a client and `0x4f` from the
+server, on channel 8. Nothing about such a stream is sent to a peer without feature bit 3.
 
 ## Losing the connection
 
