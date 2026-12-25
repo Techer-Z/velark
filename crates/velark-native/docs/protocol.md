@@ -251,6 +251,8 @@ The low four bits of a data frame are flags. Undefined bits must be zero.
 | 2 | Unordered and latest: a parity header follows, row (1), fragment count (2) and length of the last fragment (2). Excludes bit 1. Reliable: the frame is one half of a segment, `00` for the first or `01` for the second (1) and the segment's length (2) |
 | 3 | Only the low 16 bits of the number are given. The receiver picks the closest to what it expects |
 
+A sender may add PING frames to packets that carry messages or sums, to hide their length.
+
 Unordered and latest frames carry at most 1120 bytes. Parity and every fragment but the
 last carry exactly that. A reliable segment has up to 1400 bytes. Halves only occur for
 segments longer than 1120, and the first one is the longer if the length is odd. A
@@ -487,7 +489,8 @@ packet. Long-term private keys, the OS random source and both hosts are trusted.
 * `ring` does not promise to erase expanded AES keys from memory, and `snow` keeps
   its own copies until the handshake state is dropped.
 * Session ids and packet numbers are in the clear, so an observer can link
-  packets, count them and see timing and sizes. There is no padding.
+  packets, count them and see timing and sizes. `Config::padding` hides the length of
+  messages, but not when they are sent, how many share a packet or how long pauses are.
 * A client's identity is encrypted to the server's static key. Theft of that key
   exposes the client identities in recorded handshakes.
 * An attacker on the path can still redirect encrypted traffic by rewriting
