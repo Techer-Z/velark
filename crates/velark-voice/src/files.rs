@@ -136,6 +136,8 @@ impl Message {
 pub enum Disk {
     /// A file that we want to offer.
     Looked {
+        /// How often the connection had been lost when it was wanted.
+        lost: u32,
         path: PathBuf,
         found: Result<(u64, Option<SystemTime>), String>,
     },
@@ -263,6 +265,8 @@ impl Pace {
 pub struct Files {
     /// Numbers for the user, for our offers and for transfers. None is used twice.
     last: u32,
+    /// How often the connection was lost.
+    lost: u32,
     ours: BTreeMap<u32, Ours>,
     theirs: BTreeMap<u32, Theirs>,
     /// Transfers that are over for the others, but of which all is here and is being saved:
@@ -283,6 +287,7 @@ impl Files {
             writing,
             written,
             last: 0,
+            lost: 0,
             ours: BTreeMap::new(),
             theirs: BTreeMap::new(),
             finishing: BTreeMap::new(),
@@ -319,10 +324,10 @@ impl Files {
 
     /// Offer it, once the disk has been asked.
     pub fn look_at(&self, path: PathBuf) {
-        let disk = self.disk.clone();
+        let (disk, lost) = (self.disk.clone(), self.lost);
         thread::spawn(move || {
             let found = look(&path);
-            let _ = disk.send(Disk::Looked { path, found });
+            let _ = disk.send(Disk::Looked { lost, path, found });
         });
     }
 
@@ -369,14 +374,19 @@ impl Files {
 
     /// Stop getting a file, or take back one of ours.
     pub fn stop(&mut self, number: u32) {
-        if self.ours.remove(&number).is_some() {
-            self.going.retain(|going| going.id != number);
-            self.send(ALL, &Message::Gone { id: number });
-            self.over(number, "you took it back", true);
-            self.pump();
+        if self.ours.contains_key(&number) {
+            self.take_back(number, "you took it back");
         } else if self.theirs.get(&number).is_some_and(|t| t.coming.is_some()) {
             self.give_up(number, "you stopped it");
         }
+    }
+
+    fn take_back(&mut self, number: u32, why: &str) {
+        self.ours.remove(&number);
+        self.going.retain(|going| going.id != number);
+        self.send(ALL, &Message::Gone { id: number });
+        self.over(number, why, true);
+        self.pump();
     }
 
     fn give_up(&mut self, number: u32, why: impl Into<String>) {
@@ -648,6 +658,7 @@ impl Files {
 
     /// The connection is lost. Everybody will have other numbers.
     pub fn clear(&mut self) {
+        self.lost += 1;
         self.going.clear();
         for number in self.theirs.keys().copied().collect::<Vec<_>>() {
             self.forget(
@@ -671,7 +682,11 @@ impl Files {
     /// `me` is our name.
     pub fn disk(&mut self, done: Disk, me: &str, now: Instant) {
         match done {
-            Disk::Looked { path, found } => self.looked(path, found, me),
+            Disk::Looked { lost, path, found } if lost == self.lost => self.looked(path, found, me),
+            // The others are not who they were, and may not have been told of it.
+            Disk::Looked { .. } => {
+                self.note("* the connection was lost, so offer the file again".into());
+            }
             Disk::Read { run, bytes } => self.read(run, bytes, now),
             Disk::Ready { run } => {
                 if let Some((_, theirs)) = self.coming(run) {
@@ -738,7 +753,7 @@ impl Files {
         if self.ours.len() >= MOST_OFFERS
             && let Some(&oldest) = self.ours.keys().next()
         {
-            self.stop(oldest);
+            self.take_back(oldest, "newer ones took its place");
         }
         let id = self.number();
         let offer = Message::Offer {

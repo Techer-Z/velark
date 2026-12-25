@@ -682,3 +682,25 @@ fn a_name_does_not_look_like_another() {
     let long = safe_name(&("a".repeat(119) + " " + &"b".repeat(100)));
     assert_eq!(long, "a".repeat(119));
 }
+
+#[test]
+fn what_was_to_be_offered_before_the_connection_broke_is_not() {
+    let from = Folder::new();
+    let (path, _) = from.file("a.txt", 10);
+    let mut two = Two::new();
+    two.ends[0].files.look_at(path);
+    two.ends[0].files.clear();
+    two.until(0, |n| n.to_string().contains("offer the file again"));
+    assert!(two.ends[0].files.ours.is_empty());
+}
+
+#[test]
+fn an_offer_that_makes_room_for_newer_ones_says_so() {
+    let from = Folder::new();
+    let (path, _) = from.file("a.txt", 10);
+    let mut two = Two::new();
+    for _ in 0..=MOST_OFFERS {
+        two.offer(&path);
+    }
+    assert!(two.until(0, over).to_string().contains("newer ones"));
+}
