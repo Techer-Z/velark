@@ -7,8 +7,9 @@ use crate::{
     hello::Limits,
     hub::{Action, Hub},
     part::{PeerId, Role, RoomId},
+    pipes::{self, PipeError, PipeWriter},
     rooms::JoinError,
-    wire::{MESSAGES_WAITING, channels},
+    wire::{MESSAGES_WAITING, SESSION_WAITING, channels},
 };
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -398,6 +399,28 @@ impl Node {
         calls::call(self.handle.clone(), Some(peer), method, body, within)
     }
 
+    /// Send the server bytes of any number, in order: a file, a picture, a recording. Only
+    /// for a client. The server gets `Event::Pipe` with `label`, of at most
+    /// `MAX_PIPE_LABEL` bytes, and can refuse. Everything else goes first on the way.
+    ///
+    /// Four pipes to one peer run at once. Up to 60 more wait for their turn. A pipe ends
+    /// with its session. The future does not borrow the node.
+    pub fn open_pipe(
+        &self,
+        label: &[u8],
+    ) -> impl Future<Output = Result<PipeWriter, PipeError>> + Send + 'static + use<> {
+        pipes::open(self.handle.clone(), None, label)
+    }
+
+    /// The same, to a peer that is named. This is how a server sends to a client.
+    pub fn open_pipe_to(
+        &self,
+        peer: PeerId,
+        label: &[u8],
+    ) -> impl Future<Output = Result<PipeWriter, PipeError>> + Send + 'static + use<> {
+        pipes::open(self.handle.clone(), Some(peer), label)
+    }
+
     /// End all sessions, tell the peers, and stop. Every `Room` of this node stops working.
     pub async fn close(self) {
         // What was asked for before this still happens.
@@ -413,7 +436,7 @@ impl Node {
 
 fn config(identity: Identity, limits: &Limits) -> Config {
     let mut config = Config::new(identity, channels());
-    config.session_queue_bytes = 1 << 20;
+    config.session_queue_bytes = SESSION_WAITING;
     config.max_sessions = limits.sessions;
     config.max_sessions_per_peer = limits.sessions_per_key;
     config.max_strangers = limits.strangers;
@@ -560,7 +583,8 @@ impl Driver {
             }
         }
         if self.role == Role::Client {
-            let much = self.queued() > ENOUGH;
+            // Pipes have a bound of their own, and must not hold up what people say.
+            let much = self.queued().saturating_sub(self.hub.in_pipes()) > ENOUGH;
             self.hub.congested(much);
         }
         Ok(())

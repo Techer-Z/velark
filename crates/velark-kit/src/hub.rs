@@ -5,6 +5,7 @@ use crate::{
     event::{Event, Reason},
     hello::{Agreed, HELLO, Hello, Limits, PATIENCE, WELCOME},
     part::{Out, Part, PeerId, Role, RoomId, Violation},
+    pipes::Pipes,
     rooms::Rooms,
     state::State,
     streams::Streams,
@@ -57,14 +58,16 @@ pub(crate) struct Parts {
     pub state: State,
     pub calls: Calls,
     pub streams: Streams,
+    pub pipes: Pipes,
 }
 impl Parts {
-    fn all(&mut self) -> [&mut dyn Part; 4] {
+    fn all(&mut self) -> [&mut dyn Part; 5] {
         [
             &mut self.rooms,
             &mut self.state,
             &mut self.calls,
             &mut self.streams,
+            &mut self.pipes,
         ]
     }
 }
@@ -86,6 +89,7 @@ impl Hub {
                 state: State::new(role, limits),
                 calls: Calls::new(role, limits),
                 streams: Streams::new(role, limits),
+                pipes: Pipes::new(role),
             },
         }
     }
@@ -127,6 +131,11 @@ impl Hub {
         message: &[u8],
     ) -> Result<(), Violation> {
         let (&kind, body) = message.split_first().ok_or(Violation)?;
+        // A node of before these does not know the kinds.
+        #[cfg(test)]
+        if self.hello.features == 0 && kind >= 0x50 {
+            return Err(Violation);
+        }
         let area = Area::of(kind, channel).ok_or(Violation)?;
         let s = self.sessions.get_mut(&conn).ok_or(Violation)?;
         if area == Area::Session {
@@ -166,6 +175,7 @@ impl Hub {
             Area::State => parts.state.receive(now, peer, kind, body, out),
             Area::Calls => parts.calls.receive(now, peer, kind, body, out),
             Area::Streams => parts.streams.receive(now, peer, kind, body, out),
+            Area::Pipes => parts.pipes.receive(now, peer, kind, body, out),
         }
     }
     /// Both sides can use the session now.
@@ -223,6 +233,9 @@ impl Hub {
     /// Whether the application of a client sends more than the network takes.
     pub fn congested(&mut self, yes: bool) {
         self.parts.rooms.congested(yes);
+    }
+    pub fn in_pipes(&self) -> usize {
+        self.parts.pipes.on_the_way()
     }
     pub fn conns(&self) -> impl Iterator<Item = ConnId> {
         self.announced.values().copied()
@@ -341,6 +354,10 @@ impl Hub {
     /// Claim to take larger messages than any node does.
     pub fn boast(&mut self, message: u32) {
         self.hello.message = message;
+    }
+    /// Pretend to be from before there were any.
+    pub fn without_features(&mut self) {
+        self.hello.features = 0;
     }
     /// Pretend to be another version.
     pub fn speak(&mut self, version: u16) {
