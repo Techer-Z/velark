@@ -496,8 +496,8 @@ impl Outbox {
         }
         m.units.set(unit as usize, Unit::Lost);
         m.lost += 1;
-        self.lossy = true;
-        true
+        self.lossy |= self.repair;
+        self.repair
     }
 }
 
@@ -877,5 +877,23 @@ mod tests {
                 i.partials.iter().map(Partial::bytes).sum::<usize>()
             );
         }
+    }
+
+    #[test]
+    fn without_repair_a_lost_fragment_stays_lost() {
+        let now = Instant::now();
+        let plenty = Capacity {
+            now: 1 << 20,
+            per_second: 1e9,
+        };
+        let mut o = Outbox::new(&ChannelConfig::unordered(1).repair(false));
+        o.enqueue(now, &[7; 5 * MAX_FRAGMENT]);
+        let next = |o: &mut Outbox| {
+            let sent = o.next_frame(now, &plenty, true, |_| true);
+            sent.flatten().map(|w| w.unit)
+        };
+        assert_eq!((next(&mut o), next(&mut o)), (Some(0), Some(1)));
+        o.lost(0, 0);
+        assert_eq!(next(&mut o), Some(2));
     }
 }
