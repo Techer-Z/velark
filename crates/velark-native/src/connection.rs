@@ -1449,6 +1449,7 @@ mod tests {
             remote_cid: 1,
         };
         let tuning = Tuning {
+            padding: 0,
             idle: Duration::from_secs(10),
             keepalive: None,
             max_datagram: BASE_DATAGRAM,
