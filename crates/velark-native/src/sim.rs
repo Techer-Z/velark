@@ -737,6 +737,39 @@ fn sessions_outlive_many_key_changes_under_loss() {
 }
 
 #[test]
+fn a_change_of_keys_does_not_look_like_loss() {
+    let mut net = Net::new(&[ChannelConfig::reliable(1)], Link::clean(20 * MS), 3);
+    // Keys change after 120 seconds.
+    for i in 0..62_500 {
+        net.send(0, 1, &numbered(i, 1000));
+        net.run_for(2 * MS);
+    }
+    assert_eq!(net.conn(0).stats().packets_lost, 0);
+}
+
+/// Too few packets for a long acknowledgement by their number alone.
+#[test]
+fn a_quiet_connection_changes_keys_without_loss() {
+    let mut net = Net::new(&[ChannelConfig::reliable(1)], Link::clean(20 * MS), 3);
+    for i in 0..24 {
+        net.send(0, 1, &numbered(i, 100));
+        net.run_for(Duration::from_secs(5) - if i == 23 { 10 * MS } else { Duration::ZERO });
+    }
+    for i in 24..44 {
+        net.send(0, 1, &numbered(i, 100));
+        net.run_for(MS);
+    }
+    net.run_for(Duration::from_secs(1));
+    assert_eq!(net.inbox[1].len(), 44);
+    let stats = net.conn(0).stats();
+    assert_eq!(
+        (stats.packets_lost, net.conn(1).stats().packets_lost),
+        (0, 0)
+    );
+    assert!(stats.packets_sent < 64, "{}", stats.packets_sent);
+}
+
+#[test]
 fn session_queue_is_shared_and_released_by_acks() {
     let channels = [ChannelConfig::reliable(9), ChannelConfig::reliable(2)];
     let mut net = Net::new(&channels, Link::clean(10 * MS), 123);
