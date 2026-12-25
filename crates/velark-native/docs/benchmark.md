@@ -243,7 +243,7 @@ the sending rhythm, or moving the new state behind pointers, made it slower stil
 Pinned to one fast core, ten runs of the version before, a 256-byte echo took 17.4 µs over raw
 UDP. The same echo with nothing but AES-256-GCM added took 20.6 µs, which is a floor for any
 protocol with this cipher on this phone. This crate took 30.5 µs. Of the 10 µs in between,
-BAD
+only about 2 are protocol work with warm caches: an echo without sockets took 2.1 µs with its
 encryption. The rest appears only when system calls run in between. Counting instructions
 one by one showed no hot spot, but a cost that follows the number of taken branches, at
 about 13 ns each. That fits a branch predictor that is cold after each system call, but
