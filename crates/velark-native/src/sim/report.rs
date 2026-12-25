@@ -703,12 +703,19 @@ fn a_large_buffer_is_shared_as_well() {
         (true, 20, 0.1),
         (true, 80, 0.12),
     ] {
-        let link = Link {
-            rate: Some(2.5e6),
-            queue: 200 * MS,
-            ..Link::clean(rtt * MS / 2)
-        };
-        let [ours, rival, _] = share_with(link, 1, cubic);
+        // Who loses which packet is chance, so one link says little.
+        let scales = [0.92, 0.96, 1.0, 1.04, 1.08];
+        let (mut ours, mut rival) = (0.0, 0.0);
+        for scale in scales {
+            let link = Link {
+                rate: Some(2.5e6 * scale),
+                queue: 200 * MS,
+                ..Link::clean(rtt * MS / 2)
+            };
+            let [a, b, _] = share_with(link, 1, cubic);
+            ours += a / scales.len() as f64;
+            rival += b / scales.len() as f64;
+        }
         eprintln!("cubic {cubic}, {rtt} ms: {ours:.1} next to {rival:.1} Mbit/s");
         assert!(ours > rival * least && ours < rival * 2.0);
     }
