@@ -34,6 +34,10 @@ const PROMPT: Duration = Duration::from_millis(80);
 const MOST_COMING: usize = 2;
 /// Files that may go out at once, to all.
 const MOST_GOING: usize = 64;
+/// How long somebody may take nothing of what is on the way to them. It holds up the others.
+const STALLED: Duration = Duration::from_secs(30);
+/// How long to wait for more of a file. Longer, so that waiting behind a stalled one is fine.
+const SILENT: Duration = Duration::from_secs(60);
 /// Offers kept, of each member and of ours.
 const MOST_OFFERS: usize = 16;
 /// The longest name in bytes.
@@ -183,6 +187,8 @@ struct Coming {
     received: u64,
     written: u64,
     told: Instant,
+    /// When something of it last came or was written.
+    moved: Instant,
     /// Dropped to give up.
     writer: std_mpsc::Sender<Vec<u8>>,
 }
@@ -200,8 +206,23 @@ struct Going {
     had: u64,
     /// Up to where, and when it was sent.
     under_way: VecDeque<(u64, Instant)>,
+    /// When they last took something, or something was put on an empty way.
+    moved: Instant,
     pace: Pace,
     reader: std_mpsc::Sender<()>,
+}
+
+impl Going {
+    fn stalls(&self) -> Option<Instant> {
+        (self.asked > self.had).then(|| self.moved + STALLED)
+    }
+}
+impl Theirs {
+    fn falls_silent(&self) -> Option<Instant> {
+        // With all of it here, only the disk is waited for.
+        let coming = self.coming.as_ref().filter(|c| c.received < self.size);
+        coming.map(|c| c.moved + SILENT)
+    }
 }
 
 /// How much may be on the way. As long as it takes no longer than the way itself, more. Voice
@@ -327,6 +348,7 @@ impl Files {
             received: 0,
             written: 0,
             told: Instant::now(),
+            moved: Instant::now(),
             writer,
         });
     }
@@ -367,7 +389,7 @@ impl Files {
                 name: file,
             } => self.offered(member, name, id, size, &file),
             Message::Want { id, run } => self.wanted(member, id, run),
-            Message::Data { run, at, bytes } => self.came(member, run, at, bytes),
+            Message::Data { run, at, bytes } => self.came(member, run, at, bytes, now),
             Message::Have { run, upto } => self.arrived(member, name, run, upto, now),
             Message::Gone { id } => {
                 if let Some(number) = self.theirs_of(member, id) {
@@ -456,6 +478,7 @@ impl Files {
             sent: 0,
             had: 0,
             under_way: VecDeque::new(),
+            moved: Instant::now(),
             pace: Pace::new(),
             reader,
         });
@@ -475,6 +498,9 @@ impl Files {
                 let full = going.asked - going.had + next > going.pace.window;
                 if full || on_the_way + next > MOST_ON_THE_WAY || self.unread >= MOST_UNREAD {
                     break;
+                }
+                if going.asked == going.had {
+                    going.moved = Instant::now();
                 }
                 // If the thread is gone, it has said why.
                 let _ = going.reader.send(());
@@ -503,6 +529,7 @@ impl Files {
             left = Some(sent);
         }
         going.had = upto;
+        going.moved = now;
         if let Some(left) = left {
             let took = now.saturating_duration_since(left);
             going.pace.arrived(took, upto, going.sent);
@@ -518,7 +545,7 @@ impl Files {
         self.pump();
     }
 
-    fn came(&mut self, member: u32, run: u32, at: u64, bytes: Vec<u8>) {
+    fn came(&mut self, member: u32, run: u32, at: u64, bytes: Vec<u8>, now: Instant) {
         // Otherwise it was stopped, and this was on its way.
         let Some((number, theirs)) = self.coming(run).filter(|(_, t)| t.member == member) else {
             return;
@@ -534,8 +561,41 @@ impl Files {
             return;
         }
         coming.received = end;
+        coming.moved = now;
         // If the thread is gone, it has said why.
         let _ = coming.writer.send(bytes);
+    }
+
+    // ---- what takes too long ----
+
+    /// When to call `tick` next.
+    pub fn next_tick(&self) -> Option<Instant> {
+        let going = self.going.iter().filter_map(Going::stalls);
+        let coming = self.theirs.values().filter_map(Theirs::falls_silent);
+        going.chain(coming).min()
+    }
+
+    /// Give up what has not moved for too long, and say so.
+    pub fn tick(&mut self, now: Instant) {
+        let late = |at: Option<Instant>| at.is_some_and(|at| at <= now);
+        let silent = self.theirs.iter().filter(|(_, t)| late(t.falls_silent()));
+        for number in silent.map(|(number, _)| *number).collect::<Vec<_>>() {
+            self.give_up(number, "nothing more of it came for a minute");
+        }
+        let stalled = self.going.iter().filter(|g| late(g.stalls()));
+        let stalled: Vec<(u32, u32)> = stalled.map(|g| (g.run, g.id)).collect();
+        for (run, id) in stalled {
+            self.going.retain(|g| g.run != run);
+            if let Some(ours) = self.ours.get(&id) {
+                let text = format!(
+                    "* somebody takes nothing more of the file {}, so it is no longer sent \
+                     to them. They can ask for it again.",
+                    ours.name
+                );
+                self.note(text);
+            }
+        }
+        self.pump();
     }
 
     /// Somebody is gone, and what they offered with them.
@@ -587,6 +647,7 @@ impl Files {
                     return;
                 };
                 coming.written = upto;
+                coming.moved = now;
                 let tell = now.saturating_duration_since(coming.told) >= TELL_EVERY;
                 if tell {
                     coming.told = now;
