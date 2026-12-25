@@ -57,6 +57,10 @@ Handle `SendError::Full` on any channel when the shared limit is enabled. Keep t
 channel's own `queue_bytes` below the shared limit to leave space for controls.
 The limit excludes packet metadata, reusable buffers and incoming data.
 
+`Stats` also describes the path, for encoders and jitter buffers: `send_rate` is what
+congestion control lets through, `loss_ppm` the recent loss, `rtt_variation` the jitter,
+and `smoothed_rtt` above `min_rtt` the time spent in queues.
+
 A server uses `Socket::listen` with `Config::allow` for each client key. Do no
 slow work in the event callback: hand payloads off instead.
 
