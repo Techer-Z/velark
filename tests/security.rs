@@ -39,6 +39,77 @@ async fn loopback() {
     let b = b.unwrap().unwrap();
     assert!(a.max_datagram_size().is_some() && b.peer_identity().is_some());
 }
+/// Forwards packets between one client and `server`, each after `delay`. If the client falls
+/// `silent`, the handshake never ends.
+async fn relay(
+    server: std::net::SocketAddr,
+    delay: std::time::Duration,
+    silent: bool,
+) -> std::net::SocketAddr {
+    let outside = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let inside = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = outside.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut a, mut b) = ([0; 2048], [0; 2048]);
+        let (mut client, mut answers) = (addr, 0);
+        loop {
+            tokio::select! {
+                Ok((n, from)) = outside.recv_from(&mut a) => {
+                    client = from;
+                    tokio::time::sleep(delay).await;
+                    inside.send_to(&a[..n], server).await.unwrap();
+                }
+                Ok((n, _)) = inside.recv_from(&mut b) => {
+                    answers += 1;
+                    // The first one asks the client to prove its address.
+                    if !silent || answers == 1 {
+                        outside.send_to(&b[..n], client).await.unwrap();
+                    }
+                }
+            }
+        }
+    });
+    addr
+}
+#[tokio::test]
+async fn a_silent_client_does_not_hold_up_others() {
+    let (c, s) = endpoints();
+    let (c, s) = (std::sync::Arc::new(c), std::sync::Arc::new(s));
+    let addr = s.local_addr().unwrap();
+    let nowhere = relay(addr, std::time::Duration::ZERO, true).await;
+    let (silent, listener) = (c.clone(), s.clone());
+    tokio::spawn(async move { silent.connect(nowhere, "localhost").await });
+    let accepting = tokio::spawn(async move { listener.accept().await });
+    while s.open_connections() == 0 {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    let waiting =
+        async { tokio::time::timeout(std::time::Duration::from_secs(2), accepting).await };
+    let (a, b) = tokio::join!(c.connect(addr, "localhost"), waiting);
+    assert!(a.is_ok(), "{a:?}");
+    assert!(b.expect("held up").unwrap().is_ok());
+}
+/// An application that also does something else now and then.
+#[tokio::test]
+async fn a_handshake_outlives_the_wait_for_it() {
+    let (c, s) = endpoints();
+    let slow = relay(
+        s.local_addr().unwrap(),
+        std::time::Duration::from_millis(60),
+        false,
+    )
+    .await;
+    let connecting = tokio::spawn(async move { c.connect(slow, "localhost").await });
+    let end = tokio::time::Instant::now() + std::time::Duration::from_secs(4);
+    while s
+        .accept_until(tokio::time::Instant::now() + std::time::Duration::from_millis(20))
+        .await
+        .is_err()
+    {
+        assert!(tokio::time::Instant::now() < end, "never let in");
+    }
+    assert!(connecting.await.unwrap().is_ok());
+}
 #[tokio::test]
 async fn wrong_name() {
     let (c, s) = endpoints();
