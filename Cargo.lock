@@ -1264,7 +1264,6 @@ dependencies = [
  "quinn-udp",
  "rcgen",
  "ring",
- "snow",
  "socket2",
  "tokio",
  "velark",
