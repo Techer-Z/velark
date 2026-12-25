@@ -16,6 +16,8 @@ If your friends are not in your home, tick **Friends outside my home can join** 
 
 * **End-to-end encrypted** at the top means that only who has the invite can read and hear you. A room shown to everybody in your network is not: there it says **Encrypted to the host**, whose computer could listen. No program can keep the people in a call from recording it. [More on this](https://github.com/Techer-Z/velark/blob/main/crates/velark-voice/README.md).
 * **Mute** is also Ctrl+M (Cmd+M on a Mac). A green ring shows who is talking.
+* **Mute everyone** (Ctrl+D or Cmd+D), often called deafen: you hear nobody and nobody hears you. Pressed again, your microphone is as it was before.
+* A short, quiet chime tells you that somebody came or left, or wrote while you look at another window. Only you hear it, and the echo cancelling keeps it out of your microphone; with cleaning switched off and speakers, the others may hear it through your microphone. Switch it off under **Sound**, before you enter.
 * **Hold a key to talk** (under **Sound**, before you enter): you are heard only while the key is down, V unless you press **Change key** and pick another, such as Caps Lock or a side button of the mouse. The room says which key, and whether your microphone is on. **Mute** wins over the key.
   * On **Windows** it also works while a game is in front, and the game still gets the key. A letter you type in another program counts too, so pick a key that writes nothing if you type while in a room. A game that runs as administrator hides the key from Velark unless Velark runs as administrator too.
   * On **macOS and Linux** it works only while the Velark window is in front.

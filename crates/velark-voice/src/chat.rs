@@ -4,7 +4,7 @@ use crate::{
     private::{self, Got, Private, Secret},
     process::{Gate, Processor},
     reach,
-    sound::{FRAME, Mixer, Packer, unpack},
+    sound::{Chime, FRAME, Mixer, Packer, unpack},
     talk::Switch,
 };
 use std::{
@@ -53,6 +53,8 @@ pub enum News {
     Who(Vec<String>),
     /// Whether our microphone is on.
     Microphone(bool),
+    /// Whether all voices are silenced for us, see `Wish::Deaf`.
+    Deaf(bool),
     /// We lost the server. `again` if we dial again by ourselves.
     Lost {
         again: bool,
@@ -101,6 +103,10 @@ impl fmt::Display for News {
             Self::Who(names) => write!(f, "* here: {}", names.join(", ")),
             Self::Microphone(true) => f.write_str("* your microphone is on"),
             Self::Microphone(false) => f.write_str("* your microphone is off"),
+            Self::Deaf(true) => {
+                f.write_str("* everybody is silent for you and you are muted, /deaf ends that")
+            }
+            Self::Deaf(false) => f.write_str("* you hear the others again"),
             Self::Lost { again: true } => f.write_str("* lost the server, dialing again"),
             Self::Lost { again: false } => f.write_str("* lost the server"),
             Self::Back => f.write_str("* back in the room"),
@@ -146,6 +152,11 @@ pub enum Wish {
     Say(String),
     /// Turn the microphone on or off, whichever it is not.
     Mute,
+    /// Silence everybody and turn our microphone off, or go back to how it was before.
+    /// `Mute` meanwhile also goes back, with the microphone on.
+    Deaf,
+    /// Sound a chime on this computer. The others do not hear it.
+    Ring(Chime),
     /// Push to talk: whether the key is held. `true` counts for half a second and is to be
     /// said again while it lasts. Muted stays muted. Without push to talk it does nothing.
     Talk(bool),
@@ -165,6 +176,7 @@ impl From<&str> for Wish {
             "/quit" => Self::Leave,
             "/who" => Self::Who,
             "/mute" => Self::Mute,
+            "/deaf" => Self::Deaf,
             line if line.starts_with('/') => Self::Help,
             line => Self::Say(line.into()),
         }
@@ -348,6 +360,8 @@ struct Client {
     has_mic: bool,
     /// Mute and push to talk.
     switch: Switch,
+    /// While deafened: whether we were muted before.
+    deaf: Option<bool>,
 }
 impl Client {
     fn voices(&self) -> MutexGuard<'_, Mixer<(MemberId, StreamId)>> {
@@ -617,6 +631,27 @@ impl Client {
         }
     }
 
+    async fn toggle_mute(&mut self) {
+        self.switch.toggle_mute(Instant::now());
+        if self.voice.is_none() {
+            self.unmute().await;
+        }
+        (self.tell)(News::Microphone(!self.switch.muted()));
+    }
+
+    /// Deafen, or end it and leave the microphone as it was before.
+    async fn toggle_deaf(&mut self) {
+        let before = self.deaf.take();
+        if before.is_none() {
+            self.deaf = Some(self.switch.muted());
+        }
+        self.voices().deafen(before.is_none());
+        (self.tell)(News::Deaf(before.is_none()));
+        if self.has_mic && self.switch.muted() != before.unwrap_or(true) {
+            self.toggle_mute().await;
+        }
+    }
+
     fn talk(&mut self, (captured, frame): Captured) {
         let open = self.switch.lets_through(captured);
         let at = captured.saturating_duration_since(self.started);
@@ -796,13 +831,14 @@ impl Client {
             }
             Wish::Who => (self.tell)(News::Who(self.who())),
             Wish::Mute if !self.has_mic => self.note("* you have no microphone"),
-            Wish::Mute => {
-                self.switch.toggle_mute(Instant::now());
-                if self.voice.is_none() {
-                    self.unmute().await;
-                }
-                (self.tell)(News::Microphone(!self.switch.muted()));
+            // Who unmutes wants to talk, and so to hear the answer.
+            Wish::Mute if self.deaf.is_some() => {
+                self.deaf = Some(false);
+                self.toggle_deaf().await;
             }
+            Wish::Mute => self.toggle_mute().await,
+            Wish::Deaf => self.toggle_deaf().await,
+            Wish::Ring(chime) => self.voices().ring(chime),
             Wish::Talk(true) => self.switch.hold(Instant::now()),
             Wish::Talk(false) => self.switch.release(Instant::now()),
             Wish::Volume(name, volume) => {
@@ -812,7 +848,7 @@ impl Client {
                 }
             }
             Wish::LetIn(_) => self.note("* only who opened the room can let others in"),
-            Wish::Help => self.note("* commands: /mute, /who, /quit"),
+            Wish::Help => self.note("* commands: /mute, /deaf, /who, /quit"),
             Wish::Say(text) if text.trim().is_empty() => {}
             Wish::Say(text) => {
                 let text = text.trim().to_owned();
@@ -899,6 +935,7 @@ pub async fn join(
         started,
         has_mic: mic.is_some(),
         switch: Switch::new(visit.push_to_talk, Instant::now()),
+        deaf: None,
     };
     client.meet_all().await;
     client.unmute().await;
@@ -1258,6 +1295,60 @@ mod tests {
         assert_eq!(said.last().unwrap(), "* here: ben, ann");
         back.close().await;
         ben.log.wait("* ann left").await;
+    }
+
+    #[tokio::test]
+    async fn deafened_nobody_is_heard_either_way_and_mute_comes_back_as_it_was() {
+        let (addr, key, _server) = a_room().await;
+        let ann = enter(addr, key, "ann", Some(400.0));
+        let ben = enter(addr, key, "ben", Some(1000.0));
+        ben.log.wait("* ann is here").await;
+        ann.log.wait("* ben is here").await;
+        ben.hears([true, false]).await;
+
+        ben.typed.send("/deaf".into()).await.unwrap();
+        ben.log.wait("silent for you").await;
+        ben.log.wait("microphone is off").await;
+        assert!(loudness(&ann).await < 0.01, "ann hears who is deafened");
+        // What played here before fades out first.
+        ben.listen([400.0, 1000.0]).await;
+        let heard = ben.listen([400.0, 1000.0]).await;
+        assert!(heard.1 < 0.001, "deafened, and hears {heard:?}");
+
+        ben.typed.send("/deaf".into()).await.unwrap();
+        ben.log.wait("hear the others again").await;
+        ben.hears([true, false]).await;
+        ann.hears([false, true]).await;
+
+        // Muted before, muted after.
+        for wish in [Wish::Mute, Wish::Deaf, Wish::Deaf] {
+            ben.typed.send(wish).await.unwrap();
+        }
+        ben.typed.send(Wish::Who).await.unwrap();
+        ben.log.wait("* here: ").await;
+        ben.hears([true, false]).await;
+        assert!(loudness(&ann).await < 0.01, "undeafening unmuted");
+
+        // Unmuting while deafened ends both.
+        ben.typed.send(Wish::Deaf).await.unwrap();
+        ben.typed.send(Wish::Mute).await.unwrap();
+        ben.hears([true, false]).await;
+        ann.hears([false, true]).await;
+    }
+
+    #[tokio::test]
+    async fn a_chime_sounds_here_and_not_for_the_others() {
+        let (addr, key, _server) = a_room().await;
+        // With the cleaning, which gets what was played.
+        let ann = enter_as(addr, key, "ann", None, false);
+        let ben = enter(addr, key, "ben", None);
+        ben.log.wait("* ann is here").await;
+        ann.log.wait("* ben is here").await;
+        ann.typed.send(Wish::Ring(Chime::Joined)).await.unwrap();
+        let tones = [400.0, 1000.0];
+        let (a, b) = tokio::join!(ann.listen(tones), ben.listen(tones));
+        assert!(a.1 > 0.005, "no chime: {a:?}");
+        assert!(b.1 < 0.001, "ben heard it: {b:?}");
     }
 
     #[tokio::test]

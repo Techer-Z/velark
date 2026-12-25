@@ -43,8 +43,8 @@ With --nearby, host and serve answer `find` in the local network, so nobody has 
 anything. EVERYBODY in that network can then see your room and enter it: use it at home, not
 in a cafe. Without it, only who has your invite learns of the room.
 
-In the room, a line is chat. /mute turns your microphone off and on, /who lists who is
-there, /quit leaves.
+In the room, a line is chat. /mute turns your microphone off and on, /deaf silences
+everybody and your microphone until typed again, /who lists who is there, /quit leaves.
 
 The key of the room is kept in the file velark-voice.key of the folder you start it in, so
 the others can use the same line again. Whoever has that file can pose as your room.

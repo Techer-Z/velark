@@ -49,7 +49,7 @@ velark-voice join ann ben    # by name, or by the code `find` shows
 * Networks that keep computers apart, as in many hotels, and networks that use public addresses inside do not work with `find`. Use an invite.
 * The tests ask over loopback only. **Real broadcasting has not been tried.**
 
-A line you type is chat. `/mute` turns your microphone off and on, `/who` lists who is there and `/quit` leaves.
+A line you type is chat. `/mute` turns your microphone off and on, `/deaf` silences everybody and your microphone with it until you type it again (or `/mute`), `/who` lists who is there and `/quit` leaves.
 
 * `devices` lists microphones and speakers. Without a choice it takes the usual ones of your computer. `--mic headset` or `--speakers "line out"` choose by a part of the name.
 * `--raw` sends the microphone as it is: nothing is cancelled or suppressed, and silence is sent too.
