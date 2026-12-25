@@ -1051,6 +1051,14 @@ impl Recovery {
         }
         self.timeouts += 1;
         self.probes = 2;
+        // Only earlier losses. Those of now are old as well, but their acknowledgement may
+        // still be on its way.
+        let stalled = now.saturating_duration_since(due) >= STALL;
+        let least = match self.timeouts >= DOUBT && !stalled {
+            true => LONGEST_RTT,
+            false => Duration::ZERO,
+        };
+        self.forget(now, least);
         // Everything this old counts as lost, so that it no longer blocks newer
         // data. A late acknowledgement takes that back.
         let old = [false, true].map(|lazy| self.base_timeout(lazy));
@@ -1070,12 +1078,10 @@ impl Recovery {
             p.segments.iter().for_each(&mut lost);
         }
         self.probed_at = Some(now);
-        let stalled = now.saturating_duration_since(due) >= STALL;
-        let least = match self.timeouts >= DOUBT && !stalled {
-            true => LONGEST_RTT,
-            false => Duration::ZERO,
-        };
-        self.forget(now, least);
+        if stalled {
+            // We slept, so an answer that waited for us meanwhile says nothing about the path.
+            self.forget(now, least);
+        }
         if self.timeouts == 1 {
             // One silent round trip is no worse than any other loss.
             if any {
@@ -1302,6 +1308,36 @@ mod tests {
         assert_eq!((l, r.in_flight()), (vec![5], 0));
         assert_eq!(r.window, INITIAL_WINDOW);
         assert!(r.deadline().is_none());
+    }
+
+    /// Timers on Windows usually have steps of 15.6 ms, so acknowledgements come late.
+    #[test]
+    fn a_late_acknowledgement_takes_a_timeout_back() {
+        let t = Instant::now();
+        let mut r = Recovery::new(t);
+        let ms = Duration::from_millis;
+        for pn in 0..20 {
+            send(&mut r, t + ms(pn), pn);
+            r.on_ack(t + ms(pn + 1), pn + 1, &ack(pn as u32, 1), |_, _| {})
+                .unwrap();
+        }
+        let before = r.window;
+        let sent = t + ms(100);
+        (20..24).for_each(|pn| send(&mut r, sent, pn));
+        let mut at = sent;
+        while r.lost == 0 {
+            at = r.deadline().unwrap();
+            r.on_timeout(at, |_| {});
+        }
+        assert_eq!((r.lost, r.in_flight()), (4, 0));
+        r.on_ack(
+            at + Duration::from_micros(500),
+            24,
+            &ack(23, 0b1111),
+            |_, _| {},
+        )
+        .unwrap();
+        assert_eq!((r.lost, r.window), (0, before));
     }
 
     #[test]
