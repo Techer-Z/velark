@@ -127,20 +127,15 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber "velark-${{ matrix.name }}".*
-
-  publish:
-    name: Publish
-    needs: build
-    if: github.event_name == 'push'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      contents: write
-    steps:
-      - env:
+      # Whoever comes second of the two that must be there publishes. A Mac joins when it can.
+      - name: Publish
+        if: env.PUBLISH == 'true'
+        env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          files=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets -q '.assets[].name')
-          grep -q linux-x64 <<< "$files"
-          grep -q windows-x64 <<< "$files"
-          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false
+          ready=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets \
+            -q '[.assets[] | select(.state == "uploaded") | .name | select(test("linux-x64|windows-x64"))] | length')
+          echo "$ready of 4 files are there"
+          if [ "$ready" -ge 4 ]; then
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false
+          fi
