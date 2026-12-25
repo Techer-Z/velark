@@ -1,5 +1,5 @@
 //! BLAKE2s-256 (RFC 7693), HMAC over it, and the key derivation of Noise.
-use zeroize::Zeroizing;
+use velark_sys::Zeroizing;
 
 pub const BLOCK: usize = 64;
 const IV: [u32; 8] = [

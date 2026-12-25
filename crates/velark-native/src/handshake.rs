@@ -15,7 +15,7 @@ use std::{
     io,
     net::{IpAddr, SocketAddr},
 };
-use zeroize::Zeroizing;
+use velark_sys::Zeroizing;
 
 const LABEL: &[u8] = b"velark-native/2";
 /// Raise both numbers and `LABEL` with every incompatible change of the wire format, so that

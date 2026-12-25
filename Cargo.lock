@@ -1261,18 +1261,15 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "quinn",
- "quinn-udp",
  "rcgen",
  "ring",
- "socket2",
  "tokio",
  "velark",
- "velark-timer",
- "zeroize",
+ "velark-sys",
 ]
 
 [[package]]
-name = "velark-timer"
+name = "velark-sys"
 version = "0.1.0"
 
 [[package]]
