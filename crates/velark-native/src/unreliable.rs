@@ -207,6 +207,7 @@ impl Outbox {
             // This message replaces everything before it.
             self.clear();
         }
+        self.expire(now);
         self.make_room(payload.len());
         let m = self.insert(now, payload, 0);
         m.units.set(0, Unit::Flying);
@@ -311,7 +312,7 @@ impl Outbox {
         }
     }
     /// Give up on messages that are too old to send or to repair.
-    fn expire(&mut self, now: Instant) {
+    pub fn expire(&mut self, now: Instant) {
         // Lifetimes are equal within a channel, so the oldest expire first.
         while let Some(m) = self.kept.front()
             && if self.fresh > 0 {
