@@ -2,7 +2,7 @@
 
 A framework on top of [`velark-native`](../velark-native/README.md) for applications in which several people share something live. The [design](../../docs/framework.md) describes the whole plan.
 
-**Only the skeleton exists.** Nodes connect, agree on a version and notice when the other side leaves. Rooms, state, calls and streams are empty places in the code, and a peer that uses them is disconnected.
+**Rooms, calls, shared state and streams are built. Dialing again after a lost session is not.** Nodes connect, agree on a version and notice when the other side leaves. Clients join rooms and talk in them, and both sides can ask each other for something and get an answer. The server gives a room values, and every member ends up with them. Members open voice and video streams, which the server passes on to the others.
 
 ```rust,no_run
 use velark_kit::{Event, Identity, Limits, Node};
@@ -19,10 +19,73 @@ let guest = Node::connect(host.local_addr(), server_key, client, Limits::default
 if let Event::Connected { peer, key } = host.next().await? {
     println!("{peer:?} is here with key {key:02x?}");
 }
+
+// The application of the server decides who may enter.
+let (lobby, served) = tokio::join!(guest.join("lobby", b"a ticket"), async {
+    loop {
+        if let Event::JoinRequest(ask) = host.next().await? {
+            break Ok::<_, Box<dyn std::error::Error>>(ask.accept().await?);
+        }
+    }
+});
+lobby?.send(b"hello").await?;
+if let Event::Message { room, from, body } = host.next().await? {
+    room.send_to_others(from, &body).await?;
+}
 guest.close().await;
 # Ok(())
 # }
 ```
+
+## Which one for which data
+
+| You have | Use | Why |
+| --- | --- | --- |
+| Chat, commands, anything under 64 kB that must arrive | `room.send` | In order, once |
+| A question with an answer | `node.call` | Runs at most once |
+| Values that everybody should agree on: scores, doors, settings | `room.set` on the server | Everybody ends up with the newest |
+| Positions, pointers, input, sensors | a stream of `StreamKind::Data` | At once or not at all |
+| Voice | a stream of `StreamKind::Voice` | Played evenly |
+| Video, a screen | a stream of `StreamKind::Video` | The newest wins, nothing waits |
+| Files, pictures, recordings, anything large or without a known end | `node.open_pipe` | All of it or an error |
+
+`StreamKind::Data` hands over every piece as soon as it arrives, up to 16 KiB less 21 bytes. A piece may be missing or come after a later one; `Frame::number` tells the order. `open_stream` fails with `Unsupported` if the server is older than this, and members with an older version do not hear of the stream.
+
+## Files, pictures and everything else that is large
+
+A room message holds 64,000 bytes and a call 60,000. For more there are pipes. A pipe carries bytes of any number between a client and the server, either way, while you still make them or read them.
+
+```rust,no_run
+use velark_kit::{Event, Node};
+
+# async fn example(client: Node, mut server: Node) -> Result<(), Box<dyn std::error::Error>> {
+// One side writes. `write` waits while the network or the reader is slower.
+let mut pipe = client.open_pipe(b"holiday.jpg").await?;
+pipe.write(&[0; 5_000_000]).await?;
+pipe.finish().await?; // The other application has read all of it.
+
+// The other side reads, or says no with `offer.refuse(code)`.
+if let Event::Pipe(offer) = server.next().await? {
+    let name = String::from_utf8_lossy(offer.label()).into_owned();
+    let mut reader = offer.accept().ok_or("answered before")?;
+    while let Some(bytes) = reader.read().await? {
+        println!("{} more bytes of {name}", bytes.len());
+    }
+}
+# Ok(())
+# }
+```
+
+* **All or an error.** `read` returns `None` only after the last byte. If the writer goes away before `finish`, it is an error, so half a file never looks like a whole one.
+* **Everything else goes first.** Voice, calls, messages and state do not wait behind a pipe in the sender. What a slow line has already taken, they do wait for, so a pipe has less on the way when it takes longer to arrive.
+* **A slow reader holds up only its own pipe**, and the peer makes us hold at most 640 KiB for each. Four run at once between two peers in each direction, and up to 60 more wait for their turn.
+* **To another client** it goes through the server, which opens a second pipe with `open_pipe_to` and writes what it reads. It then goes as fast as the slower of the two.
+* A pipe ends with its session. To go on after a lost connection, open a new one and say in the label where to start.
+* `open_pipe` fails with `Unsupported` if the peer is older than pipes.
+
+Simulated, one pipe on a line without loss: 9.2 of 10 Mbit/s at a round trip of 40 ms, 47 of 50 at 20 ms, 38 of 50 at 100 ms.
+
+## What to expect
 
 It has the limits of the engine: experimental, unaudited, and never tested on a real network.
 
@@ -33,8 +96,14 @@ It has the limits of the engine: experimental, unaudited, and never tested on a 
 | `part.rs` | The `Part` trait that every part implements, and `Out`, which collects what it wants to send and report |
 | `wire.rs` | Channels, message kinds, reading and writing |
 | `hub.rs` | Sessions, the hello, and handing messages to the parts. No I/O and no clock |
+| `handle.rs` | `Handle`, which runs code in the task of the node, and `Room`, to which every part adds its own methods |
 | `node.rs` | Runs the hub over a socket in one Tokio task |
 | `sim.rs` | Runs several hubs over a simulated network that loses and reorders. For tests |
-| `rooms.rs`, `state.rs`, `calls.rs`, `streams.rs` | One part each, still empty |
+| `rooms.rs` | Joining, leaving, and messages to everyone in a room |
+| `calls.rs` | Requests with an answer, which run at most once |
+| `state.rs` | Values that every member of a room ends up with |
+| `pipes.rs` | Bytes of any number, and how much of them is on the way |
+| `streams.rs` | Voice and video frames that arrive in time or not at all |
+| `jitter.rs` | Plays voice evenly although it arrives unevenly |
 
 A part sees a peer from `came` to `gone`, and only in between. Returning `Violation` disconnects the peer that sent the message.

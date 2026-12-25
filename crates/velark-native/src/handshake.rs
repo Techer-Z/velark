@@ -1,25 +1,22 @@
-//! Noise IK through `snow`, plus the stateless address-validation cookie.
+//! The packets of the handshake, plus the stateless address-validation cookie.
 use crate::{
+    noise::{self, Client, Finished, Server},
     time::{Duration, Instant},
     wire::{BASE_DATAGRAM, PKT_COOKIE, PKT_INIT, PKT_RESPONSE, Reader},
 };
 use ring::{
     aead::{AES_256_GCM, Aad, LessSafeKey, NONCE_LEN, Nonce, UnboundKey},
     hmac,
-};
-use snow::{
-    HandshakeState,
-    params::DHChoice,
-    resolvers::{CryptoResolver, DefaultResolver},
+    rand::{SecureRandom, SystemRandom},
 };
 use std::{
     collections::{HashSet, VecDeque},
     hash::Hash,
+    io,
     net::{IpAddr, SocketAddr},
 };
 use zeroize::Zeroizing;
 
-const PATTERN: &str = "Noise_IK_25519_ChaChaPoly_BLAKE2s";
 const LABEL: &[u8] = b"velark-native/2";
 /// Raise both numbers and `LABEL` with every incompatible change of the wire format, so that
 /// different versions ignore each other.
@@ -61,21 +58,14 @@ pub struct Identity {
 }
 impl Identity {
     /// Generate a key pair from the operating system's random source.
-    pub fn generate() -> Result<Self, snow::Error> {
-        let pair = snow::Builder::new(PATTERN.parse()?).generate_keypair()?;
-        let bytes = Zeroizing::new(pair.private);
-        let private: [u8; 32] = bytes[..].try_into().map_err(|_| snow::Error::Input)?;
-        Ok(Self::from_private(private))
+    pub fn generate() -> io::Result<Self> {
+        let private = random().ok_or_else(|| io::Error::other("no random numbers"))?;
+        Ok(Self::from_private(*private))
     }
     /// Restore an identity from its stored private key.
     pub fn from_private(private: [u8; 32]) -> Self {
         let private = Zeroizing::new(private);
-        let mut dh = DefaultResolver
-            .resolve_dh(&DHChoice::Curve25519)
-            .expect("X25519 is compiled in");
-        dh.set(&private[..]);
-        let mut public = [0; 32];
-        public.copy_from_slice(dh.pubkey());
+        let public = noise::public(&private);
         Self { private, public }
     }
     pub fn public(&self) -> PublicKey {
@@ -99,17 +89,27 @@ pub(crate) struct Keys {
     pub transcript: Vec<u8>,
     pub remote_cid: u32,
 }
-fn finish(mut noise: HandshakeState, remote_cid: u32) -> Keys {
-    let transcript = noise.get_handshake_hash().to_vec();
-    let (a, b) = noise.dangerously_get_raw_split();
-    let (a, b) = (Zeroizing::new(a), Zeroizing::new(b));
-    let (send, recv) = if noise.is_initiator() { (a, b) } else { (b, a) };
-    Keys {
-        send,
-        recv,
-        transcript,
-        remote_cid,
+impl Keys {
+    fn new(secrets: Finished, client: bool, remote_cid: u32) -> Self {
+        let Finished {
+            up,
+            down,
+            transcript,
+        } = secrets;
+        let (send, recv) = if client { (up, down) } else { (down, up) };
+        Self {
+            send,
+            recv,
+            transcript: transcript.to_vec(),
+            remote_cid,
+        }
     }
+}
+/// 32 bytes from the operating system.
+fn random() -> Option<Zeroizing<[u8; 32]>> {
+    let mut bytes = Zeroizing::new([0; 32]);
+    SystemRandom::new().fill(&mut bytes[..]).ok()?;
+    Some(bytes)
 }
 
 fn prologue(prefix: &[u8]) -> Vec<u8> {
@@ -161,12 +161,12 @@ pub(crate) struct Initiator {
     peer: PublicKey,
     /// The newest attempt is last. Each cookie starts another one if it has to be
     /// part of the encrypted payload, and the server may answer any of them.
-    noise: Vec<HandshakeState>,
+    noise: Vec<Client>,
     /// Complete padded INIT packet.
     pub packet: Box<[u8; BASE_DATAGRAM]>,
     extension: Option<Extension>,
-    /// Index of the attempt that succeeded, and the server's connection id.
-    done: Option<(usize, u32)>,
+    /// The secrets, and the connection id of the server.
+    done: Option<(Finished, u32)>,
     granted: Granted,
 }
 impl Initiator {
@@ -176,7 +176,7 @@ impl Initiator {
         cid: u32,
         nonce: [u8; 8],
         extension: Option<Extension>,
-    ) -> Result<Self, snow::Error> {
+    ) -> Option<Self> {
         let mut packet = Box::new([0; BASE_DATAGRAM]);
         packet[..4].copy_from_slice(match extension {
             Some(_) => &MAGIC_EXTENDED,
@@ -197,21 +197,17 @@ impl Initiator {
             granted: Granted::default(),
         };
         this.start()?;
-        Ok(this)
+        Some(this)
     }
     /// Write a fresh first message for the cookie now in `packet`.
-    fn start(&mut self) -> Result<(), snow::Error> {
-        let mut noise = snow::Builder::new(PATTERN.parse()?)
-            .local_private_key(&self.identity.private[..])?
-            .remote_public_key(&self.peer)?
-            .prologue(&prologue(&self.packet[..PREFIX]))?
-            .build_initiator()?;
+    fn start(&mut self) -> Option<()> {
+        let label = prologue(&self.packet[..PREFIX]);
         let (head, message) = self.packet.split_at_mut(PREFIX + COOKIE);
         let cookie = &head[PREFIX..];
-        match &self.extension {
-            None => noise.write_message(&[], message)?,
+        let mut plain = Zeroizing::new([0; PLAIN]);
+        let plain = match &self.extension {
+            None => &[][..],
             Some(x) => {
-                let mut plain = Zeroizing::new([0; PLAIN]);
                 plain[..COOKIE].copy_from_slice(cookie);
                 // Without a cookie the server only answers with one.
                 if let Some((channel, data)) = &x.early
@@ -225,11 +221,13 @@ impl Initiator {
                     }
                     plain[EARLY_HEAD..][..data.len()].copy_from_slice(data);
                 }
-                noise.write_message(&plain[..], message)?
+                &plain[..]
             }
         };
+        let (me, key) = (&self.identity, random()?);
+        let noise = Client::start(me, &self.peer, &label, key, plain, message)?;
         self.noise.push(noise);
-        Ok(())
+        Some(())
     }
     /// Install a cookie if the reply echoes this attempt's nonce.
     pub fn cookie(&mut self, datagram: &[u8]) -> bool {
@@ -237,7 +235,7 @@ impl Initiator {
             return false;
         }
         self.packet[PREFIX..PREFIX + COOKIE].copy_from_slice(&datagram[13..]);
-        self.extension.is_none() || self.start().is_ok()
+        self.extension.is_none() || self.start().is_some()
     }
     /// The next attempt comes from another address, which needs its own cookie.
     pub fn forget_cookie(&mut self) {
@@ -256,8 +254,9 @@ impl Initiator {
             return None;
         }
         let mut plain = [0; MSG2_EXTENDED];
-        for (i, noise) in self.noise.iter_mut().enumerate().rev() {
-            let Ok(n) = noise.read_message(&datagram[5..], &mut plain) else {
+        for noise in self.noise.iter().rev() {
+            let read = noise.finish(&self.identity, &datagram[5..], &mut plain);
+            let Some((n, secrets)) = read else {
                 continue;
             };
             let (cid, rest) = plain[..n].split_first_chunk()?;
@@ -268,14 +267,14 @@ impl Initiator {
                     refused: x.early.filter(|_| *taken == 0),
                 };
             }
-            self.done = Some((i, u32::from_be_bytes(*cid)));
+            self.done = Some((secrets, u32::from_be_bytes(*cid)));
             return Some(());
         }
         None
     }
-    pub fn finish(mut self) -> Option<(Keys, Granted)> {
-        let (i, remote_cid) = self.done?;
-        Some((finish(self.noise.swap_remove(i), remote_cid), self.granted))
+    pub fn finish(self) -> Option<(Keys, Granted)> {
+        let (secrets, remote_cid) = self.done?;
+        Some((Keys::new(secrets, true, remote_cid), self.granted))
     }
 }
 
@@ -311,24 +310,17 @@ impl<'a> Init<'a> {
     }
     /// Read the client's authenticated static key. This performs two X25519 operations.
     pub fn respond(&self, id: &Identity) -> Option<Responder> {
-        let mut noise = snow::Builder::new(PATTERN.parse().ok()?)
-            .local_private_key(&id.private[..])
-            .ok()?
-            .prologue(&prologue(self.prefix))
-            .ok()?
-            .build_responder()
-            .ok()?;
         let mut plain = Zeroizing::new([0; MSG1 + PLAIN]);
-        let n = noise.read_message(self.message, &mut plain[..]).ok()?;
+        let label = prologue(self.prefix);
+        let (noise, n) = Server::read(id, &label, self.message, &mut plain[..])?;
         // Ties an extended INIT to a cookie made for it, and so to the present.
         // Otherwise a recorded one could be sent again with a cookie obtained later.
         if self.extended && (n != PLAIN || plain[..COOKIE] != self.cookie[..]) {
             return None;
         }
-        let peer = noise.get_remote_static()?.try_into().ok()?;
         Some(Responder {
+            peer: noise.peer,
             noise,
-            peer,
             client_cid: self.cid,
             plain,
         })
@@ -336,7 +328,7 @@ impl<'a> Init<'a> {
 }
 
 pub(crate) struct Responder {
-    noise: HandshakeState,
+    noise: Server,
     pub peer: PublicKey,
     client_cid: u32,
     plain: Zeroizing<[u8; MSG1 + PLAIN]>,
@@ -357,11 +349,7 @@ impl Responder {
     }
     /// Answer with our connection id, and for an extended INIT with whether its
     /// message was taken and a token.
-    pub fn accept(
-        mut self,
-        cid: u32,
-        extra: Option<(bool, ResumeToken)>,
-    ) -> Option<(Response, Keys)> {
+    pub fn accept(self, cid: u32, extra: Option<(bool, ResumeToken)>) -> Option<(Response, Keys)> {
         let mut plain = [0; EXTRA];
         plain[..4].copy_from_slice(&cid.to_be_bytes());
         let mut used = 4;
@@ -373,12 +361,11 @@ impl Responder {
         let mut bytes = [0; RESPONSE_EXTENDED];
         bytes[0] = PKT_RESPONSE;
         bytes[1..5].copy_from_slice(&self.client_cid.to_be_bytes());
-        let n = self
-            .noise
-            .write_message(&plain[..used], &mut bytes[5..])
-            .ok()?;
-        let response = Response { bytes, len: 5 + n };
-        Some((response, finish(self.noise, self.client_cid)))
+        let len = 5 + used + MSG2 - 4;
+        let message = &mut bytes[5..len];
+        let secrets = self.noise.answer(random()?, &plain[..used], message)?;
+        let response = Response { bytes, len };
+        Some((response, Keys::new(secrets, false, self.client_cid)))
     }
 }
 
@@ -410,6 +397,10 @@ impl<K: Copy + Eq + Hash> Spent<K> {
             known: HashSet::new(),
             order: VecDeque::new(),
         }
+    }
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.order.len()
     }
     pub fn contains(&self, key: &K) -> bool {
         self.known.contains(key)

@@ -6,12 +6,15 @@ may change without notice.
 
 All integers are big endian. Datagrams are at most 1200 bytes until a path proves to
 carry more, see [Datagram size](#datagram-size).
+See the [fixed handshake and DATA vectors](../../velark-interop/README.md#fixed-vectors)
+for byte-level examples.
 
 ## Handshake
 
-`Noise_IK_25519_ChaChaPoly_BLAKE2s`, run by the `snow` crate. The client must
+`Noise_IK_25519_ChaChaPoly_BLAKE2s`, written in `src/noise`. The client must
 know the server's X25519 key in advance. The server only admits client keys on
 its allowlist. Private keys, trust and revocation are the application's job.
+It can also admit a limited number of [strangers](#strangers).
 
 ```text
 client                                             server
@@ -32,6 +35,24 @@ INIT  (cookie = 0)            ------------------>  no state, no public-key work
 INIT  (cookie)                ------------------>  verify cookie, then as above
 ```
 
+### Strangers
+
+A public server cannot know all keys in advance. With `Config::max_strangers` above 0 it
+also completes the handshake with keys that are not on its allowlist. Nothing changes on
+the wire. The key is still proved, so the application can recognise a returning client,
+but it says nothing about who that is. The limits differ from those for known clients:
+
+* At most `max_strangers` sessions, and `max_strangers_per_host` from one IPv4 address or
+  IPv6 /64 network. A session that has not proved its address does not count for the
+  latter, so forged requests cannot use up the share of somebody else.
+* At most half of `max_half_open`, so that unfinished handshakes of strangers leave room
+  for known clients.
+* An early message is not delivered with the handshake. The client repeats it, and it
+  arrives after the client has proved its key.
+
+Everybody behind one shared address, as with some mobile providers, shares its limit.
+`Endpoint::allow` turns a stranger into a known client without a new handshake.
+
 ### When a server asks for a cookie
 
 A cookie shows that the client receives at its address. Without one an INIT may be
@@ -47,8 +68,8 @@ this holds, and otherwise asks:
 * Fewer than a quarter of `max_half_open` sessions, and of `max_sessions`, wait for
   clients that were answered this way.
 * At least a quarter of `max_sessions` is free.
-* No half-open session has the same client id and nonce. One recorded INIT cannot open
-  several.
+* No half-open session has the same client id and nonce. With a cookie, up to four may
+  have them, since a client can move while it dials. One recorded INIT cannot fill the table.
 
 An attacker can use up this allowance with forged requests. Then everybody is asked for a
 cookie, and three quarters of all slots and handshakes are left for those who return it.
@@ -107,24 +128,37 @@ forward secret: later theft of the server's static key exposes it. And a thief o
 that key can forge early messages from any client. Use it for requests where that is
 acceptable.
 
+### Ordinary packets
+
 | Packet | Layout | Bytes |
 | --- | --- | ---: |
 | INIT | `01 56 4e 03`, client id (4), random nonce (8), cookie (36), Noise message 1 (96), zero padding | 1200 |
 | COOKIE | `02`, client id (4), nonce (8), issue time (4), HMAC-SHA256 (32) | 49 |
 | RESPONSE | `03`, client id (4), Noise message 2 carrying the server id (52) | 57 |
 
-* The Noise prologue is `velark-native/2` followed by the first 16 bytes of INIT.
-* The cookie MAC covers source IP, port, client id, nonce and issue time. Its key
-  is random per process. Cookies live 10 seconds.
+* The Noise prologue for both formats is the ASCII string `velark-native/2`
+  followed by the first 16 bytes of INIT, including type and version.
+  Ordinary message 1 has an empty payload. Message 2 carries just the four-byte
+  server id. The client checks its own id in both replies.
+* Start with 36 zero bytes. For a COOKIE from the server matching the id and
+  nonce, copy its last 36 bytes (issue time and MAC) into INIT at offset 16.
+  Resend immediately with the same Noise message and keep the same Noise state.
+* The MAC input concatenates the 16-byte source IP (IPv4 mapped to IPv6),
+  port (2), client id (4), nonce (8) and issue time (4, whole seconds since
+  endpoint start). The key is random per endpoint. Ages 0 through 10 are valid.
 * An unknown INIT version is ignored. The number and the prologue change with every
   incompatible change of the format, so ends that differ time out instead of misreading
   each other.
-* The client retries INIT after 250 ms, doubling, and gives up after 5 seconds.
-  A repeated INIT receives the stored response of the same half-open session.
+* The client retries INIT after 250 ms, then every 500 ms, and gives up after 5 seconds.
+  The server recognizes retries by source address including port, client id and
+  nonce. It repeats the stored RESPONSE while that session is half-open.
 
 ## Transport keys
 
-Noise `Split()` gives one 32-byte value per direction. From it:
+Noise `Split()` gives two 32-byte values, first client to server, second server
+to client. Use each as an HKDF pseudorandom key directly. Both secrets below
+are 32 bytes. The handshake hash is the final 32-byte Noise hash after message
+2. Labels are ASCII without a terminator.
 
 ```text
 secret[0]   = HKDF-Expand(split,     "velark-native/1 traffic" || handshake hash)
@@ -143,6 +177,10 @@ negotiation is involved. A receiver tries the next epoch's key when a packet
 number calls for it, and moves on only if that packet authenticates. It keeps the
 previous key for 3 seconds for reordered packets.
 
+A jump leaves the replay window behind, so packets that it overtakes are dropped
+whatever their key. Repairs replace what is reliable or repaired. The acknowledgement
+of what arrived before the jump goes out as a frame of its own.
+
 ## DATA packets
 
 | Offset | Size | Meaning |
@@ -153,18 +191,25 @@ previous key for 3 seconds for reordered packets.
 | 9 or 7 | n | Encrypted frames |
 | end | 16 | Tag. Everything before the frames is associated data |
 
-The receiver picks the full packet number closest to the next expected one,
-rejects duplicates and anything more than 960 behind the highest, and only then
-decrypts. The window changes only after the tag verifies. A sender uses the short form
-while fewer than 2^14 numbers lie between the packet and the last one it knows to have
-arrived, so the choice is never ambiguous. A wrong guess would fail authentication.
+The receiver expects zero at first, then one past the highest authenticated
+number. For either width, subtract the low bits of that reference modulo the
+field size, interpret the difference as signed and add it to the full reference.
+This chooses the nearest number, breaking ties downward. Drop results outside
+the unsigned 64-bit range, duplicates and packets **960 or more** behind the
+highest. The window changes only after the tag verifies.
+
+For the sender the reference is zero until an ACK arrives, then one past the
+highest packet known to have arrived. Use the short form if the packet number
+minus this reference is less than 2^14. A jump on key change can require a
+long header even when little traffic has passed.
 
 Senders skip a packet number at random intervals of 256 to 2303 packets. A peer
 that acknowledges a skipped number is guessing, and the session ends.
 
 ### Frames
 
-A length takes one byte below 128. Otherwise it takes two, and the highest bit is set.
+A length takes one byte below 128. Otherwise encode it as a big-endian 16-bit
+value with bit 15 set. For example, 128 becomes `80 80`.
 
 | Type | Fields |
 | --- | --- |
@@ -179,6 +224,24 @@ A length takes one byte below 128. Otherwise it takes two, and the highest bit i
 | `1x` unordered | channel (1), number (4, or 2 if bit 3 of the type is set), optional fragment or parity header, optional length, bytes |
 | `2x` latest | same as unordered |
 | `3x` reliable | channel (1), segment number (4 or 2), optional length, bytes |
+| `5x`, `6x` reliable without order | same as reliable. `5x` starts a message, `6x` continues one |
+
+ACK starts with the word covering the highest number and the preceding 63,
+then works backwards in groups of 64. Each word is big endian. Short ACK
+types in ascending order select 1, 2, 4 and 8 **little-endian** bitmap bytes.
+Bit zero reports the highest packet in both forms. Delay measures time since
+that packet arrived, rounded down and capped at the field maximum.
+
+Match the highest number to the latest number at or below the last sent
+with those low bits. For a short ACK, if this lands in the last jump on key
+change, search again just before the jump. Ignore a short ACK carried in a
+packet 32 or more behind the newest received. PING, LAZY, SUM and data frames
+trigger acknowledgements. ACK-only packets can appear in the bitmap without
+triggering a reply. CLOSE ends processing immediately.
+
+The side that closed keeps the CLOSE packet for its idle timeout. It repeats it, byte for
+byte, when a packet for that session comes from the address of the peer: at once the first
+time, then at most after 50 ms, 100 ms and so on.
 
 The low four bits of a data frame are flags. Undefined bits must be zero.
 
@@ -188,6 +251,8 @@ The low four bits of a data frame are flags. Undefined bits must be zero.
 | 1 | Unordered and latest: a fragment header follows, index (2) and count (2). Reliable: the message continues in the next segment |
 | 2 | Unordered and latest: a parity header follows, row (1), fragment count (2) and length of the last fragment (2). Excludes bit 1. Reliable: the frame is one half of a segment, `00` for the first or `01` for the second (1) and the segment's length (2) |
 | 3 | Only the low 16 bits of the number are given. The receiver picks the closest to what it expects |
+
+A sender may add PING frames to packets that carry messages or sums, to hide their length.
 
 Unordered and latest frames carry at most 1120 bytes. Parity and every fragment but the
 last carry exactly that. A reliable segment has up to 1400 bytes. Halves only occur for
@@ -201,18 +266,34 @@ shares a packet with data.
 
 ## Delivery
 
+Number messages (reliable segments) from zero independently per channel
+and direction. Send the low 32 or 16 bits and reconstruct either width as for
+packet numbers. The reference starts at zero. For reliable traffic it is the
+first missing segment. For unordered and latest it is the highest message
+number seen, including incomplete messages. Ignore numbers that cannot be
+reconstructed. A sender can always use 32 bits.
+
 * **Unordered** messages are each delivered at most once, in any order.
+  Drop numbers 16320 or more behind the highest delivered.
 * **Latest** messages replace queued older ones, except one already partly sent.
   The receiver drops anything not newer than the last delivery.
-* **Reliable** channels number their segments independently. The sender may have
-  `window` segments beyond the oldest unacknowledged one. A gap delays only its
-  own channel.
+* **Reliable** senders may have `window` segments outstanding, including
+  the oldest unacknowledged one. Ignore segments below the first missing
+  number. A segment at least `window` ahead of it is a violation. Retransmit
+  under a fresh packet number with the original segment number. A gap delays
+  only its own channel.
+* **Reliable without order** differs only for the receiver. It delivers a message once all of
+  its segments are there, from a `5x` to the first that does not continue. They stay in the
+  window until all before them have come, so a segment is a repeat if it is held or below
+  the first missing number. A message that starts within another one is a violation, at the
+  latest when its turn comes.
 
 Both peers need identical channel settings, agreed out of band. `repair` and
 `max_age` only affect the sender.
 
 Channels share one congestion controller and are served in strict priority
-order. A busy high-priority channel can therefore starve the rest.
+order. A busy high-priority channel can therefore starve the rest. Channels of
+equal priority take turns, packet by packet.
 
 ## Address changes
 
@@ -347,14 +428,17 @@ initial window. It departs from it for interactive traffic on lossy links.
   70 %, with the growth rate matched to that of a sender that halves.
 * **Delay.** The window stops growing at 25 ms of queueing over the 10-second
   minimum RTT and drains a standing queue. If the queue stays, somebody else is
-  filling it, and the sender stops yielding for ten seconds.
+  filling it, and the sender stops yielding for ten seconds. Meanwhile it grows as CUBIC
+  does (RFC 9438). If the queue becomes 50 ms longer than what the others kept, it drains
+  again, and gives that growth up if the addition was its own.
 * **Pacing** lets bursts of ten packets or 2 ms of data through. It does not apply
   while fewer than ten packets are in flight, so request and response traffic never
   waits for it. If bursts themselves cause loss, it tightens to two packets or 2 ms of data.
 
 All channels, reliable or not, obey the window. ACK-only and CLOSE packets do not.
 Receivers acknowledge every eighth packet, after 5 ms, or at once when a packet
-arrives out of sequence. Any packet that leaves earlier carries the acknowledgement.
+arrives out of sequence. A packet beyond the ordinary size counts as several. Any packet that
+leaves earlier carries the acknowledgement.
 
 If a sender expects a later packet to reveal the loss of this one, it marks it LAZY, and
 the acknowledgement may take 50 ms. That holds for packets with nothing but small
@@ -411,10 +495,14 @@ packet. Long-term private keys, the OS random source and both hosts are trusted.
 * Rekeying is a one-way ratchet. It limits key use and protects earlier epochs,
   but an attacker who steals a live secret can follow the session. Reconnect to
   get fresh Diffie-Hellman keys.
-* `ring` does not promise to erase expanded AES keys from memory, and `snow` keeps
-  its own copies until the handshake state is dropped.
+* `ring` does not promise to erase expanded AES keys from memory.
+* The handshake (X25519, ChaCha20-Poly1305, BLAKE2s) is our own code. It passes the
+  published examples, agrees with `ring` and completes handshakes with `snow`, but
+  nobody independent has reviewed it, and that it runs in constant time is by
+  construction, not measured.
 * Session ids and packet numbers are in the clear, so an observer can link
-  packets, count them and see timing and sizes. There is no padding.
+  packets, count them and see timing and sizes. `Config::padding` hides the length of
+  messages, but not when they are sent, how many share a packet or how long pauses are.
 * A client's identity is encrypted to the server's static key. Theft of that key
   exposes the client identities in recorded handshakes.
 * An attacker on the path can still redirect encrypted traffic by rewriting
@@ -441,13 +529,15 @@ packet. Long-term private keys, the OS random source and both hosts are trusted.
   5.7 ms on a phone, for 128 fragments with half of them missing. Only an authenticated
   peer can cause it. The default 64 KiB `max_message` allows at most 60 fragments.
 * A peer decides what loss its sender sees. It can lie to raise the sender's rate
-  towards itself, limited by the 1024-packet window.
+  towards itself, limited by the window of 1984 packets.
 * An attacker who forges source addresses can use up the requests that are answered
   without a cookie. New clients then need a round trip more.
-* The handshake rate limit is global, so an attacker with many real addresses can
-  delay new sessions. An accepted handshake also runs on the thread that serves
+* One host, or one IPv6 /64, gets at most a quarter of the handshakes allowed per second.
+  An attacker with several real addresses can still use up all of them and delay new
+  sessions. Clients behind one address share its part. An accepted handshake also runs on the thread that serves
   existing sessions and delays them by its public-key work.
-* CLOSE is sent once. If it is lost the peer waits for its idle timeout.
+* CLOSE is sent once, and the same packet again when the peer goes on sending. A lost one
+  goes unnoticed until the idle timeout if the closing program has ended by then.
 * An early message has weaker protection than the rest of a session. Whoever steals the
   server's static key can read recorded ones and forge new ones from any client.
 * A server remembers 4096 used resume tokens. When that is full, all tokens it issued

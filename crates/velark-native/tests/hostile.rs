@@ -409,6 +409,35 @@ fn close_and_revoke_end_sessions() {
 }
 
 #[test]
+fn a_lost_goodbye_is_repeated_to_a_peer_that_talks_on() {
+    let mut p = pair();
+    p.server.end.close(p.at_server, 9);
+    let lost = p.server.drain(p.now);
+    assert_eq!(lost.len(), 1);
+    assert_eq!(p.server.end.sessions(), 0);
+
+    let elsewhere = addr(77);
+    let late = p.client.message(p.now, p.at_client, b"still here");
+    assert!(p.server.feed(p.now, elsewhere, &late).is_empty());
+    let again = p.server.feed(p.now, p.client.addr, &late);
+    assert_eq!(again, lost, "nothing is encrypted twice under one number");
+
+    // A flood earns ever fewer answers, and none once the peer must have given up.
+    let mut answers = vec![];
+    for ms in 0..20_000 {
+        let at = p.now + Duration::from_millis(ms);
+        if !p.server.feed(at, p.client.addr, &late).is_empty() {
+            answers.push(ms);
+        }
+    }
+    assert!((5..10).contains(&answers.len()), "{answers:?}");
+    assert!(answers.iter().all(|ms| *ms < 15_000), "{answers:?}");
+
+    p.client.feed(p.now, p.server.addr, &again[0]);
+    assert_eq!(p.client.got, [Got::Closed(CloseReason::Peer(9))]);
+}
+
+#[test]
 fn bad_configuration_is_rejected() {
     let now = Instant::now();
     let twice = vec![ChannelConfig::latest(1), ChannelConfig::reliable(1)];
@@ -419,6 +448,9 @@ fn bad_configuration_is_rejected() {
     }
     let mut config = Config::new(identity(), channels());
     config.idle_timeout = Duration::from_secs(3600);
+    assert!(Endpoint::new(now, config).is_err());
+    let mut config = Config::new(identity(), channels());
+    config.padding = 1201;
     assert!(Endpoint::new(now, config).is_err());
     for size in [1199, MAX_DATAGRAM + 1] {
         let mut config = Config::new(identity(), channels());
@@ -473,4 +505,148 @@ fn a_silent_session_ends_on_time_and_leaves_others_alone() {
     assert!((4000..=4100).contains(&ended[0]), "{ended:?}");
     assert!((10_000..=10_100).contains(&ended[1]), "{ended:?}");
     assert_eq!(server.end.sessions(), 1);
+}
+
+fn from(ip: [u8; 4], port: u16) -> SocketAddr {
+    (ip, port).into()
+}
+/// Dial from `at` and exchange everything. Returns whether the client got in.
+fn enter(now: Instant, server: &mut Peer, at: SocketAddr, id: Identity) -> Option<Peer> {
+    let key = server.end.public_key();
+    let mut client = Peer::new(now, 1, Config::new(id, channels()));
+    client.addr = at;
+    client.end.connect(now, server.addr, key).unwrap();
+    let first = client.drain(now);
+    settle(now, &mut client, server, first);
+    matches!(client.got[..], [Got::Connected(..)]).then_some(client)
+}
+
+#[test]
+fn strangers_enter_only_if_invited_and_only_so_many() {
+    let now = Instant::now();
+    let (s, friend) = (identity(), identity());
+    let base = Config::new(s, channels()).allow(friend.public());
+    let mut closed = Peer::new(now, 2, base.clone());
+    assert!(enter(now, &mut closed, from([10, 0, 0, 1], 1), identity()).is_none());
+
+    let mut config = base;
+    config.max_strangers = 6;
+    config.max_strangers_per_host = 2;
+    let mut server = Peer::new(now, 2, config);
+    let mut inside = vec![];
+    // Two from each address, whatever port they use.
+    for (i, port) in (0..4u8).flat_map(|i| [(i, 1), (i, 2), (i, 3)]) {
+        let id = identity();
+        let key = id.public();
+        let got_in = enter(now, &mut server, from([10, 0, 0, i], port), id).is_some();
+        assert_eq!(got_in, port < 3 && i < 3, "host {i} port {port}");
+        if got_in {
+            assert!(!server.end.is_allowed(&key));
+            inside.push(key);
+        }
+    }
+    assert_eq!(server.end.sessions(), 6);
+    // Known clients are not affected, not even at a crowded address.
+    assert!(enter(now, &mut server, from([10, 0, 0, 0], 9), friend).is_some());
+    // One that becomes known makes room for another stranger, and stays.
+    server.end.allow(inside[0]);
+    assert!(enter(now, &mut server, from([10, 0, 0, 0], 4), identity()).is_some());
+    assert!(enter(now, &mut server, from([10, 0, 0, 0], 5), identity()).is_none());
+    assert_eq!(server.end.sessions(), 8);
+    // Without strangers in the way of the count, a revoked key ends its session.
+    server.end.revoke(&inside[0]);
+    assert_eq!(server.end.sessions(), 7);
+}
+
+#[test]
+fn one_ipv6_network_counts_as_one_host() {
+    let now = Instant::now();
+    let mut config = Config::new(identity(), channels());
+    config.max_strangers = 100;
+    config.max_strangers_per_host = 3;
+    let mut server = Peer::new(now, 2, config);
+    let mut enter = |ip: &str| {
+        let at = SocketAddr::new(ip.parse().unwrap(), 7);
+        enter(now, &mut server, at, identity()).is_some()
+    };
+    let near = ["2001:db8:1:1::1", "2001:db8:1:1::2", "2001:db8:1:1:ffff::3"];
+    assert!(near.into_iter().all(&mut enter));
+    assert!(!enter("2001:db8:1:1:1:2:3:4"));
+    assert!(enter("2001:db8:1:2::1"));
+    assert!(enter("::ffff:10.0.0.1"));
+}
+
+#[test]
+fn a_crowd_of_strangers_leaves_room_for_known_clients() {
+    let now = Instant::now();
+    let friend = identity();
+    let mut config = Config::new(identity(), channels()).allow(friend.public());
+    config.max_strangers = 500;
+    config.handshakes_per_second = 10_000;
+    let half_open = config.max_half_open;
+    let mut server = Peer::new(now, 2, config);
+    let key = server.end.public_key();
+    // Each proves its address and then never finishes.
+    for i in 0..200u16 {
+        let mut client = Peer::new(now, 1, Config::new(identity(), channels()));
+        client.addr = from([10, 1, (i >> 8) as u8, i as u8], 1);
+        client.end.connect(now, server.addr, key).unwrap();
+        let init = client.drain(now).remove(0);
+        for reply in server.feed(now, client.addr, &init) {
+            if reply[0] == COOKIE {
+                let again = client.feed(now, server.addr, &reply).remove(0);
+                server.feed(now, client.addr, &again);
+            }
+        }
+    }
+    assert_eq!(server.end.sessions(), half_open / 2);
+    assert!(enter(now, &mut server, from([10, 2, 0, 1], 1), friend).is_some());
+}
+
+#[test]
+fn early_messages_of_strangers_are_not_delivered() {
+    let now = Instant::now();
+    let early = || vec![ChannelConfig::reliable(2).early(true)];
+    let mut config = Config::new(identity(), early());
+    config.max_strangers = 4;
+    let mut server = Peer::new(now, 2, config);
+    let key = server.end.public_key();
+    let mut client = Peer::new(now, 1, Config::new(identity(), early()));
+    let first = Some((2, &b"let me in"[..]));
+    let dialed = client.end.connect_early(now, server.addr, key, None, first);
+    assert!(dialed.is_ok());
+    // An early message needs a cookie first, then the server answers for good.
+    let init = client.drain(now).remove(0);
+    let cookie = server.feed(now, client.addr, &init).remove(0);
+    let init = client.feed(now, server.addr, &cookie).remove(0);
+    let response = server.feed(now, client.addr, &init).remove(0);
+    assert_eq!((cookie[0], response[0]), (COOKIE, RESPONSE));
+    assert!(server.got.is_empty(), "{:?}", server.got);
+    // It arrives as an ordinary message once the client has proved who it is.
+    let proof = client.feed(now, server.addr, &response);
+    settle(now, &mut client, &mut server, proof);
+    assert!(matches!(server.got[0], Got::Connected(..)));
+    assert_eq!(server.got[1..], [Got::Message(2, b"let me in".to_vec())]);
+}
+
+#[test]
+fn forged_requests_do_not_use_up_the_share_of_their_victim() {
+    let now = Instant::now();
+    let mut config = Config::new(identity(), channels());
+    config.max_strangers = 100;
+    config.max_strangers_per_host = 2;
+    let mut server = Peer::new(now, 2, config);
+    let key = server.end.public_key();
+    let victim = from([10, 0, 0, 1], 1);
+    // The answers go to the victim, so whoever forges these can never finish them.
+    for _ in 0..5 {
+        let mut forger = Peer::new(now, 1, Config::new(identity(), channels()));
+        forger.end.connect(now, server.addr, key).unwrap();
+        let init = forger.drain(now).remove(0);
+        assert_eq!(server.feed(now, victim, &init)[0][0], RESPONSE);
+    }
+    assert_eq!(server.end.sessions(), 5);
+    assert!(enter(now, &mut server, victim, identity()).is_some());
+    assert!(enter(now, &mut server, victim, identity()).is_some());
+    assert!(enter(now, &mut server, victim, identity()).is_none());
 }

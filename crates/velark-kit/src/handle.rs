@@ -1,0 +1,87 @@
+//! How the application reaches the parts, which live in the task of the node.
+use crate::{
+    hub::{Hub, Parts},
+    node::Error,
+    part::{Out, RoomId},
+};
+use std::time::Instant;
+use tokio::sync::{mpsc, oneshot};
+
+/// Requests of the application that may wait for the task.
+const COMMANDS: usize = 256;
+
+pub(crate) type Command = Box<dyn FnOnce(&mut Hub) + Send>;
+
+/// Runs code in the task of the node. Cheap to clone.
+#[derive(Clone, Debug)]
+pub(crate) struct Handle(mpsc::Sender<Command>);
+impl Handle {
+    pub fn new() -> (Self, mpsc::Receiver<Command>) {
+        let (sender, receiver) = mpsc::channel(COMMANDS);
+        (Self(sender), receiver)
+    }
+    /// Run `f` with the parts and return what it returns. It must not block.
+    pub async fn with<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut Parts, Instant, &mut Out) -> T + Send + 'static,
+    ) -> Result<T, Error> {
+        self.ask(|hub| hub.with(Instant::now(), f)).await
+    }
+    /// Like `with`, but never waits. `Err(true)` if the node has stopped, `Err(false)` if it
+    /// has too much to do.
+    pub fn try_with(
+        &self,
+        f: impl FnOnce(&mut Parts, Instant, &mut Out) + Send + 'static,
+    ) -> Result<(), bool> {
+        let command: Command = Box::new(|hub| hub.with(Instant::now(), f));
+        let sent = self.0.try_send(command);
+        sent.map_err(|e| matches!(e, mpsc::error::TrySendError::Closed(_)))
+    }
+    pub async fn ask<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut Hub) -> T + Send + 'static,
+    ) -> Result<T, Error> {
+        let (reply, answer) = oneshot::channel();
+        let command: Command = Box::new(|hub| {
+            // Nobody waits for the answer if the caller was cancelled.
+            let _ = reply.send(f(hub));
+        });
+        let sent = self.0.send(command).await;
+        sent.map_err(|_| Error::Closed)?;
+        answer.await.map_err(|_| Error::Closed)
+    }
+}
+
+/// The way back to the node in something that the application answers later. Empty until
+/// `Event::attach`, and of no interest when events are compared.
+#[derive(Clone, Default)]
+pub(crate) struct Back(pub Option<Handle>);
+impl PartialEq for Back {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+impl Eq for Back {}
+impl std::fmt::Debug for Back {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Back")
+    }
+}
+
+/// A room of the server, or one that this client is in. Every part adds its own methods in
+/// its own file. Cheap to clone, and it does not keep the room alive.
+#[derive(Clone)]
+pub struct Room {
+    pub(crate) id: RoomId,
+    pub(crate) handle: Handle,
+}
+impl Room {
+    pub fn id(&self) -> RoomId {
+        self.id
+    }
+}
+impl std::fmt::Debug for Room {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Room").field(&self.id.0).finish()
+    }
+}

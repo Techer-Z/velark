@@ -4,7 +4,8 @@ use crate::{
     event::Event,
     hello::Limits,
     hub::{Action, Hub},
-    wire::channels,
+    part::Role,
+    wire::{SESSION_WAITING, channels},
 };
 use std::{
     collections::BTreeMap,
@@ -42,7 +43,37 @@ impl Link {
     }
 }
 
+/// A bottleneck: so many bytes a second, and a queue that drops what does not fit.
+#[derive(Clone, Copy)]
+pub struct Pipe {
+    pub rate: u64,
+    pub queue: u64,
+    free: Option<Instant>,
+}
+impl Pipe {
+    pub fn new(rate: u64, queue: u64) -> Self {
+        Self {
+            rate,
+            queue,
+            free: None,
+        }
+    }
+    /// When a packet that comes at `at` has passed, if it was not dropped.
+    fn pass(&mut self, at: Instant, bytes: usize) -> Option<Instant> {
+        let start = self.free.map_or(at, |free| free.max(at));
+        let waiting = (start - at).as_secs_f64() * self.rate as f64;
+        if waiting as u64 + bytes as u64 > self.queue {
+            return None;
+        }
+        let done = start + Duration::from_secs_f64(bytes as f64 / self.rate as f64);
+        self.free = Some(done);
+        Some(done)
+    }
+}
+
 pub struct SimNode {
+    /// A bottleneck of this node towards the network.
+    pub up: Option<Pipe>,
     pub hub: Hub,
     pub events: Vec<Event>,
     end: Endpoint,
@@ -69,15 +100,20 @@ impl World {
         let keys: Vec<_> = ids.iter().map(Identity::public).collect();
         let nodes = ids.into_iter().enumerate().map(|(i, id)| {
             let mut config = Config::new(id, channels());
+            config.session_queue_bytes = SESSION_WAITING;
             if i == 0 {
                 config.allowed_peers.extend(&keys[1..]);
             }
             SimNode {
-                hub: Hub::new(&Limits::default()),
+                hub: Hub::new(
+                    if i == 0 { Role::Server } else { Role::Client },
+                    &Limits::default(),
+                ),
                 events: vec![],
                 end: Endpoint::new(now, config).unwrap(),
                 addr: ([10, 0, 0, 1], 1000 + i as u16).into(),
                 wake: None,
+                up: None,
             }
         });
         Self {
@@ -106,20 +142,28 @@ impl World {
         let Some(i) = self.nodes.iter().position(|n| n.addr == to) else {
             return;
         };
+        let sender = self.nodes.iter_mut().find(|n| n.addr == from);
+        let mut through = self.now;
+        if let Some(pipe) = sender.and_then(|n| n.up.as_mut()) {
+            let Some(done) = pipe.pass(through, data.len()) else {
+                return;
+            };
+            through = done;
+        }
         for copy in 0..2 {
             let chance = [100 - self.link.loss, self.link.repeat][copy];
             if self.roll(100) >= chance {
                 break;
             }
             let extra = self.roll(self.link.jitter.as_micros() as u64 + 1);
-            let at = self.now + self.link.delay + Duration::from_micros(extra);
+            let at = through + self.link.delay + Duration::from_micros(extra);
             self.serial += 1;
             self.wire
                 .insert((at, self.serial), (i, from, data.to_vec()));
         }
     }
     /// Let a node do everything it wants to do now.
-    fn serve(&mut self, i: usize) {
+    pub fn serve(&mut self, i: usize) {
         let now = self.now;
         let mut out = [0; MAX_DATAGRAM];
         let mut leaving = vec![];
@@ -134,7 +178,7 @@ impl World {
                         match n.end.send(now, conn, channel as u8, &message, &mut out) {
                             Ok((Sent::Datagram(k), to)) => leaving.push((to, out[..k].to_vec())),
                             Ok(_) => {}
-                            Err(e) => n.hub.refused(conn, e),
+                            Err(e) => n.hub.refused(conn, channel, e),
                         }
                     }
                     Action::Close(conn, code) => n.end.close(conn, code),
@@ -313,7 +357,7 @@ mod tests {
         // A client that finishes the handshake of the engine and then says nothing.
         let mut w = world(7, 1, Link::good());
         assert!(w.run(LONG, |w| w.nodes[1].hub.sessions() == 1));
-        let mut mute = Hub::new(&Limits::default());
+        let mut mute = Hub::new(Role::Client, &Limits::default());
         std::mem::swap(&mut mute, &mut w.nodes[1].hub);
         assert!(w.run(PATIENCE * 2, |w| w.nodes[0].hub.sessions() == 1));
         let start = w.now;
@@ -346,5 +390,23 @@ mod tests {
             (Some(Reason::Lost), Some(Reason::Lost))
         );
         assert!(w.nodes.iter().all(|n| n.hub.sessions() == 0));
+    }
+
+    #[test]
+    fn a_full_media_queue_keeps_the_session_alive() {
+        let mut w = World::new(1, 1, Link::good());
+        let conn = w.dial(1);
+        assert!(w.run(LONG, met));
+        for channel in [Channel::Voice, Channel::State, Channel::Video] {
+            w.nodes[1]
+                .hub
+                .refused(conn, channel, velark_native::SendError::Full);
+        }
+        assert!(!w.run(Duration::from_millis(200), |w| ended(w, 1).is_some()));
+        w.nodes[1]
+            .hub
+            .refused(conn, Channel::Bulk, velark_native::SendError::Full);
+        assert!(w.run(LONG, |w| ended(w, 1).is_some()));
+        assert_eq!(ended(&w, 1), Some(Reason::Slow));
     }
 }

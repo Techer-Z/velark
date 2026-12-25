@@ -194,7 +194,8 @@ packets dropped by the full queue.
   the share of a single Reno flow, before it was 2.3 times. The two keep that queue full all
   the time, so no loss stands out from the rest.
 * **Weakness: large queues.** With 200 ms of queue Reno fills it, and this sender,
-  which avoids delay, gets less than its share.
+  which avoids delay, gets less than its share. Later versions compete there, see
+  [protocol.md](protocol.md#loss-detection-congestion-and-pacing).
 * **Unknown: links whose random losses come with delay**, such as Wi-Fi that repeats a
   packet several times before it gives up. Such losses can pass for a full queue and
   slow the sender down. The simulation has no such link.
@@ -242,7 +243,7 @@ the sending rhythm, or moving the new state behind pointers, made it slower stil
 Pinned to one fast core, ten runs of the version before, a 256-byte echo took 17.4 µs over raw
 UDP. The same echo with nothing but AES-256-GCM added took 20.6 µs, which is a floor for any
 protocol with this cipher on this phone. This crate took 30.5 µs. Of the 10 µs in between,
-BAD
+only about 2 are protocol work with warm caches: an echo without sockets took 2.1 µs with its
 encryption. The rest appears only when system calls run in between. Counting instructions
 one by one showed no hot spot, but a cost that follows the number of taken branches, at
 about 13 ns each. That fits a branch predictor that is cold after each system call, but
@@ -353,3 +354,24 @@ target/release/examples/load echo 1000 30 3
 target/release/examples/load echo 100 200 1 4
 target/release/examples/load first 25 11
 ```
+
+### Scheduling and retransmission costs
+
+Run these on the same machine with no other builds in progress. Alternate the
+order of the builds and compare medians across several runs. When measuring an
+older revision, use the same benchmark code there too.
+
+```sh
+cargo test --locked --release -p velark-native --lib sparse_channel_cost bench_retransmit latest_replacement_cost -- --ignored --nocapture --test-threads=1
+cargo run --locked --release -p velark-native --example timers
+```
+
+| Measurement | Work included | Unit |
+| --- | --- | --- |
+| `sparse_channel_cost` | One reliable channel sends 16 KiB at a time behind idle channels. The simulated link includes receipt and acknowledgements. Check that packet counts match. | ns per message |
+| `bench_retransmit` | Mark lost segments in a reliable window and offer each repair in order. No packet encoding or I/O. | ns per repair |
+| `latest_replacement_cost` | Queue a burst of 64-byte updates while the first fragmented message is partly sent. | ns per enqueue |
+| `timers` | Service staggered dialing retries on an endpoint. The four rounds exclude initial setup and socket I/O. | ns per retry |
+
+These measurements isolate specific workloads. Use `costs` for small echoes and
+`load bulk` for sustained loopback throughput. None measures latency across a live network.

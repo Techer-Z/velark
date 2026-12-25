@@ -12,10 +12,10 @@ Each kind of data gets the delivery it needs. A player position only matters whi
 | --- | --- | --- |
 | `velark` | QUIC, through Quinn, with mutual TLS | The original library: channels, control streams, media, reconnecting |
 | [`velark-native`](crates/velark-native/README.md) | Its own protocol directly on UDP | The newer engine: lower latency, repair of lost data, moving between networks |
-| [`velark-kit`](crates/velark-kit/README.md) | `velark-native` | The start of the framework. Nodes connect and agree on a version, nothing more yet |
+| [`velark-kit`](crates/velark-kit/README.md) | `velark-native` | The start of the framework. Nodes connect, join rooms and talk in them, ask each other for things, share the state of a room, and send voice and video |
 | [`velark-compare`](crates/velark-compare/README.md) | – | Sends the same traffic over `velark-native`, Quinn, ENet and plain UDP |
 
-The two libraries have separate APIs and cannot talk to each other. The plan is a framework on top with **rooms, shared state, remote calls, and direct connections through home routers**. Only its skeleton, `velark-kit`, exists so far. The [framework design](docs/framework.md) describes the rest.
+The two libraries have separate APIs and cannot talk to each other. The plan is a framework on top with **rooms, shared state, remote calls, and direct connections through home routers**. Of it, `velark-kit` has the skeleton, rooms, calls, shared state and streams so far. The [framework design](docs/framework.md) describes the rest.
 
 Browsers are out of reach, because they do not offer raw UDP.
 
@@ -30,6 +30,7 @@ cargo run --locked --release --example latency
 cargo run --locked --release --example reconnect
 cargo run --locked --release --example replay
 cargo run --locked --release --example mixed
+cargo run --locked --release --example adaptive
 ```
 
 The [real-time example](examples/realtime.rs) sends position snapshots, synthetic mono audio, two-way video payloads and desktop controls. Its final exercise queues audio, video and a cursor update together. The cursor goes first. The example never captures media or injects OS input.
@@ -53,6 +54,8 @@ Each direction supports 256 datagram channels. The six-byte Velark header leaves
 5. Use `recovery` to replace lost connections. See the [reconnect guide](docs/recovery.md).
 
 Read the [channel guide](docs/profiles.md), [wire specification](docs/wire.md), [measurement notes](docs/metrics.md) and [security model](SECURITY.md). Build the API reference with `cargo doc --locked --no-deps`.
+
+Use `rate` to fit video to a path that slows down and recovers. See [adapting the send rate](docs/adaptive.md).
 
 The [mixed workload](docs/mixed.md) shows what happens to voice and controls when video asks for more than the budget. The [impairment replay](docs/metrics.md#repeatable-impairment-replay) reproduces fixed losses and delays.
 
