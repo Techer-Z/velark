@@ -25,7 +25,7 @@ Run expire regularly during silence. The local timer begins with the first part.
 
 Start each unidirectional QUIC stream with one channel byte. Follow with zero or more records. Each record starts with a big-endian unsigned 16-bit length in bytes, followed by exactly that many bytes. Zero is valid. Lengths above 16384 terminate the reader. For example, `03 00 02 6f 6b` sends `ok` on channel 3.
 
-Ordering holds within a stream. Repeated channel labels on different streams imply no shared order. Assign each reader its own task with an authorization check and a bounded deadline. Limit simultaneous tasks and close peers that repeatedly stall. Use accept_until and recv_until with absolute Tokio deadlines. Cancelling a pending write or read can consume part of a record. Discard that stream and start another.
+Ordering holds within a stream. Repeated channel labels on different streams imply no shared order. Assign each reader its own task with an authorization check and a bounded deadline. Limit simultaneous tasks and close peers that repeatedly stall. Use accept_until and recv_until with absolute Tokio deadlines. Cancelling a pending write or read can consume part of a record. Discard that stream and start another. A `Writer` does so itself, and stays usable if none of the record was written.
 
 A successful finish queues the end of a stream. Keep the connection alive until the application acknowledges important actions. Use transaction identifiers to deduplicate retries. Never send non-idempotent input as blind repeated datagrams.
 
