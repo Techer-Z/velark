@@ -532,6 +532,7 @@ impl Client {
             .copied()
             .chain(self.patience)
             .chain(self.answer_due)
+            .chain(self.files.next_tick())
             .chain(unlisted)
             .chain(self.hidden.values().copied().flatten())
             .min()
@@ -541,6 +542,7 @@ impl Client {
     async fn settle(&mut self) {
         let now = Instant::now();
         self.release(|_, until| until <= now);
+        self.files.tick(now);
         if self.answer_due.take_if(|until| *until <= now).is_some() {
             self.to_offer.clear();
             self.note(

@@ -499,3 +499,50 @@ fn a_transfer_waiting_for_the_disk_of_old_ones_goes_on() {
     two.ends[1].files.get(number, to.0.clone());
     two.until(1, |n| matches!(n, News::Saved { .. }));
 }
+
+#[test]
+fn who_takes_nothing_does_not_hold_up_the_others_for_ever() {
+    let (from, to) = (Folder::new(), Folder::new());
+    let (path, _) = from.file("a.bin", 2_000_000);
+    let mut two = Two::new();
+    let (number, id) = two.offer(&path);
+    // Four who ask and then are silent take all the room there is.
+    for member in 10..14 {
+        let body = Message::Want { id, run: 1 }.write();
+        two.ends[0]
+            .files
+            .receive(member, "x", &body, Instant::now());
+    }
+    two.ends[0].files.take_out();
+    two.ends[1].files.get(number, to.0.clone());
+    for _ in 0..50 {
+        two.step();
+        thread::sleep(Duration::from_millis(1));
+    }
+    let files = &mut two.ends[0].files;
+    assert!(files.going.iter().any(|g| g.to == BEN && g.asked == 0));
+    let due = files.next_tick().unwrap();
+    files.tick(due - Duration::from_secs(1));
+    assert_eq!(files.going.len(), 5);
+    files.tick(Instant::now() + STALLED);
+    two.until(0, |n| n.to_string().contains("takes nothing more"));
+    two.until(1, |n| matches!(n, News::Saved { .. }));
+}
+
+#[test]
+fn a_file_of_which_nothing_comes_is_given_up() {
+    let (from, to) = (Folder::new(), Folder::new());
+    let (path, _) = from.file("a.bin", 2_000_000);
+    let mut two = Two::new();
+    let (number, _) = two.offer(&path);
+    let ben = &mut two.ends[1].files;
+    assert_eq!(ben.next_tick(), None);
+    // Ann never answers.
+    ben.get(number, to.0.clone());
+    let due = ben.next_tick().unwrap();
+    ben.tick(due - Duration::from_secs(1));
+    assert!(ben.theirs[&number].coming.is_some());
+    ben.tick(due);
+    assert_eq!(ben.next_tick(), None);
+    two.until(1, |n| n.to_string().contains("nothing more of it came"));
+}
