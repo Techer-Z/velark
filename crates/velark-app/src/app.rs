@@ -314,6 +314,7 @@ impl App {
         // No microphone is left open beside the call.
         self.sound_check.stop();
         self.choosing_key = false;
+        self.forget_devices();
         self.save();
         let me = self.settings.name.clone();
         let own = matches!(order, Order::Open { .. });
@@ -471,7 +472,9 @@ impl App {
             let edit = TextEdit::singleline(name).desired_width(f32::INFINITY);
             ui.add(edit).labelled_by(label.id);
             if !name.is_empty() && !good_name(name) {
-                ui.colored_label(AMBER, "A name has up to 32 letters and no spaces.");
+                let text = "A name has up to 32 letters and no spaces. Accented and non-Latin \
+                            letters count as two or more.";
+                ui.colored_label(AMBER, text);
             } else if name.is_empty() {
                 ui.label(RichText::new("Pick a name to begin.").color(QUIET));
             }
@@ -577,6 +580,13 @@ impl App {
         }
     }
 
+    /// Ask for the devices anew next time: a headset may have been plugged in.
+    fn forget_devices(&mut self) {
+        if matches!(self.names, Names::Here(_)) {
+            self.names = Names::Unasked;
+        }
+    }
+
     fn sound(&mut self, ui: &mut Ui) {
         let mut changed = false;
         card(ui, |ui| {
@@ -620,6 +630,7 @@ impl App {
             if shown.body_returned.is_none() {
                 self.sound_check.stop();
                 self.choosing_key = false;
+                self.forget_devices();
             }
         });
         if changed {
@@ -1218,8 +1229,33 @@ fn read_invite(text: &str) -> Result<Invite, String> {
         let text = "This is a friend's code. Start your room first, then paste it there.";
         return Err(text.into());
     }
+    if let Some(invite) = wrapped_invite(text) {
+        return Ok(invite);
+    }
     let word = text.split_whitespace().find(|w| invite::looks_like_one(w));
     Invite::from_text(word.unwrap_or(text.trim())).map_err(|e| sentence(&e.to_string()))
+}
+
+/// The first whole invite in a text, also one that a mail has broken over several lines. Its
+/// checksum tells when all of its parts are together.
+fn wrapped_invite(text: &str) -> Option<Invite> {
+    /// Well over the longest invite, with what may stand between its parts.
+    const LONGEST: usize = 400;
+    let words: Vec<&str> = text.split_whitespace().collect();
+    let starts = |word: &str| {
+        let mut letters = word.chars().filter(char::is_ascii_alphanumeric);
+        "vlk"
+            .chars()
+            .all(|c| letters.next().is_some_and(|l| l.eq_ignore_ascii_case(&c)))
+    };
+    let from = words.iter().enumerate().filter(|(_, word)| starts(word));
+    from.map(|(at, _)| &words[at..]).find_map(|rest| {
+        let mut joined = String::new();
+        rest.iter().find_map(|word| {
+            (joined.len() < LONGEST).then(|| joined.push_str(word))?;
+            Invite::from_text(&joined).ok()
+        })
+    })
 }
 
 /// The title of the window, which is all that shows of it in the bar of the system.
@@ -1246,9 +1282,7 @@ fn parts(text: &str) -> Vec<(&str, bool)> {
             continue;
         }
         // What ends a sentence is no part of the link.
-        let link = word
-            .trim_end()
-            .trim_end_matches(['.', ',', ';', ':', '!', '?', ')', '"', '\'']);
+        let link = link_of(word);
         all.push((&text[plain..start], false));
         all.push((link, true));
         plain = start + link.len();
@@ -1256,6 +1290,19 @@ fn parts(text: &str) -> Vec<(&str, bool)> {
     all.push((&text[plain..], false));
     all.retain(|(part, _)| !part.is_empty());
     all
+}
+
+/// The word without the marks after it. A bracket that the link itself opened is part of it,
+/// as in addresses of Wikipedia.
+fn link_of(word: &str) -> &str {
+    let mut link = word.trim_end();
+    while let Some(last) = link.chars().next_back()
+        && ".,;:!?)\"'".contains(last)
+        && !(last == ')' && link.matches('(').count() >= link.matches(')').count())
+    {
+        link = &link[..link.len() - 1];
+    }
+    link
 }
 
 /// What somebody wrote. A link shows where it leads, since it is its own text.
@@ -1427,6 +1474,50 @@ mod tests {
         });
         ann.run_steps(120);
         assert!(ann.get_by_label("Your name").rect().min.y >= 0.0);
+    }
+
+    #[test]
+    fn an_invite_that_a_mail_broke_into_lines_is_still_read() {
+        let sent = Invite {
+            addrs: vec!["192.168.1.2:7000".parse().unwrap()],
+            key: [1; 32],
+            door: None,
+            secret: None,
+        };
+        let text = sent.to_text();
+        let (a, rest) = text.split_at(20);
+        let (b, c) = rest.split_at(30);
+        for pasted in [
+            format!("vlk friends, here: {a} {b} {c} <name>"),
+            format!("velark-voice join {a}\n> {b}\n> {c}. See you"),
+        ] {
+            assert_eq!(read_invite(&pasted).as_ref(), Ok(&sent), "{pasted}");
+        }
+        assert!(read_invite(&format!("{a} {b}")).is_err(), "cut off");
+        assert!(read_invite(&"vlk ".repeat(20_000)).is_err());
+    }
+
+    #[test]
+    fn a_link_keeps_the_brackets_that_are_its_own() {
+        let link = |text: &str| {
+            let found = parts(text).into_iter().find(|(_, is_link)| *is_link);
+            found.map(|(part, _)| part.to_owned()).unwrap()
+        };
+        let wiki = "https://en.wikipedia.org/wiki/Rust_(language)";
+        assert_eq!(link(&format!("see {wiki} now")), wiki);
+        assert_eq!(link(&format!("(see {wiki}).")), wiki);
+        assert_eq!(link("(see https://a.example/x)!"), "https://a.example/x");
+    }
+
+    #[test]
+    fn a_headset_plugged_in_later_is_listed_when_sound_is_opened_again() {
+        let mut ann = window("replug");
+        click(&mut ann, "Sound");
+        ann.run_steps(30);
+        ann.state_mut().names = Names::Here([vec!["old".into()], vec![]]);
+        click(&mut ann, "Sound");
+        ann.run_steps(120);
+        assert!(matches!(ann.state().names, Names::Unasked));
     }
 
     #[test]
@@ -1689,6 +1780,10 @@ mod tests {
         ann.run_steps(2);
         assert!(ann.get_by_label("Start").accesskit_node().is_disabled());
         assert!(ann.query_by_label_contains("no spaces").is_some());
+        // Eleven letters, but too long.
+        ann.state_mut().settings.name = "\u{65e5}".repeat(11);
+        ann.run_steps(2);
+        assert!(ann.query_by_label_contains("count as two").is_some());
         ann.state_mut().settings.name = "ann".into();
         ann.run_steps(2);
         assert!(!ann.get_by_label("Start").accesskit_node().is_disabled());

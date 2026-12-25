@@ -1,7 +1,7 @@
 //! Talk to each other from two or more computers, in a terminal.
 #![forbid(unsafe_code)]
 
-use std::{net::SocketAddr, path::Path, process::ExitCode, sync::Arc};
+use std::{io::BufRead, net::SocketAddr, path::Path, process::ExitCode, sync::Arc};
 use tokio::sync::mpsc::{self, Receiver};
 use velark_kit::key_from_text;
 use velark_voice::{
@@ -65,14 +65,22 @@ const KNOWN_FILE: &str = "velark-voice.known";
 fn typed() -> Receiver<Wish> {
     let (typed, wishes) = mpsc::channel(8);
     std::thread::spawn(move || {
-        for line in std::io::stdin().lines() {
-            let wish = line.map(|line| Wish::from(line.as_str()));
-            if wish.map_or(true, |wish| typed.blocking_send(wish).is_err()) {
-                break;
-            }
-        }
+        read_wishes(std::io::stdin().lock(), |wish| {
+            typed.blocking_send(wish).is_ok()
+        });
     });
     wishes
+}
+
+/// Every line is a wish, until `send` says that nobody listens or nothing more comes. Bytes
+/// that are no text are replaced: they must not end the call, as the end of the input does.
+fn read_wishes(input: impl BufRead, mut send: impl FnMut(Wish) -> bool) {
+    for line in input.split(b'\n') {
+        let Ok(line) = line else { break };
+        if !send(Wish::from(&*String::from_utf8_lossy(&line))) {
+            break;
+        }
+    }
 }
 
 /// Takes `--internet` or `--nearby` out of the arguments. They only go with a room of our
@@ -270,6 +278,17 @@ mod tests {
         ] {
             assert!(take_devices(&mut args(wrong)).is_err(), "{wrong}");
         }
+    }
+
+    #[test]
+    fn pasted_bytes_that_are_no_text_do_not_end_the_call() {
+        let mut wishes = vec![];
+        read_wishes(&b"hi\r\nsm\xf6rg\n/mute\n"[..], |wish| {
+            wishes.push(wish);
+            true
+        });
+        let said = |text: &str| Wish::Say(text.into());
+        assert_eq!(wishes, [said("hi"), said("sm\u{fffd}rg"), Wish::Mute]);
     }
 
     #[test]
