@@ -1,0 +1,15 @@
+[package]
+name = "velark-share"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "Share one local TCP or UDP service with friends, over velark-native"
+
+[dependencies]
+tokio = { version = "1", features = ["macros", "net", "rt", "signal", "sync", "time"] }
+velark-native = { path = "../velark-native" }
+velark-portmap = { path = "../velark-portmap" }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["io-util", "rt-multi-thread"] }
