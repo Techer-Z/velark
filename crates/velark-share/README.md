@@ -71,8 +71,10 @@ two programs and encryption between the client and the service. Run it with
 | TCP, 1 connection | 2.0-2.2 GiB/s | 267-293 MiB/s |
 | TCP, 8 connections | 10-12 GiB/s | 223-242 MiB/s |
 
-TCP is limited by the work for each datagram of 1452 bytes, which a test with larger ones
-confirmed (460 MiB/s). That is about 2 Gbit/s, more than most home connections carry.
+TCP is limited by the engine's work for each datagram of 1452 bytes; a test with larger ones
+reached 460 MiB/s. A profile of the loopback transfer put most of the time into the system's
+UDP send, more than into encryption or copying, so there was nothing cheap to gain in this
+crate. 270 MiB/s is over 2 Gbit/s, more than most home connections carry.
 
 ## Not tested
 
