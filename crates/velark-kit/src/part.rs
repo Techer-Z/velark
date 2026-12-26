@@ -14,6 +14,39 @@ pub struct RoomId(pub(crate) u16);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct MemberId(pub(crate) u32);
 
+// Ids may be made from numbers, so that an application can put them in its own messages.
+// Nothing trusts one: every use looks it up, and no `Room` can be made from a `RoomId`.
+impl RoomId {
+    pub fn get(self) -> u16 {
+        self.0
+    }
+}
+impl From<u16> for RoomId {
+    fn from(id: u16) -> Self {
+        Self(id)
+    }
+}
+impl From<RoomId> for u16 {
+    fn from(id: RoomId) -> Self {
+        id.0
+    }
+}
+impl MemberId {
+    pub fn get(self) -> u32 {
+        self.0
+    }
+}
+impl From<u32> for MemberId {
+    fn from(id: u32) -> Self {
+        Self(id)
+    }
+}
+impl From<MemberId> for u32 {
+    fn from(id: MemberId) -> Self {
+        id.0
+    }
+}
+
 /// The server owns all rooms and decides. A client has one peer, which is the server.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Role {
@@ -86,4 +119,19 @@ pub(crate) trait Part {
     /// The session of a peer that came has ended. Whoever was in a room is reported as
     /// having left it after this.
     fn gone(&mut self, _now: Instant, _peer: PeerId, _out: &mut Out) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ids_survive_the_way_through_a_number() {
+        for id in [0, 1, u32::MAX] {
+            assert_eq!(MemberId::from(id).get(), id);
+            assert_eq!(u32::from(MemberId(id)), id);
+        }
+        assert_eq!(RoomId::from(7u16).get(), 7);
+        assert_eq!(u16::from(RoomId(7)), 7);
+    }
 }
