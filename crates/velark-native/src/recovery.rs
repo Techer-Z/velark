@@ -33,6 +33,10 @@ const INITIAL_RTT: Duration = Duration::from_millis(100);
 pub(crate) const MAX_ACK_DELAY: Duration = Duration::from_millis(5);
 /// And this long if the sender expects a later packet to reveal a loss.
 pub(crate) const LAZY_ACK_DELAY: Duration = Duration::from_millis(50);
+/// How late a peer's timer may run on top of that: Windows wakes on ticks of 15.6 ms. A
+/// sender asks again before this has passed, but calls nothing lost for silence until it
+/// has. Otherwise it shrinks its window on a path that lost nothing.
+const PEER_TIMER: Duration = Duration::from_millis(16);
 /// After this many timeouts in a row, the round trip may have become longer than we think.
 /// Only a late acknowledgement can tell, so lost packets are then remembered for longer.
 /// Doing so earlier would delay what they teach about loss.
@@ -127,6 +131,17 @@ struct Packet {
     /// Recent bytes including this packet.
     burst: u32,
     segments: Segments,
+    /// Its segments were sent again before it was judged, so a verdict must not do so once more.
+    repeated: bool,
+}
+
+impl Packet {
+    /// Hand over the segments to send them again, but only once.
+    fn repeat(&mut self, lost: impl FnMut(Segment)) {
+        if !std::mem::replace(&mut self.repeated, true) {
+            self.segments.iter().for_each(lost);
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -288,6 +303,10 @@ struct Drain {
     queue: Duration,
     /// Window to return to.
     window: u64,
+    /// With less in flight, a queue of our own shrinks to about this round trip or less
+    /// and still keeps the path busy, so at least this many bytes per second arrive. Next
+    /// to others, whoever sends less gets less.
+    ours: (Duration, f64),
     /// Smallest RTT seen meanwhile.
     floor: Duration,
     rounds: u8,
@@ -315,6 +334,10 @@ impl Cubic {
             back: ((top - window) / 0.4).cbrt(),
             level,
         }
+    }
+    /// The window before it was reduced, in bytes.
+    fn top(&self) -> u64 {
+        (self.top * MTU as f64) as u64
     }
     /// The window to have at `at`, in bytes.
     fn target(&self, at: Instant) -> u64 {
@@ -351,6 +374,10 @@ pub(crate) struct Recovery {
     /// Smallest RTT in this round trip and in the one before.
     round_rtt: [Duration; 2],
     round_end: u64,
+    /// When the round began, what has arrived in it, and the rate of the last one.
+    round_start: Instant,
+    round_bytes: u64,
+    arrival: f64,
     round_due: Instant,
     /// The last few RTT samples. Their minimum ignores jitter but follows a queue.
     recent: [Duration; 8],
@@ -388,6 +415,9 @@ pub(crate) struct Recovery {
     contended: Option<Instant>,
     /// Only while that is set.
     cubic: Option<Cubic>,
+    /// The way back up after a loss of our own, by the same curve. One packet for each round
+    /// trip would take minutes on a long and fast path.
+    climb: Option<Cubic>,
     tokens: f64,
     refilled: Instant,
 
@@ -406,6 +436,8 @@ pub(crate) struct Recovery {
     probed_at: Option<Instant>,
     loss_time: Option<Instant>,
     timeouts: u32,
+    /// A late timer was let off, and nothing was acknowledged since.
+    excused: bool,
     /// Packets allowed out regardless of the congestion window.
     pub probes: u8,
     pub lost: u64,
@@ -425,6 +457,9 @@ impl Recovery {
             min_rtt: (Duration::MAX, now),
             round_rtt: [Duration::MAX; 2],
             round_end: 0,
+            round_start: now,
+            round_bytes: 0,
+            arrival: 0.0,
             round_due: now,
             recent: [Duration::ZERO; 8],
             samples: 0,
@@ -450,6 +485,7 @@ impl Recovery {
             drain: None,
             contended: None,
             cubic: None,
+            climb: None,
             tokens: INITIAL_WINDOW as f64,
             refilled: now,
             slow: Tally::default(),
@@ -463,6 +499,7 @@ impl Recovery {
             probed_at: None,
             loss_time: None,
             timeouts: 0,
+            excused: false,
             probes: 0,
             lost: 0,
         }
@@ -614,6 +651,7 @@ impl Recovery {
             load: self.in_flight as u32,
             burst: self.recent_bytes as u32,
             segments,
+            repeated: false,
         });
         self.tokens -= bytes as f64;
         if free && self.tokens < 0.0 {
@@ -657,6 +695,7 @@ impl Recovery {
             if p.status == Status::Acked || !covers(p.pn) {
                 continue;
             }
+            self.round_bytes += u64::from(p.bytes);
             if p.status == Status::Flying {
                 self.in_flight -= u64::from(p.bytes);
                 if self.recovering_since.is_none_or(|t| p.at > t) {
@@ -690,12 +729,15 @@ impl Recovery {
             self.threshold = self.threshold.max(threshold);
         }
         let mut took = now.saturating_duration_since(at);
-        if pn == largest {
-            let most = match lazy {
+        // Not after a late timer: the time that the answer waited for us says nothing of
+        // the path.
+        if pn == largest && !self.excused {
+            let meant = match lazy {
                 true => LAZY_ACK_DELAY + MAX_ACK_DELAY,
                 false => MAX_ACK_DELAY,
             };
-            let delay = Duration::from_micros(ack.delay_us.into()).min(most);
+            // A late timer is no part of the round trip.
+            let delay = Duration::from_micros(ack.delay_us.into()).min(meant + PEER_TIMER);
             self.sample(now, took, delay);
             if lazy {
                 // An earlier packet did not have to wait for this acknowledgement.
@@ -712,6 +754,7 @@ impl Recovery {
             self.delivered = took;
         }
         self.timeouts = 0;
+        self.excused = false;
         self.probes = 0;
         if pn >= self.round_end && now >= self.round_due {
             self.end_round(now, next_pn);
@@ -737,7 +780,7 @@ impl Recovery {
         }
         let reduced = self.recovering_since == Some(now);
         if limited && !reduced {
-            self.grow(bytes);
+            self.grow(now, bytes);
             self.compete(now, bytes);
         }
         Ok(())
@@ -757,6 +800,9 @@ impl Recovery {
             self.contended = None;
             self.cubic = None;
         }
+        let took = now.saturating_duration_since(self.round_start);
+        self.arrival = self.round_bytes as f64 / took.as_secs_f64().max(1e-6);
+        (self.round_start, self.round_bytes) = (now, 0);
         self.steer(now, self.round_rtt[0]);
         self.round_rtt = [Duration::MAX, self.round_rtt[0]];
 
@@ -817,7 +863,7 @@ impl Recovery {
         recent.saturating_sub(self.min_rtt.0)
     }
 
-    fn grow(&mut self, bytes: u64) {
+    fn grow(&mut self, now: Instant, bytes: u64) {
         let least = self.recent.iter().min().copied().unwrap_or_default();
         let queue = least.saturating_sub(self.min_rtt.0);
         if self.window < self.threshold {
@@ -832,6 +878,11 @@ impl Recovery {
             let (earned, price) = (MTU * bytes * 53 + self.unspent, 100 * self.window);
             self.window += earned / price;
             self.unspent = earned % price;
+            // Only over an empty queue and up to what the path held. Beyond, it would fill it.
+            let empty = queue <= QUEUE_EVIDENCE && self.contended.is_none();
+            if let Some(climb) = self.climb.filter(|c| empty && self.window < c.top()) {
+                self.follow(climb, now, bytes);
+            }
         }
         self.window = self.window.min(MAX_WINDOW);
     }
@@ -841,6 +892,10 @@ impl Recovery {
         let Some(cubic) = self.cubic.filter(|_| self.drain.is_none()) else {
             return;
         };
+        self.follow(cubic, now, bytes);
+    }
+    /// Grow towards where the curve is a round trip later.
+    fn follow(&mut self, cubic: Cubic, now: Instant, bytes: u64) {
         // Spread over the round trip in which the acknowledgements come.
         let target = cubic.target(now + self.srtt.unwrap_or(INITIAL_RTT));
         let missing = target.min(self.window * 3 / 2).saturating_sub(self.window);
@@ -922,6 +977,12 @@ impl Recovery {
         self.window = (before * 7 / 10).max(floor);
         self.threshold = self.window;
         self.drain = None;
+        // What the path itself held: the rest was in the queue.
+        let share = self.min_rtt.0.as_secs_f64() / self.latest.max(self.min_rtt.0).as_secs_f64();
+        let held = (before as f64 * share) as u64;
+        // On a path that holds little, one packet for each round trip is quick enough.
+        self.climb =
+            (held > INITIAL_WINDOW).then(|| Cubic::new(now, held, self.window, Duration::ZERO));
         if let Some(cubic) = &mut self.cubic {
             *cubic = Cubic::new(now, before, self.window, cubic.level);
         }
@@ -961,6 +1022,10 @@ impl Recovery {
             if d.refresh {
                 self.min_rtt = (d.floor, now);
                 self.window = self.window.max(d.window);
+            } else if d.floor < d.ours.0 && self.arrival > d.ours.1 {
+                // It is ours, whatever it looked like before.
+                self.contended = None;
+                self.cubic = None;
             } else if queue > d.queue / 2 {
                 // It is not our queue. Holding back would only starve us.
                 self.contended = Some(now);
@@ -997,14 +1062,21 @@ impl Recovery {
         } else {
             return;
         };
+        let target = target.max(MIN_WINDOW).min(self.window);
+        // Half of what would be missing if it all depended on us.
+        let half = (1.0 + (target as f64 / used as f64).min(1.0)) / 2.0;
         self.drain = Some(Drain {
             refresh,
             queue,
             window: self.window,
+            ours: (
+                Duration::from_secs_f64(self.latest.as_secs_f64() * half),
+                self.arrival * half,
+            ),
             floor: Duration::MAX,
             rounds: 0,
         });
-        self.window = target.max(MIN_WINDOW).min(self.window);
+        self.window = target;
         self.threshold = self.threshold.min(self.window);
     }
     /// Another sender keeps the queue full, so delay says nothing about our share.
@@ -1043,7 +1115,7 @@ impl Recovery {
                 newest = Some(p.at);
                 self.fast = self.fast * (31.0 / 32.0) + 1.0 / 32.0;
                 self.path_moved = true;
-                p.segments.iter().for_each(&mut lost);
+                p.repeat(&mut lost);
             } else {
                 // Those sent later have more time left.
                 self.loss_time = Some(p.at + wait);
@@ -1117,6 +1189,13 @@ impl Recovery {
         let delay = if lazy { LAZY_ACK_DELAY } else { MAX_ACK_DELAY };
         self.srtt.unwrap_or(INITIAL_RTT) + (self.rttvar * 4).max(GRANULARITY) + delay
     }
+    /// The wait before silence counts against a packet. On a path that jitters less than a
+    /// peer's timer, that is more than the wait before asking again. Elsewhere they are one.
+    fn patience(&self, lazy: bool) -> Duration {
+        let delay = if lazy { LAZY_ACK_DELAY } else { MAX_ACK_DELAY };
+        let late = self.srtt.unwrap_or(INITIAL_RTT) + delay + PEER_TIMER;
+        self.base_timeout(lazy).max(late)
+    }
     fn timeout(&self, lazy: bool) -> Duration {
         let base = self.base_timeout(lazy);
         // The first probes repair a lost tail. Later ones back off.
@@ -1144,14 +1223,41 @@ impl Recovery {
         let Some(due) = self.deadline().filter(|&t| t <= now) else {
             return;
         };
+        let stalled = now.saturating_duration_since(due) >= STALL;
+        if stalled && !self.excused {
+            // We did not run for a while, so the answers may be waiting in the socket.
+            // Calling it all lost would collapse the window and fill the path with repeats
+            // just when there is the most to catch up on. So ask again from now.
+            self.excused = true;
+            self.probed_at = Some(now);
+            self.loss_time = None;
+            return;
+        }
         if self.loss_time.is_some() {
             return self.detect(now, lost);
         }
-        self.timeouts += 1;
         self.probes = 2;
+        let due_a_verdict = |p: &Packet| {
+            p.status == Status::Flying
+                && now.saturating_duration_since(p.at) >= self.patience(p.lazy)
+        };
+        if self.timeouts == 0 && !self.sent.iter().any(due_a_verdict) {
+            // The peer may only be waiting for its timer, so this is no verdict. But if the
+            // packet is gone, a question without its data would cost one more round trip.
+            let old = [false, true].map(|lazy| self.base_timeout(lazy));
+            let due = |p: &&mut Packet| {
+                let age = now.saturating_duration_since(p.at);
+                p.status == Status::Flying && !p.repeated && age >= old[usize::from(p.lazy)]
+            };
+            let probes = self.probes.into();
+            let sent = self.sent.iter_mut().filter(due).take(probes);
+            sent.for_each(|p| p.repeat(&mut lost));
+            self.probed_at = Some(now);
+            return;
+        }
+        self.timeouts += 1;
         // Only earlier losses. Those of now are old as well, but their acknowledgement may
         // still be on its way.
-        let stalled = now.saturating_duration_since(due) >= STALL;
         let least = match self.timeouts >= DOUBT && !stalled {
             true => LONGEST_RTT,
             false => Duration::ZERO,
@@ -1173,7 +1279,7 @@ impl Recovery {
                 self.larger.lost(p.pn);
             }
             any = true;
-            p.segments.iter().for_each(&mut lost);
+            p.repeat(&mut lost);
         }
         self.probed_at = Some(now);
         if stalled {
@@ -1210,8 +1316,8 @@ impl Recovery {
         new_network: bool,
         mut lost: impl FnMut(Segment),
     ) {
-        for p in self.sent.drain(..).filter(|p| p.status == Status::Flying) {
-            p.segments.iter().for_each(&mut lost);
+        for mut p in self.sent.drain(..).filter(|p| p.status == Status::Flying) {
+            p.repeat(&mut lost);
         }
         self.in_flight = 0;
         self.loss_time = None;
@@ -1305,6 +1411,82 @@ mod tests {
             r.on_ack(now, pn + 1, &ack(pn as u32, 1), |_, _| {})
                 .unwrap();
         }
+    }
+
+    /// Send one packet and acknowledge it `after` later, held for `held` of that.
+    fn answered(r: &mut Recovery, now: &mut Instant, pn: u64, after: Duration, held: Duration) {
+        send(r, *now, pn);
+        *now += after;
+        let ack = Ack {
+            delay_us: held.as_micros() as u32,
+            ..ack(pn as u32, 1)
+        };
+        r.on_ack(*now, pn + 1, &ack, |_, _| {}).unwrap();
+    }
+
+    #[test]
+    fn a_peer_whose_timer_runs_late_is_asked_again_and_nothing_is_called_lost() {
+        let ms = Duration::from_millis;
+        let mut now = Instant::now();
+        let mut r = Recovery::new(now);
+        for pn in 0..50 {
+            answered(&mut r, &mut now, pn, ms(1), ms(0));
+        }
+        let (window, sent) = (r.window(), now);
+        let mut again = vec![];
+        send(&mut r, now, 50);
+        // Silent until the peer's next tick of 15.6 ms.
+        while r.deadline().unwrap() < sent + ms(16) {
+            now = r.deadline().unwrap();
+            r.on_timeout(now, |s| again.push(s.number));
+            assert!(r.can_probe());
+        }
+        now = sent + ms(16);
+        let ack = Ack {
+            delay_us: 15_000,
+            ..ack(50, 1)
+        };
+        r.on_ack(now, 51, &ack, |_, _| {}).unwrap();
+        assert_eq!((r.lost, r.window() >= window), (0, true));
+        assert_eq!(again, [50], "its data goes along, once");
+        assert!(r.rtt().unwrap() < ms(2), "{:?}", r.rtt());
+        // Silence beyond that is loss.
+        send(&mut r, now, 51);
+        while r.lost == 0 {
+            now = r.deadline().unwrap();
+            r.on_timeout(now, |s| again.push(s.number));
+            assert!(now < sent + ms(100));
+        }
+        assert_eq!(again, [50, 51], "the verdict sends nothing twice");
+    }
+
+    #[test]
+    fn a_timer_that_ran_late_loses_nothing_until_the_socket_was_read() {
+        let ms = Duration::from_millis;
+        let mut now = Instant::now();
+        let mut r = Recovery::new(now);
+        for pn in 0..20 {
+            answered(&mut r, &mut now, pn, ms(1), ms(0));
+        }
+        let window = r.window();
+        for pn in 20..24 {
+            send(&mut r, now, pn);
+        }
+        // The program hung for a second, with the answers already in its socket.
+        now += ms(1000);
+        r.on_timeout(now, |_| panic!("lost"));
+        assert!(r.deadline().unwrap() > now);
+        r.on_ack(now, 24, &ack(23, 0b1111), |_, _| {}).unwrap();
+        assert_eq!((r.lost, r.in_flight), (0, 0));
+        assert!(r.window() >= window);
+        assert!(r.rtt().unwrap() < ms(2), "{:?}", r.rtt());
+        // Silence after all is still loss, however late the timer.
+        send(&mut r, now, 24);
+        for _ in 0..2 {
+            now += ms(1000);
+            r.on_timeout(now, |_| {});
+        }
+        assert_eq!(r.lost, 1);
     }
 
     fn ack(largest: u32, bits: u64) -> Ack {
@@ -1480,9 +1662,10 @@ mod tests {
     fn growth_does_not_depend_on_how_many_packets_an_ack_covers() {
         for (size, window) in [(1200, 200_000), (1200, 800_000), (100, 70_000)] {
             let grown = |packets: u64| {
-                let mut r = Recovery::new(Instant::now());
+                let t = Instant::now();
+                let mut r = Recovery::new(t);
                 (r.window, r.threshold) = (window, 1);
-                (0..8000 / packets).for_each(|_| r.grow(size * packets));
+                (0..8000 / packets).for_each(|_| r.grow(t, size * packets));
                 (r.window - window) as f64
             };
             let ratio = grown(1) / grown(100);

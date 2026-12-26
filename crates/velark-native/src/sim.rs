@@ -1079,9 +1079,9 @@ fn small_fragments_of_large_messages_are_cheap() {
         net.conn(0).process(now, &buf[..n], |_, _| {}).unwrap();
         took.push(start.elapsed());
     }
-    // The middle one, since a busy machine delays some.
-    took.sort();
-    assert!(took[10] < std::time::Duration::from_millis(3), "{took:?}");
+    // The fastest one: a busy machine delays many, but slow code delays all.
+    let fastest = took.iter().min().unwrap();
+    assert!(*fastest < std::time::Duration::from_millis(3), "{took:?}");
 }
 
 /// A change of keys leaves out up to a million packet numbers, while packets and
