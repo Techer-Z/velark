@@ -35,9 +35,12 @@ name = "memory"
 # Its tests assert the bounds that it measures.
 test = true
 
+[[example]]
+name = "path"
+required-features = ["tokio"]
+
 [[test]]
 name = "ipv6"
-name = "path"
 required-features = ["tokio"]
 
 [[test]]
