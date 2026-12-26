@@ -4,6 +4,7 @@ use crate::{
     engine::{Call, Engine, Order, Update, Wake},
     files::{self, Shared, State},
     ptt::{self, Chosen, Ptt, TalkKey},
+    recap,
     report::{Report, percent},
     settings::Settings,
     sound_check::SoundCheck,
@@ -80,6 +81,9 @@ struct InRoom {
     deaf: bool,
     /// Since when we are away.
     away: Option<Instant>,
+    /// Where the recap of it comes from, and what there is of it.
+    recaps: Receiver<recap::News>,
+    recap: recap::Shown,
     /// Who else is, and whether our voice is in their recap, if there is one.
     others_away: BTreeMap<String, (Instant, Option<bool>)>,
     /// How much we missed of whom, and of whom that is being played.
@@ -365,6 +369,8 @@ pub struct App {
     doubt: Option<(Room, bool)>,
     names: Names,
     sound_check: SoundCheck,
+    /// What recaps are made with.
+    speech: recap::Store,
     /// How far the Sound card is unfolded, from 0 to 1.
     unfolded: f32,
     /// Waiting for the key to be pressed that is to be used.
@@ -387,6 +393,7 @@ impl App {
         dress(ctx);
         let settings = Settings::load(&engine.folder);
         let ctx = ctx.clone();
+        let speech = recap::Store::new(engine.folder.join("speech"));
         Self {
             engine,
             settings,
@@ -401,6 +408,7 @@ impl App {
             doubt: None,
             names: Names::Unasked,
             sound_check: SoundCheck::default(),
+            speech,
             unfolded: 0.0,
             choosing_key: false,
             keys: ptt::system,
@@ -438,6 +446,9 @@ impl App {
         // Known to the call from the start, or they would be heard before it is asked for.
         let mut devices = self.settings.devices.clone();
         devices.volumes = self.volumes.clone();
+        let folder = self.speech.folder.clone();
+        let (recorder, recaps) = recap::start(folder, me.clone(), self.wake.clone());
+        devices.recorder = Some(recorder);
         let call = self.engine.start(order, &me, &devices, self.wake.clone());
         let chosen = self.settings.talk_key.as_deref().unwrap_or_default();
         let talk_key = devices.push_to_talk.then(|| TalkKey::named(chosen));
@@ -457,6 +468,8 @@ impl App {
             microphone: None,
             deaf: false,
             away: None,
+            recaps,
+            recap: recap::Shown::default(),
             others_away: BTreeMap::new(),
             missed: BTreeMap::new(),
             replaying: None,
@@ -535,6 +548,9 @@ impl App {
                     return;
                 }
             }
+        }
+        while let Ok(news) = room.recaps.try_recv() {
+            room.recap.news(news, &room.me);
         }
         match room.choosing.as_ref().map(Receiver::try_recv) {
             Some(Ok(chosen)) => {
@@ -794,6 +810,7 @@ impl App {
                     )
                     .changed();
                 devices.no_recaps = !recaps;
+                self.speech.offer(ui, &self.wake);
                 self.sound_check.show(ui, devices, &self.wake);
                 let mut sounds = !self.settings.quiet;
                 let text = "Chime when somebody comes or goes, or writes while I look away";
@@ -915,14 +932,20 @@ impl App {
                     .inner_margin(Margin::symmetric(14, 10)),
             )
             .show(ui, |ui| {
-                leave = bar(ui, room);
+                leave = bar(ui, room, recap::has_model(&self.speech.folder));
                 talk_hint(ui, room);
             });
         Panel::left("people")
             .exact_size(250.0)
             .resizable(false)
             .frame(Frame::new().fill(GROUND).inner_margin(12))
-            .show(ui, |ui| people(ui, room, &mut self.volumes));
+            .show(ui, |ui| {
+                if room.away.is_some() {
+                    self.speech.offer(ui, &self.wake);
+                }
+                people(ui, room, &mut self.volumes);
+            });
+        room.recap.show(ui);
         let dropped = ui.input(|i| i.raw.dropped_files.clone());
         room.offer(dropped.iter().map(|file| file.path().into()).collect());
         let mut choose = false;
@@ -993,19 +1016,20 @@ impl eframe::App for App {
 }
 
 /// The bar at the top. Returns whether to leave.
-fn bar(ui: &mut Ui, room: &mut InRoom) -> bool {
+/// `recaps` is whether one can be made.
+fn bar(ui: &mut Ui, room: &mut InRoom, recaps: bool) -> bool {
     // In a small window the buttons get a line of their own, or they would cover the state.
     if ui.available_width() < 900.0 {
         ui.horizontal(|ui| {
             state(ui, room);
             let right = Layout::right_to_left(Align::Center);
-            ui.with_layout(right, |ui| away_button(ui, room));
+            ui.with_layout(right, |ui| away_button(ui, room, recaps));
         });
-        ui.horizontal(|ui| buttons(ui, room, true)).inner
+        ui.horizontal(|ui| buttons(ui, room, None)).inner
     } else {
         ui.horizontal(|ui| {
             state(ui, room);
-            buttons(ui, room, false)
+            buttons(ui, room, Some(recaps))
         })
         .inner
     }
@@ -1063,7 +1087,7 @@ fn shortcut(ui: &Ui, wanted: Key) -> bool {
     })
 }
 
-fn away_button(ui: &mut Ui, room: &InRoom) {
+fn away_button(ui: &mut Ui, room: &InRoom, recap: bool) {
     let button = if room.away.is_some() {
         Button::new(RichText::new("I'm back").color(Color32::BLACK)).fill(AMBER)
     } else {
@@ -1081,13 +1105,14 @@ fn away_button(ui: &mut Ui, room: &InRoom) {
         room.call.wish(if room.away.is_some() {
             Wish::Back
         } else {
-            Wish::Away { recap: true }
+            Wish::Away { recap }
         });
     }
 }
 
 /// From the right. Returns whether to leave.
-fn buttons(ui: &mut Ui, room: &mut InRoom, narrow: bool) -> bool {
+/// `recaps` is nothing if the button for them is elsewhere.
+fn buttons(ui: &mut Ui, room: &mut InRoom, recaps: Option<bool>) -> bool {
     let mut leave = false;
     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
         let (text, hint) = if room.own {
@@ -1129,8 +1154,8 @@ fn buttons(ui: &mut Ui, room: &mut InRoom, narrow: bool) -> bool {
                 ui.label(RichText::new("No microphone").color(AMBER));
             }
         }
-        if !narrow {
-            away_button(ui, room);
+        if let Some(recaps) = recaps {
+            away_button(ui, room, recaps);
         }
         if let Some((invite, anywhere)) = &room.invite {
             let copied = room.copied.is_some_and(|at| at.elapsed().as_secs() < 2);
