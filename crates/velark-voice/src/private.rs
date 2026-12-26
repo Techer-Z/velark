@@ -662,6 +662,15 @@ pub(crate) fn hears(to: u32, can: u8) -> Vec<u8> {
 }
 /// We keep the last of what we say, for who lost a part of it. See `replay`.
 pub(crate) const REPLAYS: u8 = 1;
+/// We understand that somebody is away. See `away`.
+pub(crate) const PRESENCE: u8 = 2;
+/// Names something of ours, so that nobody takes it for another. `None` if the system gives
+/// no random numbers.
+pub(crate) fn random_id() -> Option<u32> {
+    let mut id = [0; 4];
+    SystemRandom::new().fill(&mut id).ok()?;
+    Some(u32::from_be_bytes(id))
+}
 /// Asks the room whether it knows `route`.
 pub(crate) fn ask_route() -> [u8; 2] {
     [MARK, ASK]

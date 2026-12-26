@@ -1,5 +1,6 @@
 //! The server and the client of the voice chat.
 use crate::{
+    away::{self, Presence, Recorder, State},
     codec::{Coder, Ear},
     device::Captured,
     files::{Disk, Files, Out, size_text},
@@ -119,6 +120,17 @@ pub enum News {
     Replay {
         from: String,
         on: bool,
+    },
+    /// Somebody else has stepped away or is back. `live` if it has just happened.
+    Away {
+        name: String,
+        state: State,
+        live: bool,
+    },
+    /// We are away or back, and whether there is a recap of it.
+    WeAreAway {
+        away: bool,
+        recap: bool,
     },
     /// How the call is going. Told every two seconds.
     Health(Health),
@@ -242,6 +254,29 @@ impl fmt::Display for News {
             Self::Replay { from, on: false } => {
                 write!(f, "* that was what you missed of {from}")
             }
+            Self::Away { name, state, .. } => match state {
+                State::Here => write!(f, "* {name} is back"),
+                State::Away { ours, .. } => {
+                    write!(f, "* {name} is away and will be right back")?;
+                    match ours {
+                        Some(true) => write!(
+                            f,
+                            ". Their computer writes down what you say meanwhile, for a recap \
+                             that only they see. /recap {name} no keeps you out of it"
+                        ),
+                        Some(false) => write!(
+                            f,
+                            ". You are not in the recap that their computer makes. /recap \
+                             {name} yes changes that"
+                        ),
+                        None => Ok(()),
+                    }
+                }
+            },
+            Self::WeAreAway { away: true, .. } => {
+                f.write_str("* the others see that you are away, /back ends that")
+            }
+            Self::WeAreAway { away: false, .. } => f.write_str("* welcome back"),
             Self::Health(health) => match health.link {
                 Some(link) => write!(
                     f,
@@ -277,6 +312,15 @@ pub enum Wish {
     /// Play what the network lost of this person, see `News::Missed`. It is fetched from them.
     Replay(String),
     StopReplay,
+    /// We step away for a moment: the microphone goes off, and the others see it. With
+    /// `recap` what they say meanwhile goes to `Visit::recorder`, except for who does not
+    /// want that.
+    Away {
+        recap: bool,
+    },
+    Back,
+    /// Whether our voice may be in the recap that this person gets.
+    TakePart(String, bool),
     /// Let the friend with this code in, see `News::Door`. Only for who opened the room.
     LetIn(String),
     /// Offer this file to everybody here. Only in a private room.
@@ -298,6 +342,15 @@ impl From<&str> for Wish {
             "/mute" => Self::Mute,
             "/deaf" => Self::Deaf,
             "/replay" => Self::StopReplay,
+            "/away" => Self::Away { recap: true },
+            "/back" => Self::Back,
+            line if line.starts_with("/recap ") => {
+                match line["/recap ".len()..].trim().rsplit_once(' ') {
+                    Some((name, "yes")) => Self::TakePart(name.trim().into(), true),
+                    Some((name, "no")) => Self::TakePart(name.trim().into(), false),
+                    _ => Self::Help,
+                }
+            }
             line if line.starts_with("/replay ") => {
                 Self::Replay(line["/replay ".len()..].trim().into())
             }
@@ -531,6 +584,11 @@ struct Client {
     told_missed: Vec<(String, Duration)>,
     /// Of whom something is played that was missed.
     replaying: Option<String>,
+    presence: Presence,
+    /// What came about it before the room told the name of its sender.
+    early: Vec<(MemberId, away::Message)>,
+    /// Whether to turn the microphone on again when we are back.
+    talked: bool,
     ears: HashMap<(MemberId, StreamId), Ear>,
     /// What cleans the microphone, unless that is switched off.
     clean: Option<(Processor, Gate)>,
@@ -833,6 +891,9 @@ impl Client {
                 let now = Instant::now();
                 match replay::Message::read(&body) {
                     Some(message) => self.replay_message(from, message, now).await,
+                    None if let Some(message) = away::Message::read(&body) => {
+                        self.presence_message(from, message, now).await;
+                    }
                     None => {
                         let name = self.name_of(from);
                         self.files.receive(from.get(), &name, &body, now);
@@ -842,6 +903,7 @@ impl Client {
             Got::Handshake(reply) => {
                 self.check_name(from.get());
                 self.hand_over(reply).await;
+                self.tell_presence(from).await;
             }
             Got::Said { body, missed, .. } => {
                 let name = self.name_of(from);
@@ -871,6 +933,7 @@ impl Client {
                     let answer = private::hears(from.get(), self.can());
                     let _ = self.room.send(&answer).await;
                 }
+                self.tell_presence(from).await;
             }
             // Who sends it was named by `settle`.
             Got::Refused => {}
@@ -894,11 +957,12 @@ impl Client {
         }
     }
     fn can(&self) -> u8 {
-        if self.spoken.is_some() {
+        let replays = if self.spoken.is_some() {
             private::REPLAYS
         } else {
             0
-        }
+        };
+        replays | private::PRESENCE
     }
 
     /// Something for one member that nobody else can read, also not the room.
@@ -908,6 +972,104 @@ impl Client {
             // If the session is gone, all of this begins anew.
             let _ = self.room.send(&sealed).await;
         }
+    }
+
+    // ---- be right back ----
+
+    /// Tell somebody that we are away, once their program can read it and understand it.
+    async fn tell_presence(&mut self, to: MemberId) {
+        let open = self.lock.as_ref().and_then(|lock| lock.open.as_ref());
+        let met = open.is_some_and(|open| open.name(to.get()).is_some());
+        let can = self.modern.get(&to.get());
+        if met && can.is_some_and(|can| can & private::PRESENCE != 0) {
+            let news = self.presence.news_for(to.get(), Instant::now());
+            if let Some(news) = news {
+                self.tell_sealed(to.get(), &news.write()).await;
+            }
+        }
+    }
+    async fn tell_presence_to_all(&mut self) {
+        for member in self.modern.keys().copied().collect::<Vec<_>>() {
+            self.tell_presence(member.into()).await;
+        }
+    }
+    async fn step_away(&mut self, recap: bool) {
+        if self.lock.is_none() {
+            self.note("* that needs a room that is end-to-end encrypted");
+            return;
+        }
+        let Some(id) = private::random_id().filter(|_| !self.presence.is_away()) else {
+            return;
+        };
+        // Whoever is not there does not mean to be heard.
+        self.talked = self.has_mic && !self.switch.muted();
+        if self.talked {
+            self.toggle_mute().await;
+        }
+        let recap = self.presence.leave(id, recap, Instant::now());
+        (self.tell)(News::WeAreAway { away: true, recap });
+        self.tell_presence_to_all().await;
+    }
+    async fn come_back(&mut self) {
+        let recap = self.presence.records();
+        let Some(news) = self.presence.come_back(Instant::now()) else {
+            return;
+        };
+        (self.tell)(News::WeAreAway { away: false, recap });
+        self.tell_sealed(private::ALL, &news.write()).await;
+        if std::mem::take(&mut self.talked) && self.switch.muted() && self.deaf.is_none() {
+            self.toggle_mute().await;
+        }
+    }
+    async fn presence_message(&mut self, from: MemberId, message: away::Message, now: Instant) {
+        // Without a name that is proven, the user could not be told who it is.
+        let Some(name) = self.known_name(from) else {
+            if self.early.len() < MOST_UNLISTED {
+                self.early.push((from, message));
+            }
+            return;
+        };
+        match message {
+            away::Message::May { id, yes } => self.presence.answered(from.get(), &name, id, yes),
+            away::Message::Away {
+                id,
+                away,
+                recap,
+                since,
+            } => {
+                let news = (id, away, recap, since);
+                let (state, live, answer) = self.presence.told(from.get(), news, now);
+                // First the user, then the answer that they were told.
+                (self.tell)(News::Away { name, state, live });
+                if let Some(answer) = answer {
+                    self.tell_sealed(from.get(), &answer.write()).await;
+                }
+            }
+        }
+    }
+    async fn presence_messages(&mut self) {
+        // Who is still not known waits on.
+        for (from, message) in std::mem::take(&mut self.early) {
+            self.presence_message(from, message, Instant::now()).await;
+        }
+    }
+    async fn take_part(&mut self, name: &str, yes: bool) {
+        let members: Vec<_> = self.names.keys().map(|m| MemberId::from(*m)).collect();
+        for member in members {
+            if self.known_name(member).as_deref() != Some(name) {
+                continue;
+            }
+            if let Some(answer) = self.presence.take_part(member.get(), yes) {
+                self.tell_sealed(member.get(), &answer.write()).await;
+                (self.tell)(News::Away {
+                    name: name.to_owned(),
+                    state: self.presence.state(member.get()),
+                    live: false,
+                });
+                return;
+            }
+        }
+        self.note(format!("* no recap is made for {name}"));
     }
 
     // ---- what the network lost ----
@@ -1189,6 +1351,8 @@ impl Client {
                     voices.set_volume(&(from, stream), volume);
                     drop(voices);
                     if let Some(name) = name {
+                        self.presence
+                            .heard(from.get(), &name, &sound, Instant::now());
                         self.heard(&name);
                     }
                 }
@@ -1216,6 +1380,8 @@ impl Client {
                 self.files.left(member.get());
                 self.modern.remove(&member.get());
                 self.missed.left(member);
+                self.presence.left(member.get());
+                self.early.retain(|(from, _)| *from != member);
                 if let Some(spoken) = &mut self.spoken {
                     spoken.left(member.get());
                 }
@@ -1243,6 +1409,7 @@ impl Client {
                 if !self.stale {
                     self.check_name(key);
                     self.release(|member, _| member.get() == key);
+                    self.presence_messages().await;
                 }
             }
             Event::State { key, .. } => {
@@ -1264,6 +1431,8 @@ impl Client {
                 self.files.clear();
                 self.stop_replay();
                 self.missed.clear();
+                self.presence.lost(Instant::now());
+                self.early.clear();
                 if let Some(spoken) = &mut self.spoken {
                     spoken.clear();
                 }
@@ -1290,6 +1459,7 @@ impl Client {
                     lock.renew(&self.room, &self.me).await;
                 }
                 (self.tell)(News::Back);
+                self.presence.found_again(Instant::now());
                 self.meet_all().await;
                 self.modern.clear();
                 self.tell_modern().await;
@@ -1302,6 +1472,7 @@ impl Client {
                 }
                 let listed: BTreeSet<u32> = self.names.keys().copied().collect();
                 self.release(|member, _| listed.contains(&member.get()));
+                self.presence_messages().await;
                 self.settle().await;
             }
             Event::RejoinFailed { error, .. } => {
@@ -1338,14 +1509,17 @@ impl Client {
                 }
             }
             Wish::LetIn(_) => self.note("* only who opened the room can let others in"),
+            Wish::Away { recap } => self.step_away(recap).await,
+            Wish::Back => self.come_back().await,
+            Wish::TakePart(name, yes) => self.take_part(&name, yes).await,
             Wish::Replay(name) => self.replay(&name).await,
             Wish::StopReplay => self.stop_replay(),
             Wish::Offer(path) => self.offer(path).await,
             Wish::Get(number, folder) => self.files.get(number, folder),
             Wish::Stop(number) => self.files.stop(number),
             Wish::Help => self.note(
-                "* commands: /mute, /deaf, /who, /replay <name>, /send <file>, /get <number>, \
-                 /stop <number>, /quit",
+                "* commands: /mute, /deaf, /who, /away, /back, /recap <name> yes|no, \
+                 /replay <name>, /send <file>, /get <number>, /stop <number>, /quit",
             ),
             Wish::Say(text) if text.trim().is_empty() => {}
             Wish::Say(text) => {
@@ -1379,6 +1553,10 @@ pub struct Visit<'a> {
     /// Keep nothing of what we say. Otherwise the last minute stays in memory, for people
     /// here who lost a part of it.
     pub no_replay: bool,
+    /// Makes the recap of what is said while we are away. Without it there is none.
+    pub recorder: Option<Recorder>,
+    /// Stay out of the recaps of others, unless the user says yes to one.
+    pub no_recaps: bool,
     /// How loud to play whom from the first frame on, by name. `Wish::Volume` changes it.
     pub volumes: HashMap<String, f32>,
 }
@@ -1443,6 +1621,9 @@ pub async fn join(
         missed: Missed::default(),
         told_missed: vec![],
         replaying: None,
+        presence: Presence::new(visit.recorder, visit.no_recaps),
+        early: vec![],
+        talked: false,
         ears: HashMap::new(),
         clean: (!visit.raw).then(Default::default),
         started,
@@ -1522,6 +1703,8 @@ mod tests {
 
     mod files;
 
+    const FRAME_TIME: Duration = Duration::from_millis(20);
+
     #[derive(Clone, Default)]
     struct Log(Arc<Mutex<Vec<String>>>);
     impl Log {
@@ -1588,7 +1771,31 @@ mod tests {
         push_to_talk: bool,
         secret: Option<Secret>,
     ) -> Person {
-        enter_full(addr, key, name, hertz, raw, push_to_talk, secret, false)
+        enter_full(
+            addr,
+            key,
+            name,
+            hertz,
+            raw,
+            push_to_talk,
+            secret,
+            (false, None, false),
+        )
+    }
+    /// Enters with a recorder, and returns what it was given.
+    fn enter_recording(
+        addr: SocketAddr,
+        key: PublicKey,
+        name: &'static str,
+        hertz: Option<f32>,
+        no_recaps: bool,
+    ) -> (Person, Arc<Mutex<Vec<away::Heard>>>) {
+        let heard = Arc::new(Mutex::new(vec![]));
+        let to = heard.clone();
+        let recorder = Recorder(Arc::new(move |h| to.lock().unwrap().push(h)));
+        let extra = (false, Some(recorder), no_recaps);
+        let person = enter_full(addr, key, name, hertz, true, false, Some(SECRET), extra);
+        (person, heard)
     }
     #[expect(clippy::too_many_arguments)]
     fn enter_full(
@@ -1599,7 +1806,7 @@ mod tests {
         raw: bool,
         push_to_talk: bool,
         secret: Option<Secret>,
-        no_replay: bool,
+        (no_replay, recorder, no_recaps): (bool, Option<Recorder>, bool),
     ) -> Person {
         let (log, voices) = (Log::default(), Voices::default());
         let (typed, lines) = mpsc::channel(8);
@@ -1637,6 +1844,8 @@ mod tests {
                 raw,
                 push_to_talk,
                 no_replay,
+                recorder,
+                no_recaps,
                 volumes: HashMap::new(),
             };
             join(visit, ears, ready, lines, tell).await
@@ -1719,6 +1928,8 @@ mod tests {
                 raw: true,
                 push_to_talk: false,
                 no_replay: false,
+                recorder: None,
+                no_recaps: false,
                 volumes: HashMap::new(),
             };
             let tell: Tell = Arc::new(move |news| {
@@ -2043,6 +2254,8 @@ mod tests {
                 raw: true,
                 push_to_talk: false,
                 no_replay: false,
+                recorder: None,
+                no_recaps: false,
                 volumes: HashMap::from([("ann".to_owned(), 0.0)]),
             };
             let tell: Tell = Arc::new(|_| {});
@@ -2090,6 +2303,8 @@ mod tests {
                 raw: true,
                 push_to_talk: false,
                 no_replay: false,
+                recorder: None,
+                no_recaps: false,
                 volumes: HashMap::new(),
             };
             join(visit, Voices::default(), || None, wishes, tell).await
@@ -2678,7 +2893,7 @@ mod tests {
             true,
             false,
             Some(SECRET),
-            no_replay,
+            (no_replay, None, false),
         );
         let ben = enter_private(through, key, "ben", None);
         ann.log.wait("* ben is here").await;
@@ -2733,5 +2948,100 @@ mod tests {
         // Also if we ask all the same.
         ben.typed.send("/replay ann".into()).await.unwrap();
         ben.log.wait("nothing of ann is missing").await;
+    }
+
+    fn heard_of(heard: &Arc<Mutex<Vec<away::Heard>>>, who: &str) -> usize {
+        let of = |h: &&away::Heard| matches!(h, away::Heard::Voice { name, .. } if name == who);
+        heard.lock().unwrap().iter().filter(of).count()
+    }
+
+    #[tokio::test]
+    async fn a_recap_takes_only_those_who_were_told_and_did_not_say_no() {
+        let (addr, key, _server) = a_room().await;
+        let (ann, heard) = enter_recording(addr, key, "ann", Some(400.0), false);
+        let (ben, _) = enter_recording(addr, key, "ben", Some(1000.0), false);
+        let (eve, _) = enter_recording(addr, key, "eve", Some(1000.0), true);
+        for name in ["ben", "eve"] {
+            ann.log.wait(&format!("* {name} is here")).await;
+        }
+        ben.hears([true, true]).await;
+        assert!(heard.lock().unwrap().is_empty(), "heard while she is here");
+
+        ann.typed.send("/away".into()).await.unwrap();
+        ben.log.wait("ann is away").await;
+        ben.log.wait("Their computer writes down").await;
+        eve.log.wait("You are not in the recap").await;
+        ann.log.wait("microphone is off").await;
+        let some = async {
+            while heard_of(&heard, "ben") < 25 {
+                sleep(FRAME_TIME).await
+            }
+        };
+        timeout(Duration::from_secs(10), some)
+            .await
+            .expect("ben is not in it");
+
+        ben.typed.send("/recap ann no".into()).await.unwrap();
+        let forgotten = away::Heard::Forget("ben".into());
+        let gone = async {
+            while !heard.lock().unwrap().contains(&forgotten) {
+                sleep(FRAME_TIME).await
+            }
+        };
+        timeout(Duration::from_secs(10), gone)
+            .await
+            .expect("ben is not taken out");
+        let before = heard_of(&heard, "ben");
+        // She still hears him.
+        ann.hears([false, true]).await;
+        assert_eq!(heard_of(&heard, "ben"), before);
+
+        ann.typed.send("/back".into()).await.unwrap();
+        ben.log.wait("* ann is back").await;
+        ann.log.wait("microphone is on").await;
+        ben.hears([true, true]).await;
+        assert_eq!(heard_of(&heard, "eve"), 0, "eve never wanted to be in one");
+        let heard = heard.lock().unwrap();
+        assert_eq!(heard.first(), Some(&away::Heard::Began));
+        assert!(
+            matches!(heard.last(), Some(away::Heard::Over { .. })),
+            "goes on"
+        );
+    }
+
+    #[tokio::test]
+    async fn who_comes_later_or_comes_back_learns_who_is_away() {
+        let (addr, key, _server) = a_room().await;
+        let (through, cut) = relay(addr).await;
+        let (ann, heard) = enter_recording(through, key, "ann", None, false);
+        ann.typed.send("/away".into()).await.unwrap();
+        ann.log.wait("the others see that you are away").await;
+        let (ben, _) = enter_recording(addr, key, "ben", Some(1000.0), false);
+        ben.log.wait("ann is away").await;
+        let hears = async || {
+            let before = heard_of(&heard, "ben");
+            let some = async {
+                while heard_of(&heard, "ben") < before + 10 {
+                    sleep(FRAME_TIME).await
+                }
+            };
+            timeout(Duration::from_secs(20), some)
+                .await
+                .expect("ben is not in it");
+        };
+        hears().await;
+        cut.store(true, Ordering::Relaxed);
+        ann.log.wait("lost the server").await;
+        ben.log.0.lock().unwrap().clear();
+        cut.store(false, Ordering::Relaxed);
+        ann.log.wait("back in the room").await;
+        ben.log.wait("ann is away").await;
+        hears().await;
+        let gap = heard
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|h| matches!(h, away::Heard::Gap { .. }));
+        assert!(gap, "the recap has to say that something is missing");
     }
 }
