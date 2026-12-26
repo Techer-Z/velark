@@ -3,6 +3,7 @@
 #![cfg(test)]
 
 mod client;
+mod early;
 mod endpoint;
 mod fragments;
 mod message;

@@ -89,6 +89,11 @@ datagram, so its size does not reveal whether a message is inside.
 | its payload | copy of the cookie or token (36), `01` if a message follows (1), channel (1), length (2), nonce of the token the client started with or zeros (12), message, zero padding | 1052 |
 | Extended RESPONSE | `03`, client id (4), Noise message 2 carrying the server id (4), `01` if the message was taken (1), a resume token (36) | 94 |
 
+Without a message the flag, channel and length are zero. The token's nonce is its first
+12 bytes. A client with a token puts it in the cookie's place. When a COOKIE answers an
+extended INIT, the client keeps id and nonce, puts the cookie in both places and writes
+a new Noise message 1 with a new ephemeral key, since the payload has changed.
+
 **Resume tokens.** The server gives every such session a token. It is a random nonce
 and the issue time, sealed with AES-256-GCM under a key that is random per process,
 with the client's IP address as associated data. In place of a cookie it shows that
@@ -98,7 +103,8 @@ works once. A used, expired or foreign token is treated like a missing cookie.
 **Early messages.** One message of up to 1000 bytes can travel with the handshake.
 It is off by default, and both sides must turn it on per channel. The server
 delivers it together with `Connected`, before the client has confirmed the keys, and
-may answer at once. If the client never confirms, the session ends after 5 seconds.
+may answer at once. If the client never confirms, the session ends after 5 seconds. A
+message that was taken uses no number of its channel: the next one is number 0.
 
 | First message of the client | arrives after | an answer returns after |
 | --- | ---: | ---: |
@@ -143,6 +149,7 @@ acceptable.
 * Start with 36 zero bytes. For a COOKIE from the server matching the id and
   nonce, copy its last 36 bytes (issue time and MAC) into INIT at offset 16.
   Resend immediately with the same Noise message and keep the same Noise state.
+  An extended INIT differs, see [Fewer round trips](#fewer-round-trips).
 * The MAC input concatenates the 16-byte source IP (IPv4 mapped to IPv6),
   port (2), client id (4), nonce (8) and issue time (4, whole seconds since
   endpoint start). The key is random per endpoint. Ages 0 through 10 are valid.

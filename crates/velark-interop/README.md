@@ -20,8 +20,12 @@ reads eight-byte ones only from itself.
 The client also moves to another address and answers the challenge. Answers with a
 wrong token or from elsewhere do not move the session.
 
-Tests use the base datagram size and ignore periodic packet skips. They omit early
-data, congestion control and socket I/O.
+An extended INIT carries an early message, through a cookie or with a resume token,
+and the server answers before the client confirms the keys.
+
+Tests use the base datagram size and ignore periodic packet skips. They omit
+congestion control, strangers, datagrams above 1200 bytes and socket I/O. They do
+not wait for tokens, cookies or remembered dials to expire.
 
 ## Fixed vectors
 
@@ -74,3 +78,5 @@ reads the frames.
   ends the session for one whose carrier has no small frames.
 * A packet from a third address displaces the unproved one and its token. The
   sizes given for a challenge and for the smallest packet causing one were wrong.
+* A message taken from INIT uses no channel number. What an extended INIT needs
+  after a COOKIE, its fields without a message and the token nonce were missing.

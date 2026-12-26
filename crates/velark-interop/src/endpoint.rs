@@ -31,10 +31,33 @@ impl Server {
         Self::with(channels, cookie)
     }
 
-    pub fn with(channels: Vec<ChannelConfig>, cookie: bool) -> (Self, Client) {
+    /// The server's public key.
+    pub fn key() -> [u8; 32] {
+        Identity::from_private([33; 32]).public()
+    }
+
+    /// A server that nobody has dialed yet.
+    pub fn listen(channels: Vec<ChannelConfig>, cookie: bool) -> Self {
         let now = Instant::now();
         let identity = Identity::from_private([33; 32]);
-        let mut dial = Dial::new(identity.public());
+        let mut config =
+            Config::new(identity, channels).allow(Identity::from_private(PRIVATE).public());
+        if cookie {
+            config.quick_handshakes_per_second = 0;
+        }
+        Self {
+            now,
+            from: HOME,
+            end: Endpoint::new(now, config).unwrap(),
+            conn: None,
+            messages: vec![],
+            closed: None,
+        }
+    }
+
+    pub fn with(channels: Vec<ChannelConfig>, cookie: bool) -> (Self, Client) {
+        let mut server = Self::listen(channels, cookie);
+        let mut dial = Dial::new(Self::key());
         let mut lines = include_str!("../vectors/init.txt")
             .lines()
             .map(crate::vectors::hex);
@@ -46,19 +69,6 @@ impl Server {
         init.resize(1200, 0);
         assert_eq!(dial.init.as_slice(), init);
 
-        let mut config =
-            Config::new(identity, channels).allow(Identity::from_private(PRIVATE).public());
-        if cookie {
-            config.quick_handshakes_per_second = 0;
-        }
-        let mut server = Self {
-            now,
-            from: HOME,
-            end: Endpoint::new(now, config).unwrap(),
-            conn: None,
-            messages: vec![],
-            closed: None,
-        };
         if cookie {
             let answer = server.feed(&dial.init).expect("cookie");
             dial.cookie(&answer).unwrap();

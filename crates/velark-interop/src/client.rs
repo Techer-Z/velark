@@ -16,6 +16,88 @@ const PREFIX: &[u8; 16] = b"\x01VN\x03test01234567";
 pub(super) const PRIVATE: Key = [11; 32];
 pub(super) const EPHEMERAL: Key = [22; 32];
 
+/// What an extended RESPONSE adds.
+pub(super) struct Resume {
+    pub taken: bool,
+    pub token: [u8; 36],
+}
+
+/// An extended INIT, whose payload repeats the cookie or token in front of it. Another
+/// cookie therefore needs another Noise message, and so another ephemeral key.
+pub(super) struct Early {
+    pub init: [u8; MTU],
+    dial: Dial,
+}
+
+impl Early {
+    /// `proof` is a cookie, a token or zeros, `token` the token the dial started with.
+    pub fn new(
+        server: Key,
+        nonce: u8,
+        ephemeral: u8,
+        proof: &[u8; 36],
+        token: Option<&[u8; 36]>,
+        message: Option<(u8, &[u8])>,
+    ) -> Self {
+        let mut prefix = *PREFIX;
+        prefix[3] = 4;
+        prefix[15] = nonce;
+        let (channel, body) = message.unwrap_or((0, &[]));
+        assert!(body.len() <= 1000);
+        let mut payload = proof.to_vec();
+        payload.extend([u8::from(message.is_some()), channel]);
+        payload.extend((body.len() as u16).to_be_bytes());
+        // A token starts with its nonce.
+        payload.extend(token.map_or(&[0; 12][..], |t| &t[..12]));
+        payload.extend(body);
+        payload.resize(1052, 0);
+        let mut noise = initiator(server, &[ephemeral; 32], &prefix);
+        let mut init = [0; MTU];
+        init[..16].copy_from_slice(&prefix);
+        init[16..52].copy_from_slice(proof);
+        let n = noise.write_message(&payload, &mut init[52..]).unwrap();
+        assert_eq!(n, MTU - 52);
+        let dial = Dial { init, noise };
+        Self { init, dial }
+    }
+
+    /// The 36 bytes of a COOKIE that answers this INIT.
+    pub fn cookie(&self, packet: &[u8]) -> Option<[u8; 36]> {
+        if packet.len() != 49 || packet[0] != 2 || packet[1..13] != self.init[4..16] {
+            return None;
+        }
+        packet[13..].try_into().ok()
+    }
+
+    pub fn finish(self, packet: &[u8]) -> Option<(Client, Resume)> {
+        let mut payload = [0; 41];
+        let client = self.dial.respond(packet, &mut payload)?;
+        let resume = Resume {
+            taken: match payload[4] {
+                0 => false,
+                1 => true,
+                _ => return None,
+            },
+            token: payload[5..].try_into().unwrap(),
+        };
+        Some((client, resume))
+    }
+}
+
+fn initiator(server: Key, ephemeral: &Key, prefix: &[u8; 16]) -> snow::HandshakeState {
+    let prologue = [b"velark-native/2".as_slice(), prefix].concat();
+    snow::Builder::new("Noise_IK_25519_ChaChaPoly_BLAKE2s".parse().unwrap())
+        .local_private_key(&PRIVATE)
+        .unwrap()
+        .remote_public_key(&server)
+        .unwrap()
+        .fixed_ephemeral_key_for_testing_only(ephemeral)
+        .prologue(&prologue)
+        .unwrap()
+        .build_initiator()
+        .unwrap()
+}
+
 /// One ordinary client handshake with a reusable INIT datagram.
 pub(super) struct Dial {
     pub init: [u8; MTU],
@@ -24,17 +106,7 @@ pub(super) struct Dial {
 
 impl Dial {
     pub fn new(server: Key) -> Self {
-        let prologue = [b"velark-native/2".as_slice(), PREFIX].concat();
-        let mut noise = snow::Builder::new("Noise_IK_25519_ChaChaPoly_BLAKE2s".parse().unwrap())
-            .local_private_key(&PRIVATE)
-            .unwrap()
-            .remote_public_key(&server)
-            .unwrap()
-            .fixed_ephemeral_key_for_testing_only(&EPHEMERAL)
-            .prologue(&prologue)
-            .unwrap()
-            .build_initiator()
-            .unwrap();
+        let mut noise = initiator(server, &EPHEMERAL, PREFIX);
         let mut init = [0; MTU];
         init[..16].copy_from_slice(PREFIX);
         assert_eq!(noise.write_message(&[], &mut init[52..]).unwrap(), 96);
@@ -51,18 +123,23 @@ impl Dial {
     }
 
     /// Authenticate RESPONSE and switch to the two directional secrets.
-    pub fn finish(mut self, packet: &[u8]) -> Option<Client> {
-        if packet.len() != 57 || packet[0] != 3 || packet[1..5] != PREFIX[4..8] {
+    pub fn finish(self, packet: &[u8]) -> Option<Client> {
+        self.respond(packet, &mut [0; 4])
+    }
+
+    /// The payload starts with the server's session id and fills `payload`.
+    fn respond(mut self, packet: &[u8], payload: &mut [u8]) -> Option<Client> {
+        // Type, client id, ephemeral key, payload and tag.
+        if packet.len() != 53 + payload.len() || packet[0] != 3 || packet[1..5] != PREFIX[4..8] {
             return None;
         }
-        let mut server = [0; 4];
-        if self.noise.read_message(&packet[5..], &mut server).ok()? != 4 {
+        if self.noise.read_message(&packet[5..], payload).ok()? != payload.len() {
             return None;
         }
         let (tx, rx) = self.noise.dangerously_get_raw_split();
         let hash = self.noise.get_handshake_hash();
         Some(Client {
-            server,
+            server: payload[..4].try_into().unwrap(),
             tx: Traffic::new(&tx, hash),
             rx: Traffic::new(&rx, hash),
             ..Client::default()
