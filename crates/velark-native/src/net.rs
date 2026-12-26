@@ -334,7 +334,7 @@ impl Socket {
         let (sent, _) = self
             .core
             .endpoint
-            .send_at(now, id, channel, payload, tx, |data, to| {
+            .send_at(now, id, channel, payload, false, tx, |data, to| {
                 transmit(socket, data, to, connected)
             })
             .map_err(send_error)?;
@@ -534,7 +534,7 @@ mod with_tokio {
             this.socket.connect(remote).await?;
             this.core.remote = Some(remote);
             let id = this.core.dial(peer, first)?;
-            this.flush(this.core.clock.now()).await;
+            this.send_due(this.core.clock.now()).await;
             let mut outcome = None;
             while outcome.is_none() {
                 this.recv(|e| match e {
@@ -568,7 +568,7 @@ mod with_tokio {
             self.socket = socket;
             self.core.local = local;
             let now = self.core.rebound();
-            self.flush(now).await;
+            self.send_due(now).await;
             Ok(())
         }
         /// Rebind by itself once the server has been silent for this long while
@@ -591,7 +591,7 @@ mod with_tokio {
                     // Without any network this fails, and the next try comes later.
                     let _ = self.rebind(self.core.elsewhere()).await;
                 }
-                self.flush(now).await;
+                self.send_due(now).await;
             }
         }
 
@@ -599,7 +599,7 @@ mod with_tokio {
             let connected = self.core.remote.is_some();
             batch::transmit(&self.socket, &self.core.tx[..n], to, connected).await;
         }
-        async fn flush(&mut self, now: Instant) {
+        async fn send_due(&mut self, now: Instant) {
             let Self {
                 core,
                 socket,
@@ -623,22 +623,48 @@ mod with_tokio {
             let (sent, to) = self
                 .core
                 .endpoint
-                .send_at(now, id, channel, payload, tx, |data, to| {
+                .send_at(now, id, channel, payload, false, tx, |data, to| {
                     full = !try_transmit(socket, data, to, connected);
                 })
                 .map_err(send_error)?;
             match sent {
                 Sent::Datagram(n) if full => self.transmit(n, to).await,
                 Sent::Datagram(_) => {}
-                Sent::Queued => self.flush(now).await,
+                Sent::Queued => self.send_due(now).await,
             }
             Ok(())
         }
 
-        /// End a session and tell the peer.
+        /// Take a message but send nothing yet. Messages for one session that are
+        /// queued before the next [`AsyncSocket::flush`] share datagrams where they fit.
+        /// Limits, errors and congestion control are as with [`AsyncSocket::send`].
+        /// A call to [`AsyncSocket::recv`] may send them too.
+        pub fn queue(&mut self, id: ConnId, channel: u8, payload: &[u8]) -> io::Result<()> {
+            let now = self.core.clock.now();
+            // It would become the time of sending, if the next call to `recv` sends this.
+            self.core.recent = None;
+            let tx = &mut self.core.tx;
+            self.core
+                .endpoint
+                .send_at(now, id, channel, payload, true, tx, |_, _| {})
+                .map(drop)
+                .map_err(send_error)
+        }
+        /// Send what is queued, as far as congestion control allows.
+        /// Cancelling this future may lose messages on unreliable channels.
+        pub async fn flush(&mut self) -> io::Result<()> {
+            let now = self.core.clock.now();
+            self.core.recent = Some(now);
+            self.send_due(now).await;
+            Ok(())
+        }
+
+        /// End a session and tell the peer. What was queued is sent first, as far as
+        /// congestion control allows.
         pub async fn close(&mut self, id: ConnId, code: u16) -> io::Result<()> {
+            self.send_due(self.core.clock.now()).await;
             self.core.endpoint.close(id, code);
-            self.flush(self.core.clock.now()).await;
+            self.send_due(self.core.clock.now()).await;
             Ok(())
         }
 
@@ -669,25 +695,7 @@ mod with_tokio {
                     self.attend(now, sink).await;
                     return Ok(());
                 }
-                let Self {
-                    core,
-                    socket,
-                    batch,
-                    ..
-                } = self;
-                let result = batch.receive(socket, |from, datagram| {
-                    let now = *now.get_or_insert_with(|| core.clock.now());
-                    // The peer may be dialed by an address it does not answer from, such
-                    // as the wildcard. The kernel already checked the source.
-                    let from = core.remote.unwrap_or(from);
-                    let reply =
-                        core.endpoint
-                            .receive_at(now, from, datagram, &mut core.tx, &mut sink);
-                    if let Some(n) = reply {
-                        // Only handshakes and lost goodbyes are answered here. A full buffer loses one.
-                        lossy(socket.try_send_to(&core.tx[..n], from));
-                    }
-                });
+                let result = self.take_batch(&mut now, &mut sink);
                 // Readiness is a guess until a call has failed.
                 if !matches!(&result, Err(e) if e.kind() == ErrorKind::WouldBlock) {
                     break result;
@@ -698,9 +706,50 @@ mod with_tokio {
                 _ => {}
             }
             if let Some(now) = now {
-                self.flush(now).await;
+                self.send_due(now).await;
             }
             Ok(())
+        }
+        /// Take what has already arrived, without waiting and without sending, and hand
+        /// its events to `sink`. Returns false once nothing is there.
+        ///
+        /// A server that calls this until it is done, or some number of times, and only
+        /// then queues and flushes, puts what it has for one peer into fewer datagrams.
+        /// Follow it with [`AsyncSocket::flush`], or with `recv`, so that
+        /// acknowledgements leave.
+        pub fn try_recv(&mut self, mut sink: impl FnMut(Event<'_>)) -> io::Result<bool> {
+            match self.take_batch(&mut None, &mut sink) {
+                Err(e) if e.kind() == ErrorKind::WouldBlock => Ok(false),
+                Err(e) if !is_quiet(&e) => Err(e),
+                _ => Ok(true),
+            }
+        }
+        /// Receive what one call to the kernel gives. `now` is read for the first datagram.
+        #[inline]
+        fn take_batch(
+            &mut self,
+            now: &mut Option<Instant>,
+            sink: &mut impl FnMut(Event<'_>),
+        ) -> io::Result<()> {
+            let Self {
+                core,
+                socket,
+                batch,
+                ..
+            } = self;
+            batch.receive(socket, |from, datagram| {
+                let now = *now.get_or_insert_with(|| core.clock.now());
+                // The peer may be dialed by an address it does not answer from, such
+                // as the wildcard. The kernel already checked the source.
+                let from = core.remote.unwrap_or(from);
+                let reply = core
+                    .endpoint
+                    .receive_at(now, from, datagram, &mut core.tx, &mut *sink);
+                if let Some(n) = reply {
+                    // Only handshakes and lost goodbyes are answered here. A full buffer loses one.
+                    lossy(socket.try_send_to(&core.tx[..n], from));
+                }
+            })
         }
         /// Wait for a datagram, or return false at `at`.
         async fn ready(&mut self, at: Instant) -> io::Result<bool> {
