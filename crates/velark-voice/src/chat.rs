@@ -18,7 +18,7 @@ use std::{
     fmt,
     net::SocketAddr,
     path::PathBuf,
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::{Duration, Instant},
 };
 use tokio::{sync::mpsc, time::MissedTickBehavior};
@@ -381,6 +381,8 @@ const BAD_NAME: u8 = 1;
 const NAME_TAKEN: u8 = 2;
 /// How often to tell how the call is going.
 const HEALTH_EVERY: Duration = Duration::from_secs(2);
+/// How often `Line` is told.
+const LOOK_EVERY: Duration = Duration::from_millis(250);
 /// A microphone that gave nothing but silence for so many times that is worth a word.
 const SILENT: u32 = 5;
 /// How often to tell that somebody is talking.
@@ -1536,6 +1538,12 @@ impl Client {
     }
 }
 
+/// Writes down how a connection went, in numbers only.
+pub type Line = Arc<Mutex<velark_report::Recorder>>;
+fn at(line: &Line) -> MutexGuard<'_, velark_report::Recorder> {
+    line.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// Where the server is and who we are.
 pub struct Visit<'a> {
     /// Where the server may be. The first that answers with its key is taken.
@@ -1555,6 +1563,8 @@ pub struct Visit<'a> {
     pub no_replay: bool,
     /// Makes the recap of what is said while we are away. Without it there is none.
     pub recorder: Option<Recorder>,
+    /// Is told how the connection is, for a report.
+    pub line: Option<Line>,
     /// Stay out of the recaps of others, unless the user says yes to one.
     pub no_recaps: bool,
     /// How loud to play whom from the first frame on, by name. `Wish::Volume` changes it.
@@ -1572,7 +1582,7 @@ pub async fn join(
     tell: Tell,
 ) -> Result<(), Failure> {
     let started = Instant::now();
-    let mut node = reach::connect(visit.addrs, visit.door, visit.key).await?;
+    let (mut node, route) = reach::connect(visit.addrs, visit.door, visit.key).await?;
     let room = match node.join(ROOM, visit.name.as_bytes()).await {
         Ok(room) => room,
         Err(JoinError::Refused(NAME_TAKEN)) => return Err("that name is taken".into()),
@@ -1639,6 +1649,8 @@ pub async fn join(
     let mut beat = tokio::time::interval(HEALTH_EVERY);
     beat.set_missed_tick_behavior(MissedTickBehavior::Delay);
     beat.tick().await;
+    let mut look = tokio::time::interval(LOOK_EVERY);
+    look.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
         client.hand_out(&node).await;
         let sound = async {
@@ -1663,6 +1675,11 @@ pub async fn join(
                 client.end_replay(now);
                 client.tell_missed(now);
             }
+            _ = look.tick(), if visit.line.is_some() => {
+                if let (Some(line), Some(stats)) = (&visit.line, node.server_stats().await) {
+                    at(line).sample(started.elapsed(), &stats, route);
+                }
+            }
             Some(done) = done.recv() => client.files.disk(done, visit.name, Instant::now()),
             wish = wishes.recv() => match wish {
                 Some(wish) => if !client.wish(wish).await {
@@ -1675,7 +1692,12 @@ pub async fn join(
                 None => mic = None,
             },
             event = node.next() => match event {
-                Ok(event) => client.event(event).await?,
+                Ok(event) => {
+                    if let (Some(line), Event::Rejoined { .. }) = (&visit.line, &event) {
+                        at(line).path_changed();
+                    }
+                    client.event(event).await?;
+                }
                 // It does not dial again.
                 Err(NodeError::Ended(reason)) => {
                     return Err(format!("the session is over: {reason:?}").into());
@@ -1845,6 +1867,7 @@ mod tests {
                 push_to_talk,
                 no_replay,
                 recorder,
+                line: None,
                 no_recaps,
                 volumes: HashMap::new(),
             };
@@ -1929,6 +1952,7 @@ mod tests {
                 push_to_talk: false,
                 no_replay: false,
                 recorder: None,
+                line: None,
                 no_recaps: false,
                 volumes: HashMap::new(),
             };
@@ -2255,6 +2279,7 @@ mod tests {
                 push_to_talk: false,
                 no_replay: false,
                 recorder: None,
+                line: None,
                 no_recaps: false,
                 volumes: HashMap::from([("ann".to_owned(), 0.0)]),
             };
@@ -2304,6 +2329,7 @@ mod tests {
                 push_to_talk: false,
                 no_replay: false,
                 recorder: None,
+                line: None,
                 no_recaps: false,
                 volumes: HashMap::new(),
             };
@@ -2335,7 +2361,7 @@ mod tests {
     /// Somebody who has the secret, enters under one name and gives another to the others.
     fn impostor(addr: SocketAddr, key: PublicKey, ticket: &'static str, claims: &'static str) {
         tokio::spawn(async move {
-            let mut node = reach::connect(&[addr], None, key).await.unwrap();
+            let (mut node, _) = reach::connect(&[addr], None, key).await.unwrap();
             let room = node.join(ROOM, ticket.as_bytes()).await.unwrap();
             let me = room.me().await.unwrap().get();
             let mut open = Private::new(SECRET, key, claims, me).unwrap();
@@ -2371,7 +2397,7 @@ mod tests {
         let (heard, lengths) = mpsc::unbounded_channel();
         let (update, mut updated) = oneshot::channel();
         tokio::spawn(async move {
-            let mut node = reach::connect(&[addr], None, key).await.unwrap();
+            let (mut node, _) = reach::connect(&[addr], None, key).await.unwrap();
             let room = node.join(ROOM, b"old").await.unwrap();
             let me = room.me().await.unwrap().get();
             let mut open = Private::new(SECRET, key, "old", me).unwrap();

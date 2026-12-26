@@ -2,7 +2,7 @@
 //! with a window and one for the terminal have in common.
 use crate::{
     away::Recorder,
-    chat::{Failure, News, Tell, Visit, Voices, Wish, join, listen, serve},
+    chat::{Failure, Line, News, Tell, Visit, Voices, Wish, join, listen, serve},
     device,
     door::{self, Door, NoDoor, Way},
     invite::{self, Invite},
@@ -55,6 +55,8 @@ pub struct Devices {
     pub no_replay: bool,
     /// Makes the recap of what is said while the user is away. Without it there is none.
     pub recorder: Option<Recorder>,
+    /// Is told how the connection is, for a report.
+    pub line: Option<Line>,
     /// Stay out of the recaps of others unless the user says yes to one.
     pub no_recaps: bool,
     /// How loud to play people from the start, by name: see `Visit::volumes`.
@@ -432,6 +434,7 @@ pub async fn host(
                 push_to_talk: devices.push_to_talk,
                 no_replay: devices.no_replay,
                 recorder: devices.recorder.clone(),
+                line: devices.line.clone(),
                 no_recaps: devices.no_recaps,
                 volumes: devices.volumes.clone(),
             };
@@ -486,6 +489,7 @@ pub async fn enter_nearby(
         push_to_talk: devices.push_to_talk,
         no_replay: devices.no_replay,
         recorder: devices.recorder.clone(),
+        line: devices.line.clone(),
         no_recaps: devices.no_recaps,
         volumes: devices.volumes.clone(),
     };
@@ -540,6 +544,7 @@ pub async fn enter(
         push_to_talk: devices.push_to_talk,
         no_replay: devices.no_replay,
         recorder: devices.recorder.clone(),
+        line: devices.line.clone(),
         no_recaps: devices.no_recaps,
         volumes: devices.volumes.clone(),
     };

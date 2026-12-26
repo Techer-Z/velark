@@ -14,6 +14,7 @@ snow = { version = "0.10", default-features = false, features = ["std", "use-cur
 tokio = { version = "1", features = ["io-std", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 velark-kit = { path = "../velark-kit" }
 velark-portmap = { path = "../velark-portmap" }
+velark-report = { path = "../velark-report" }
 zeroize = "1"
 
 [dev-dependencies]

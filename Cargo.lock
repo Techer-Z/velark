@@ -5235,6 +5235,7 @@ dependencies = [
  "rfd",
  "tokio",
  "velark-recap",
+ "velark-report",
  "velark-voice",
  "winsafe",
 ]
@@ -5304,6 +5305,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "velark-report"
+version = "0.1.0"
+dependencies = [
+ "tokio",
+ "velark-native",
+]
+
+[[package]]
 name = "velark-sys"
 version = "0.1.0"
 
@@ -5318,6 +5327,7 @@ dependencies = [
  "tokio",
  "velark-kit",
  "velark-portmap",
+ "velark-report",
  "zeroize",
 ]
 

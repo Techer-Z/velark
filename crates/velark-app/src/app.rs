@@ -449,6 +449,10 @@ impl App {
         let folder = self.speech.folder.clone();
         let (recorder, recaps) = recap::start(folder, me.clone(), self.wake.clone());
         devices.recorder = Some(recorder);
+        devices.line = self
+            .report
+            .as_ref()
+            .map(|(report, _)| report.connection.clone());
         let call = self.engine.start(order, &me, &devices, self.wake.clone());
         let chosen = self.settings.talk_key.as_deref().unwrap_or_default();
         let talk_key = devices.push_to_talk.then(|| TalkKey::named(chosen));
@@ -644,6 +648,7 @@ impl App {
                 )
                 .color(QUIET),
             );
+            ui.collapsing("How the connection was", |ui| findings(ui, report));
         });
     }
 
@@ -944,6 +949,10 @@ impl App {
                     self.speech.offer(ui, &self.wake);
                 }
                 people(ui, room, &mut self.volumes);
+                if let Some((report, _)) = &self.report {
+                    ui.add_space(8.0);
+                    ui.collapsing("How is the connection?", |ui| findings(ui, report));
+                }
             });
         room.recap.show(ui);
         let dropped = ui.input(|i| i.raw.dropped_files.clone());
@@ -1016,6 +1025,18 @@ impl eframe::App for App {
 }
 
 /// The bar at the top. Returns whether to leave.
+/// The connection in plain words.
+fn findings(ui: &mut Ui, report: &Report) {
+    for finding in report.findings() {
+        ui.label(RichText::new(finding.headline).strong());
+        ui.label(RichText::new(finding.evidence).color(QUIET));
+    }
+    ui.label(
+        RichText::new("Seen from this computer, on the way out. Ask the others for theirs.")
+            .color(QUIET),
+    );
+}
+
 /// `recaps` is whether one can be made.
 fn bar(ui: &mut Ui, room: &mut InRoom, recaps: bool) -> bool {
     // In a small window the buttons get a line of their own, or they would cover the state.
@@ -1843,6 +1864,17 @@ mod tests {
             ben.step();
             assert!(ben.query_by_label(text).is_some(), "{text}");
         }
+        // Six seconds are enough to say something.
+        let until = Instant::now() + Duration::from_secs(7);
+        while Instant::now() < until {
+            ben.step();
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        click(&mut ben, "How is the connection?");
+        ben.run_steps(20);
+        let all = ben.state().report.as_ref().unwrap().0.findings();
+        assert!(ben.query_by_label(all[0].headline).is_some());
+        assert_ne!(all[0].kind, velark_report::Kind::TooShort);
         click(&mut ben, "Leave");
         wait(&mut [&mut ben, &mut ann], "Copy report");
         let text = ben.state().report.as_ref().unwrap().0.text();
@@ -1854,6 +1886,14 @@ mod tests {
         ] {
             assert!(text.contains(part), "no {part:?} in {text}");
         }
+        let numbers = &text[text.find("velark-report 1").unwrap()..];
+        let told = velark_report::Report::from_text(numbers).unwrap();
+        assert!(
+            told.windows
+                .iter()
+                .all(|w| w.route == velark_report::Route::SameComputer
+                    || w.route == velark_report::Route::Lan)
+        );
         for secret in ["Annabel", "Benedict", "127.0.0.1", invite.as_str()] {
             assert!(!text.contains(secret), "{secret:?} is in {text}");
         }

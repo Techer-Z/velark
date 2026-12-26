@@ -183,7 +183,7 @@ async fn who_did_not_ask_for_a_file_is_spared_its_bytes() {
     let bytes = Arc::new(Mutex::new(0));
     let count = bytes.clone();
     tokio::spawn(async move {
-        let mut node = reach::connect(&[addr], None, key).await.unwrap();
+        let (mut node, _) = reach::connect(&[addr], None, key).await.unwrap();
         let _room = node.join(ROOM, b"eve").await.unwrap();
         while let Ok(event) = node.next().await {
             if let Event::Message { body, .. } = event {
@@ -334,7 +334,7 @@ async fn a_file_stopped_half_way_leaves_nothing_and_can_be_had_again() {
 #[tokio::test]
 async fn nobody_can_push_a_pipe_on_somebody() {
     let (ann, ben, addr, key) = two_on_lines(5e6).await;
-    let mut node = reach::connect(&[addr], None, key).await.unwrap();
+    let (mut node, _) = reach::connect(&[addr], None, key).await.unwrap();
     let _room = node.join(ROOM, b"eve").await.unwrap();
     for member in 0..5 {
         for run in [0, 1, 2] {
