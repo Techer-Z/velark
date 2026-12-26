@@ -75,7 +75,7 @@ jobs:
       - name: Need nothing else on Windows
         if: runner.os == 'Windows'
         run: echo "RUSTFLAGS=-C target-feature=+crt-static" >> "$GITHUB_ENV"
-      - run: cargo +stable build --locked --release -p velark-app -p velark-voice -p velark-share -p velark-lan -p velark-probe
+      - run: cargo +stable build --locked --release -p velark-app -p velark-voice -p velark-share -p velark-lan -p velark-probe -p velark-c
       - run: cargo +stable build --locked --release -p velark-kit --example room
       - name: See that they run
         run: |
@@ -86,9 +86,20 @@ jobs:
           target/release/velark-share --help | grep "velark-share" > /dev/null
           target/release/velark-lan --help | grep "velark-lan" > /dev/null
           target/release/velark-probe key --identity "$RUNNER_TEMP/probe.key" | grep -E "^[0-9a-f]{64}" > /dev/null
+      - name: See that the library runs from C and Python
+        run: |
+          case "$RUNNER_OS" in
+          Windows) library=velark_c.dll ;;
+          macOS) library=libvelark_c.dylib ;;
+          *) library=libvelark_c.so ;;
+          esac
+          echo "LIBRARY=$library" >> "$GITHUB_ENV"
+          python=$(command -v python3 || command -v python)
+          VELARK_LIBRARY="$PWD/target/release/$library" "$python" -m unittest discover -s crates/velark-c/python -t crates/velark-c/python
       - name: See that they need no runtime
         if: runner.os == 'Windows'
         run: |
+          if grep -aqi "vcruntime140" target/release/velark_c.dll; then echo "the library needs VCRUNTIME140.dll"; exit 1; fi
           for file in target/release/velark-{app,voice,share,lan,probe}.exe target/release/examples/room.exe; do
             if grep -aqi "vcruntime140" "$file"; then echo "$file needs VCRUNTIME140.dll"; exit 1; fi
           done
@@ -111,9 +122,20 @@ jobs:
           fi
           for one in voice share lan probe; do cp "target/release/velark-$one$exe" "$pack/"; done
           cp "target/release/examples/room$exe" "$pack/velark-room$exe"
+          # For those who build on the engine: the library and its header, with the files for
+          # Python and C# and an example.
+          sdk="$pack/sdk"
+          mkdir "$sdk"
+          cp "target/release/$LIBRARY" crates/velark-c/README.md crates/velark-c/include/velark.h \
+            crates/velark-c/python/velark.py crates/velark-c/csharp/Velark.cs crates/velark-c/examples/echo.c "$sdk/"
+          if [ "$RUNNER_OS" = Windows ]; then
+            cp target/release/velark_c.dll.lib target/release/velark_c.lib "$sdk/"
+          else
+            cp target/release/libvelark_c.a "$sdk/"
+          fi
           cp LICENSE "$pack/"
           python=$(command -v python3 || command -v python)
-          "$python" .github/licenses.py velark-app velark-voice velark-kit velark-share velark-lan velark-probe > "$pack/LICENSES-OF-OTHERS.txt"
+          "$python" .github/licenses.py velark-app velark-voice velark-kit velark-share velark-lan velark-probe velark-c > "$pack/LICENSES-OF-OTHERS.txt"
           grep -q "SIL OPEN FONT LICENSE" "$pack/LICENSES-OF-OTHERS.txt"
           cp crates/velark-app/README.md "$pack/README.md"
           cp crates/velark-voice/README.md "$pack/README-terminal.md"

@@ -1,4 +1,4 @@
-//! Attacks, and what only shows over real sockets.
+//! What one member does must not cost another their session.
 use crate::{
     Event, Identity, JoinError, Limits, MemberId, Node, Reason, Room, RoomError, StreamKind,
 };
@@ -31,7 +31,7 @@ async fn enter(server: &mut Node, client: &Node) -> (Room, Room, MemberId) {
     let (mine, theirs) = tokio::join!(soon(client.join("a", b"")), async {
         loop {
             if let Event::JoinRequest(ask) = soon(server.next()).await.unwrap() {
-                return ask.accept().await.unwrap().0;
+                return ask.accept().await.unwrap();
             }
         }
     });

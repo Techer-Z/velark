@@ -271,5 +271,4 @@ fn thousands_of_sessions_leave_nothing_behind() {
     server.refill(later);
     assert_eq!(server.decided.len(), 0);
     assert_eq!(server.tokens.spent.len(), 0);
-    assert!(server.by_host.is_empty());
 }

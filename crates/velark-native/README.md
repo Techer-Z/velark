@@ -6,8 +6,9 @@ desktop, intended as a possible second engine for Velark. It does not use QUIC.
 **Unaudited.** Read the [protocol and threat model](docs/protocol.md), including
 its list of known gaps, before relying on it for anything.
 
-* Mutual authentication with pinned X25519 keys (Noise IK through `snow`),
-  AES-256-GCM through `ring`, automatic rekeying and replay protection.
+* Mutual authentication with pinned X25519 keys (Noise IK, written here),
+  AES-256-GCM and HKDF-SHA256 (also written here), automatic rekeying and
+  replay protection.
 * Unordered, latest-wins and reliable-ordered channels that do not block each other.
 * Reliable without order, with `ChannelConfig::reliable(id).ordered(false)`: every message
   arrives, and a lost one holds up nobody else. For events and parts of files.
@@ -68,13 +69,11 @@ The limit excludes packet metadata, reusable buffers and incoming data.
 congestion control lets through, `loss_ppm` the recent loss, `rtt_variation` the jitter,
 and `smoothed_rtt` above `min_rtt` the time spent in queues.
 
+A loop with a rhythm of its own, such as the frames of a game, starts with `Socket::dial`, which
+does not wait for the server, and calls `Socket::poll_ready` until it says that nothing is left.
+
 A server uses `Socket::listen` with `Config::allow` for each client key. Do no
 slow work in the event callback: hand payloads off instead.
-
-On Windows both drivers ask for a timer tick of 1 ms while a socket exists. The usual
-15.6 ms delays acknowledgements so much that delivered packets count as lost. A finer
-tick uses a little more power. That call, and waiting for datagrams without losing any,
-need unsafe code, which is kept in [velark-sys](../velark-sys/src/lib.rs).
 
 `cargo run --release -p velark-native --example echo` compares latency with raw
 UDP, Quinn and Velark. `--example load` measures throughput and many sessions, and

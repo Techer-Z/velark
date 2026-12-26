@@ -965,9 +965,6 @@ impl Recovery {
         recent.saturating_sub(self.min_rtt.0)
     }
 
-    pub fn largest_acked(&self) -> Option<u64> {
-        self.largest_acked
-    }
     /// A message overtook less important data. It cannot overtake what is in the network, so
     /// keep that short.
     pub fn hurry(&mut self, now: Instant) {
@@ -980,6 +977,10 @@ impl Recovery {
             true => HURRIED_TARGET,
             false => DELAY_TARGET,
         }
+    }
+
+    pub fn largest_acked(&self) -> Option<u64> {
+        self.largest_acked
     }
 
     fn grow(&mut self, now: Instant, bytes: u64) {

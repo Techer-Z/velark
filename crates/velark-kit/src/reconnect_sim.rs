@@ -147,12 +147,12 @@ impl Game {
                     });
                     // In a step of its own, after the room has its state. Setting what is
                     // there already changes nothing.
-                    if let Ok(Some((room, _))) = accepted
+                    if let Ok(Some(room)) = accepted
                         && ballast
                     {
                         self.with(0, |p, _, _| {
                             for key in 0..BALLAST {
-                                p.state.set(room.id(), key, &[7; 1000]).unwrap();
+                                p.state.set(room, key, &[7; 1000]).unwrap();
                             }
                         });
                     }

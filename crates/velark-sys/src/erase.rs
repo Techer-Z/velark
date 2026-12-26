@@ -25,7 +25,7 @@ macro_rules! numbers {
         }
     )*};
 }
-numbers!(u8 u32 u64);
+numbers!(u8 u32 u64 u128);
 
 impl<T: Zeroize, const N: usize> Zeroize for [T; N] {
     fn zeroize(&mut self) {

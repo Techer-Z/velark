@@ -39,8 +39,12 @@ fn echo(c: &mut Socket, id: ConnId, limit: Duration) -> bool {
     c.send(id, 1, b"x").unwrap();
     let (t, mut done) = (Instant::now(), false);
     while !done && t.elapsed() < limit {
-        c.poll(MS * 5, |e| done |= matches!(e, Event::Message { .. }))
-            .unwrap();
+        c.poll(MS * 5, |e| {
+            if let Event::Message { .. } = e {
+                done = true;
+            }
+        })
+        .unwrap();
     }
     done
 }

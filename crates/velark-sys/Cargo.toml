@@ -4,4 +4,7 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT"
 publish = false
-description = "What Velark asks of the operating system, and all of its unsafe code"
+description = "System calls and cryptography of Velark, and all of its unsafe code"
+
+[dev-dependencies]
+ring = "0.17.14"

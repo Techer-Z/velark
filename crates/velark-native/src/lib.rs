@@ -5,10 +5,10 @@
 //! [`net::Socket`] (std) and [`net::AsyncSocket`] (Tokio) drive it over UDP
 //! without background tasks.
 //!
-//! * Handshake: `Noise_IK_25519_ChaChaPoly_BLAKE2s` through `snow`, with pinned
+//! * Handshake: `Noise_IK_25519_ChaChaPoly_BLAKE2s`, with pinned
 //!   X25519 peer keys on both sides and a stateless cookie round trip when many
 //!   clients arrive.
-//! * Transport: AES-256-GCM through `ring`, HKDF-SHA256 epoch keys.
+//! * Transport: AES-256-GCM and HKDF-SHA256 epoch keys, written here.
 //! * Delivery: unordered, latest-wins and reliable-ordered channels sharing one
 //!   congestion controller, none of which blocks another.
 //!
@@ -29,6 +29,7 @@ mod goodbye;
 mod handshake;
 mod mtu;
 pub mod net;
+mod noise;
 mod recovery;
 mod repair;
 mod replay;

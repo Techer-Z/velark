@@ -34,9 +34,9 @@ fn much(sizes: impl ExactSizeIterator<Item = usize>) -> bool {
 /// What the driver has to do, in this order.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Action {
-    Send(ConnId, Channel, Vec<u8>),
     /// Have more room messages on the way than usual.
     Widen(ConnId),
+    Send(ConnId, Channel, Vec<u8>),
     /// Admit the owner of this key from now on, or no longer.
     Admit(PublicKey, bool),
     Close(ConnId, u16),
@@ -182,7 +182,7 @@ impl Hub {
         let (&kind, body) = message.split_first().ok_or(Violation)?;
         // A node of before these does not know the kinds.
         #[cfg(test)]
-        if self.hello.features == 0 && matches!(kind, 0x44 | 0x45 | 0x46 | 0x4c | 0x4d | 0x4e..) {
+        if self.hello.features == 0 && matches!(kind, 0x44..=0x46 | 0x4c..) {
             return Err(Violation);
         }
         let area = Area::of(kind, channel).ok_or(Violation)?;
@@ -586,6 +586,10 @@ impl Hub {
         if let Some(redial) = &mut self.redial {
             redial.seed(seed);
         }
+    }
+    /// Whether this names a room that we are no longer in.
+    pub fn stale(&self, room: &crate::Room) -> bool {
+        self.parts.rooms.stale(room.id, room.handle.era())
     }
     /// Heed nothing more from any peer, as a hostile one would not, and go on talking.
     pub fn stop_listening(&mut self) {

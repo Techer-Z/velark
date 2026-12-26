@@ -117,7 +117,7 @@ async fn serve(clients: usize) -> Result<(), Failure> {
         match node.next().await? {
             Event::JoinRequest(ask) => {
                 let name = ask.room().to_owned();
-                if let Ok((room, _)) = ask.accept().await {
+                if let Ok(room) = ask.accept().await {
                     rooms
                         .entry(name)
                         .or_insert_with(|| tokio::spawn(keep_setting(room)));

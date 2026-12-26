@@ -104,7 +104,7 @@ async fn serve(mut node: Node, say: Say) -> Result<(), Failure> {
                     let _ = ask.refuse(code).await;
                     continue;
                 }
-                let Ok((room, member)) = ask.accept().await else {
+                let Ok((room, member)) = ask.admit().await else {
                     continue;
                 };
                 for old in guests.values().filter(|g| g.name == name) {

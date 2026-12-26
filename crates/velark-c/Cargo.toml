@@ -1,0 +1,13 @@
+[package]
+name = "velark-c"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "velark-native for C and every language that can call it"
+
+[lib]
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+velark-native = { path = "../velark-native", default-features = false }

@@ -59,7 +59,6 @@ impl Pick {
             duplicate: self.of(&[0.0, 0.0, 20.0]),
             rate: self.of(&[None, None, Some(30e3), Some(1e6)]),
             queue: MS * self.of(&[5, 100, 400]),
-            clump: Duration::ZERO,
             mtu: self.of(&[1200, 1300, 1452, 1500]),
         }
     }
