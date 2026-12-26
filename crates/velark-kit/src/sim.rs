@@ -5,7 +5,7 @@ use crate::{
     hello::Limits,
     hub::{Action, Hub},
     part::Role,
-    wire::{SESSION_WAITING, channels},
+    wire::{Channel, MANY, SESSION_WAITING, channels},
 };
 use std::{
     collections::BTreeMap,
@@ -83,6 +83,8 @@ pub struct SimNode {
     wake: Option<Instant>,
     /// Set once the node will dial no more.
     pub stopped: Option<Reason>,
+    /// Peers that may be sent more room messages at once.
+    pub wide: usize,
 }
 
 /// Node 0 is the server and accepts all the others.
@@ -124,6 +126,7 @@ impl World {
             addr: ([10, 0, 0, 1], 1000 + i as u16).into(),
             wake: None,
             stopped: None,
+            wide: 0,
             up: None,
             down: None,
             extra: Duration::ZERO,
@@ -236,6 +239,10 @@ impl World {
                         }
                     }
                     Action::Stop(reason) => n.stopped = Some(reason),
+                    Action::Widen(conn) => {
+                        let wide = n.end.set_window(conn, Channel::Messages as u8, MANY);
+                        n.wide += usize::from(wide);
+                    }
                 }
             }
             while let Some((k, to)) = n.end.poll_transmit(now, &mut out) {
@@ -314,7 +321,7 @@ fn tell(hub: &mut Hub, now: Instant, event: Engine<'_>) {
 
 mod tests {
     use super::*;
-    use crate::{hello::PATIENCE, wire::Channel};
+    use crate::hello::PATIENCE;
 
     const LONG: Duration = Duration::from_secs(30);
 
@@ -334,6 +341,20 @@ mod tests {
             Event::Disconnected { reason, .. } => Some(*reason),
             _ => None,
         })
+    }
+
+    /// One of before that ends the session over more messages than it knows of.
+    #[test]
+    fn only_who_can_take_it_is_sent_more_at_once() {
+        let mut w = World::new(1, 2, Link::good());
+        w.nodes[1].hub.without_features();
+        w.dial(1);
+        w.dial(2);
+        assert!(w.run(LONG, met));
+        assert_eq!(
+            w.nodes.iter().map(|n| n.wide).collect::<Vec<_>>(),
+            [1, 0, 1]
+        );
     }
 
     #[test]
