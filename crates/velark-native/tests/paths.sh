@@ -12,6 +12,9 @@ logs=$(mktemp -d)
 bad=0
 at() { ip netns exec "velark-$1" "${@:2}"; }
 clean() {
+  # Bash would announce every server that ends here.
+  jobs -p | xargs -r kill 2>/dev/null || true
+  wait 2>/dev/null || true
   for one in c r s; do
     ip netns pids "velark-$one" 2>/dev/null | xargs -r kill 2>/dev/null || true
     ip netns del "velark-$one" 2>/dev/null || true
