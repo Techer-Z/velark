@@ -112,6 +112,11 @@ impl Cutter {
         }
     }
 
+    /// Whether nothing of an utterance is held.
+    pub fn idle(&self) -> bool {
+        self.open.is_none()
+    }
+
     /// Ends the utterance if the speaker has been silent till `now`.
     pub fn expire(&mut self, now: Duration, out: &mut Vec<Utterance>) {
         if self.open.is_some() && now.saturating_sub(self.end) >= PAUSE {

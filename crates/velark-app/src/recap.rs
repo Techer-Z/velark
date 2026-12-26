@@ -77,7 +77,7 @@ impl Made {
         let to_do = recap.to_do.iter().map(|task| {
             let mut what = task.what.clone();
             if let Some(who) = &task.who {
-                what.text = format!("{who}: {}", what.text);
+                what.text = format!("For {who}. {}", what.text);
             }
             what
         });
@@ -90,14 +90,14 @@ impl Made {
         ];
         all.into_iter().filter(|(_, p)| !p.is_empty()).collect()
     }
-    /// With who said it, and when.
+    /// With when it was said. Who said it is in the text.
     fn point(&self, point: &Point) -> String {
         let line = point
             .lines
             .first()
             .and_then(|n| self.transcript.lines.get(*n));
         match line {
-            Some(line) => format!("{} ({}, {})", point.text, line.speaker, clock(line.at)),
+            Some(line) => format!("{} ({})", point.text, clock(line.at)),
             None => point.text.clone(),
         }
     }
@@ -427,7 +427,7 @@ fn show_made(ui: &mut Ui, made: &Made) {
 #[cfg(test)]
 pub mod tests {
     use super::*;
-    use velark_voice::sound::FRAME;
+    use velark_voice::sound::{FRAME, RATE};
 
     /// Writes down the same whatever it hears.
     struct Fake(&'static str);
@@ -500,6 +500,40 @@ pub mod tests {
         (recorder.0)(Heard::Began);
         (recorder.0)(Heard::Over { at });
         assert!(made(&news).transcript.lines.is_empty());
+    }
+
+    /// With the real model and real sound: `VELARK_SPEECH` is the folder of the model, and
+    /// `VELARK_WAV` a recording with the `RATE` of a call, 24 kHz, with 16 bits and one channel.
+    #[test]
+    #[ignore = "needs a model and a recording"]
+    fn real_speech_makes_a_recap() {
+        let folder = |name| PathBuf::from(std::env::var_os(name).unwrap());
+        assert!(has_model(&folder("VELARK_SPEECH")));
+        let wav = std::fs::read(folder("VELARK_WAV")).unwrap();
+        let rate = u32::from_le_bytes(wav[24..28].try_into().unwrap());
+        assert_eq!(rate, RATE, "another rate would sound too high or too low");
+        let sound: Vec<_> = wav[44..]
+            .chunks_exact(2)
+            .map(|s| i16::from_le_bytes([s[0], s[1]]))
+            .collect();
+        let me = "Priya".to_owned();
+        let (recorder, news) = start(folder("VELARK_SPEECH"), me, Arc::new(|| {}));
+        (recorder.0)(Heard::Began);
+        let mut at = Duration::ZERO;
+        for frame in sound.chunks_exact(FRAME) {
+            (recorder.0)(Heard::Voice {
+                name: "Alex".into(),
+                at,
+                sound: Box::new(std::array::from_fn(|i| frame[i])),
+            });
+            at += Duration::from_millis(20);
+            // Five times as fast as somebody speaks.
+            thread::sleep(Duration::from_millis(4));
+        }
+        (recorder.0)(Heard::Over { at });
+        let made = made(&news);
+        println!("{}", made.text());
+        assert!(made.transcript.lines.len() > 3);
     }
 
     #[test]

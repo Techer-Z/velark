@@ -120,6 +120,14 @@ impl Recorder {
         }
         if !state.speakers.contains_key(&speaker_id) && state.speakers.len() >= self.limits.speakers
         {
+            // Makes room of who is silent longest; over hours many come and go.
+            let silent = state.speakers.iter().filter(|s| s.1.cutter.idle());
+            if let Some(&id) = silent.min_by_key(|s| s.1.cutter.end).map(|s| s.0) {
+                state.speakers.remove(&id);
+            }
+        }
+        if !state.speakers.contains_key(&speaker_id) && state.speakers.len() >= self.limits.speakers
+        {
             let name = shortened(name, LONGEST_NAME);
             state.gap(speaker_id, &name, at, at, Why::TooMuch);
             return;

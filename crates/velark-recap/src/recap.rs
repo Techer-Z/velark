@@ -118,6 +118,10 @@ const NO_TASK: &[&str] = &[
     "im going to be",
     "i will be",
     "ill be",
+    "can you hear",
+    "can you see",
+    "could you repeat",
+    "can you repeat",
 ];
 const SOMEBODY_MUST: &[&str] = &[
     "we need to",
@@ -247,6 +251,9 @@ fn add<T>(list: &mut Vec<T>, seen: &mut HashSet<String>, said: &str, entry: T) {
 /// Who is to do what `s` says, if it is a task.
 fn task(s: &Sentence, names: &[(String, &str)]) -> Option<Option<String>> {
     let said = &s.said;
+    if any(said, NO_TASK) {
+        return None;
+    }
     for (name, full) in names {
         let given = AFTER_NAME.iter().any(|w| has(said, &format!("{name} {w}")))
             || has(said, &format!("can {name}"))
@@ -255,7 +262,7 @@ fn task(s: &Sentence, names: &[(String, &str)]) -> Option<Option<String>> {
             return Some(Some((*full).to_string()));
         }
     }
-    if any(said, I_WILL) && !any(said, NO_TASK) && !s.question {
+    if any(said, I_WILL) && !s.question {
         return Some(Some(s.speaker.to_string()));
     }
     any(said, SOMEBODY_MUST).then_some(None)

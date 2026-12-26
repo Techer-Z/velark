@@ -169,3 +169,19 @@ fn nothing_said_is_printed() {
     let printed = format!("{t:?} {:?} {:?} {r:?} {:?}", t.lines, t.gaps, r.decisions);
     assert!(!printed.contains("samples") && !printed.contains("p1"));
 }
+
+#[test]
+fn people_come_and_go() {
+    let (model, _) = fake();
+    let limits = Limits {
+        speakers: 2,
+        ..Limits::default()
+    };
+    let mut recorder = Recorder::new(limits, model);
+    for id in 0..5 {
+        say(&mut recorder, id, Duration::from_secs(5 * id), 100);
+    }
+    let t = recorder.finish();
+    assert_eq!(t.lines.len(), 5);
+    assert!(t.gaps.is_empty());
+}

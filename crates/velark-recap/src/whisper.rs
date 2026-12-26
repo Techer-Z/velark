@@ -18,7 +18,8 @@ const MOST_TOKENS: usize = 160;
 
 #[derive(Clone, Debug)]
 pub struct Options {
-    /// Threads the model works with, all of low priority.
+    /// Threads the model works with, all of low priority. More of them make it barely faster,
+    /// and take that from the call.
     pub threads: usize,
     /// Whisper was made for 30 s at once, and short utterances would cost as much as long
     /// ones. With this it hears only as much as there is, and some silence.
@@ -26,24 +27,16 @@ pub struct Options {
 }
 impl Default for Options {
     fn default() -> Self {
-        let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
         Self {
-            threads: (cores / 4).clamp(1, 4),
+            threads: 1,
             short_context: true,
         }
     }
 }
 
-/// What each token is worth at `position` of `tokens`.
-fn decode(
-    net: &mut model::Whisper,
-    tokens: &Tensor,
-    sound: &Tensor,
-    first: bool,
-    position: usize,
-) -> candle_core::Result<Vec<f32>> {
-    let all = net.decoder.forward(tokens, sound, first)?;
-    let one = all.narrow(1, position, 1)?;
+/// What each token is worth at `position` of what the decoder made of the text so far.
+fn worth(net: &model::Whisper, made: &Tensor, position: usize) -> candle_core::Result<Vec<f32>> {
+    let one = made.narrow(1, position, 1)?;
     net.decoder.final_linear(&one)?.i((0, 0))?.to_vec1()
 }
 
@@ -87,7 +80,10 @@ fn byte_letters() -> std::collections::HashMap<char, u8> {
         .collect()
 }
 
-fn tokens(json: &[u8]) -> Result<(Vec<Vec<u8>>, Vec<u32>, Marks), Error> {
+/// The bytes of each, those that are never words, and the special ones.
+type Tokens = (Vec<Vec<u8>>, Vec<u32>, Marks);
+
+fn tokens(json: &[u8]) -> Result<Tokens, Error> {
     let bad = || Error("the tokenizer is not as expected".into());
     let json: serde_json::Value = serde_json::from_slice(json).map_err(|_| bad())?;
     let vocab = json["model"]["vocab"].as_object().ok_or_else(bad)?;
@@ -257,7 +253,8 @@ impl Run<'_> {
         let mut english = true;
         if let Some((en, first, last, transcribe)) = marks.languages {
             let start = Tensor::new(&prompt[..], &device)?.unsqueeze(0)?;
-            let logits = decode(self.net, &start, &sound, true, 0)?;
+            let made = self.net.decoder.forward(&start, &sound, true)?;
+            let logits = worth(self.net, &made, 0)?;
             let language = (first..=last)
                 .max_by(|&a, &b| logits[a as usize].total_cmp(&logits[b as usize]))
                 .unwrap_or(en);
@@ -271,17 +268,16 @@ impl Run<'_> {
         let most = (audio.len() / MODEL_RATE as usize * 8 + 16).min(MOST_TOKENS);
         for step in 0..most {
             let tensor = Tensor::new(&said[..], &device)?.unsqueeze(0)?;
+            let made = self.net.decoder.forward(&tensor, &sound, step == 0)?;
             if step == 0
                 && let Some(mark) = marks.silence
             {
                 // How likely it is that nothing was said shows right at the start.
-                let logits = decode(self.net, &tensor, &sound, true, 0)?;
-                silence = (logits[mark as usize] - logits[best(&logits).0 as usize]
-                    + best(&logits).1)
-                    .exp();
+                let logits = worth(self.net, &made, 0)?;
+                let (top, likely) = best(&logits);
+                silence = (logits[mark as usize] - logits[top as usize] + likely).exp();
             }
-            let last = said.len() - 1;
-            let mut logits = decode(self.net, &tensor, &sound, step == 0, last)?;
+            let mut logits = worth(self.net, &made, said.len() - 1)?;
             for &id in self.never {
                 if let Some(l) = logits.get_mut(id as usize) {
                     *l = f32::NEG_INFINITY;
@@ -310,8 +306,9 @@ impl Run<'_> {
             .flatten()
             .copied()
             .collect();
-        // As OpenAI has it: probably silence, and not sure of the words.
-        let nothing = silence > 0.6 && likely < -1.0;
+        // On noise it makes up words, but is far from sure of them, or finds it probably
+        // silence. Made speech is above -1 and below 0.3, noise mostly is not.
+        let nothing = likely < -1.4 || (silence > 0.6 && likely < -0.7);
         Ok(Heard {
             text: if nothing {
                 String::new()

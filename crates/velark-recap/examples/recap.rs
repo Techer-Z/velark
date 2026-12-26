@@ -54,8 +54,8 @@ fn samples(path: &str) -> Result<Vec<i16>, Box<dyn Error>> {
             }
         }
         if &head[..4] == b"data" {
-            let pairs = body.chunks_exact(2);
-            return Ok(pairs.map(|b| i16::from_le_bytes([b[0], b[1]])).collect());
+            let pairs = body.as_chunks::<2>().0;
+            return Ok(pairs.iter().map(|&b| i16::from_le_bytes(b)).collect());
         }
         at += 8 + length + length % 2;
     }
