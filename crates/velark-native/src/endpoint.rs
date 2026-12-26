@@ -253,6 +253,9 @@ pub struct Endpoint {
     started: Instant,
     entries: Vec<Option<Entry>>,
     free: Vec<u16>,
+    /// What tells the sessions of a slot apart: the last tag of each, and the step to the next.
+    tags: Vec<u16>,
+    stride: u16,
     attempts: HashMap<Attempt, ConnId>,
     /// Sessions that may have something to transmit.
     active: VecDeque<ConnId>,
@@ -283,6 +286,8 @@ impl Endpoint {
         let (mut key, mut token_key) = ([0; 32], [0; 32]);
         rng.fill(&mut key).map_err(|_| ConfigError::Random)?;
         rng.fill(&mut token_key).map_err(|_| ConfigError::Random)?;
+        let mut stride = [0; 2];
+        rng.fill(&mut stride).map_err(|_| ConfigError::Random)?;
         Ok(Self {
             large: false,
             cookies: CookieJar::new(&key),
@@ -297,6 +302,8 @@ impl Endpoint {
             started: now,
             entries: Vec::new(),
             free: Vec::new(),
+            tags: Vec::new(),
+            stride: u16::from_be_bytes(stride) | 1,
             attempts: HashMap::new(),
             active: VecDeque::new(),
             closed: Vec::new(),
@@ -354,11 +361,16 @@ impl Endpoint {
         Some(b)
     }
     /// Reserve a slot. The entry must be inserted immediately afterwards.
+    ///
+    /// An identifier comes back only after its slot was used 65536 times. A random one could
+    /// do so at once, and whoever still holds that of a session that just ended would send to
+    /// a stranger.
     fn allocate(&mut self) -> Option<ConnId> {
-        let tag = u32::from(u16::from_be_bytes(self.random()?)) << 16;
         let index = match self.free.pop() {
             Some(i) => i,
             None if self.entries.len() < self.config.max_sessions => {
+                let first = u16::from_be_bytes(self.random()?);
+                self.tags.push(first);
                 self.entries.push(None);
                 if self.due.len().is_multiple_of(TIMER_BLOCK) {
                     self.block_due.push(Instant::FAR);
@@ -368,7 +380,10 @@ impl Endpoint {
             }
             None => return None,
         };
-        Some(ConnId(tag | u32::from(index)))
+        let tag = &mut self.tags[usize::from(index)];
+        // An odd step visits every value.
+        *tag = tag.wrapping_add(self.stride);
+        Some(ConnId(u32::from(*tag) << 16 | u32::from(index)))
     }
     fn release(&mut self, id: ConnId) {
         if let Some(slot) = self.entries.get_mut(id.index()) {
@@ -1403,6 +1418,20 @@ mod tests {
     }
 
     /// More tokens are used than the server can remember. None of them may work again.
+    #[test]
+    fn an_identifier_does_not_come_back_soon() {
+        let config = Config::new(Identity::generate().unwrap(), vec![]);
+        let mut end = Endpoint::new(time::Instant::now(), config).unwrap();
+        let other = end.allocate().unwrap();
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..=u16::MAX {
+            let id = end.allocate().unwrap();
+            assert_ne!(id.index(), other.index());
+            assert!(seen.insert(id), "{id:?} came back after {}", seen.len());
+            end.release(id);
+        }
+    }
+
     #[test]
     fn a_full_list_of_used_tokens_voids_them_all() {
         let start = time::Instant::now();
