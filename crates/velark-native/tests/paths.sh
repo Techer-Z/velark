@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # A client and a server on separate networks with a router of the Linux kernel between them:
-# smaller MTUs, IPv6, a full bottleneck and TCP next to it. Everything is in network namespaces
+# smaller MTUs, IPv6, a full bottleneck, TCP next to it and a rate that changes. Everything is in network namespaces
 # of its own. Needs root, iptables, ethtool and the sch_netem and sch_tbf modules:
 #
 #   cargo build --release -p velark-native --example path
@@ -143,6 +143,24 @@ for case in "20 100 40 0" "20 100 40 1" "100 20 40 0" "50 200 100 0" "50 200 100
     at c "$path" tcp-client 10.9.2.2:7002 35 > "$logs/c" || true
     wait $other || true
     echo "   A second TCP $(mean c 2 10 35) Mbit/s next to $(mean t 2 13 37) Mbit/s"
+  fi
+done
+# Rates in Mbit/s one after the other, seconds for each, queue in ms, round trip in ms, loss in %.
+for case in "5,50 5 300 40 0" "50,25,50,75 1 300 40 0" "5,50 5 100 150 0" "5,50 5 300 40 1" "12,50 3 30 40 0"; do
+  read -r rates every queue rtt loss <<<"$case"
+  if wanted "changing: $rates Mbit/s for $every s each, queue $queue ms, round trip $rtt ms, loss $loss %"; then
+    list=(${rates//,/ })
+    for who in Velark TCP; do
+      start 1500; bottleneck ${list[0]} $queue $rtt $loss
+      limit=$((50 * 1000 / 8 * queue))
+      at r tc qdisc change dev right root handle 1: tbf rate "${list[0]}mbit" burst 10kb limit $limit
+      if [ $who = Velark ]; then listen 10.9.2.2:7000; else at s "$path" tcp-server 10.9.2.2:7001 & sleep 0.5; fi
+      (for i in $(seq 0 60); do at r tc qdisc change dev right root handle 1: tbf rate "${list[$((i % ${#list[@]}))]}mbit" burst 10kb limit $limit; sleep $every; done) & changer=$!
+      if [ $who = Velark ]; then at c "$path" client 10.9.2.2:7000 "$key" 40 > "$logs/c" || bad=1
+      else at c "$path" tcp-client 10.9.2.2:7001 40 > "$logs/c" 2>/dev/null || true; fi
+      kill $changer 2>/dev/null || true; wait $changer 2>/dev/null || true
+      echo "   $who $(mean c 2 11 40) Mbit/s of $(IFS=+; echo "scale=1; (${list[*]})/${#list[@]}" | bc)$([ $who = Velark ] && echo ", small messages p50 $(mean c 9 11 40) ms")"
+    done
   fi
 done
 exit $bad
