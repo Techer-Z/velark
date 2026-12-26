@@ -202,7 +202,7 @@ impl Relay {
                 if shape.jitter.is_zero() {
                     // The delay is constant, so packets leave in the order they came.
                     for (at, packet) in due {
-                        thread::sleep(at.saturating_duration_since(Instant::now()));
+                        sleep_until(at);
                         send(at, &packet);
                     }
                 } else {
@@ -219,6 +219,14 @@ impl Drop for Relay {
     }
 }
 
+/// In short steps, because macOS may end a sleep of 30 ms more than 60 ms late.
+pub fn sleep_until(at: Instant) {
+    while let Some(left) = at.checked_duration_since(Instant::now())
+        && !left.is_zero()
+    {
+        thread::sleep(left.min(Duration::from_millis(1)));
+    }
+}
 /// Send each packet at its time, whenever it came.
 fn in_order_of_time(due: &mpsc::Receiver<(Instant, Vec<u8>)>, send: impl Fn(Instant, &[u8])) {
     let mut held = BTreeMap::new();

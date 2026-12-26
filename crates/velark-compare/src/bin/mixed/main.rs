@@ -278,7 +278,7 @@ mod tests {
             }
         });
         while let Some(due) = plan.next() {
-            std::thread::sleep(due.saturating_duration_since(std::time::Instant::now()));
+            relay::sleep_until(due);
             while let Some((kind, _, m)) = plan.take() {
                 // One datagram each, so the small ones only.
                 if kind == Kind::Position {
