@@ -41,8 +41,9 @@ One encrypted connection for games, voice, video, remote desktop and anything el
 | [`velark-report`](crates/velark-report/README.md) | `velark-native` | Private diagnostics: numbers only, explained in plain words, and replayed with made-up traffic |
 | [`velark-recap`](crates/velark-recap/README.md) | – | Writes speech down on this computer and picks out what matters |
 | [`velark-portmap`](crates/velark-portmap/README.md) | – | Asks the home router to forward a UDP port: PCP, NAT-PMP, UPnP |
+| [`velark-c`](crates/velark-c/README.md) | `velark-native` | The newer engine for C, C++, C#, Python and whatever else can call a C library |
 | [`velark-compare`](crates/velark-compare/README.md) | – | Sends the same traffic over `velark-native`, Quinn, ENet, KCP and plain UDP |
-| [`velark-sys`](crates/velark-sys/src/lib.rs) | none | What Velark asks of the operating system, and all of its unsafe code |
+| [`velark-sys`](crates/velark-sys/src/lib.rs) | none | System calls and encryption, and all unsafe code except the pointers of `velark-c` |
 | [`velark-direct`](crates/velark-direct/README.md) | – | Finds a direct path between two devices behind home routers, for `velark-kit`. Tried behind Linux routers in CI, not yet in real homes |
 | [`velark-probe`](crates/velark-probe/README.md) | `velark-native` | Measures the connection between two real devices, next to plain UDP |
 
