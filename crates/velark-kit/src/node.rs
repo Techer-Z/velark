@@ -9,7 +9,7 @@ use crate::{
     part::{PeerId, Role, RoomId},
     pipes::{self, PipeError, PipeWriter},
     rooms::JoinError,
-    wire::{MESSAGES_WAITING, SESSION_WAITING, channels},
+    wire::{Channel, MANY, MESSAGES_WAITING, SESSION_WAITING, channels},
 };
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -722,6 +722,12 @@ impl Driver {
                     match inner.copied() {
                         Some(error) => self.hub.refused(conn, channel, error),
                         None => return Err(e),
+                    }
+                }
+                Action::Widen(conn) => {
+                    if let Some(socket) = &mut self.socket {
+                        let messages = Channel::Messages as u8;
+                        socket.endpoint().set_window(conn, messages, MANY);
                     }
                 }
                 Action::Close(conn, code) => {

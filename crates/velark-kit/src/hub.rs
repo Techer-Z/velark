@@ -3,7 +3,7 @@
 use crate::{
     calls::Calls,
     event::{Event, Reason, SHUTDOWN},
-    hello::{Agreed, HELLO, Hello, Limits, PATIENCE, REJOINS, WELCOME},
+    hello::{Agreed, HELLO, Hello, LONG_WAYS, Limits, PATIENCE, REJOINS, WELCOME},
     part::{Out, Part, PeerId, Role, RoomId, Violation},
     pipes::Pipes,
     quality::{EVERY, Meters},
@@ -23,6 +23,8 @@ use velark_native::{CloseReason, ConnId, PublicKey, SendError, Stats};
 /// What the driver has to do, in this order.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Action {
+    /// Have more room messages on the way than usual.
+    Widen(ConnId),
     Send(ConnId, Channel, Vec<u8>),
     Close(ConnId, u16),
     /// Start a new session with the server. Report it with `connected`, or `failed`.
@@ -174,6 +176,9 @@ impl Hub {
                         return Ok(());
                     };
                     s.agreed = Some(agreed);
+                    if agreed.features & LONG_WAYS != 0 {
+                        self.actions.push_back(Action::Widen(conn));
+                    }
                     let welcome = vec![WELCOME];
                     self.actions
                         .push_back(Action::Send(conn, Channel::Control, welcome));
