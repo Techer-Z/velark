@@ -1,0 +1,11 @@
+//! What Velark asks of the operating system and the standard library does not offer.
+//!
+//! This crate holds the only unsafe code of the workspace, so that the others can forbid
+//! it. Everything it exports is safe to call. It declares the few system calls it needs
+//! itself and depends on no other crate.
+mod erase;
+mod timer;
+pub mod udp;
+
+pub use erase::{Zeroize, Zeroizing};
+pub use timer::FineTimer;

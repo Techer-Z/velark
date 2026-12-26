@@ -1,6 +1,6 @@
 //! X25519 (RFC 7748). No branch and no memory access depends on a secret.
 use std::hint::black_box;
-use zeroize::{Zeroize, Zeroizing};
+use velark_sys::{Zeroize, Zeroizing};
 
 /// A number modulo 2^255 - 19 in limbs of 51 bits. Results of `mul` and `square` are
 /// barely above that. One `add` or `sub` of such results may go into the next product.
@@ -214,7 +214,7 @@ mod tests {
         for i in 0..40u8 {
             let (a, b) = ([i; 32], [255 - i; 32]);
             let one = shared(&a, &public(&b)).unwrap();
-            assert_eq!(one, shared(&b, &public(&a)).unwrap());
+            assert_eq!(*one, *shared(&b, &public(&a)).unwrap());
         }
         // 0, 1, the prime - 1, the prime, the prime + 1, and two points of order 8.
         let near = |low: u8| {

@@ -1,8 +1,7 @@
 //! Millisecond timers on Windows.
 //!
 //! Windows wakes sleeping threads on a tick of 15.6 ms unless a process asks for a finer
-//! one. Timers of a few milliseconds then fire up to three times too late. This crate
-//! holds the only unsafe code of the workspace, so that the others can forbid it.
+//! one. Timers of a few milliseconds then fire up to three times too late.
 
 /// Asks for a tick of one millisecond until dropped. Does nothing on other systems.
 ///
