@@ -4357,6 +4357,8 @@ dependencies = [
  "egui_kittest",
  "rfd",
  "tokio",
+ "velark-portmap",
+ "velark-share",
  "velark-voice",
  "winsafe",
 ]

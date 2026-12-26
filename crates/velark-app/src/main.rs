@@ -10,6 +10,7 @@ mod files;
 mod ptt;
 mod report;
 mod settings;
+mod share;
 mod sound_check;
 
 use app::App;

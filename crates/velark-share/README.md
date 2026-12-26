@@ -17,6 +17,10 @@ The key, the port and the named friends are kept in a folder (`%APPDATA%\velark\
 Windows, `--folder` for another), so an invite still works after a restart, as long as the
 host's address is the same. Those files are secrets.
 
+The window of velark-app has the same under "Play a LAN game or share a program" on its start
+screen, with buttons for Minecraft Java, Factorio, Terraria and Valheim. It keeps friends in
+the same folder as the command line, so use one of the two at a time.
+
 ## What works
 
 * TCP: each connection is a stream of its own with credit for 512 KiB, so one that is not read

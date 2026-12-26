@@ -12,6 +12,8 @@ eframe = { version = "0.38", default-features = false, features = ["accesskit", 
 # The window of the system in which to choose a file.
 rfd = { version = "0.17", default-features = false, features = ["xdg-portal"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync"] }
+velark-portmap = { path = "../velark-portmap" }
+velark-share = { path = "../velark-share" }
 velark-voice = { path = "../velark-voice" }
 
 # Asks whether one key is down, also while a game is in front. Nothing else: no hook.

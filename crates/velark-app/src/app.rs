@@ -6,6 +6,7 @@ use crate::{
     ptt::{self, Chosen, Ptt, TalkKey},
     report::{Report, percent},
     settings::Settings,
+    share::Sharing,
     sound_check::SoundCheck,
 };
 use eframe::egui::{
@@ -300,6 +301,8 @@ enum Names {
 
 pub struct App {
     engine: Engine,
+    /// The card for LAN games.
+    sharing: Sharing,
     settings: Settings,
     wake: Wake,
     room: Option<InRoom>,
@@ -337,7 +340,10 @@ impl App {
         dress(ctx);
         let settings = Settings::load(&engine.folder);
         let ctx = ctx.clone();
+        let repaint = ctx.clone();
+        let wake: Wake = Arc::new(move || repaint.request_repaint());
         Self {
+            sharing: Sharing::new(engine.folder.join("share"), wake),
             engine,
             settings,
             wake: Arc::new(move || ctx.request_repaint()),
@@ -541,6 +547,15 @@ impl App {
                         self.join_a_room(ui, ready);
                         self.rooms_nearby(ui, ready);
                         self.sound(ui);
+                        card(ui, |ui| {
+                            let title = "Play a LAN game or share a program";
+                            let shown = ui.collapsing(title, |ui| self.sharing.show(ui));
+                            // It is low on the screen: follow it while it unfolds.
+                            if shown.openness > self.sharing.unfolded {
+                                shown.header_response.scroll_to_me(Some(Align::TOP));
+                            }
+                            self.sharing.unfolded = shown.openness;
+                        });
                         self.last_call(ui);
                         ui.add_space(12.0);
                     });
