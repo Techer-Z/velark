@@ -6,10 +6,10 @@ const T: Duration = Duration::from_secs(1);
 fn who() -> (MemberId, StreamId) {
     (MemberId::from(7), StreamId::from(0))
 }
-/// Hears every number but these.
-fn listener(numbers: std::ops::Range<u32>, lost: &[std::ops::Range<u32>], now: Instant) -> Missed {
+/// Hears every number but these, from the first to before the second.
+fn listener(numbers: std::ops::Range<u32>, lost: &[(u32, u32)], now: Instant) -> Missed {
     let mut missed = Missed::default();
-    for number in numbers.filter(|n| !lost.iter().any(|l| l.contains(n))) {
+    for number in numbers.filter(|n| !lost.iter().any(|(a, b)| (a..b).contains(&n))) {
         missed.played(who(), number, now);
     }
     missed
@@ -50,9 +50,9 @@ fn only_what_is_missing_and_worth_hearing_is_offered() {
     let now = Instant::now();
     assert!(listener(0..500, &[], now).worth(now).is_empty());
     // The mixer has bridged that.
-    let mut bridged = listener(0..500, &[100..103], now);
+    let mut bridged = listener(0..500, &[(100, 103)], now);
     assert!(bridged.worth(now).is_empty() && !bridged.fetch(who().0, now));
-    let mut missed = listener(0..500, &[100..110, 130..140], now);
+    let mut missed = listener(0..500, &[(100, 110), (130, 140)], now);
     assert_eq!(missed.worth(now)[&7], Duration::from_millis(400));
     // As long as the speaker has it.
     assert!(missed.worth(now + T * 56).is_empty());
@@ -73,7 +73,7 @@ fn what_came_late_but_played_and_what_repeats_is_no_gap() {
 #[test]
 fn a_gap_is_asked_for_with_the_words_around_it() {
     let now = Instant::now();
-    let mut missed = listener(0..1000, &[300..350, 360..400, 800..810], now);
+    let mut missed = listener(0..1000, &[(300, 350), (360, 400), (800, 810)], now);
     assert!(missed.fetch(who().0, now));
     assert!(!missed.fetch(who().0, now), "twice at once");
     let wanted: Vec<u32> = (275..425).chain(775..835).collect();
@@ -152,7 +152,7 @@ fn both_ways_of_packing_come_back_as_sound() {
     let small: Vec<_> = (0..40).map(small).collect();
     let large: Vec<_> = (0..40).map(|n| packer.pack(&tone(n)).to_vec()).collect();
     for frames in [small, large] {
-        let mut missed = listener(0..200, &[100..110], now);
+        let mut missed = listener(0..200, &[(100, 110)], now);
         assert!(missed.fetch(who().0, now));
         let (_, question) = missed.questions().remove(0);
         let Message::Ask { run, first, .. } = question else {
@@ -182,12 +182,12 @@ fn both_ways_of_packing_come_back_as_sound() {
 #[test]
 fn silence_and_nothing_left_end_it() {
     let now = Instant::now();
-    let mut missed = listener(0..200, &[100..110], now);
+    let mut missed = listener(0..200, &[(100, 110)], now);
     assert!(missed.fetch(who().0, now));
     missed.questions();
     assert_eq!(missed.ended(now + T * 4), None);
     assert_eq!(missed.ended(now + PATIENCE), Some(Ended::Silent));
-    let mut missed = listener(0..200, &[100..110], now);
+    let mut missed = listener(0..200, &[(100, 110)], now);
     assert!(missed.fetch(who().0, now));
     for (_, question) in missed.questions() {
         if let Message::Ask { run, first, .. } = question {
