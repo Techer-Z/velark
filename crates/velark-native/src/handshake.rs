@@ -1,14 +1,11 @@
 //! The packets of the handshake, plus the stateless address-validation cookie.
 use crate::{
     noise::{self, Client, Finished, Server},
+    sha256::Hmac,
     time::{Duration, Instant},
     wire::{BASE_DATAGRAM, PKT_COOKIE, PKT_INIT, PKT_RESPONSE, Reader},
 };
-use ring::{
-    aead::{AES_256_GCM, Aad, LessSafeKey, NONCE_LEN, Nonce, UnboundKey},
-    hmac,
-    rand::{SecureRandom, SystemRandom},
-};
+use ring::aead::{AES_256_GCM, Aad, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
 use std::{
     collections::{HashSet, VecDeque},
     hash::Hash,
@@ -108,7 +105,7 @@ impl Keys {
 /// 32 bytes from the operating system.
 fn random() -> Option<Zeroizing<[u8; 32]>> {
     let mut bytes = Zeroizing::new([0; 32]);
-    SystemRandom::new().fill(&mut bytes[..]).ok()?;
+    velark_sys::random(&mut bytes[..]).ok()?;
     Some(bytes)
 }
 
@@ -487,12 +484,12 @@ fn octets(ip: IpAddr) -> [u8; 16] {
 
 /// Issues cookies bound to a source address without storing anything per client.
 pub(crate) struct CookieJar {
-    key: hmac::Key,
+    key: Hmac,
 }
 impl CookieJar {
     pub fn new(key: &[u8; 32]) -> Self {
         Self {
-            key: hmac::Key::new(hmac::HMAC_SHA256, key),
+            key: Hmac::new(key),
         }
     }
     fn input(from: SocketAddr, init: &Init<'_>, time: [u8; 4]) -> [u8; 34] {
@@ -506,22 +503,25 @@ impl CookieJar {
     }
     pub fn issue(&self, from: SocketAddr, init: &Init<'_>, secs: u32) -> [u8; COOKIE_REPLY] {
         let time = secs.to_be_bytes();
-        let tag = hmac::sign(&self.key, &Self::input(from, init, time));
+        let tag = self.key.sign(&[&Self::input(from, init, time)]);
         let mut out = [0; COOKIE_REPLY];
         out[0] = PKT_COOKIE;
         out[1..5].copy_from_slice(&init.cid.to_be_bytes());
         out[5..13].copy_from_slice(&init.nonce);
         out[13..17].copy_from_slice(&time);
-        out[17..].copy_from_slice(tag.as_ref());
+        out[17..].copy_from_slice(&tag[..]);
         out
     }
     pub fn valid(&self, from: SocketAddr, init: &Init<'_>, secs: u32) -> bool {
         let Some((time, tag)) = init.cookie.split_first_chunk::<4>() else {
             return false;
         };
+        let Some(tag) = tag.as_array() else {
+            return false;
+        };
         let age = secs.checked_sub(u32::from_be_bytes(*time));
         age.is_some_and(|a| a <= COOKIE_LIFETIME)
-            && hmac::verify(&self.key, &Self::input(from, init, *time), tag).is_ok()
+            && noise::equal(tag, &self.key.sign(&[&Self::input(from, init, *time)]))
     }
 }
 
