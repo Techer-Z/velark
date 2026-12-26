@@ -152,9 +152,12 @@ pub(crate) enum Command {
     Lose(u8),
     Unchecked(Ipv4Addr, Vec<u8>),
     Leave(oneshot::Sender<()>),
+    Shutdown(oneshot::Sender<()>),
 }
 
-/// Being in a network. Dropping it goes offline, [`Network::leave`] gives the address up.
+/// Being in a network. [`Network::shutdown`] goes offline and keeps our place,
+/// [`Network::leave`] gives it up. Dropping it also goes offline, but a program that ends
+/// right after may not get to say so.
 pub struct Network {
     pub(crate) commands: mpsc::Sender<Command>,
     pub(crate) events: Option<mpsc::Receiver<Event>>,
@@ -273,6 +276,13 @@ impl Network {
     pub async fn leave(self) {
         let (done, left) = oneshot::channel();
         if self.commands.send(Command::Leave(done)).await.is_ok() {
+            let _ = left.await;
+        }
+    }
+    /// Go offline, telling the others, and keep our place for next time.
+    pub async fn shutdown(self) {
+        let (done, left) = oneshot::channel();
+        if self.commands.send(Command::Shutdown(done)).await.is_ok() {
             let _ = left.await;
         }
     }

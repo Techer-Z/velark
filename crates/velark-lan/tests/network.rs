@@ -225,7 +225,8 @@ async fn kicked_banned_and_locked_out() {
         h.net.member(b.address()).is_none() && a.net.member(b.address()).is_none()
     })
     .await;
-    b.send(a.address(), b"still here?");
+    // His program may have closed its adapter already.
+    b.tap.send(&udp(b.address(), a.address(), b"still here?"));
     assert_eq!(a.read(SHORT), None);
 
     h.net.lock(true);

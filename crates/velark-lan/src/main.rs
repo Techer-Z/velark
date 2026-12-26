@@ -15,7 +15,7 @@ const USAGE: &str = "velark-lan create [--network NAME] [--password WORD] [--sub
 velark-lan join INVITE [--password WORD]
 velark-lan list | ping ADDRESS | invite | leave | stop
 velark-lan kick | ban | unban | approve | deny KEY
-velark-lan lock | unlock | allow tcp|udp PORT | guard tcp|udp PORT | online | offline
+velark-lan password NEW | lock | unlock | allow tcp|udp PORT | guard tcp|udp PORT | online | offline
 
 For create and join:
   --name NAME          how others see you
@@ -28,7 +28,9 @@ For create and join:
 The other commands speak to the program that runs with the same --state, and can also be
 typed into it.";
 
-const HOST_ONLY: [&str; 7] = ["kick", "ban", "unban", "approve", "deny", "lock", "unlock"];
+const HOST_ONLY: [&str; 8] = [
+    "kick", "ban", "unban", "approve", "deny", "lock", "unlock", "password",
+];
 /// The longest a command waits to be picked up.
 const PATIENCE: Duration = Duration::from_secs(5);
 
@@ -241,6 +243,8 @@ async fn run(arguments: &Arguments, invite: Option<&str>) -> Result<(), String> 
     let _ = std::fs::remove_file(&status);
     if removed {
         network.leave().await;
+    } else {
+        network.shutdown().await;
     }
     drop(tap);
     Ok(())
@@ -395,6 +399,10 @@ fn command(network: &Network, line: &str) -> Outcome {
                 }
                 Err(_) => "that is no port".into(),
             }
+        }
+        ["password", new] if new.len() <= 64 => {
+            network.set_password(new);
+            done()
         }
         ["leave"] => return Outcome::Leave,
         ["stop"] => return Outcome::Stop,

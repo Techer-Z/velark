@@ -278,6 +278,8 @@ struct Engine {
     joined: Option<oneshot::Sender<io::Result<Ipv4Addr>>>,
     /// Set to end the task.
     done: bool,
+    /// Who waits for the goodbyes to have been sent.
+    finished: Option<oneshot::Sender<()>>,
     tx: Box<[u8; MAX_DATAGRAM]>,
     started: Instant,
 }
@@ -450,6 +452,7 @@ impl Engine {
             status: status.clone(),
             joined: None,
             done: false,
+            finished: None,
             tx: Box::new([0; MAX_DATAGRAM]),
             started: now,
         };
@@ -531,6 +534,9 @@ impl Engine {
             self.endpoint.close(conn, 0);
         }
         self.flush(Instant::now());
+        if let Some(finished) = self.finished.take() {
+            let _ = finished.send(());
+        }
     }
 
     /// Send the datagram of `n` bytes in `tx` to `to`, which may stand for a member.
@@ -716,7 +722,12 @@ impl Engine {
             // It may be seen from a port that nobody announced.
             way.add(from);
         }
-        if self.by_address.len() < 4096 {
+        // Somebody who forges where a probe comes from must not take the host's place.
+        let host = match &self.role {
+            Role::Member(m) => self.ways.host == Some(from) || m.addresses.contains(&from),
+            Role::Host(_) => false,
+        };
+        if !host && self.by_address.len() < 4096 {
             self.by_address.insert(from, sender);
         }
     }
@@ -1508,12 +1519,11 @@ impl Engine {
                     self.flush(Instant::now());
                 }
                 self.done = true;
-                // The sender is dropped with the engine's goodbye still to come, so wait
-                // a moment for the message to be on its way.
-                tokio::spawn(async move {
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                    let _ = done.send(());
-                });
+                self.finished = Some(done);
+            }
+            Command::Shutdown(done) => {
+                self.done = true;
+                self.finished = Some(done);
             }
         }
     }

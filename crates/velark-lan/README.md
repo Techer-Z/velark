@@ -21,7 +21,7 @@ velark-lan join vln...
 
 The program stays in the foreground. Commands can be typed into it or given to it from a
 second terminal with the same `--state`: `list`, `ping ADDRESS`, `kick KEY`, `ban KEY`,
-`lock`, `approve KEY`, `allow tcp 445`, `offline`, `leave`, `stop`. `velark-lan help` lists
+`lock`, `password NEW`, `approve KEY`, `allow tcp 445`, `offline`, `leave`, `stop`. `velark-lan help` lists
 all of them. Running it again brings back the same network and the same addresses.
 
 `--no-adapter` takes part without an adapter and without any rights, to try the rest out.
@@ -110,13 +110,13 @@ between the threads of the adapter and of the network, not a real adapter or a r
 
 | one way | direct | by way of the host |
 | --- | --- | --- |
-| 1120 bytes, median | 104 us | 142 us |
-| 1120 bytes, 99th percentile | 1.6 ms | 0.6 ms |
-| 100 bytes, median | 119 us | 138 us |
-| 1120 bytes, packets/s | 116 000 (1.04 Gbit/s) | 90 000 (0.81 Gbit/s) |
-| 100 bytes, packets/s | 119 000 | 200 000 |
+| 1120 bytes, median | 102 to 104 us | 139 to 142 us |
+| 1120 bytes, 99th percentile | 0.24 to 1.6 ms | 0.29 to 0.63 ms |
+| 100 bytes, median | 97 to 119 us | 127 to 138 us |
+| 1120 bytes, packets/s | 116 000 to 143 000 (1.0 to 1.3 Gbit/s) | 90 000 to 100 000 (0.8 to 0.9 Gbit/s) |
+| 100 bytes, packets/s | 119 000 to 159 000 | 200 000 to 255 000 |
 
-The 99th percentiles vary between runs by more than the difference between the columns.
+Two runs, the first with other builds running on the computer.
 Throughput was measured by offering more than gets through; the rest is lost.
 
 The adapter has an MTU of **1120**, so that a packet fits one datagram that every path
