@@ -23,6 +23,44 @@ static class Test
         throw new Exception("this should have failed");
     }
 
+    /// With a buffer nothing is made for a message, except for one that is too long for it.
+    static void NoGarbage(Socket server, Socket client, uint session)
+    {
+        byte[] data = new byte[1000], buffer = new byte[1500];
+        Event e;
+        int sent = 0, got = 0, collected = 0;
+        long before = 0;
+        while (got < 6000)
+        {
+            // The first ones let everything be compiled and grow.
+            if (got >= 1000 && before == 0)
+            {
+                GC.Collect();
+                collected = GC.CollectionCount(0);
+                before = GC.GetTotalMemory(false);
+            }
+            while (sent < 6000 && sent < got + 50 && client.Send(session, 2, data)) sent++;
+            client.Poll(buffer, out e);
+            while (server.Poll(buffer, out e, 1))
+            {
+                if (e.Kind != EventKind.Message) continue;
+                if (e.Data != buffer || e.Length != 1000) Must(false, "in the buffer");
+                got++;
+            }
+        }
+        long made = GC.GetTotalMemory(false) - before;
+        Must(GC.CollectionCount(0) == collected && made < 100000, "no garbage, not " + made);
+
+        byte[] large = Enumerable.Range(0, 5000).Select(i => (byte)i).ToArray();
+        Must(client.Send(session, 2, large), "room for a large one");
+        do
+        {
+            client.Poll(buffer, out e);
+            server.Poll(buffer, out e, 1);
+        } while (e.Length == 0);
+        Must(e.Data != buffer && e.Data.SequenceEqual(large), "a large one");
+    }
+
     static int Main(string[] arguments)
     {
         Keys host = Keys.Generate(), guest = Keys.Generate();
@@ -64,6 +102,7 @@ static class Test
                     while (up && next < sent.Length && next < back + 12 && client.Send(session, 2, sent[next])) next++;
                     Thread.Sleep(1);
                 }
+                NoGarbage(server, client, session);
                 Must(client.Read(session, Stat.RttUs) > 0, "a round trip");
                 Must(client.PeerAddress(session) == server.LocalAddress, "the address");
                 Must(Fails(delegate { client.Send(session, 9, new byte[1]); }) == Error.UnknownChannel, "no channel 9");

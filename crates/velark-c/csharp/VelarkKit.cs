@@ -88,6 +88,8 @@ namespace Velark.Kit
         public EndReason Reason;
         /// <summary>Empty, but never null, for kinds without it.</summary>
         public byte[] Data;
+        /// <summary>How much of Data it is. All of it, unless Next was given a buffer.</summary>
+        public int Length;
         public string Name;
         /// <summary>Null for kinds without it.</summary>
         public byte[] Key;
@@ -133,7 +135,6 @@ namespace Velark.Kit
     {
         /// <summary>The member number of the server.</summary>
         public const uint Server = 0;
-        static readonly byte[] Nothing = new byte[0];
         IntPtr at;
 
         Node(IntPtr at) { this.at = at; }
@@ -178,11 +179,16 @@ namespace Velark.Kit
             return new Node(at);
         }
 
-        /// <summary>The next event, waiting up to waitMs for it. False if there was none.</summary>
-        public bool Next(out NodeEvent e, uint waitMs = 0)
+        /// <summary>The next event, waiting up to waitMs for it. False if there was none. Its
+        /// data gets an array of its own, which is work for the garbage collector.</summary>
+        public bool Next(out NodeEvent e, uint waitMs = 0) { return Next(null, out e, waitMs); }
+        /// <summary>The same without garbage: the data is written to the start of your buffer,
+        /// which is then e.Data, until you use the buffer again. Only what is longer than the
+        /// buffer gets an array of its own. So always read the first e.Length bytes of e.Data.</summary>
+        public bool Next(byte[] buffer, out NodeEvent e, uint waitMs = 0)
         {
             NativeKit.RawEvent raw;
-            e = new NodeEvent { Data = Nothing, Name = "" };
+            e = new NodeEvent { Data = buffer ?? Native.Nothing, Name = "" };
             if (Native.Check(NativeKit.velark_node_next(Open(), waitMs, out raw)) == 0) return false;
             e.Kind = (NodeEventKind)raw.Kind;
             e.Error = (Error)raw.Error;
@@ -198,19 +204,13 @@ namespace Velark.Kit
             e.Method = raw.Method;
             e.Reason = (EndReason)raw.Reason;
             e.Code = raw.Code;
-            e.Data = Copy(raw.Data, raw.Length);
-            e.Name = Encoding.UTF8.GetString(Copy(raw.Name, raw.NameLength));
-            if (e.Kind == NodeEventKind.Connected || e.Kind == NodeEventKind.JoinRequest) e.Key = raw.Key;
+            e.Data = Native.Take(raw.Data, raw.Length, buffer, out e.Length);
+            int length;
+            byte[] name = Native.Take(raw.Name, raw.NameLength, null, out length);
+            if (length > 0) e.Name = Encoding.UTF8.GetString(name);
+            if (e.Kind == NodeEventKind.Connected || e.Kind == NodeEventKind.JoinRequest) e.Key = raw.Key.ToArray();
             GC.KeepAlive(this);
             return true;
-        }
-        static byte[] Copy(IntPtr from, UIntPtr size)
-        {
-            int length = checked((int)size.ToUInt64());
-            if (length == 0) return Nothing;
-            byte[] data = new byte[length];
-            Marshal.Copy(from, data, 0, length);
-            return data;
         }
 
         public string LocalAddress
@@ -241,7 +241,7 @@ namespace Velark.Kit
         public uint Join(string name, byte[] ticket = null)
         {
             byte[] text = Encoding.UTF8.GetBytes(name);
-            if (ticket == null) ticket = Nothing;
+            if (ticket == null) ticket = Native.Nothing;
             uint request;
             Check(NativeKit.velark_node_join(Open(), text, Size(text), ticket, Size(ticket), out request));
             return request;
@@ -353,7 +353,7 @@ namespace Velark.Kit
             public UIntPtr Length;
             public IntPtr Name;
             public UIntPtr NameLength;
-            [MarshalAs(UnmanagedType.ByValArray, SizeConst = 32)] public byte[] Key;
+            public Native.RawKey Key;
         }
 
         [DllImport(Library, CallingConvention = C)] internal static extern IntPtr velark_node_config_new(byte[] secret);
