@@ -2,7 +2,7 @@
 
 A framework on top of [`velark-native`](../velark-native/README.md) for applications in which several people share something live. The [design](../../docs/framework.md) describes the whole plan.
 
-**Rooms, calls, shared state and streams are built. Dialing again after a lost session is not.** Nodes connect, agree on a version and notice when the other side leaves. Clients join rooms and talk in them, and both sides can ask each other for something and get an answer. The server gives a room values, and every member ends up with them. Members open voice and video streams, which the server passes on to the others.
+**Rooms, calls, shared state and streams are built, and a client dials again after a lost session.** Nodes connect, agree on a version and notice when the other side leaves. Clients join rooms and talk in them, and both sides can ask each other for something and get an answer. The server gives a room values, and every member ends up with them. Members open voice and video streams, which the server passes on to the others. Both sides learn how good the connection is, and a sender of video learns what bit rate it can have.
 
 ```rust,no_run
 use velark_kit::{Event, Identity, Limits, Node};
@@ -51,6 +51,34 @@ guest.close().await;
 
 `StreamKind::Data` hands over every piece as soon as it arrives, up to 16 KiB less 21 bytes. A piece may be missing or come after a later one; `Frame::number` tells the order. `open_stream` fails with `Unsupported` if the server is older than this, and members with an older version do not hear of the stream.
 
+## Video and how good the connection is
+
+```rust,no_run
+use std::time::Duration;
+use velark_kit::{Event, FrameKind, Node, Room, StreamKind};
+
+# async fn example(mut node: Node, room: Room) -> Result<(), Box<dyn std::error::Error>> {
+let camera = room.open_stream(StreamKind::Video).await?;
+let mut key = true;
+loop {
+    let kind = if std::mem::take(&mut key) { FrameKind::Key } else { FrameKind::Delta };
+    // Encode for `camera.bitrate()` bits a second.
+    camera.push_video(Duration::from_millis(0), kind, &[0; 1000])?;
+    match node.next().await? {
+        Event::Bitrate { bits_per_second, .. } => println!("encode at {bits_per_second}"),
+        Event::KeyFrameWanted { .. } => key = true,
+        Event::Quality { quality, .. } => println!("connection is {:?}", quality.grade),
+        _ => {}
+    }
+}
+# }
+```
+
+* **Bit rate.** `Stream::bitrate` is what the way to the server and on to the listeners can carry, between `Limits::video_floor` and `video_ceiling` (0.1 and 8 Mbit/s; it starts at 1 Mbit/s). It falls fast and rises slowly, about 8 % a second. The slowest fifth of the listeners is left out, see [the design](../../docs/framework.md#bit-rate). The server has to be new enough, else only the way to the server counts.
+* **Frames that build on others.** Send them with `push_video` and nobody is shown a delta frame whose reference is missing. Answer `KeyFrameWanted` with a key frame. Plain `push` works as before.
+* **Quality.** `Node::quality(peer)`, or `server_quality` on a client, gives round trip, its variation, loss and drops of the last five seconds, and a grade: good, fair or poor. `Event::Quality` says when the grade changes. Loss is of what this side sends, so a client that only watches learns little from it.
+* **Incoming streams.** `room.stream_stats(member, stream)` counts frames played, late, lost and held back, and gives the delay of the jitter buffer.
+
 ## Files, pictures and everything else that is large
 
 A room message holds 64,000 bytes and a call 60,000. For more there are pipes. A pipe carries bytes of any number between a client and the server, either way, while you still make them or read them.
@@ -85,6 +113,44 @@ if let Event::Pipe(offer) = server.next().await? {
 
 Simulated, one pipe on a line without loss: 9.2 of 10 Mbit/s at a round trip of 40 ms, 47 of 50 at 20 ms, 38 of 50 at 100 ms.
 
+## Losing the connection
+
+A client that loses its session dials again by itself and joins its rooms again, with the same tickets. The application has to do little:
+
+```rust,no_run
+use velark_kit::{Error, Event, Node, Room, StreamKind};
+
+# async fn example(mut node: Node, mut room: Room) -> Result<(), Box<dyn std::error::Error>> {
+let mut mic = Some(room.open_stream(StreamKind::Voice).await?);
+loop {
+    match node.next().await {
+        // Calls in flight end as `Unknown`. Until `Rejoined`, the old `Room` fails.
+        Ok(Event::Disconnected { .. }) => mic = None,
+        Ok(Event::Rejoined { room: new, .. }) => {
+            room = new; // We are a new member. `room.me()` has the new id.
+            mic = Some(room.open_stream(StreamKind::Voice).await?);
+        }
+        // The state is current again. What changed was reported before this.
+        Ok(Event::Resynced { .. }) => {}
+        // The server did not let us back in.
+        Ok(Event::RejoinFailed { error, .. }) => return Err(error.into()),
+        // No more dialing: ended on purpose, or `Limits::reconnect` ran out.
+        Err(Error::Ended(reason)) => return Err(format!("over: {reason:?}").into()),
+        Err(error) => return Err(error.into()),
+        Ok(_) => {}
+    }
+}
+# }
+```
+
+* It dials again after a lost or slow session, one replaced by a newer one with the same key, and a server that stopped. It does not if either application disconnected the other, the versions differ or the protocol was broken.
+* `Disconnected` says which it is: `reconnecting` is true on a client that is going to dial again. It may still give up later.
+* It gives up after `Limits::reconnect`: 5 minutes by default. Zero never dials again: `reconnecting` is false and there is no `Error::Ended`.
+* A session is only lost after 15 s of silence. A shorter outage does not end it.
+* Room messages that were on their way may or may not have arrived. Nothing is sent again.
+* The server sees a newcomer and decides again. If it has not noticed the loss yet, the old member is still there for a while.
+* Streams and pipes are not opened again.
+
 ## What to expect
 
 It has the limits of the engine: experimental, unaudited, and never tested on a real network.
@@ -101,9 +167,11 @@ It has the limits of the engine: experimental, unaudited, and never tested on a 
 | `sim.rs` | Runs several hubs over a simulated network that loses and reorders. For tests |
 | `rooms.rs` | Joining, leaving, and messages to everyone in a room |
 | `calls.rs` | Requests with an answer, which run at most once |
+| `reconnect.rs` | When a client dials again, and when it gives up |
 | `state.rs` | Values that every member of a room ends up with |
 | `pipes.rs` | Bytes of any number, and how much of them is on the way |
 | `streams.rs` | Voice and video frames that arrive in time or not at all |
 | `jitter.rs` | Plays voice evenly although it arrives unevenly |
+| `bitrate.rs`, `quality.rs`, `video.rs` | The advised bit rate, the grade of a connection, and frames that build on each other |
 
 A part sees a peer from `came` to `gone`, and only in between. Returning `Violation` disconnects the peer that sent the message.

@@ -2,26 +2,33 @@
 //! `node` can run it over a socket and `sim` over a simulated network.
 use crate::{
     calls::Calls,
-    event::{Event, Reason},
-    hello::{Agreed, HELLO, Hello, Limits, PATIENCE, WELCOME},
+    event::{Event, Reason, SHUTDOWN},
+    hello::{Agreed, HELLO, Hello, Limits, PATIENCE, REJOINS, WELCOME},
     part::{Out, Part, PeerId, Role, RoomId, Violation},
     pipes::Pipes,
+    quality::{EVERY, Meters},
+    reconnect::{Redial, Step},
     rooms::Rooms,
     state::State,
     streams::Streams,
     wire::{Area, Channel},
 };
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, VecDeque, hash_map::RandomState},
+    hash::BuildHasher,
     time::Instant,
 };
-use velark_native::{CloseReason, ConnId, PublicKey, SendError};
+use velark_native::{CloseReason, ConnId, PublicKey, SendError, Stats};
 
 /// What the driver has to do, in this order.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Action {
     Send(ConnId, Channel, Vec<u8>),
     Close(ConnId, u16),
+    /// Start a new session with the server. Report it with `connected`, or `failed`.
+    Dial,
+    /// The session ended for good and nothing will be dialed any more.
+    Stop(Reason),
 }
 
 struct Session {
@@ -37,6 +44,13 @@ struct Session {
 }
 
 pub(crate) struct Hub {
+    role: Role,
+    /// A client that dials again after a lost session.
+    redial: Option<Redial>,
+    /// The application has not seen yet that the session ended.
+    held: bool,
+    /// The latest session that was usable.
+    last_peer: Option<PeerId>,
     hello: Hello,
     sessions: HashMap<ConnId, Session>,
     announced: HashMap<PeerId, ConnId>,
@@ -51,6 +65,8 @@ pub(crate) struct Hub {
     /// Rooms whose earlier events the application shall not hear any more.
     forgotten: Vec<RoomId>,
     parts: Parts,
+    /// When the counters of the sessions are due to be looked at.
+    measure_at: Option<Instant>,
 }
 
 pub(crate) struct Parts {
@@ -59,22 +75,31 @@ pub(crate) struct Parts {
     pub calls: Calls,
     pub streams: Streams,
     pub pipes: Pipes,
+    pub meters: Meters,
 }
 impl Parts {
-    fn all(&mut self) -> [&mut dyn Part; 5] {
+    fn all(&mut self) -> [&mut dyn Part; 6] {
         [
             &mut self.rooms,
             &mut self.state,
             &mut self.calls,
             &mut self.streams,
             &mut self.pipes,
+            &mut self.meters,
         ]
     }
 }
 
 impl Hub {
     pub fn new(role: Role, limits: &Limits) -> Self {
+        let dials = role == Role::Client && !limits.reconnect.is_zero();
+        // Random without another dependency.
+        let seed = || RandomState::new().hash_one(0);
         Self {
+            role,
+            redial: dials.then(|| Redial::new(limits.reconnect, seed())),
+            held: false,
+            last_peer: None,
             hello: Hello::new(limits),
             sessions: HashMap::new(),
             announced: HashMap::new(),
@@ -90,7 +115,9 @@ impl Hub {
                 calls: Calls::new(role, limits),
                 streams: Streams::new(role, limits),
                 pipes: Pipes::new(role),
+                meters: Meters::default(),
             },
+            measure_at: None,
         }
     }
 
@@ -133,7 +160,7 @@ impl Hub {
         let (&kind, body) = message.split_first().ok_or(Violation)?;
         // A node of before these does not know the kinds.
         #[cfg(test)]
-        if self.hello.features == 0 && matches!(kind, 0x46 | 0x4f..) {
+        if self.hello.features == 0 && matches!(kind, 0x44..=0x46 | 0x4c..) {
             return Err(Violation);
         }
         let area = Area::of(kind, channel).ok_or(Violation)?;
@@ -189,6 +216,10 @@ impl Hub {
         s.announced = true;
         let (peer, key) = (s.peer, s.key);
         self.announced.insert(peer, conn);
+        self.last_peer = Some(peer);
+        if let Some(redial) = &mut self.redial {
+            redial.up(now);
+        }
         self.out.event(Event::Connected { peer, key });
         for part in self.parts.all() {
             part.came(now, peer, &agreed, &mut self.out);
@@ -200,18 +231,58 @@ impl Hub {
     pub fn closed(&mut self, now: Instant, conn: ConnId, reason: CloseReason) -> Reason {
         let engine = Reason::from_engine(reason);
         let Some(s) = self.sessions.remove(&conn) else {
+            // A dial that never got as far as a session.
+            if self.sessions.is_empty() {
+                self.failed(now, engine);
+            }
             return engine;
         };
         let reason = s.closing.unwrap_or(engine);
         if self.announced.remove(&s.peer).is_some() {
+            let reconnecting = self.redial.as_mut().is_some_and(|r| r.down(now, reason));
+            if reconnecting {
+                for (room, key) in self.parts.rooms.park() {
+                    self.parts.state.park(room, key);
+                }
+            } else {
+                self.stop(reason);
+            }
             for part in self.parts.all() {
                 part.gone(now, s.peer, &mut self.out);
             }
             let peer = s.peer;
-            self.out.event(Event::Disconnected { peer, reason });
+            self.out.event(Event::Disconnected {
+                peer,
+                reason,
+                reconnecting,
+            });
+        } else {
+            self.failed(now, reason);
         }
         self.settle(now, Some(s.peer));
         reason
+    }
+
+    /// A dial led nowhere.
+    pub fn failed(&mut self, now: Instant, reason: Reason) {
+        let again = self.redial.as_mut().map(|r| r.failed(now, reason));
+        if again == Some(false) {
+            self.stop(reason);
+        }
+    }
+
+    /// Dial no more, and drop what was kept for the next session.
+    fn stop(&mut self, reason: Reason) {
+        if self.redial.take().is_some() {
+            self.parts.rooms.forget_rejoins();
+            self.parts.state.forget_parked();
+            self.actions.push_back(Action::Stop(reason));
+        }
+    }
+
+    /// Whether dialing has to wait for the application.
+    pub fn hold(&mut self, held: bool) {
+        self.held = held;
     }
 
     /// A gap ends a reliable session. Media may drop and state will be
@@ -246,6 +317,7 @@ impl Hub {
 
     /// The peer makes more happen than the application keeps up with.
     pub fn overrun(&mut self, peer: PeerId) {
+        self.parts.state.lose_track();
         if let Some(&conn) = self.announced.get(&peer) {
             self.close(conn, Reason::Slow);
         }
@@ -266,12 +338,22 @@ impl Hub {
     pub fn disconnect(&mut self, peer: PeerId, code: u8) {
         if let Some(&conn) = self.announced.get(&peer) {
             self.end(conn, Reason::Local, code.into());
+        } else if self.last_peer == Some(peer) && self.redial.as_ref().is_some_and(Redial::lost) {
+            // It was lost while we asked, and we do not want it back.
+            self.stop(Reason::Local);
         }
     }
     pub fn disconnect_all(&mut self) {
-        let all: Vec<_> = self.sessions.keys().copied().collect();
-        for conn in all {
-            self.close(conn, Reason::Local);
+        self.redial = None;
+        let all: Vec<_> = self.sessions.iter().map(|(&c, s)| (c, s.agreed)).collect();
+        for (conn, agreed) in all {
+            // Tells a client that it may come back, unlike `disconnect`.
+            let rejoins = agreed.is_some_and(|a| a.features & REJOINS != 0);
+            let code = match self.role {
+                Role::Server if rejoins => SHUTDOWN,
+                _ => 0,
+            };
+            self.end(conn, Reason::Local, code);
         }
     }
     pub fn sessions(&self) -> usize {
@@ -279,6 +361,23 @@ impl Hub {
     }
 
     // ---- time and results ----
+
+    /// Look at the counters of every session, if it is time: `stats` gets them from the
+    /// engine. To be called before `tick`, which says when to come back.
+    pub fn measure(&mut self, now: Instant, mut stats: impl FnMut(ConnId) -> Option<Stats>) {
+        if self.measure_at.is_some_and(|at| now < at) || self.announced.is_empty() {
+            return;
+        }
+        self.measure_at = Some(now + EVERY);
+        for (&peer, &conn) in &self.announced {
+            if let Some(stats) = stats(conn) {
+                self.parts.meters.sample(peer, &stats, &mut self.out);
+                self.parts.streams.measured(now, peer, &stats);
+            }
+        }
+        self.parts.streams.advise(now, &mut self.out);
+        self.settle(now, None);
+    }
 
     /// Returns when to call this again.
     pub fn tick(&mut self, now: Instant) -> Option<Instant> {
@@ -293,7 +392,24 @@ impl Hub {
                 self.close(conn, Reason::Violation);
             }
         }
-        let mut next = self.young.front().map(|y| y.0);
+        let ready = !self.held;
+        match self.redial.as_mut().and_then(|r| r.tick(now, ready)) {
+            Some(Step::Dial) => self.actions.push_back(Action::Dial),
+            Some(Step::GiveUp(reason)) => {
+                let young: Vec<_> = self.sessions.keys().copied().collect();
+                for conn in young {
+                    self.close(conn, Reason::Local);
+                }
+                self.stop(reason);
+            }
+            None => {}
+        }
+        let wake = self.redial.as_ref().and_then(|r| r.wake(ready));
+        let measure = self.measure_at.filter(|_| !self.announced.is_empty());
+        let mut next = [self.young.front().map(|y| y.0), wake, measure]
+            .into_iter()
+            .flatten()
+            .min();
         for part in self.parts.all() {
             next = [next, part.tick(now, &mut self.out)]
                 .into_iter()
@@ -336,6 +452,10 @@ impl Hub {
                 }
             }
         }
+        // After the moves, which make the memberships that these are about.
+        for carry in self.parts.rooms.take_carried() {
+            self.parts.state.carry(carry);
+        }
         for room in self.out.forget.drain(..) {
             self.events.retain(|(_, e)| e.room() != Some(room));
             self.out.events.retain(|e| e.room() != Some(room));
@@ -354,11 +474,23 @@ impl Hub {
 
 #[cfg(test)]
 impl Hub {
+    pub fn seed(&mut self, seed: u64) {
+        if let Some(redial) = &mut self.redial {
+            redial.seed(seed);
+        }
+    }
+    /// Whether this names a room that we are no longer in.
+    pub fn stale(&self, room: &crate::Room) -> bool {
+        self.parts.rooms.stale(room.id, room.handle.era())
+    }
+    pub fn all_conns(&self) -> Vec<ConnId> {
+        self.sessions.keys().copied().collect()
+    }
     /// Claim to take larger messages than any node does.
     pub fn boast(&mut self, message: u32) {
         self.hello.message = message;
     }
-    /// Pretend to be from before there were any.
+    /// Pretend to know no optional abilities, as a node of before them does.
     pub fn without_features(&mut self) {
         self.hello.features = 0;
     }
