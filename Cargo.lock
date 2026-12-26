@@ -4964,6 +4964,8 @@ dependencies = [
 name = "velark-c"
 version = "0.1.0"
 dependencies = [
+ "tokio",
+ "velark-kit",
  "velark-native",
 ]
 
