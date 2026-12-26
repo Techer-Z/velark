@@ -957,3 +957,87 @@ fn report_changes() {
         }
     });
 }
+
+/// A transfer and a small message every 10 ms on a line that drops to `part` of its rate:
+/// for how many ms after that the small ones are more than 40 ms late, the latest, and how
+/// much of the line the transfer used in the 5 s after, in percent.
+fn after_a_drop(link: Link, part: f64, seed: u64) -> [f64; 3] {
+    let channels = [
+        ChannelConfig::reliable(1).window(2048).queue_bytes(4 << 20),
+        ChannelConfig::unordered(2).priority(0),
+    ];
+    let mut net = Net::new(&channels, link, seed);
+    let (mut i, mut sent, mut before) = (0, vec![], 0);
+    let got = |net: &Net| -> usize {
+        let bulk = net.inbox[1].iter().filter(|m| m.channel == 1);
+        bulk.map(|m| m.len).sum()
+    };
+    for step in 0..1000 {
+        while net.send(0, 1, &numbered(i, 1100)) {
+            i += 1;
+        }
+        if step == 500 {
+            net.link.rate = link.rate.map(|r| r * part);
+            before = got(&net);
+        }
+        net.send(0, 2, &numbered(step, 40));
+        sent.push(net.now);
+        net.run_for(10 * MS);
+    }
+    let could = link.rate.unwrap() * part * 5.0;
+    let used = (got(&net) - before) as f64 / could * 100.0;
+    let (mut until, mut latest) = (0.0, 0.0f64);
+    for m in &net.inbox[1] {
+        if m.channel != 2 || m.number < 500 {
+            continue;
+        }
+        let took = m.at.saturating_duration_since(sent[m.number as usize]);
+        let late = took.saturating_sub(link.delay).as_secs_f64() * 1e3;
+        latest = latest.max(late);
+        if late > 40.0 {
+            until = f64::max(until, f64::from(m.number - 500) * 10.0);
+        }
+    }
+    [until, latest, used]
+}
+/// It was 4.5 s: a round lasts as long as the queue, and steering waited for its end.
+#[test]
+fn messages_are_soon_in_time_again_after_a_drop() {
+    let link = Link {
+        rate: Some(6.25e6),
+        queue: 100 * MS,
+        ..Link::clean(20 * MS)
+    };
+    let [until, _, used] = after_a_drop(link, 0.2, 1);
+    assert!(until < 1000.0 && used > 90.0, "{until} {used}");
+}
+#[test]
+#[ignore = "benchmark"]
+fn report_drops() {
+    println!("| Mbit/s | RTT ms | queue ms | drops to | late for ms | latest ms | used % |");
+    println!("|--:|--:|--:|--:|--:|--:|--:|");
+    let row = |(rate, rtt): (f64, u32), queue: u32, part: f64| {
+        let link = Link {
+            rate: Some(rate / 8.0 * 1e6),
+            queue: queue * MS,
+            ..Link::clean(rtt * MS / 2)
+        };
+        let runs = [1, 2, 3, 4, 5].map(|seed| after_a_drop(link, part, seed));
+        let [until, latest, used] = [0, 1, 2].map(|i| runs.iter().map(|r| r[i]).sum::<f64>() / 5.0);
+        let to = rate * part;
+        format!("| {rate} | {rtt} | {queue} | {to} | {until:.0} | {latest:.0} | {used:.0} |")
+    };
+    std::thread::scope(|s| {
+        let mut threads = vec![];
+        for line in [(5.0, 40), (20.0, 20), (50.0, 40), (100.0, 10), (50.0, 150)] {
+            for queue in [100, 300, 1000] {
+                for part in [0.5, 0.2, 0.1] {
+                    threads.push(s.spawn(move || row(line, queue, part)));
+                }
+            }
+        }
+        for t in threads {
+            println!("{}", t.join().unwrap());
+        }
+    });
+}
