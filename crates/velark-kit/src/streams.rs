@@ -141,6 +141,18 @@ impl StreamKind {
 /// Names one stream of a member. The member does not use it again.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct StreamId(pub(crate) u16);
+impl StreamId {
+    /// To name it in a message of your own. Only the member it belongs to gives it a meaning.
+    pub fn get(self) -> u16 {
+        self.0
+    }
+}
+/// From the number that `get` gave.
+impl From<u16> for StreamId {
+    fn from(id: u16) -> Self {
+        Self(id)
+    }
+}
 
 /// Who hears a member. Nobody hears themselves, whatever the route says.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -214,6 +226,11 @@ impl Stream {
     }
     pub fn kind(&self) -> StreamKind {
         self.kind
+    }
+    /// The `Frame::number` that the next push gets. For who keeps what they sent, to give it
+    /// again to somebody who lost it.
+    pub fn next_number(&self) -> u32 {
+        self.next.load(Relaxed)
     }
     /// Send one encoded unit that was captured at `captured_at` of your own clock. Never
     /// waits: if the node is busy the frame is dropped.
@@ -394,12 +411,14 @@ fn listeners(route: Route) -> Listeners {
 
 struct Member {
     peer: PeerId,
+    era: u32,
     heard_by: Listeners,
 }
 
 /// A stream of a client, as the server knows it.
 struct Source {
     room: RoomId,
+    era: u32,
     member: MemberId,
     kind: StreamKind,
     heard_by: Option<Listeners>,
@@ -856,10 +875,14 @@ impl Streams {
         let Some(&member) = self.seats.get(&(peer, room)) else {
             return;
         };
+        let Some(era) = self.members.get(&(room, member)).map(|m| m.era) else {
+            return;
+        };
         let speaker = self.speakers.entry(peer).or_default();
         let muted = !SERVER_OPENS.take(&mut speaker.spent, now);
         let source = Source {
             room,
+            era,
             member,
             kind,
             heard_by: None,
@@ -881,7 +904,7 @@ impl Streams {
             }
         }
         out.event(Event::StreamOpened {
-            room: self.room(room, 0),
+            room: self.room(room, era),
             from: member,
             stream: StreamId(id),
             kind,
@@ -947,7 +970,7 @@ impl Streams {
             }
         }
         out.event(Event::StreamClosed {
-            room: self.room(room, 0),
+            room: self.room(room, source.era),
             from: member,
             stream: StreamId(id),
         });
@@ -1234,11 +1257,16 @@ impl Streams {
 
     fn entered(&mut self, m: Membership, out: &mut Out) {
         let Membership {
-            peer, room, member, ..
+            peer,
+            room,
+            member,
+            era,
+            ..
         } = m;
         self.seats.insert((peer, room), member);
         let new = Member {
             peer,
+            era,
             heard_by: None,
         };
         self.members.insert((room, member), new);

@@ -35,6 +35,11 @@ const _: () = assert!(MOST_WINDOW < PIPES_WAITING);
 /// All channels together.
 pub(crate) const SESSION_WAITING: usize = 2 << 20;
 
+/// Segments of room messages that every version takes, and those that a peer with
+/// `hello::LONG_WAYS` takes: enough for 45 Mbit/s at 100 ms.
+const USUAL: usize = 128;
+pub(crate) const MANY: usize = 512;
+
 /// Both sides must use the same.
 pub(crate) fn channels() -> Vec<ChannelConfig> {
     use Channel::*;
@@ -48,7 +53,9 @@ pub(crate) fn channels() -> Vec<ChannelConfig> {
         reliable(Messages)
             .max_message(MAX_ROOM_MESSAGE)
             .priority(64)
-            .queue_bytes(MESSAGES_WAITING),
+            .queue_bytes(MESSAGES_WAITING)
+            .window(USUAL)
+            .accept(MANY),
         unordered(Voice, 150)
             .max_message(2 * KB)
             .priority(16)
@@ -62,12 +69,11 @@ pub(crate) fn channels() -> Vec<ChannelConfig> {
             .priority(96)
             .queue_bytes(512 * KB),
         reliable(Bulk).max_message(MAX_ROOM_MESSAGE).priority(160),
-        // Enough segments for 45 Mbit/s at 100 ms.
         reliable(Pipes)
             .max_message(CHUNK + 5)
             .priority(192)
             .queue_bytes(PIPES_WAITING)
-            .window(512),
+            .window(MANY),
         unordered(Data, 150)
             .max_message(16 * KB)
             .priority(40)

@@ -11,13 +11,13 @@ default = ["tokio"]
 tokio = ["dep:tokio"]
 
 [dependencies]
-ring = "0.17.14"
 tokio = { version = "1", features = ["net", "rt", "time", "macros"], optional = true }
 velark-sys = { path = "../velark-sys" }
 
 [dev-dependencies]
 velark = { path = "../.." }
 bytes = "1"
+ring = "0.17.14"
 quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring", "bloom"] }
 rcgen = { version = "0.14", default-features = false, features = ["ring"] }
 
@@ -30,9 +30,17 @@ name = "load"
 required-features = ["tokio"]
 
 [[example]]
+name = "path"
+required-features = ["tokio"]
+
+[[example]]
 name = "memory"
 # Its tests assert the bounds that it measures.
 test = true
+
+[[test]]
+name = "ipv6"
+required-features = ["tokio"]
 
 [[test]]
 name = "loopback"
