@@ -75,7 +75,7 @@ jobs:
       - name: Need nothing else on Windows
         if: runner.os == 'Windows'
         run: echo "RUSTFLAGS=-C target-feature=+crt-static" >> "$GITHUB_ENV"
-      - run: cargo +stable build --locked --release -p velark-app -p velark-voice -p velark-share -p velark-lan -p velark-probe -p velark-c
+      - run: cargo +stable build --locked --release -p velark-app -p velark-voice -p velark-share -p velark-lan -p velark-probe -p velark-c --features velark-c/kit
       - run: cargo +stable build --locked --release -p velark-kit --example room
       - name: See that they run
         run: |
@@ -126,8 +126,8 @@ jobs:
           # Python and C# and an example.
           sdk="$pack/sdk"
           mkdir "$sdk"
-          cp "target/release/$LIBRARY" crates/velark-c/README.md crates/velark-c/include/velark.h \
-            crates/velark-c/python/velark.py crates/velark-c/csharp/Velark.cs crates/velark-c/examples/echo.c "$sdk/"
+          cp "target/release/$LIBRARY" crates/velark-c/README.md crates/velark-c/include/velark*.h \
+            crates/velark-c/python/velark*.py crates/velark-c/csharp/Velark*.cs crates/velark-c/examples/{echo,room}.c "$sdk/"
           if [ "$RUNNER_OS" = Windows ]; then
             cp target/release/velark_c.dll.lib target/release/velark_c.lib "$sdk/"
           else

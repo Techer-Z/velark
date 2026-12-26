@@ -9,6 +9,12 @@ Ready-made programs. No Rust needed.
 
 If in doubt, wear headphones. The README in the package says more.
 
+## New in 0.13.0
+
+* **Rooms, shared state, calls and streams from C, C++, C# and Python**, not only the bare engine. See `velark_kit.h`, `VelarkKit.cs` and `velark_kit.py` in `sdk`. Tested on one computer, not yet inside Unity, Unreal or Godot.
+* **Messages arrive sooner after a short dropout**, as on Wi-Fi. With dropouts of 300 ms and a round trip of 40 ms, the slowest 1 % took 704 ms instead of 760, where 681 is the best possible. It costs up to 10 % more data around long ones. Simulated.
+* **Connecting directly copes better with loss.** On a line that loses 10 % at a round trip of 20 ms, the slowest 1 % took 0.21 seconds instead of 0.51. Simulated.
+
 ## New in 0.12.0
 
 This one is about the engine.
