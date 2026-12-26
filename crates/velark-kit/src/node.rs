@@ -509,8 +509,12 @@ impl Node {
 
     /// Server only: admit the owner of `key` from now on. A session that it has as a stranger
     /// goes on and no longer counts as one. Every key takes memory until it is revoked.
-    pub async fn allow(&self, key: PublicKey) -> Result<(), Error> {
-        self.handle.ask(move |hub| hub.allow(key)).await
+    /// The future does not borrow the node, like those of `revoke` and `disconnect`.
+    pub fn allow(
+        &self,
+        key: PublicKey,
+    ) -> impl Future<Output = Result<(), Error>> + Send + 'static + use<> {
+        self.later(move |hub| hub.allow(key))
     }
 
     /// Server only: stop admitting the owner of `key`, end all its sessions and tell them
@@ -519,13 +523,28 @@ impl Node {
     ///
     /// Where `Limits::strangers` admits unknown keys, it can come back as one of them. Look
     /// at the key in `Event::Connected` there.
-    pub async fn revoke(&self, key: PublicKey, code: u8) -> Result<(), Error> {
-        self.handle.ask(move |hub| hub.revoke(key, code)).await
+    pub fn revoke(
+        &self,
+        key: PublicKey,
+        code: u8,
+    ) -> impl Future<Output = Result<(), Error>> + Send + 'static + use<> {
+        self.later(move |hub| hub.revoke(key, code))
     }
 
     /// End the session with a peer and tell it `code`. Does nothing if the peer has left.
-    pub async fn disconnect(&self, peer: PeerId, code: u8) -> Result<(), Error> {
-        self.handle.ask(move |hub| hub.disconnect(peer, code)).await
+    pub fn disconnect(
+        &self,
+        peer: PeerId,
+        code: u8,
+    ) -> impl Future<Output = Result<(), Error>> + Send + 'static + use<> {
+        self.later(move |hub| hub.disconnect(peer, code))
+    }
+    fn later<F: FnOnce(&mut Hub) + Send + 'static>(
+        &self,
+        f: F,
+    ) -> impl Future<Output = Result<(), Error>> + Send + 'static + use<F> {
+        let handle = self.handle.clone();
+        async move { handle.ask(f).await }
     }
 
     /// Ask the server to do something, and wait at most `within`. Only for a client. The
