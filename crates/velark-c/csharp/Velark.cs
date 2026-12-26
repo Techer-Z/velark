@@ -17,7 +17,9 @@ namespace Velark
     }
     public enum ChannelSetting : uint
     {
-        Priority = 1, MaxMessage = 2, QueueBytes = 3, MaxAgeMs = 4, Window = 5, Ordered = 6, Repair = 7
+        Priority = 1, MaxMessage = 2, QueueBytes = 3, MaxAgeMs = 4, Window = 5, Ordered = 6, Repair = 7,
+        /// <summary>1 allows ConnectEarly. Both ends need it.</summary>
+        Early = 8
     }
     public enum Setting : uint
     {
@@ -165,6 +167,36 @@ namespace Velark
             GC.KeepAlive(config);
             Native.Check(code);
             return new Socket(at);
+        }
+
+        /// <summary>The same, faster for those who were here before: the message, of up to 1000
+        /// bytes or null for none, travels with the handshake. With the token of an earlier session
+        /// its answer takes one round trip and not two. Without one nothing is saved yet. Its
+        /// channel needs ChannelSetting.Early on both ends. CAREFUL: whoever steals the key of the
+        /// server can read such a message later, and can make them up. No secrets in it.</summary>
+        public static Socket ConnectEarly(Config config, string remote, byte[] key, byte channel,
+                                          byte[] message, out uint session, byte[] token = null,
+                                          string local = null)
+        {
+            if (token != null && token.Length != 36) throw new ArgumentException("a token has 36 bytes");
+            IntPtr at;
+            int length = message == null ? 0 : message.Length;
+            int code = Native.velark_connect_early(config.At, local, remote, Native.Key(key), token, channel,
+                                                   message, new UIntPtr((uint)length), out at, out session);
+            GC.KeepAlive(config);
+            Native.Check(code);
+            return new Socket(at);
+        }
+        /// <summary>For the next ConnectEarly to this server. It works once, for up to an hour. Null
+        /// if there is none: only connected sessions of ConnectEarly have one.</summary>
+        public byte[] Token(uint session)
+        {
+            byte[] token = new byte[36];
+            int code = Native.velark_resume_token(Open(), session, token);
+            GC.KeepAlive(this);
+            if (code == (int)Error.NotConnected) return null;
+            Native.Check(code);
+            return token;
         }
 
         /// <summary>The next event, waiting up to waitMs for it. False if there was none. Each
@@ -324,6 +356,8 @@ namespace Velark
         [DllImport(Library, CallingConvention = C)] internal static extern int velark_config_allow(IntPtr config, byte[] key);
         [DllImport(Library, CallingConvention = C, CharSet = CharSet.Ansi)] internal static extern int velark_listen(IntPtr config, string local, out IntPtr socket);
         [DllImport(Library, CallingConvention = C, CharSet = CharSet.Ansi)] internal static extern int velark_connect(IntPtr config, string local, string remote, byte[] key, out IntPtr socket, out uint session);
+        [DllImport(Library, CallingConvention = C, CharSet = CharSet.Ansi)] internal static extern int velark_connect_early(IntPtr config, string local, string remote, byte[] key, byte[] token, uint channel, byte[] data, UIntPtr length, out IntPtr socket, out uint session);
+        [DllImport(Library, CallingConvention = C)] internal static extern int velark_resume_token(IntPtr socket, uint session, [Out] byte[] token);
         [DllImport(Library, CallingConvention = C)] internal static extern void velark_free(IntPtr socket);
         [DllImport(Library, CallingConvention = C)] internal static extern int velark_poll(IntPtr socket, uint waitMs, out RawEvent e);
         [DllImport(Library, CallingConvention = C)] internal static extern int velark_send(IntPtr socket, uint session, uint channel, byte[] data, UIntPtr length);

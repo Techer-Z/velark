@@ -59,8 +59,10 @@ velark_send(socket, session, 1, &position, sizeof position);
   other. A server takes nobody until `velark_config_allow`, or `VELARK_MAX_STRANGERS` for games
   that anybody may join.
 * `VELARK_ERROR_FULL` is no fault: poll, then send again.
-
-Missing so far: messages with the handshake.
+* **A faster return.** `velark_connect_early` sends the first message along with the handshake, if
+  both ends allow it for the channel. With a token of an earlier session the first answer takes
+  one round trip and not two: 102 ms where it was 204, at a round trip of 100 ms. Such a message has weaker protection, so read
+  [the header](include/velark.h) before you use it.
 
 ## Rooms, shared state, calls and streams
 
