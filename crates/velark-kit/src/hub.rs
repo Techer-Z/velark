@@ -24,6 +24,8 @@ use velark_native::{CloseReason, ConnId, PublicKey, SendError, Stats};
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Action {
     Send(ConnId, Channel, Vec<u8>),
+    /// Admit the owner of this key from now on, or no longer.
+    Admit(PublicKey, bool),
     Close(ConnId, u16),
     /// Start a new session with the server. Report it with `connected`, or `failed`.
     Dial,
@@ -334,6 +336,24 @@ impl Hub {
         let result = f(&mut self.parts, now, &mut self.out);
         self.settle(now, None);
         result
+    }
+    /// Only a server admits anybody.
+    pub fn allow(&mut self, key: PublicKey) {
+        if self.role == Role::Server {
+            self.actions.push_back(Action::Admit(key, true));
+        }
+    }
+    pub fn revoke(&mut self, key: PublicKey, code: u8) {
+        if self.role != Role::Server {
+            return;
+        }
+        let theirs = self.sessions.iter().filter(|(_, s)| s.key == key);
+        // Also those that have not agreed on anything yet.
+        for conn in theirs.map(|(&conn, _)| conn).collect::<Vec<_>>() {
+            self.end(conn, Reason::Local, code.into());
+        }
+        // After the farewell, or the client would take it for an accident and dial again.
+        self.actions.push_back(Action::Admit(key, false));
     }
     pub fn disconnect(&mut self, peer: PeerId, code: u8) {
         if let Some(&conn) = self.announced.get(&peer) {
