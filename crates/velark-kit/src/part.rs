@@ -122,3 +122,18 @@ pub(crate) trait Part {
     /// having left it after this.
     fn gone(&mut self, _now: Instant, _peer: PeerId, _out: &mut Out) {}
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ids_survive_the_way_through_a_number() {
+        for id in [0, 1, u32::MAX] {
+            assert_eq!(MemberId::from(id).get(), id);
+            assert_eq!(u32::from(MemberId(id)), id);
+        }
+        assert_eq!(RoomId::from(7u16).get(), 7);
+        assert_eq!(u16::from(RoomId(7)), 7);
+    }
+}

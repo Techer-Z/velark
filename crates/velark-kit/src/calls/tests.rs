@@ -576,6 +576,8 @@ fn what_a_silent_caller_makes_us_hold_is_bounded() {
         let (peer, now, mut out) = (PeerId(1), Instant::now(), Out::default());
         let agreed = Agreed {
             calls: 1000,
+            state_keys: 0,
+            state_bytes: 0,
             ..agreed()
         };
         calls.came(now, peer, &agreed, &mut out);

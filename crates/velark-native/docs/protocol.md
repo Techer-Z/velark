@@ -11,7 +11,7 @@ for byte-level examples.
 
 ## Handshake
 
-`Noise_IK_25519_ChaChaPoly_BLAKE2s`, run by the `snow` crate. The client must
+`Noise_IK_25519_ChaChaPoly_BLAKE2s`, written in `src/noise`. The client must
 know the server's X25519 key in advance. The server only admits client keys on
 its allowlist. Private keys, trust and revocation are the application's job.
 It can also admit a limited number of [strangers](#strangers).
@@ -544,8 +544,10 @@ packet. Long-term private keys, the OS random source and both hosts are trusted.
 * Rekeying is a one-way ratchet. It limits key use and protects earlier epochs,
   but an attacker who steals a live secret can follow the session. Reconnect to
   get fresh Diffie-Hellman keys.
-* `ring` does not promise to erase expanded AES keys from memory, and `snow` keeps
-  its own copies until the handshake state is dropped.
+* All cryptography here is our own code: the handshake (X25519, ChaCha20-Poly1305, BLAKE2s),
+  the key derivation (SHA-256, HMAC, HKDF) and AES-256-GCM. It passes the published examples
+  and agrees with `ring`, and the handshake completes with `snow`, but nobody independent has
+  reviewed it, and that it runs in constant time is by construction, not measured.
 * Session ids and packet numbers are in the clear, so an observer can link
   packets, count them and see timing and sizes. `Config::padding` hides the length of
   messages, but not when they are sent, how many share a packet or how long pauses are.

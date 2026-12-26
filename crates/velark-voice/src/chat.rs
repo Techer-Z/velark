@@ -467,7 +467,7 @@ pub async fn serve(mut node: Node, say: Say) -> Result<(), Failure> {
                     let _ = ask.refuse(code).await;
                     continue;
                 }
-                let Ok((room, member)) = ask.accept().await else {
+                let Ok((room, member)) = ask.admit().await else {
                     continue;
                 };
                 for old in guests.values().filter(|g| g.name == name) {
@@ -2657,7 +2657,7 @@ mod tests {
                 match event {
                     Event::JoinRequest(ask) => {
                         let name = ask.ticket().to_vec();
-                        let (room, member) = ask.accept().await.unwrap();
+                        let (room, member) = ask.admit().await.unwrap();
                         if name != b"spy" {
                             room.set(member.get(), &name).await.unwrap();
                         }
@@ -2684,7 +2684,7 @@ mod tests {
         tokio::spawn(async move {
             while let Ok(event) = node.next().await {
                 if let Event::JoinRequest(ask) = event {
-                    let (room, _) = ask.accept().await.unwrap();
+                    let room = ask.accept().await.unwrap();
                     for n in 0..MOST_PEOPLE as u32 + 200 {
                         room.set(1000 + n, format!("g{n}").as_bytes())
                             .await

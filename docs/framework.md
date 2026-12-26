@@ -18,7 +18,7 @@ let mut node = Node::listen("0.0.0.0:7000".parse()?, identity, allowed, Limits::
 loop {
     match node.next().await? {
         Event::JoinRequest(ask) if may_enter(ask.key(), ask.room()) => {
-            let (room, member) = ask.accept().await?;
+            let (room, member) = ask.admit().await?;
             room.set(member.get(), b"here").await?;
         }
         Event::JoinRequest(ask) => ask.refuse(NOT_INVITED).await?,

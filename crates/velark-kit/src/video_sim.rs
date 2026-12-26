@@ -105,7 +105,7 @@ impl Call {
                     let (now, peer, serial) = (w.now, ask.0.peer, ask.0.serial);
                     let accept =
                         |p: &mut Parts, _, out: &mut Out| p.rooms.accept(peer, serial, out);
-                    room = Some(w.nodes[0].hub.with(now, accept).unwrap().0.id());
+                    room = Some(w.nodes[0].hub.with(now, accept).unwrap());
                     joined += 1;
                 }
             }
@@ -176,6 +176,10 @@ impl Call {
         self.w
             .run(Duration::from_micros(1_000_000 / FPS), |_| false);
         for event in std::mem::take(&mut self.w.nodes[SENDER].events) {
+            // The room that an event names must be the one we are in, or it is of no use.
+            if let Event::Bitrate { room, .. } | Event::KeyFrameWanted { room, .. } = &event {
+                assert!(!self.w.nodes[SENDER].hub.stale(room), "{event:?}");
+            }
             match event {
                 Event::Bitrate {
                     bits_per_second, ..
@@ -416,6 +420,18 @@ fn an_old_sender_is_told_nothing() {
     assert_eq!(call.w.nodes[SENDER].hub.sessions(), 1);
     // Only its own way, which is good, moves its rate.
     assert!(call.rate > 900_000, "{}", call.rate);
+}
+
+#[test]
+fn a_client_of_an_old_server_sends_plain_video() {
+    let mut call = Call::with_old(9, 2, Policy::Advised, &[0]);
+    call.play(5, true, |_, _| {});
+    assert!(
+        call.result().iter().all(|r| r.0 >= 90),
+        "{:?}",
+        call.result()
+    );
+    assert_eq!(call.w.nodes[SENDER].hub.sessions(), 1);
 }
 
 /// The requests for a key frame that reach the sender when `node` says `message`, many times.

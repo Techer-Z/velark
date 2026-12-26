@@ -13,13 +13,12 @@ use crate::{
         PKT_INIT, PKT_RESPONSE, PathToken,
     },
 };
-use ring::rand::{SecureRandom, SystemRandom};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     net::{IpAddr, SocketAddr},
     time,
 };
-use velark_sys::Zeroizing;
+use velark_sys::{Zeroizing, random};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const HANDSHAKE_RETRY: Duration = Duration::from_millis(250);
@@ -245,7 +244,6 @@ type Dial = (PublicKey, u32, [u8; 8]);
 /// A client, a server, or both, without any I/O.
 pub struct Endpoint {
     config: Config,
-    rng: SystemRandom,
     /// Datagrams beyond the base size may be tried.
     large: bool,
     cookies: CookieJar,
@@ -276,18 +274,10 @@ pub struct Endpoint {
     quick_credit: u32,
     credit_at: Instant,
     /// Handshakes of this second by host, so that none uses up the credit of all.
-    by_host: HashMap<IpAddr, u32>,
+    by_host: HashMap<u64, u32>,
     /// Makes ids and seeds repeatable in the fuzzer.
     #[cfg(test)]
     dice: std::cell::Cell<Option<u64>>,
-}
-/// The part of an address that one host cannot vary at will.
-fn host(ip: IpAddr) -> IpAddr {
-    match ip.to_canonical() {
-        // Networks hand out 64 bits to every subscriber.
-        IpAddr::V6(ip) => IpAddr::V6((u128::from(ip) >> 64 << 64).into()),
-        ip => ip,
-    }
 }
 
 impl Endpoint {
@@ -295,10 +285,9 @@ impl Endpoint {
         let clock = Clock::new(now);
         let now = clock.read(now);
         config.check()?;
-        let rng = SystemRandom::new();
         let (mut key, mut token_key) = ([0; 32], [0; 32]);
-        rng.fill(&mut key).map_err(|_| ConfigError::Random)?;
-        rng.fill(&mut token_key).map_err(|_| ConfigError::Random)?;
+        random(&mut key).map_err(|_| ConfigError::Random)?;
+        random(&mut token_key).map_err(|_| ConfigError::Random)?;
         Ok(Self {
             large: false,
             cookies: CookieJar::new(&key),
@@ -308,7 +297,6 @@ impl Endpoint {
                 DIAL_LIFETIME,
                 (DIAL_LIFETIME as usize + 3).saturating_mul(config.handshakes_per_second as usize),
             ),
-            rng,
             clock,
             started: now,
             entries: Vec::new(),
@@ -380,7 +368,7 @@ impl Endpoint {
             self.dice.set(Some(x));
             return Some(b);
         }
-        self.rng.fill(&mut b).ok()?;
+        random(&mut b).ok()?;
         Some(b)
     }
     /// Reserve a slot. The entry must be inserted immediately afterwards.
@@ -524,7 +512,7 @@ impl Endpoint {
         let now = self.clock.read(now);
         let nonce = self.random()?;
         let id = self.allocate()?;
-        let Ok(initiator) = Initiator::new(&self.config.identity, &peer, id.0, nonce, extension)
+        let Some(initiator) = Initiator::new(&self.config.identity, &peer, id.0, nonce, extension)
         else {
             self.release(id);
             return None;
@@ -828,7 +816,6 @@ impl Endpoint {
     /// stays on the old address and each packet earns one small challenge.
     /// Reordered packets from an old address are not `newest` and change nothing.
     fn track_path(&mut self, now: Instant, id: ConnId, from: SocketAddr, newest: bool) {
-        let rng = self.rng.clone();
         let Some(Entry {
             addr,
             kind: Kind::Open(s),
@@ -855,7 +842,7 @@ impl Endpoint {
             }
             probe if newest => {
                 let mut token = PathToken::default();
-                if rng.fill(&mut token).is_ok() {
+                if random(&mut token).is_ok() {
                     *probe = Some(Probe {
                         addr: from,
                         token,
@@ -1331,6 +1318,14 @@ impl Endpoint {
             next = next.min(self.due[i]);
         }
         self.block_due[block] = next;
+    }
+}
+
+/// What one customer of a provider usually has: an IPv4 address or an IPv6 /64 network.
+fn host(ip: IpAddr) -> u64 {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => u32::from(v4).into(),
+        IpAddr::V6(v6) => (u128::from(v6) >> 64) as u64,
     }
 }
 

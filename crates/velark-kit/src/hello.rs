@@ -40,6 +40,8 @@ pub(crate) const SEEN: u8 = 0x04;
 pub struct Limits {
     /// Sessions at the same time, 1 to 65535.
     pub sessions: usize,
+    /// How long a session lasts without a word from the peer, held to 1 to 60 seconds.
+    pub idle_timeout: Duration,
     /// Sessions at the same time with one key.
     pub sessions_per_key: usize,
     /// How many of the sessions may have keys that the server does not know. The
@@ -73,8 +75,6 @@ pub struct Limits {
     /// Clients: how long to keep dialing without a usable session after one was lost.
     /// Zero never dials again. A server does not use this.
     pub reconnect: Duration,
-    /// How long a session lasts without a word from the peer, held to 1 to 60 seconds.
-    pub idle_timeout: Duration,
     /// The lowest and the highest bit rate that is advised for a video stream, in bits a
     /// second.
     pub video_floor: u64,
@@ -84,6 +84,7 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             sessions: 1024,
+            idle_timeout: Duration::from_secs(15),
             sessions_per_key: 4,
             strangers: 0,
             strangers_per_address: 8,
@@ -98,7 +99,6 @@ impl Default for Limits {
             state_removals: 4096,
             state_rate: 20,
             reconnect: Duration::from_secs(300),
-            idle_timeout: Duration::from_secs(15),
             video_floor: 100_000,
             video_ceiling: 8_000_000,
         }
