@@ -4,4 +4,4 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT"
 publish = false
-description = "Millisecond timers on Windows for as long as a guard is held"
+description = "Millisecond timers and lossless waits for datagrams on Windows"
