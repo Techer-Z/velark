@@ -441,8 +441,10 @@ async fn a_restarted_host_is_found_again() {
     cut(&mut stream).await;
     assert_eq!(within(guest.next_event()).await, Some(Event::Disconnected));
     // Nobody is there: a program is turned away and not left to wait.
-    let mut early = TcpStream::connect(guest.tcp_addrs()[0]).await.unwrap();
-    let _ = within(early.read_u8()).await.unwrap_err();
+    // That can be as early as while it connects.
+    if let Ok(mut early) = within(TcpStream::connect(guest.tcp_addrs()[0])).await {
+        let _ = within(early.read_u8()).await.unwrap_err();
+    }
 
     let host = Host::start(shared).await.unwrap();
     assert_eq!(host.invite_for(invite.secret), invite);
