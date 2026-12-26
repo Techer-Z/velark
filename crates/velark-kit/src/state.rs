@@ -20,6 +20,7 @@ use crate::{
     handle::{Handle, Room},
     hello::Limits,
     part::{MemberId, Membership, Out, Part, PeerId, Role, RoomId, Violation},
+    rooms::Carry,
     wire::{Channel, MAX_ROOM_MESSAGE, Reader},
 };
 use std::{
@@ -86,27 +87,33 @@ impl std::error::Error for StateError {}
 impl Room {
     /// Give `key` a value that every member will end up with. Server only.
     pub async fn set(&self, key: u32, value: &[u8]) -> Result<(), StateError> {
-        let (room, value) = (self.id, value.to_vec());
-        let done = self
-            .handle
-            .with(move |parts, _, _| parts.state.set(room, key, &value));
-        done.await.map_err(|_| StateError::Closed)?
+        let value = value.to_vec();
+        self.on_state(move |state, room| state.set(room, key, &value))
+            .await
     }
     /// Take `key` away from every member. Server only.
     pub async fn remove(&self, key: u32) -> Result<(), StateError> {
-        let room = self.id;
-        let done = self
-            .handle
-            .with(move |parts, _, _| parts.state.remove(room, key));
-        done.await.map_err(|_| StateError::Closed)?
+        self.on_state(move |state, room| state.remove(room, key))
+            .await
     }
     /// The value of `key`, on a client as far as it has arrived.
     pub async fn get(&self, key: u32) -> Result<Option<Vec<u8>>, StateError> {
-        let room = self.id;
-        let value = self
-            .handle
-            .with(move |parts, _, _| parts.state.get(room, key).map(<[u8]>::to_vec));
-        value.await.map_err(|_| StateError::Closed)
+        self.on_state(move |state, room| Ok(state.get(room, key).map(<[u8]>::to_vec)))
+            .await
+    }
+    /// `Gone` for a `Room` whose room or session has ended.
+    async fn on_state<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut State, RoomId) -> Result<T, StateError> + Send + 'static,
+    ) -> Result<T, StateError> {
+        let (room, era) = (self.id, self.handle.era());
+        let done = self.handle.with(move |parts, _, _| {
+            if parts.rooms.stale(room, era) {
+                return Err(StateError::Gone);
+            }
+            f(&mut parts.state, room)
+        });
+        done.await.map_err(|_| StateError::Closed)?
     }
 }
 
@@ -476,6 +483,8 @@ impl Server {
 struct Map {
     values: BTreeMap<u32, Vec<u8>>,
     bytes: usize,
+    /// Reports of these values were thrown away before the application saw them.
+    unheard: bool,
 }
 impl Map {
     /// Returns true if this changed something.
@@ -516,6 +525,11 @@ struct Replica {
     applied: u64,
     map: Map,
     incoming: Option<Incoming>,
+    /// Joined again after a lost session, and `Resynced` is still to be said.
+    resync: bool,
+    /// While `resync`, after the first snapshot: keys whose value is still the one from
+    /// before the loss although the server has another by now.
+    stale: Option<BTreeSet<u32>>,
 }
 
 type Entry<'a> = (u32, u16, &'a [u8]);
@@ -544,6 +558,9 @@ struct Client {
     /// Parts of snapshots received in this session, wanted or not.
     got: u32,
     next_ask: Option<Instant>,
+    /// Values of rooms of a lost session that are to be joined again, by the key that
+    /// `rooms` gave them.
+    parked: BTreeMap<u32, Map>,
     /// Fills events until `Event::attach` gives them the real one.
     unattached: Handle,
 }
@@ -574,7 +591,7 @@ impl Client {
         let replica = Replica {
             room: Room {
                 id: m.room,
-                handle: self.unattached.clone(),
+                handle: self.unattached.at(m.era),
             },
             member: m.member,
             peer: m.peer,
@@ -582,6 +599,8 @@ impl Client {
             applied: 0,
             map: Map::default(),
             incoming: None,
+            resync: false,
+            stale: None,
         };
         self.rooms.insert(m.room, replica);
         self.next_ask.get_or_insert(now + ASK);
@@ -603,6 +622,9 @@ impl Client {
         };
         if replica.applied != 0 && base <= replica.applied && upto > replica.applied {
             for (key, length, value) in changes {
+                if let Some(stale) = &mut replica.stale {
+                    stale.remove(&key);
+                }
                 let value = (length != REMOVED).then_some(value);
                 if replica.map.put(key, value) {
                     let value = value.map(<[u8]>::to_vec);
@@ -624,6 +646,7 @@ impl Client {
                 }
             }
             replica.applied = upto;
+            say_resynced(replica, out);
         }
         self.ack(room, out);
         Ok(())
@@ -694,6 +717,14 @@ impl Client {
 fn install(caps: Caps, replica: &mut Replica, incoming: Incoming, out: &mut Out) {
     let room = &replica.room;
     let mut new = incoming.map;
+    if replica.resync {
+        // A later snapshot keeps some of what an earlier one already replaced.
+        let mut stale = incoming.kept.clone();
+        if let Some(before) = &replica.stale {
+            stale.retain(|key| before.contains(key));
+        }
+        replica.stale = Some(stale);
+    }
     for key in incoming.kept {
         if let Some(value) = replica.map.values.get(&key)
             && new.values.len() < caps.keys
@@ -708,13 +739,24 @@ fn install(caps: Caps, replica: &mut Replica, incoming: Incoming, out: &mut Out)
         out.event(Event::State { room, key, value });
     }
     for (&key, value) in &new.values {
-        if old.get(&key) != Some(value) {
+        if replica.map.unheard || old.get(&key) != Some(value) {
             let (room, value) = (room.clone(), Some(value.clone()));
             out.event(Event::State { room, key, value });
         }
     }
     replica.map = new;
     replica.applied = incoming.at;
+    say_resynced(replica, out);
+}
+
+/// Once nothing from before the loss is in the way.
+fn say_resynced(replica: &mut Replica, out: &mut Out) {
+    if replica.resync && replica.stale.as_ref().is_some_and(BTreeSet::is_empty) {
+        replica.resync = false;
+        replica.stale = None;
+        let room = replica.room.clone();
+        out.event(Event::Resynced { room });
+    }
 }
 
 // ---- the part ----
@@ -748,6 +790,7 @@ impl State {
                 nonce: 0,
                 got: 0,
                 next_ask: None,
+                parked: BTreeMap::new(),
                 unattached: Handle::new().0,
             }),
         })
@@ -775,6 +818,62 @@ impl State {
                 Ok(())
             }
             Side::Client(_) => Err(StateError::NotServer),
+        }
+    }
+
+    /// Keep the values of a room across the end of the session.
+    pub fn park(&mut self, room: RoomId, key: u32) {
+        if let Side::Client(c) = &mut self.0
+            && let Some(replica) = c.rooms.get_mut(&room)
+        {
+            c.parked.insert(key, std::mem::take(&mut replica.map));
+        }
+    }
+
+    /// The application is too slow, and values that it has not seen are thrown away. What
+    /// is removed is still told. So the next snapshot reports every value, which is simpler
+    /// than remembering which were lost, and no more than a join reports.
+    pub fn lose_track(&mut self) {
+        if let Side::Client(c) = &mut self.0 {
+            let maps = c.rooms.values_mut().map(|r| &mut r.map);
+            maps.chain(c.parked.values_mut())
+                .for_each(|map| map.unheard = true);
+        }
+    }
+
+    /// Called after the parts have heard of the new membership.
+    pub fn carry(&mut self, carry: Carry) {
+        let Side::Client(c) = &mut self.0 else {
+            return;
+        };
+        match carry {
+            Carry::Adopt { room, key } => {
+                let map = c.parked.remove(&key).unwrap_or_default();
+                if let Some(replica) = c.rooms.get_mut(&room) {
+                    // The first snapshot is compared with these, so that only what
+                    // differs is reported.
+                    replica.map = map;
+                    replica.resync = true;
+                    replica.stale = None;
+                }
+            }
+            Carry::Forget { key } => {
+                c.parked.remove(&key);
+            }
+        }
+    }
+
+    pub fn forget_parked(&mut self) {
+        if let Side::Client(c) = &mut self.0 {
+            c.parked.clear();
+        }
+    }
+
+    #[cfg(test)]
+    pub fn parked(&self) -> usize {
+        match &self.0 {
+            Side::Server(_) => 0,
+            Side::Client(c) => c.parked.len(),
         }
     }
 
@@ -908,6 +1007,7 @@ mod tests {
                 room: ROOM,
                 peer,
                 member,
+                era: 0,
                 inside,
             };
             let now = self.w.now;
@@ -949,7 +1049,9 @@ mod tests {
             for (node, seen) in self.w.nodes.iter_mut().zip(&mut self.seen).skip(1) {
                 for event in node.events.drain(..) {
                     let Event::State { key, value, .. } = event else {
-                        assert!(matches!(event, Event::Connected { .. }), "{event:?}");
+                        let known =
+                            matches!(event, Event::Connected { .. } | Event::Quality { .. });
+                        assert!(known, "{event:?}");
                         continue;
                     };
                     match value {
@@ -1179,6 +1281,7 @@ mod tests {
             room: ROOM,
             peer,
             member: MemberId(member),
+            era: 0,
             inside,
         }
     }
@@ -1251,10 +1354,7 @@ mod tests {
     fn event(key: u32, value: Option<&[u8]>) -> Event {
         let value = value.map(<[u8]>::to_vec);
         Event::State {
-            room: Room {
-                id: ROOM,
-                handle: Handle::new().0,
-            },
+            room: Room::test(ROOM.0),
             key,
             value,
         }

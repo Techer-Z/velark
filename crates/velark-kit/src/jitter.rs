@@ -88,11 +88,18 @@ pub(crate) struct Jitter {
     bytes: usize,
     /// The number of the frame that played last.
     played: Option<u32>,
+    /// Frames that came after their turn.
+    pub late: u64,
     /// When which frame came, to check the limit from outside.
     #[cfg(test)]
     pub log: Vec<(u32, Instant)>,
 }
 impl Jitter {
+    /// How long after the fastest path a frame plays.
+    pub fn delay(&self) -> Duration {
+        Duration::from_micros(self.delay.max(0) as u64)
+    }
+
     pub fn push(&mut self, now: Instant, frame: Frame) {
         let micros = u64::try_from(frame.captured_at.as_micros()).unwrap_or(u64::MAX);
         let first = self.anchor.is_none();
@@ -107,6 +114,7 @@ impl Jitter {
         }
         self.measure(arrived, arrived.saturating_sub(captured));
         if self.played.is_some_and(|p| !newer(frame.number, p)) {
+            self.late += 1;
             return;
         }
         let at = self
