@@ -53,8 +53,8 @@ const DELAY_TARGET: Duration = Duration::from_millis(25);
 /// On faster paths, look at the bigger picture only this often.
 const MIN_ROUND: Duration = Duration::from_millis(5);
 const MIN_RTT_WINDOW: Duration = Duration::from_secs(10);
-/// The line got slower if for this long only [`SLOWER`] of the earlier rate arrives, behind a
-/// queue of at least the same length.
+/// The line got slower if for this long only [`SLOWER`] of the rate of the last two rounds
+/// arrives, behind a queue of at least the same length.
 const COLLAPSE: Duration = Duration::from_millis(50);
 const SLOWER: f64 = 0.4;
 /// Queueing delay that marks a loss as an overflow.
@@ -388,6 +388,8 @@ pub(crate) struct Recovery {
     /// When the round began, what has arrived in it, and the rate of the last one.
     round_start: Instant,
     round_bytes: u64,
+    /// The rate of the round before that. The last one may hold a part of the collapse.
+    earlier: f64,
     /// Since when and how much, for [`COLLAPSE`].
     lately: (Instant, u64),
     /// Packets from this one on were sent after the window followed a slower line.
@@ -478,6 +480,7 @@ impl Recovery {
             round_end: 0,
             round_start: now,
             round_bytes: 0,
+            earlier: 0.0,
             lately: (now, 0),
             followed: 0,
             arrival: 0.0,
@@ -826,6 +829,7 @@ impl Recovery {
             self.cubic = None;
         }
         let took = now.saturating_duration_since(self.round_start);
+        self.earlier = self.arrival;
         self.arrival = self.round_bytes as f64 / took.as_secs_f64().max(1e-6);
         (self.round_start, self.round_bytes) = (now, 0);
         self.look_for_room(self.round_rtt[0]);
@@ -857,7 +861,7 @@ impl Recovery {
         let holds = holds.max(INITIAL_WINDOW);
         if self.samples < 8
             || least <= self.min_rtt.0 + self.reorder + COLLAPSE
-            || rate > self.arrival * SLOWER
+            || rate > self.arrival.max(self.earlier) * SLOWER
             || holds * 2 > self.window
             || self.contended(now)
             || self.largest_acked.is_none_or(|pn| pn < self.followed)
@@ -867,7 +871,7 @@ impl Recovery {
         (self.window, self.threshold) = (holds, holds);
         (self.climb, self.drain) = (None, None);
         self.recovering_since = Some(now);
-        self.arrival = rate;
+        (self.arrival, self.earlier) = (rate, rate);
         // What is under way says nothing of the new window.
         (self.followed, self.round_end) = (next_pn, next_pn);
         self.round_rtt[0] = Duration::MAX;

@@ -436,7 +436,7 @@ initial window. It departs from it for interactive traffic on lossy links.
   queue, the window grows by one packet per round trip, then two, four and so on, up to an
   eighth. For 25 round trips after congestion it does so only up to what the path held
   then.
-* **A slower line.** If for 50 ms less than 0.4 of the rate of the last round arrives, behind
+* **A slower line.** If for 50 ms less than 0.4 of the rate of the last two rounds arrives, behind
   a queue of more than 50 ms, the window becomes what arrives in the shortest round trip
   and 10 ms, provided that this halves it at least. It does not wait for the end of the
   round, which lasts as long as the queue.
