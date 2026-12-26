@@ -680,8 +680,7 @@ impl World {
                 .then(|| (channel, Zeroizing::new(message.clone()))),
         });
         let server = self.nodes[0].key;
-        let Some(mut dial) =
-            Initiator::new(&self.nodes[n].identity, &server, cid, nonce, extension)
+        let Ok(mut dial) = Initiator::new(&self.nodes[n].identity, &server, cid, nonce, extension)
         else {
             return;
         };

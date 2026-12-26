@@ -567,10 +567,6 @@ impl Hub {
             redial.seed(seed);
         }
     }
-    /// Whether this names a room that we are no longer in.
-    pub fn stale(&self, room: &crate::Room) -> bool {
-        self.parts.rooms.stale(room.id, room.handle.era())
-    }
     /// Heed nothing more from any peer, as a hostile one would not, and go on talking.
     pub fn stop_listening(&mut self) {
         for s in self.sessions.values_mut() {
