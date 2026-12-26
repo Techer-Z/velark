@@ -2,7 +2,8 @@
 //! cryptography that several of its crates share.
 //!
 //! This crate holds the only unsafe code of the workspace, so that the others can forbid
-//! it. Everything it exports is safe to call. It declares the few system calls it needs
+//! it. The one exception is `velark-c`, which takes pointers from other languages.
+//! Everything exported here is safe to call. It declares the few system calls it needs
 //! itself and depends on no other crate.
 mod aes;
 mod erase;
