@@ -426,6 +426,8 @@ pub(crate) struct Recovery {
     contended: Option<Instant>,
     /// Only while that is set.
     cubic: Option<Cubic>,
+    /// When a queue first ended slow start. Taken once that turns out to be a mistake.
+    slowed: Option<Instant>,
     /// The way back up after a loss of our own, by the same curve. One packet for each round
     /// trip would take minutes on a long and fast path.
     climb: Option<Cubic>,
@@ -499,6 +501,7 @@ impl Recovery {
             contended: None,
             cubic: None,
             climb: None,
+            slowed: None,
             tokens: INITIAL_WINDOW as f64,
             refilled: now,
             slow: Tally::default(),
@@ -616,8 +619,16 @@ impl Recovery {
         };
         (least as f64).max((rate * TICKS).min(64.0 * MTU as f64))
     }
+    /// Whether one more packet may be kept until it is acknowledged.
+    pub fn has_room(&self) -> bool {
+        self.sent.len() < MAX_TRACKED
+    }
+    #[cfg(test)]
+    pub fn tracked(&self) -> usize {
+        self.sent.len()
+    }
     fn has_window(&self) -> bool {
-        self.sent.len() < MAX_TRACKED && self.in_flight + MTU <= self.window
+        self.has_room() && self.in_flight + MTU <= self.window
     }
     /// Whether an ack-eliciting packet may leave now. Pacing applies only beyond an
     /// initial window in flight, so request and response traffic never waits for it,
@@ -888,14 +899,19 @@ impl Recovery {
         recent.saturating_sub(self.min_rtt.0)
     }
 
+    pub fn largest_acked(&self) -> Option<u64> {
+        self.largest_acked
+    }
     fn grow(&mut self, now: Instant, bytes: u64) {
         let least = self.recent.iter().min().copied().unwrap_or_default();
         let queue = least.saturating_sub(self.min_rtt.0);
         if self.window < self.threshold {
             // Doubling overshoots, so leave slow start at the first sign of a queue.
             let hint = QUEUE_EVIDENCE.max(self.min_rtt.0 / 8);
-            if queue > hint.min(DELAY_TARGET) + self.reorder / 2 {
+            // Unless others are known to fill it.
+            if queue > hint.min(DELAY_TARGET) + self.reorder / 2 && self.contended.is_none() {
                 self.threshold = self.window;
+                self.slowed = Some(now);
             }
             self.window += bytes;
         } else if queue <= DELAY_TARGET || self.contended.is_some() {
@@ -1078,6 +1094,13 @@ impl Recovery {
                     return;
                 }
                 self.window = self.window.max(d.window);
+                // So it was theirs as well that ended slow start, unless that is long ago.
+                // Go on once, as anybody would who only looks at losses. The usual growth
+                // takes minutes from there.
+                let recent = |t: Instant| now.saturating_duration_since(t) < CONTENDED;
+                if self.slowed.take().is_some_and(recent) {
+                    self.threshold = u64::MAX;
+                }
                 let start = Cubic::new(now, self.window, self.window, queue);
                 self.cubic.get_or_insert(start).level = queue;
             }
@@ -1374,6 +1397,22 @@ impl Recovery {
                 ..Self::new(now)
             };
         }
+    }
+}
+
+#[cfg(test)]
+impl Recovery {
+    pub fn check(&self) {
+        let flying = self.sent.iter().filter(|p| p.status == Status::Flying);
+        let bytes: u64 = flying.map(|p| u64::from(p.bytes)).sum();
+        assert_eq!(self.in_flight, bytes, "bytes in flight");
+        assert!(
+            self.sent.len() <= MAX_TRACKED + PROBE_SLOTS,
+            "{}",
+            self.sent.len()
+        );
+        assert!(self.window >= MTU && self.window <= MAX_WINDOW);
+        assert!(self.tokens.is_finite());
     }
 }
 
