@@ -10,7 +10,7 @@ tells when it does.
 | --- | --- |
 | C, C++, Unreal, Godot (GDExtension) | [include/velark.h](include/velark.h) |
 | C#: .NET, .NET Framework, Mono, Unity | [csharp/Velark.cs](csharp/Velark.cs) |
-| Python 3 | [python/velark.py](python/velark.py) |
+| Python 3 | [python/velark.py](python/velark.py), and [python/velark_kit.py](python/velark_kit.py) for rooms |
 
 CI runs a program in C, C++, Python and C# on Linux and Windows. Unity, Unreal, Godot and phones
 have not been tried.
