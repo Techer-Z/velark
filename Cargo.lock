@@ -4416,6 +4416,7 @@ name = "velark-share"
 version = "0.1.0"
 dependencies = [
  "tokio",
+ "velark-kit",
  "velark-native",
  "velark-portmap",
 ]

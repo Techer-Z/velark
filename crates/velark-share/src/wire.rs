@@ -1,4 +1,5 @@
 //! The messages of a session, and how its channels are set up.
+use crate::MAX_PORTS;
 use std::time::Duration;
 use velark_native::ChannelConfig;
 
@@ -26,8 +27,13 @@ const FIN: u8 = 3;
 const RESET: u8 = 4;
 const CREDIT: u8 = 5;
 
+/// Which of the shared ports a flow goes to. It is part of the flow's number.
+pub fn port_of(flow: u32) -> usize {
+    flow as usize % MAX_PORTS
+}
+
 pub fn lane(flow: u32) -> u8 {
-    1 + (flow % u32::from(LANES)) as u8
+    1 + (flow / MAX_PORTS as u32 % u32::from(LANES)) as u8
 }
 
 pub fn channels() -> Vec<ChannelConfig> {
@@ -113,7 +119,7 @@ mod tests {
         long.resize(HEADER + CHUNK + 1, 0);
         for (channel, bad) in [
             // Another lane would not keep the order.
-            (lane(8), &open(9)[..]),
+            (lane(13), &open(9)[..]),
             (CONTROL, &reset(0)),
             (lane(0), &credit(0, 1)),
             (CONTROL, &credit(0, 1)[..8]),

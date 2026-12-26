@@ -1,4 +1,5 @@
 //! An invite: one word with where the host is, its key, and the secret of one friend.
+use crate::MAX_PORTS;
 use std::{
     fmt,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
@@ -21,9 +22,10 @@ pub struct Invite {
     pub host: [u8; 32],
     /// The private key that the host lets in. Whoever has it is this friend.
     pub secret: [u8; 32],
-    /// The port of the shared TCP service, which the guest also takes if it can.
-    pub tcp: Option<u16>,
-    pub udp: Option<u16>,
+    /// The ports of the shared TCP services, which the guest also takes if it can. At most
+    /// `MAX_PORTS` of each kind.
+    pub tcp: Vec<u16>,
+    pub udp: Vec<u16>,
 }
 /// Without the secret, which does not belong into a log.
 impl fmt::Debug for Invite {
@@ -57,8 +59,11 @@ impl Invite {
     pub fn to_text(&self) -> String {
         let addrs = &self.addrs[..self.addrs.len().min(MOST)];
         let mut bytes = vec![VERSION];
-        bytes.extend(self.tcp.unwrap_or(0).to_be_bytes());
-        bytes.extend(self.udp.unwrap_or(0).to_be_bytes());
+        for ports in [&self.tcp, &self.udp] {
+            let ports = &ports[..ports.len().min(MAX_PORTS)];
+            bytes.push(ports.len() as u8);
+            bytes.extend(ports.iter().flat_map(|p| p.to_be_bytes()));
+        }
         bytes.push(addrs.len() as u8);
         for addr in addrs {
             match addr.ip() {
@@ -106,10 +111,17 @@ impl Invite {
 
     fn read(mut rest: &[u8]) -> Option<Self> {
         let port = |rest: &mut &[u8]| take::<2>(rest).map(u16::from_be_bytes);
-        let tcp = Some(port(&mut rest)?).filter(|&p| p != 0);
-        let udp = Some(port(&mut rest)?).filter(|&p| p != 0);
+        let ports = |rest: &mut &[u8]| {
+            let count = usize::from(take::<1>(rest)?[0]);
+            (count <= MAX_PORTS).then_some(())?;
+            (0..count)
+                .map(|_| port(rest).filter(|&p| p != 0))
+                .collect::<Option<Vec<_>>>()
+        };
+        let tcp = ports(&mut rest)?;
+        let udp = ports(&mut rest)?;
         let count = usize::from(take::<1>(&mut rest)?[0]);
-        if !(1..=MOST).contains(&count) || (tcp.is_none() && udp.is_none()) {
+        if !(1..=MOST).contains(&count) || (tcp.is_empty() && udp.is_empty()) {
             return None;
         }
         let mut addrs = Vec::with_capacity(count);
@@ -201,8 +213,8 @@ mod tests {
             ],
             host: [7; 32],
             secret: [200; 32],
-            tcp: Some(25565),
-            udp: None,
+            tcp: vec![25565],
+            udp: vec![2456, 2457],
         };
         let text = sent.to_text();
         assert_eq!(Invite::from_text(&text), Ok(sent.clone()));

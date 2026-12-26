@@ -6,17 +6,24 @@ those of a game server, and hands each friend an invite. The friend's side liste
 
 It is new, and like the engine under it, velark-native, **unaudited**.
 
-    velark-share host --tcp 25565 --friends 3      # at the host
-    velark-share host --udp 34197 --listen 47800   # a fixed port can be forwarded
-    velark-share join vshare...                    # at the friend's, then connect to 127.0.0.1
+    velark-share host --game minecraft --guest ann --guest ben   # at the host
+    velark-share host --udp 2456 --udp 2457 --listen 47800       # several ports, fixed port
+    velark-share join vshare...                                  # at the friend's
 
-While hosting, type `stats`, `invite`, `remove N` or `stop`.
+The friend's program then connects to the `127.0.0.1` address that is printed. While hosting,
+type `invite NAME`, `remove NAME`, `guests` or `stop`; while joined, `leave`.
+
+The key, the port and the named friends are kept in a folder (`%APPDATA%\velark\share` on
+Windows, `--folder` for another), so an invite still works after a restart, as long as the
+host's address is the same. Those files are secrets.
 
 ## What works
 
 * TCP: each connection is a stream of its own with credit for 512 KiB, so one that is not read
   holds up no other. Closing one direction keeps the other open, resets are passed on, and both
   sides set `TCP_NODELAY`.
+* Up to 4 ports of each kind in one share. A flow says which of them by number, never an
+  address.
 * UDP: datagrams keep their boundaries, one flow for each source address. They are not kept in
   order, and are repaired only within 100 ms. Large ones are split and put together again by
   the engine, never cut.
@@ -34,8 +41,7 @@ While hosting, type `stats`, `invite`, `remove N` or `stop`.
   game has to let you type an address.
 * There is no relay and no hole punching. The guest must be able to reach the host: the same
   network, a forwarded port (`--listen` with `--address`, or `--map`) or a VPN.
-* The host program makes a new key at each start, so invites of the command line end with it.
-  The library can keep them (`HostConfig::identity` and `invites`).
+* Two programs that host from one folder overwrite each other's friends and port.
 * The service sees every guest as `127.0.0.1`, so its own bans and limits by address do not
   tell them apart.
 * A game that answers from another port than the one asked, or calls its players by itself,
@@ -67,5 +73,5 @@ confirmed (460 MiB/s). That is about 2 Gbit/s, more than most home connections c
 ## Not tested
 
 Only loopback. No real network, router or `--map`, no loss or delay beyond what velark-native's
-own tests cover, no real game, no IPv6, no Linux or macOS, no long run, and the command line
-program only by its building.
+own tests cover, no real game, no IPv6, no Linux or macOS and no long run. The command line
+program is run by a test as two processes, without `--map` and without its default folder.

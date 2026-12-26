@@ -17,7 +17,7 @@ const LOCAL: &str = "127.0.0.1:0";
 async fn host(tcp: Option<SocketAddr>, udp: Option<SocketAddr>) -> Host {
     let mut config = HostConfig::new(Identity::generate().unwrap());
     config.listen = LOCAL.parse().unwrap();
-    (config.tcp, config.udp) = (tcp, udp);
+    (config.tcp, config.udp) = (tcp.into_iter().collect(), udp.into_iter().collect());
     Host::start(config).await.unwrap()
 }
 
@@ -140,7 +140,7 @@ async fn what_no_guest_sends_ends_its_session_only() {
         ..JoinConfig::default()
     };
     let guest = Guest::join(invite, config).await.unwrap();
-    let mut stream = TcpStream::connect(guest.tcp_addr().unwrap()).await.unwrap();
+    let mut stream = TcpStream::connect(guest.tcp_addrs()[0]).await.unwrap();
     stream.write_all(b"!").await.unwrap();
     let mut byte = [0];
     timeout(Duration::from_secs(5), stream.read_exact(&mut byte))

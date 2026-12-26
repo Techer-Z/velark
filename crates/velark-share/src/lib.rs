@@ -7,15 +7,21 @@ mod guest;
 mod host;
 pub mod invite;
 mod mux;
+pub mod presets;
+pub mod store;
 mod wire;
 
 pub use guest::{Guest, JoinConfig};
 pub use host::{Host, HostConfig};
 pub use invite::Invite;
+pub use presets::{PRESETS, Preset};
+pub use store::{Named, Store};
 pub use velark_native::{Identity, PublicKey};
 
 use std::{io, net::SocketAddr, time::Duration};
 
+/// Ports of each protocol that one share holds.
+pub const MAX_PORTS: usize = 4;
 /// TCP connections of one guest at a time.
 pub const MAX_TCP_FLOWS: usize = 64;
 /// UDP source addresses of one guest at a time.
@@ -35,8 +41,12 @@ const EVENTS: usize = 64;
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Event {
-    /// Host: a guest came in.
-    Joined { guest: u32, addr: SocketAddr },
+    /// Host: a guest came in, with the invite of this key.
+    Joined {
+        guest: u32,
+        addr: SocketAddr,
+        invite: PublicKey,
+    },
     /// Host: a guest left, was removed or broke the protocol. Its flows are closed.
     Left { guest: u32 },
     /// Guest: the host was reached again.
@@ -63,6 +73,8 @@ pub struct FlowStats {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PathStats {
     pub guest: u32,
+    /// The key of their invite. For a guest, the key of the host.
+    pub invite: [u8; 32],
     /// Round trip through the tunnel: what the share adds to the service, both ways.
     pub rtt: Option<Duration>,
     /// Recent packets lost out of a million. Most are repaired.

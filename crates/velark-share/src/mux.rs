@@ -2,8 +2,8 @@
 //! One task owns all of it. It waits in `poll`, does the work in `pump`, and `message`
 //! takes what the engine received.
 use crate::{
-    FlowStats, MAX_TCP_FLOWS, MAX_UDP_FLOWS,
-    wire::{self, CHUNK, CONTROL, DATAGRAMS, HEADER, PREFIX, Tcp, WINDOW},
+    FlowStats, MAX_PORTS, MAX_TCP_FLOWS, MAX_UDP_FLOWS,
+    wire::{self, CHUNK, CONTROL, DATAGRAMS, HEADER, PREFIX, Tcp, WINDOW, port_of},
 };
 use std::{
     collections::{HashMap, VecDeque},
@@ -181,21 +181,21 @@ struct Datagrams {
     peer: Peer,
 }
 enum Peer {
-    /// Guest: the program's address at the listening socket.
-    Program(SocketAddr),
+    /// Guest: which listening socket, and the program's address there.
+    Program(usize, SocketAddr),
     /// Host: a socket of its own to the service.
     Service { socket: UdpSocket, readable: bool },
 }
 
 /// What this side of the session does.
 pub enum Side {
+    /// The services, and nothing else can be reached.
     Host {
-        tcp: Option<SocketAddr>,
-        udp: Option<SocketAddr>,
+        tcp: Vec<SocketAddr>,
+        udp: Vec<SocketAddr>,
     },
-    Guest {
-        udp: Option<Arc<UdpSocket>>,
-    },
+    /// The listening sockets, one for each shared UDP port.
+    Guest { udp: Vec<Arc<UdpSocket>> },
 }
 
 /// Totals of flows that are gone, of this side.
@@ -215,8 +215,8 @@ pub struct Mux {
     side: Side,
     flows: Vec<Flow>,
     udp: Vec<Datagrams>,
-    /// Guest: the flow of each source address.
-    sources: HashMap<SocketAddr, u32>,
+    /// Guest: the flow of each source address at each listening socket.
+    sources: HashMap<(usize, SocketAddr), u32>,
     next: u32,
     turn: usize,
     /// Credit and resets that the engine had no room for.
@@ -265,10 +265,14 @@ impl Mux {
     pub fn has_room(&self) -> bool {
         self.flows.len() < MAX_TCP_FLOWS
     }
-    /// Guest: a program has connected.
-    pub fn accepted(&mut self, stream: TcpStream) {
-        let id = self.next;
+    fn number(&mut self, port: usize) -> u32 {
+        let id = self.next * MAX_PORTS as u32 + port as u32;
         self.next += 1;
+        id
+    }
+    /// Guest: a program has connected to the listener of this port.
+    pub fn accepted(&mut self, port: usize, stream: TcpStream) {
+        let id = self.number(port);
         let _ = stream.set_nodelay(true);
         let mut flow = Flow::new(id, Stream::Open(stream));
         // Sent before anything is read, so it arrives first.
@@ -283,9 +287,10 @@ impl Mux {
         let (id, said) = wire::read(channel, payload).ok_or(Violation)?;
         if said == Tcp::Open {
             // Only a guest opens, and only what is shared. The target is ours, not theirs.
-            let Side::Host { tcp: Some(to), .. } = self.side else {
+            let Side::Host { tcp, .. } = &self.side else {
                 return Err(Violation);
             };
+            let &to = tcp.get(port_of(id)).ok_or(Violation)?;
             if self.flow(id).is_some() {
                 return Err(Violation);
             }
@@ -330,9 +335,10 @@ impl Mux {
         let at = self.udp.iter().position(|f| f.id == id);
         let at = match (at, &self.side) {
             (Some(at), _) => at,
-            (None, Side::Host { udp: Some(to), .. }) => {
+            (None, Side::Host { udp, .. }) => {
+                let &to = udp.get(port_of(id)).ok_or(Violation)?;
                 let full = self.udp.len() >= MAX_UDP_FLOWS;
-                match (!full).then(|| connected(*to, data)) {
+                match (!full).then(|| connected(to, data)) {
                     Some(Ok(socket)) => self.udp.push(Datagrams {
                         id,
                         last: Instant::now(),
@@ -348,14 +354,17 @@ impl Mux {
                 return Ok(());
             }
             // It expired here, and the answer comes too late.
-            (None, Side::Guest { udp: Some(_) }) => return Ok(()),
+            (None, Side::Guest { udp }) if port_of(id) < udp.len() => return Ok(()),
             _ => return Err(Violation),
         };
         let flow = &mut self.udp[at];
         flow.last = Instant::now();
         let sent = match (&flow.peer, &self.side) {
             (Peer::Service { socket, .. }, _) => socket.try_send(data),
-            (Peer::Program(to), Side::Guest { udp: Some(socket) }) => socket.try_send_to(data, *to),
+            (Peer::Program(port, to), Side::Guest { udp }) => match udp.get(*port) {
+                Some(socket) => socket.try_send_to(data, *to),
+                None => return Ok(()),
+            },
             _ => return Ok(()),
         };
         match sent {
@@ -369,22 +378,22 @@ impl Mux {
     pub fn forward(
         &mut self,
         engine: &mut AsyncSocket,
+        port: usize,
         from: SocketAddr,
         scratch: &mut Scratch,
         len: usize,
     ) {
-        let id = match self.sources.get(&from) {
+        let id = match self.sources.get(&(port, from)) {
             Some(&id) => id,
             None if self.udp.len() < MAX_UDP_FLOWS => {
-                let id = self.next;
-                self.next += 1;
-                self.sources.insert(from, id);
+                let id = self.number(port);
+                self.sources.insert((port, from), id);
                 self.udp.push(Datagrams {
                     id,
                     last: Instant::now(),
                     sent: 0,
                     received: 0,
-                    peer: Peer::Program(from),
+                    peer: Peer::Program(port, from),
                 });
                 id
             }
@@ -537,10 +546,10 @@ impl Mux {
                 totals.sent += f.sent;
                 totals.received += f.received;
             }
-            if let Peer::Program(from) = f.peer
+            if let Peer::Program(port, from) = f.peer
                 && !keep
             {
-                sources.remove(&from);
+                sources.remove(&(port, from));
             }
             keep
         });

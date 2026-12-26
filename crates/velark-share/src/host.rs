@@ -1,12 +1,13 @@
 //! The side that has the service.
 use crate::{
-    BROKEN, EVENTS, Event, Invite, MAX_GUESTS, PathStats, REMOVED, STOPPED, Stats, closed,
+    BROKEN, EVENTS, Event, Invite, MAX_GUESTS, MAX_PORTS, PathStats, REMOVED, STOPPED, Stats,
+    closed,
     invite::MOST,
     mux::{Mux, Scratch, Side, Totals},
     wire,
 };
 use std::{
-    future::{Future, poll_fn},
+    future::poll_fn,
     io::{self, ErrorKind},
     net::{IpAddr, SocketAddr, UdpSocket},
     sync::{Mutex, MutexGuard, PoisonError},
@@ -18,9 +19,9 @@ use velark_native::{Config, ConnId, Identity, PublicKey, net::AsyncSocket};
 
 #[derive(Clone)]
 pub struct HostConfig {
-    /// The one TCP service that guests reach, if any. They cannot name another.
-    pub tcp: Option<SocketAddr>,
-    pub udp: Option<SocketAddr>,
+    /// The TCP services that guests reach, at most `MAX_PORTS`. They cannot name another.
+    pub tcp: Vec<SocketAddr>,
+    pub udp: Vec<SocketAddr>,
     /// Where friends reach this program. Port 0 takes any, a fixed one can be forwarded.
     pub listen: SocketAddr,
     /// Further addresses for invites, such as the one of the router.
@@ -35,8 +36,8 @@ pub struct HostConfig {
 impl HostConfig {
     pub fn new(identity: Identity) -> Self {
         Self {
-            tcp: None,
-            udp: None,
+            tcp: Vec::new(),
+            udp: Vec::new(),
             listen: ([0; 4], 0).into(),
             advertise: Vec::new(),
             identity,
@@ -49,6 +50,7 @@ impl HostConfig {
 enum Command {
     Allow(PublicKey, oneshot::Sender<()>),
     Remove(u32, oneshot::Sender<bool>),
+    Revoke(PublicKey, oneshot::Sender<()>),
     Stats(oneshot::Sender<Stats>),
     Stop(oneshot::Sender<()>),
 }
@@ -59,14 +61,20 @@ pub struct Host {
     events: mpsc::Receiver<Event>,
     local: SocketAddr,
     template: Invite,
+    /// The addresses of the invites without the one of the router.
+    own: Vec<SocketAddr>,
 }
 impl Host {
     /// Start to share. It runs as a task of the current Tokio runtime.
     pub async fn start(config: HostConfig) -> io::Result<Self> {
         let tcp = config.tcp;
         let udp = config.udp;
-        if tcp.is_none() && udp.is_none() {
-            return Err(io::Error::new(ErrorKind::InvalidInput, "nothing to share"));
+        let invalid = |what| Err(io::Error::new(ErrorKind::InvalidInput, what));
+        if tcp.is_empty() && udp.is_empty() {
+            return invalid("there is no port to share");
+        }
+        if tcp.len().max(udp.len()) > MAX_PORTS {
+            return invalid("a share holds at most 4 ports of each kind");
         }
         let mut engine_config = Config::new(config.identity.clone(), wire::channels());
         engine_config.max_sessions = 4 * MAX_GUESTS;
@@ -81,12 +89,13 @@ impl Host {
         if addrs.is_empty() {
             addrs.push((IpAddr::from([127, 0, 0, 1]), local.port()).into());
         }
+        let own = addrs.clone();
         let template = Invite {
             addrs,
             host: config.identity.public(),
             secret: [0; 32],
-            tcp: tcp.map(|a| a.port()),
-            udp: udp.map(|a| a.port()),
+            tcp: tcp.iter().map(|a| a.port()).collect(),
+            udp: udp.iter().map(|a| a.port()).collect(),
         };
         let (commands, inbox) = mpsc::channel(16);
         let (events, outbox) = mpsc::channel(EVENTS);
@@ -106,6 +115,7 @@ impl Host {
             events: outbox,
             local,
             template,
+            own,
         })
     }
 
@@ -121,8 +131,13 @@ impl Host {
     /// A new invite, for one friend. Removing that friend ends it.
     pub async fn invite(&self) -> io::Result<Invite> {
         let secret = Identity::generate().map_err(|e| io::Error::other(e.to_string()))?;
-        self.ask(|a| Command::Allow(secret.public(), a)).await?;
+        self.allow(*secret.private()).await?;
         Ok(self.invite_for(*secret.private()))
+    }
+    /// Let in who has this secret, such as a friend added after the start.
+    pub async fn allow(&self, secret: [u8; 32]) -> io::Result<()> {
+        let key = Identity::from_private(secret).public();
+        self.ask(|a| Command::Allow(key, a)).await
     }
     /// The text for a secret that `HostConfig::invites` let in.
     pub fn invite_for(&self, secret: [u8; 32]) -> Invite {
@@ -130,6 +145,18 @@ impl Host {
             secret,
             ..self.template.clone()
         }
+    }
+    /// Invites made from now on also name this address, such as the one of the router.
+    pub fn set_public(&mut self, addr: SocketAddr) {
+        let mut addrs = self.own.clone();
+        addrs.truncate(MOST - 1);
+        addrs.push(addr);
+        self.template.addrs = addrs;
+    }
+    /// No longer let this invite in, and close what came in with it.
+    pub async fn revoke(&self, secret: [u8; 32]) -> io::Result<()> {
+        let key = Identity::from_private(secret).public();
+        self.ask(|a| Command::Revoke(key, a)).await
     }
     /// Close a guest's flows and no longer let their invite in. False if there is none.
     pub async fn remove(&self, guest: u32) -> io::Result<bool> {
@@ -165,8 +192,8 @@ fn own_address(local: SocketAddr) -> Option<SocketAddr> {
 }
 
 struct Hub {
-    tcp: Option<SocketAddr>,
-    udp: Option<SocketAddr>,
+    tcp: Vec<SocketAddr>,
+    udp: Vec<SocketAddr>,
     muxes: Vec<Mux>,
     events: mpsc::Sender<Event>,
     /// Sessions to announce, and to close, once the engine is free again.
@@ -206,8 +233,8 @@ impl Hub {
                 let guest = self.next;
                 self.next += 1;
                 let side = Side::Host {
-                    tcp: self.tcp,
-                    udp: self.udp,
+                    tcp: self.tcp.clone(),
+                    udp: self.udp.clone(),
                 };
                 self.muxes.push(Mux::new(conn, peer, guest, side));
                 self.joined.push((conn, guest));
@@ -250,6 +277,7 @@ pub(crate) fn add(all: &mut Stats, mux: &Mux, engine: &mut AsyncSocket) {
         all.dropped += s.messages_dropped;
         all.paths.push(PathStats {
             guest: mux.guest,
+            invite: mux.peer,
             rtt: s.smoothed_rtt,
             loss_ppm: s.loss_ppm,
             packets_lost: s.packets_lost,
@@ -302,7 +330,15 @@ async fn run(
                     let _ = answer.send(lock(&hub).stats(&mut engine));
                 }
                 Some(Command::Remove(guest, answer)) => {
-                    let _ = answer.send(remove(&mut engine, &hub, guest).await);
+                    let key = lock(&hub).muxes.iter().find(|m| m.guest == guest).map(|m| m.peer);
+                    if let Some(key) = key {
+                        revoke(&mut engine, &hub, key).await;
+                    }
+                    let _ = answer.send(key.is_some());
+                }
+                Some(Command::Revoke(key, answer)) => {
+                    revoke(&mut engine, &hub, key).await;
+                    let _ = answer.send(());
                 }
             },
             _ = tick.tick(), if expiring => {
@@ -314,8 +350,13 @@ async fn run(
         {
             let mut hub = lock(&hub);
             for (conn, guest) in std::mem::take(&mut hub.joined) {
-                if let Some(addr) = engine.endpoint().address(conn) {
-                    hub.tell(Event::Joined { guest, addr });
+                let invite = hub.muxes.iter().find(|m| m.conn == conn).map(|m| m.peer);
+                if let (Some(addr), Some(invite)) = (engine.endpoint().address(conn), invite) {
+                    hub.tell(Event::Joined {
+                        guest,
+                        addr,
+                        invite,
+                    });
                 }
             }
             let mut failed = Vec::new();
@@ -345,30 +386,17 @@ async fn run(
     }
 }
 
-/// Every session of that guest's invite ends, and the invite with it.
-fn remove<'a>(
-    engine: &'a mut AsyncSocket,
-    hub: &'a Mutex<Hub>,
-    guest: u32,
-) -> impl Future<Output = bool> + 'a {
-    let found = {
+/// The invite is good no longer, and every session that came with it ends.
+async fn revoke(engine: &mut AsyncSocket, hub: &Mutex<Hub>, key: PublicKey) {
+    let theirs: Vec<_> = {
         let hub = lock(hub);
-        let key = hub.muxes.iter().find(|m| m.guest == guest).map(|m| m.peer);
-        key.map(|key| {
-            let theirs = hub.muxes.iter().filter(|m| m.peer == key);
-            (key, theirs.map(|m| m.conn).collect::<Vec<_>>())
-        })
+        let theirs = hub.muxes.iter().filter(|m| m.peer == key);
+        theirs.map(|m| m.conn).collect()
     };
-    async move {
-        let Some((key, conns)) = found else {
-            return false;
-        };
-        for conn in conns {
-            // The goodbye tells their program not to come back.
-            let _ = engine.close(conn, REMOVED).await;
-            lock(hub).drop_session(conn);
-        }
-        engine.endpoint().revoke(&key);
-        true
+    for conn in theirs {
+        // The goodbye tells their program not to come back.
+        let _ = engine.close(conn, REMOVED).await;
+        lock(hub).drop_session(conn);
     }
+    engine.endpoint().revoke(&key);
 }

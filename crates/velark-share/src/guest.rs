@@ -21,6 +21,19 @@ use tokio::{
 };
 use velark_native::{CloseReason, Config, ConnId, Identity, net::AsyncSocket};
 
+/// The plain word for the usual reason why a port cannot be had.
+fn taken(e: io::Error, kind: &str, at: SocketAddr) -> io::Error {
+    let port = at.port();
+    let why = match e.kind() {
+        ErrorKind::AddrInUse => "another program on this computer uses it".into(),
+        _ => e.to_string(),
+    };
+    io::Error::new(
+        e.kind(),
+        format!("cannot listen on {kind} port {port}: {why}"),
+    )
+}
+
 /// How much earlier each address is tried than the one after it.
 const HEAD_START: Duration = Duration::from_millis(250);
 const RETRY: Duration = Duration::from_millis(500);
@@ -28,7 +41,8 @@ const TURN_DATAGRAMS: usize = 64;
 
 #[derive(Clone, Copy, Debug)]
 pub struct JoinConfig {
-    /// Loopback ports to listen on. `None` takes the port of the service, 0 any free one.
+    /// Loopback ports to listen on. `None` takes the ports of the services, 0 any free ones,
+    /// and another number that one and those after it.
     pub tcp_port: Option<u16>,
     pub udp_port: Option<u16>,
     /// A source address that is silent for this long is forgotten.
@@ -53,35 +67,47 @@ enum Command {
 pub struct Guest {
     commands: mpsc::Sender<Command>,
     events: mpsc::Receiver<Event>,
-    tcp: Option<SocketAddr>,
-    udp: Option<SocketAddr>,
+    tcp: Vec<SocketAddr>,
+    udp: Vec<SocketAddr>,
 }
 impl Guest {
     /// Listen on loopback and reach the host. Fails if a port is taken or nobody lets us in.
     pub async fn join(invite: Invite, config: JoinConfig) -> io::Result<Self> {
-        let local = |port| SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-        let tcp = match invite.tcp {
-            Some(port) => Some(TcpListener::bind(local(config.tcp_port.unwrap_or(port))).await?),
-            None => None,
+        let local = |wanted: Option<u16>, at: usize, service: u16| {
+            let port = match wanted {
+                None => service,
+                Some(0) => 0,
+                Some(first) => first.saturating_add(at as u16),
+            };
+            SocketAddr::from((Ipv4Addr::LOCALHOST, port))
         };
-        let udp = match invite.udp {
-            Some(port) => {
-                let socket = UdpSocket::bind(local(config.udp_port.unwrap_or(port))).await?;
-                Some(Arc::new(socket))
-            }
-            None => None,
-        };
-        let tcp_at = tcp.as_ref().map(TcpListener::local_addr).transpose()?;
-        let udp_at = udp.as_ref().map(|s| s.local_addr()).transpose()?;
+        let (mut tcp, mut tcp_at) = (Vec::new(), Vec::new());
+        for (at, &port) in invite.tcp.iter().enumerate() {
+            let want = local(config.tcp_port, at, port);
+            let listener = TcpListener::bind(want)
+                .await
+                .map_err(|e| taken(e, "TCP", want))?;
+            tcp_at.push(listener.local_addr()?);
+            tcp.push(listener);
+        }
+        let (mut udp, mut udp_at) = (Vec::new(), Vec::new());
+        for (at, &port) in invite.udp.iter().enumerate() {
+            let want = local(config.udp_port, at, port);
+            let socket = UdpSocket::bind(want)
+                .await
+                .map_err(|e| taken(e, "UDP", want))?;
+            udp_at.push(socket.local_addr()?);
+            udp.push(Arc::new(socket));
+        }
         let session = connect(invite.clone()).await?;
         let (commands, inbox) = mpsc::channel(16);
         let (events, outbox) = mpsc::channel(EVENTS);
         let hub = Hub {
             mux: None,
-            listener: tcp,
+            listeners: tcp,
             udp,
             accepted: Vec::new(),
-            datagrams: false,
+            datagrams: 0,
             lost: None,
             gone: Totals::default(),
         };
@@ -93,12 +119,12 @@ impl Guest {
             udp: udp_at,
         })
     }
-    /// Where this computer's programs connect to, for TCP.
-    pub fn tcp_addr(&self) -> Option<SocketAddr> {
-        self.tcp
+    /// Where this computer's programs connect to, for TCP, in the order of the invite.
+    pub fn tcp_addrs(&self) -> &[SocketAddr] {
+        &self.tcp
     }
-    pub fn udp_addr(&self) -> Option<SocketAddr> {
-        self.udp
+    pub fn udp_addrs(&self) -> &[SocketAddr] {
+        &self.udp
     }
     async fn ask<T>(&self, command: impl FnOnce(oneshot::Sender<T>) -> Command) -> io::Result<T> {
         let (answer, answered) = oneshot::channel();
@@ -144,15 +170,23 @@ async fn connect(invite: Invite) -> io::Result<Session> {
             Err(e) => last = e,
         }
     }
-    Err(last)
+    Err(match last.kind() {
+        ErrorKind::ConnectionRefused | ErrorKind::TimedOut => io::Error::new(
+            last.kind(),
+            "nobody answered. The host may be off or out of reach, or the invite is no longer \
+             good",
+        ),
+        _ => last,
+    })
 }
 
 struct Hub {
     mux: Option<Mux>,
-    listener: Option<TcpListener>,
-    udp: Option<Arc<UdpSocket>>,
-    accepted: Vec<TcpStream>,
-    datagrams: bool,
+    listeners: Vec<TcpListener>,
+    udp: Vec<Arc<UdpSocket>>,
+    accepted: Vec<(usize, TcpStream)>,
+    /// Which of the sockets have datagrams, one bit each.
+    datagrams: u8,
     /// Why the session ended.
     lost: Option<CloseReason>,
     gone: Totals,
@@ -164,30 +198,36 @@ impl Hub {
             return false;
         };
         let mut any = mux.poll(cx);
-        if let Some(listener) = &self.listener
-            && mux.has_room()
-            && let Poll::Ready(Ok((stream, _))) = listener.poll_accept(cx)
-        {
-            self.accepted.push(stream);
-            any = true;
+        for (port, listener) in self.listeners.iter().enumerate() {
+            if mux.has_room()
+                && let Poll::Ready(Ok((stream, _))) = listener.poll_accept(cx)
+            {
+                self.accepted.push((port, stream));
+                any = true;
+            }
         }
-        if let Some(udp) = &self.udp {
-            self.datagrams |= udp.poll_recv_ready(cx).is_ready();
-            any |= self.datagrams;
+        for (port, udp) in self.udp.iter().enumerate() {
+            if udp.poll_recv_ready(cx).is_ready() {
+                self.datagrams |= 1 << port;
+            }
         }
-        any
+        any || self.datagrams != 0
     }
     fn pump(&mut self, engine: &mut AsyncSocket, scratch: &mut Scratch) {
         let Some(mux) = &mut self.mux else {
             return;
         };
-        self.accepted.drain(..).for_each(|s| mux.accepted(s));
-        if std::mem::take(&mut self.datagrams)
-            && let Some(udp) = &self.udp
-        {
+        for (port, stream) in self.accepted.drain(..) {
+            mux.accepted(port, stream);
+        }
+        let ready = std::mem::take(&mut self.datagrams);
+        for (port, udp) in self.udp.iter().enumerate() {
+            if ready & 1 << port == 0 {
+                continue;
+            }
             for _ in 0..TURN_DATAGRAMS {
                 match udp.try_recv_from(Mux::room(scratch)) {
-                    Ok((n, from)) => mux.forward(engine, from, scratch, n),
+                    Ok((n, from)) => mux.forward(engine, port, from, scratch, n),
                     Err(e) if e.kind() == ErrorKind::WouldBlock => break,
                     // Windows reports here that a program we answered has gone.
                     Err(_) => {}
@@ -244,12 +284,12 @@ impl Hub {
     }
     /// Without a session, programs are turned away at once and not left to wait.
     fn turn_away(&mut self, cx: &mut Context<'_>) {
-        if let Some(listener) = &self.listener {
+        for listener in &self.listeners {
             while let Poll::Ready(Ok((stream, _))) = listener.poll_accept(cx) {
                 let _ = stream.set_zero_linger();
             }
         }
-        if let Some(udp) = &self.udp {
+        for udp in &self.udp {
             let mut byte = [0];
             let mut into = tokio::io::ReadBuf::new(&mut byte);
             // An error here says that a datagram was too long for it, which drops it too.

@@ -32,7 +32,7 @@ fn share(tcp: SocketAddr, udp: SocketAddr) -> (SocketAddr, SocketAddr) {
     run(async move {
         let mut config = HostConfig::new(Identity::generate().unwrap());
         config.listen = LOCAL.parse().unwrap();
-        (config.tcp, config.udp) = (Some(tcp), Some(udp));
+        (config.tcp, config.udp) = (vec![tcp], vec![udp]);
         let host = Host::start(config).await.unwrap();
         invite.send(host.invite().await.unwrap()).unwrap();
         std::future::pending::<()>().await;
@@ -43,7 +43,7 @@ fn share(tcp: SocketAddr, udp: SocketAddr) -> (SocketAddr, SocketAddr) {
         let mut config = JoinConfig::default();
         (config.tcp_port, config.udp_port) = (Some(0), Some(0));
         let guest = Guest::join(invite, config).await.unwrap();
-        let addrs = (guest.tcp_addr().unwrap(), guest.udp_addr().unwrap());
+        let addrs = (guest.tcp_addrs()[0], guest.udp_addrs()[0]);
         at.send(addrs).unwrap();
         std::future::pending::<()>().await;
     });

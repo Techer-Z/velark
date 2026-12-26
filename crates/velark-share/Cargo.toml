@@ -8,6 +8,7 @@ description = "Share one local TCP or UDP service with friends, over velark-nati
 
 [dependencies]
 tokio = { version = "1", features = ["macros", "net", "rt", "signal", "sync", "time"] }
+velark-kit = { path = "../velark-kit" }
 velark-native = { path = "../velark-native" }
 velark-portmap = { path = "../velark-portmap" }
 

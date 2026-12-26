@@ -115,7 +115,7 @@ async fn datagram_service() -> (SocketAddr, Arc<std::sync::Mutex<HashSet<SocketA
 fn config(tcp: Option<SocketAddr>, udp: Option<SocketAddr>) -> HostConfig {
     let mut config = HostConfig::new(Identity::generate().unwrap());
     config.listen = LOCAL.parse().unwrap();
-    (config.tcp, config.udp) = (tcp, udp);
+    (config.tcp, config.udp) = (tcp.into_iter().collect(), udp.into_iter().collect());
     config
 }
 
@@ -139,7 +139,7 @@ async fn within<T>(what: impl Future<Output = T>) -> T {
 }
 
 async fn open(guest: &Guest, mode: u8) -> TcpStream {
-    let mut stream = TcpStream::connect(guest.tcp_addr().unwrap()).await.unwrap();
+    let mut stream = TcpStream::connect(guest.tcp_addrs()[0]).await.unwrap();
     stream.write_all(&[mode]).await.unwrap();
     stream
 }
@@ -189,8 +189,8 @@ async fn datagrams_keep_their_boundaries_and_clients_stay_apart() {
     let (service, seen) = datagram_service().await;
     let host = Host::start(config(None, Some(service))).await.unwrap();
     let (guest, _) = join(&host).await;
-    assert_eq!(guest.tcp_addr(), None);
-    let to = guest.udp_addr().unwrap();
+    assert_eq!(guest.tcp_addrs(), []);
+    let to = guest.udp_addrs()[0];
     assert!(to.ip().is_loopback());
 
     let mut clients = JoinSet::new();
@@ -227,6 +227,48 @@ async fn datagrams_keep_their_boundaries_and_clients_stay_apart() {
     assert!(stats.paths[0].rtt.is_some());
 }
 
+/// Each port of the guest leads to its own service of the host.
+#[tokio::test(flavor = "multi_thread")]
+async fn several_ports_stay_apart() {
+    let (mut tcp, mut udp) = (Vec::new(), Vec::new());
+    for name in 0..4u8 {
+        let listener = TcpListener::bind(LOCAL).await.unwrap();
+        tcp.push(listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let _ = stream.write_all(&[name]).await;
+            }
+        });
+        let socket = UdpSocket::bind(LOCAL).await.unwrap();
+        udp.push(socket.local_addr().unwrap());
+        tokio::spawn(async move {
+            let mut buffer = [0; 64];
+            loop {
+                let (_, from) = socket.recv_from(&mut buffer).await.unwrap();
+                socket.send_to(&[name], from).await.unwrap();
+            }
+        });
+    }
+    let mut shared = config(None, None);
+    (shared.tcp, shared.udp) = (tcp, udp);
+    let host = Host::start(shared.clone()).await.unwrap();
+    let (guest, _) = join(&host).await;
+    // One socket for all, so that only the port tells the flows apart.
+    let socket = UdpSocket::bind(LOCAL).await.unwrap();
+    for port in [3, 0, 2, 1, 3] {
+        let mut stream = TcpStream::connect(guest.tcp_addrs()[port]).await.unwrap();
+        assert_eq!(within(stream.read_u8()).await.unwrap(), port as u8);
+        let to = guest.udp_addrs()[port];
+        socket.send_to(b"who", to).await.unwrap();
+        let mut answer = [0; 8];
+        let (_, from) = within(socket.recv_from(&mut answer)).await.unwrap();
+        assert_eq!((answer[0], from), (port as u8, to));
+    }
+    shared.tcp.push(shared.tcp[0]);
+    assert!(Host::start(shared).await.is_err(), "five ports");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn silent_sources_are_forgotten() {
     let (service, seen) = datagram_service().await;
@@ -238,7 +280,7 @@ async fn silent_sources_are_forgotten() {
     joined.udp_idle = Duration::from_millis(200);
     let guest = Guest::join(invite, joined).await.unwrap();
     let socket = UdpSocket::bind(LOCAL).await.unwrap();
-    socket.connect(guest.udp_addr().unwrap()).await.unwrap();
+    socket.connect(guest.udp_addrs()[0]).await.unwrap();
     let mut buffer = [0; 16];
     for round in 1..=2 {
         socket.send(b"hello").await.unwrap();
@@ -393,7 +435,7 @@ async fn a_restarted_host_is_found_again() {
     cut(&mut stream).await;
     assert_eq!(within(guest.next_event()).await, Some(Event::Disconnected));
     // Nobody is there: a program is turned away and not left to wait.
-    let mut early = TcpStream::connect(guest.tcp_addr().unwrap()).await.unwrap();
+    let mut early = TcpStream::connect(guest.tcp_addrs()[0]).await.unwrap();
     let _ = within(early.read_u8()).await.unwrap_err();
 
     let host = Host::start(shared).await.unwrap();
