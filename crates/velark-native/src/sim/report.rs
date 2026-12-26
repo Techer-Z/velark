@@ -721,6 +721,54 @@ fn a_large_buffer_is_shared_as_well() {
     }
 }
 
+/// Whoever is on a call meanwhile waits behind everything that is in the queue.
+#[test]
+fn alone_on_a_slow_line_it_does_not_keep_the_buffer_full() {
+    for (rate, delay, queue) in [(125e3, 20, 300), (250e3, 30, 100), (250e3, 10, 200)] {
+        let link = Link {
+            rate: Some(rate),
+            queue: queue * MS,
+            ..Link::clean(delay * MS)
+        };
+        let mut net = Net::new(&[ChannelConfig::reliable(1)], link, 1);
+        let mut worst = vec![];
+        for i in 0..2000 {
+            while net.send(0, 1, &numbered(i, 4000)) {}
+            net.run_for(10 * MS);
+            if i % 500 == 499 {
+                worst.push(std::mem::replace(&mut net.worst_queue, Duration::ZERO));
+            }
+        }
+        eprintln!("{rate} B/s, every 5 s: {worst:?}");
+        assert!(worst[1] < 90 * MS && worst[3] < 50 * MS, "{worst:?}");
+    }
+}
+
+/// Growing by one packet for each round trip, it stayed at 62 % for minutes.
+#[test]
+fn after_a_loss_a_long_and_fast_path_fills_again() {
+    let rate = 12.5e6;
+    let link = Link {
+        rate: Some(rate),
+        queue: 20 * MS,
+        ..Link::clean(100 * MS)
+    };
+    let bulk = [ChannelConfig::reliable(1).window(2048).queue_bytes(4 << 20)];
+    let mut net = Net::new(&bulk, link, 4);
+    let (mut i, mut bytes) = (0, 0);
+    for step in 0..2000 {
+        while net.send(0, 1, &numbered(i, 1100)) {
+            i += 1;
+        }
+        net.run_for(10 * MS);
+        let got: usize = net.inbox[1].drain(..).map(|m| m.len).sum();
+        bytes += if step >= 1000 { got } else { 0 };
+    }
+    let share = bytes as f64 / 10.0 / rate;
+    assert!(net.overflowed[0] > 0, "nothing was lost");
+    assert!(share > 0.72, "{share}");
+}
+
 /// It looks like a queue of somebody else. Growing against that must not build a real one.
 #[test]
 fn a_longer_path_is_not_a_rival_for_long() {
@@ -787,4 +835,45 @@ fn repaired_messages_arrive_once_even_if_the_original_was_only_late() {
         assert_eq!(g.event.lost, 0);
         assert!(g.voice.missed() < 2.0, "{}", g.voice.missed());
     }
+}
+
+/// How much of an otherwise empty line one transfer gets, and the longest wait in its queue,
+/// for the first ten seconds and the ten after them.
+#[test]
+#[ignore = "a report"]
+fn report_lines() {
+    let mut rows = vec![];
+    for mbit in [1, 2, 20, 100] {
+        for rtt in [10, 50, 200] {
+            for queue in [20, 100, 300] {
+                let name = format!("{mbit} Mbit/s, {rtt} ms, buffer {queue} ms");
+                rows.push((name, (mbit, rtt, queue)));
+            }
+        }
+    }
+    print_rows(&rows, |name, &(mbit, rtt, queue)| {
+        let rate = f64::from(mbit) * 125e3;
+        let link = Link {
+            rate: Some(rate),
+            queue: MS * queue,
+            ..Link::clean(MS * rtt / 2)
+        };
+        let bulk = ChannelConfig::reliable(1).window(2048).queue_bytes(4 << 20);
+        let mut net = Net::new(&[bulk], link, 4);
+        let (mut i, mut parts) = (0, vec![]);
+        for _ in 0..2 {
+            let mut bytes = 0;
+            for _ in 0..1000 {
+                while net.send(0, 1, &numbered(i, 1100)) {
+                    i += 1;
+                }
+                net.run_for(MS * 10);
+                bytes += net.inbox[1].drain(..).map(|m| m.len).sum::<usize>();
+            }
+            let share = 100.0 * bytes as f64 / (10.0 * rate);
+            let wait = std::mem::take(&mut net.worst_queue).as_secs_f64() * 1e3;
+            parts.push(format!("{share:3.0} %, {wait:3.0} ms"));
+        }
+        format!("{name:32} {}", parts.join("   "))
+    });
 }

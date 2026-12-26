@@ -7,7 +7,7 @@ mod x25519;
 use crate::handshake::{Identity, PublicKey};
 use chacha::TAG;
 use std::hint::black_box;
-use zeroize::Zeroizing;
+use velark_sys::Zeroizing;
 
 pub(crate) use x25519::public;
 
@@ -223,9 +223,9 @@ mod tests {
         }
         let (n, ours) = client.finish(&c, &second, &mut plain).unwrap();
         assert_eq!(&plain[..n], b"yes");
-        assert_eq!((&ours.up, &ours.down), (&theirs.up, &theirs.down));
+        assert_eq!((*ours.up, *ours.down), (*theirs.up, *theirs.down));
         assert_eq!(ours.transcript, theirs.transcript);
-        assert_ne!(ours.up, ours.down);
+        assert_ne!(*ours.up, *ours.down);
     }
 
     #[test]

@@ -7,7 +7,7 @@ use crate::{
     wire::{BASE_DATAGRAM, MAX_DATAGRAM},
 };
 use std::collections::BTreeMap;
-use zeroize::Zeroizing;
+use velark_sys::Zeroizing;
 
 pub const MS: Duration = Duration::from_millis(1);
 
