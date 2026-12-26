@@ -20,6 +20,7 @@ mod pour;
 pub mod private;
 mod process;
 mod reach;
+mod replay;
 pub mod session;
 #[cfg(test)]
 mod simulation;

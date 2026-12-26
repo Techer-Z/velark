@@ -7,6 +7,7 @@ use crate::{
     private::{self, Got, Private, Route, Secret},
     process::{Gate, Processor},
     reach,
+    replay::{self, Came, Ended, Missed, Spoken},
     sound::{Chime, FRAME, Mixer, PACKED, Packer, unpack},
     talk::Switch,
 };
@@ -110,6 +111,14 @@ pub enum News {
         number: u32,
         why: String,
         gone: bool,
+    },
+    /// How much the network lost lately of what these people said, where it can still be had:
+    /// `Wish::Replay` plays it. Told anew whenever it changes.
+    Missed(Vec<(String, Duration)>),
+    /// Whether something that was missed of this person is being played.
+    Replay {
+        from: String,
+        on: bool,
     },
     /// How the call is going. Told every two seconds.
     Health(Health),
@@ -216,6 +225,23 @@ impl fmt::Display for News {
                 write!(f, "* file {number} is saved as {}", path.display())
             }
             Self::FileOver { number, why, .. } => write!(f, "* file {number}: {why}"),
+            Self::Missed(all) => {
+                f.write_str("*")?;
+                for (name, lost) in all {
+                    let lost = lost.as_secs_f32();
+                    write!(
+                        f,
+                        " {lost:.1} s of {name} got lost, /replay {name} plays it."
+                    )?;
+                }
+                Ok(())
+            }
+            Self::Replay { from, on: true } => {
+                write!(f, "* playing what you missed of {from}, /replay ends that")
+            }
+            Self::Replay { from, on: false } => {
+                write!(f, "* that was what you missed of {from}")
+            }
             Self::Health(health) => match health.link {
                 Some(link) => write!(
                     f,
@@ -248,6 +274,9 @@ pub enum Wish {
     Who,
     /// How loud to play a person: 0 is silence, 1 as it comes, 2 the most.
     Volume(String, f32),
+    /// Play what the network lost of this person, see `News::Missed`. It is fetched from them.
+    Replay(String),
+    StopReplay,
     /// Let the friend with this code in, see `News::Door`. Only for who opened the room.
     LetIn(String),
     /// Offer this file to everybody here. Only in a private room.
@@ -268,6 +297,10 @@ impl From<&str> for Wish {
             "/who" => Self::Who,
             "/mute" => Self::Mute,
             "/deaf" => Self::Deaf,
+            "/replay" => Self::StopReplay,
+            line if line.starts_with("/replay ") => {
+                Self::Replay(line["/replay ".len()..].trim().into())
+            }
             line if line.starts_with("/send ") => {
                 // As a terminal writes the path of a file that is dropped on it.
                 let path = line["/send ".len()..].trim().trim_matches(['"', '\'']);
@@ -489,8 +522,15 @@ struct Client {
     packer: Packer,
     /// Packs smaller than `packer`, for those who understand it.
     coder: Option<Coder>,
-    /// Who said so.
-    modern: BTreeSet<u32>,
+    /// Who said so, and what else they can.
+    modern: BTreeMap<u32, u8>,
+    /// The last of what we said. Nothing if the user does not want it kept.
+    spoken: Option<Spoken>,
+    missed: Missed,
+    /// What the user knows of it.
+    told_missed: Vec<(String, Duration)>,
+    /// Of whom something is played that was missed.
+    replaying: Option<String>,
     ears: HashMap<(MemberId, StreamId), Ear>,
     /// What cleans the microphone, unless that is switched off.
     clean: Option<(Processor, Gate)>,
@@ -616,6 +656,7 @@ impl Client {
             .chain(self.patience)
             .chain(self.answer_due)
             .chain(self.files.next_tick())
+            .chain(self.missed.next_tick())
             .chain(unlisted)
             .chain(self.hidden.values().copied().flatten())
             .min()
@@ -626,6 +667,7 @@ impl Client {
         let now = Instant::now();
         self.release(|_, until| until <= now);
         self.files.tick(now);
+        self.end_replay(now);
         if self.answer_due.take_if(|until| *until <= now).is_some() {
             self.to_offer.clear();
             self.note(
@@ -788,8 +830,14 @@ impl Client {
         }
         match open.receive(from.get(), &body) {
             Got::File(body) => {
-                let name = self.name_of(from);
-                self.files.receive(from.get(), &name, &body, Instant::now());
+                let now = Instant::now();
+                match replay::Message::read(&body) {
+                    Some(message) => self.replay_message(from, message, now).await,
+                    None => {
+                        let name = self.name_of(from);
+                        self.files.receive(from.get(), &name, &body, now);
+                    }
+                }
             }
             Got::Handshake(reply) => {
                 self.check_name(from.get());
@@ -815,12 +863,13 @@ impl Client {
                 let until = Instant::now() + SETTLE;
                 self.unlisted.push_back((from, until, text));
             }
-            Got::Hears { asks } => {
+            Got::Hears { asks, can } => {
                 if self.modern.len() < MOST_PEOPLE {
-                    self.modern.insert(from.get());
+                    self.modern.insert(from.get(), can);
                 }
                 if asks {
-                    let _ = self.room.send(&private::hears(from.get())).await;
+                    let answer = private::hears(from.get(), self.can());
+                    let _ = self.room.send(&answer).await;
                 }
             }
             // Who sends it was named by `settle`.
@@ -840,7 +889,122 @@ impl Client {
     /// Only in a private room: elsewhere older programs would take it for the sign of one.
     async fn tell_modern(&mut self) {
         if self.lock.is_some() {
-            let _ = self.room.send(&private::hears(private::ALL)).await;
+            let hello = private::hears(private::ALL, self.can());
+            let _ = self.room.send(&hello).await;
+        }
+    }
+    fn can(&self) -> u8 {
+        if self.spoken.is_some() {
+            private::REPLAYS
+        } else {
+            0
+        }
+    }
+
+    /// Something for one member that nobody else can read, also not the room.
+    async fn tell_sealed(&mut self, to: u32, body: &[u8]) {
+        let open = self.lock.as_mut().and_then(|lock| lock.open.as_mut());
+        if let Some(sealed) = open.and_then(|open| open.tell(to, body)) {
+            // If the session is gone, all of this begins anew.
+            let _ = self.room.send(&sealed).await;
+        }
+    }
+
+    // ---- what the network lost ----
+
+    /// Whether they keep what they said.
+    fn gives(&self, member: u32) -> bool {
+        let can = self.modern.get(&member);
+        can.is_some_and(|can| can & private::REPLAYS != 0)
+    }
+    async fn replay(&mut self, name: &str) {
+        let now = Instant::now();
+        if self.replaying.is_some() {
+            return;
+        }
+        let worth = self.missed.worth(now);
+        let members = worth.keys().map(|m| MemberId::from(*m));
+        let found = members
+            .filter(|m| self.gives(m.get()) && self.known_name(*m).as_deref() == Some(name))
+            .max_by_key(|m| worth[&m.get()]);
+        match found {
+            Some(member) if self.missed.fetch(member, now) => {
+                self.replaying = Some(name.to_owned());
+                (self.tell)(News::Replay {
+                    from: name.to_owned(),
+                    on: true,
+                });
+                self.ask_for_missed().await;
+                self.tell_missed(now);
+            }
+            _ => self.note(format!("* nothing of {name} is missing")),
+        }
+    }
+    async fn ask_for_missed(&mut self) {
+        for (member, question) in self.missed.questions() {
+            self.tell_sealed(member, &question.write()).await;
+        }
+    }
+    async fn replay_message(&mut self, from: MemberId, message: replay::Message, now: Instant) {
+        match message {
+            replay::Message::Ask {
+                run,
+                stream,
+                first,
+                count,
+            } => {
+                if let Some(spoken) = &mut self.spoken {
+                    let part = spoken.give(from.get(), (run, stream, first, count), now);
+                    self.tell_sealed(from.get(), &part.write()).await;
+                }
+            }
+            replay::Message::Part { run, first, frames } => {
+                if let Came::Sound(sound) = self.missed.came(from, run, first, frames, now) {
+                    let name = self.replaying.as_deref();
+                    let volume = name.and_then(|name| self.volumes.get(name)).copied();
+                    self.voices().play_clip(&sound, volume.unwrap_or(1.0));
+                    self.ask_for_missed().await;
+                    self.end_replay(now);
+                }
+            }
+        }
+    }
+    /// Tell once it is over, which is when it was heard.
+    fn end_replay(&mut self, now: Instant) {
+        let why = match self.missed.ended(now) {
+            Some(Ended::Expired) => "it is too long ago",
+            Some(Ended::Silent) => "no answer came",
+            Some(Ended::Whole) | None => "",
+        };
+        if let Some(from) = &self.replaying
+            && !why.is_empty()
+        {
+            self.note(format!("* cannot play what you missed of {from}: {why}"));
+        }
+        if !self.missed.is_fetching()
+            && !self.voices().has_clip()
+            && let Some(from) = self.replaying.take()
+        {
+            (self.tell)(News::Replay { from, on: false });
+        }
+    }
+    fn stop_replay(&mut self) {
+        self.missed.stop();
+        self.voices().stop_clip();
+        self.end_replay(Instant::now());
+    }
+    fn tell_missed(&mut self, now: Instant) {
+        let mut all = BTreeMap::<String, Duration>::new();
+        for (member, lost) in self.missed.worth(now) {
+            let name = self.known_name(member.into());
+            if let Some(name) = name.filter(|_| self.gives(member)) {
+                *all.entry(name).or_default() += lost;
+            }
+        }
+        let all: Vec<_> = all.into_iter().collect();
+        if all != self.told_missed {
+            self.told_missed.clone_from(&all);
+            (self.tell)(News::Missed(all));
         }
     }
 
@@ -848,7 +1012,7 @@ impl Client {
     fn pack(&mut self, frame: &[i16; FRAME]) -> Vec<u8> {
         let open = self.lock.as_ref().and_then(|lock| lock.open.as_ref());
         if let Some(open) = open
-            && open.listeners().all(|m| self.modern.contains(&m))
+            && open.listeners().all(|m| self.modern.contains_key(&m))
         {
             let listeners = open.listeners().count();
             if self.coder.is_none() {
@@ -969,6 +1133,12 @@ impl Client {
         }
         let mut packed = self.pack(frame);
         if let Some(lock) = &mut self.lock {
+            if let (Some(spoken), Some(open), Some(voice)) =
+                (&mut self.spoken, &lock.open, &self.voice)
+            {
+                let (stream, number) = (voice.id().get().into(), voice.next_number());
+                spoken.sent(stream, number, &packed, open.listeners(), Instant::now());
+            }
             let Some(sealed) = lock.open.as_mut().and_then(|open| open.talk(&packed)) else {
                 return;
             };
@@ -1004,6 +1174,9 @@ impl Client {
                 let sound = data.and_then(|data| self.unpack((from, stream), number, &data));
                 if let Some(sound) = sound {
                     self.health.came += 1;
+                    if self.lock.is_some() {
+                        self.missed.played((from, stream), number, Instant::now());
+                    }
                     let name = self.known_name(from);
                     let volume = match &name {
                         Some(name) => self.volumes.get(name).copied().unwrap_or(1.0),
@@ -1042,6 +1215,10 @@ impl Client {
                 self.release(|of, _| of == member);
                 self.files.left(member.get());
                 self.modern.remove(&member.get());
+                self.missed.left(member);
+                if let Some(spoken) = &mut self.spoken {
+                    spoken.left(member.get());
+                }
                 let open = self.lock.as_mut().and_then(|lock| lock.open.as_mut());
                 if let Some(open) = open {
                     let fresh = open.left(member.get());
@@ -1085,6 +1262,11 @@ impl Client {
                 self.voices().clear();
                 self.ears.clear();
                 self.files.clear();
+                self.stop_replay();
+                self.missed.clear();
+                if let Some(spoken) = &mut self.spoken {
+                    spoken.clear();
+                }
                 (self.routes, self.files.pipes, self.answer_due) = (false, false, None);
                 self.to_offer.clear();
                 self.due.clear();
@@ -1156,12 +1338,14 @@ impl Client {
                 }
             }
             Wish::LetIn(_) => self.note("* only who opened the room can let others in"),
+            Wish::Replay(name) => self.replay(&name).await,
+            Wish::StopReplay => self.stop_replay(),
             Wish::Offer(path) => self.offer(path).await,
             Wish::Get(number, folder) => self.files.get(number, folder),
             Wish::Stop(number) => self.files.stop(number),
             Wish::Help => self.note(
-                "* commands: /mute, /deaf, /who, /send <file>, /get <number>, /stop <number>, \
-                 /quit",
+                "* commands: /mute, /deaf, /who, /replay <name>, /send <file>, /get <number>, \
+                 /stop <number>, /quit",
             ),
             Wish::Say(text) if text.trim().is_empty() => {}
             Wish::Say(text) => {
@@ -1192,6 +1376,9 @@ pub struct Visit<'a> {
     pub raw: bool,
     /// Send only while `Wish::Talk` says so.
     pub push_to_talk: bool,
+    /// Keep nothing of what we say. Otherwise the last minute stays in memory, for people
+    /// here who lost a part of it.
+    pub no_replay: bool,
     /// How loud to play whom from the first frame on, by name. `Wish::Volume` changes it.
     pub volumes: HashMap<String, f32>,
 }
@@ -1251,7 +1438,11 @@ pub async fn join(
         voice: None,
         packer: Packer::default(),
         coder: None,
-        modern: BTreeSet::new(),
+        modern: BTreeMap::new(),
+        spoken: (!visit.no_replay).then(Spoken::default),
+        missed: Missed::default(),
+        told_missed: vec![],
+        replaying: None,
         ears: HashMap::new(),
         clean: (!visit.raw).then(Default::default),
         started,
@@ -1287,6 +1478,9 @@ pub async fn join(
             _ = beat.tick() => {
                 let link = node.server_quality().await;
                 client.tell_health(link);
+                let now = Instant::now();
+                client.end_replay(now);
+                client.tell_missed(now);
             }
             Some(done) = done.recv() => client.files.disk(done, visit.name, Instant::now()),
             wish = wishes.recv() => match wish {
@@ -1394,6 +1588,19 @@ mod tests {
         push_to_talk: bool,
         secret: Option<Secret>,
     ) -> Person {
+        enter_full(addr, key, name, hertz, raw, push_to_talk, secret, false)
+    }
+    #[expect(clippy::too_many_arguments)]
+    fn enter_full(
+        addr: SocketAddr,
+        key: PublicKey,
+        name: &'static str,
+        hertz: Option<f32>,
+        raw: bool,
+        push_to_talk: bool,
+        secret: Option<Secret>,
+        no_replay: bool,
+    ) -> Person {
         let (log, voices) = (Log::default(), Voices::default());
         let (typed, lines) = mpsc::channel(8);
         let ready = move || {
@@ -1429,6 +1636,7 @@ mod tests {
                 name,
                 raw,
                 push_to_talk,
+                no_replay,
                 volumes: HashMap::new(),
             };
             join(visit, ears, ready, lines, tell).await
@@ -1510,6 +1718,7 @@ mod tests {
                 name: "eve",
                 raw: true,
                 push_to_talk: false,
+                no_replay: false,
                 volumes: HashMap::new(),
             };
             let tell: Tell = Arc::new(move |news| {
@@ -1833,6 +2042,7 @@ mod tests {
                 name: "ben",
                 raw: true,
                 push_to_talk: false,
+                no_replay: false,
                 volumes: HashMap::from([("ann".to_owned(), 0.0)]),
             };
             let tell: Tell = Arc::new(|_| {});
@@ -1879,6 +2089,7 @@ mod tests {
                 name: "ben",
                 raw: true,
                 push_to_talk: false,
+                no_replay: false,
                 volumes: HashMap::new(),
             };
             join(visit, Voices::default(), || None, wishes, tell).await
@@ -1954,7 +2165,7 @@ mod tests {
                 let event = tokio::select! {
                     _ = &mut updated, if old => {
                         old = false;
-                        room.send(&private::hears(private::ALL)).await.unwrap();
+                        room.send(&private::hears(private::ALL, 0)).await.unwrap();
                         continue;
                     }
                     event = node.next() => event.unwrap(),
@@ -2451,5 +2662,76 @@ mod tests {
         let held = hold(&ann);
         ben.hears([true, false]).await;
         held.abort();
+    }
+
+    /// Ben hears ann over a line that goes dead for half a second, after which she is muted.
+    async fn half_a_second_lost(
+        no_replay: bool,
+    ) -> (Person, Person, JoinHandle<Result<(), Failure>>) {
+        let (addr, key, server) = a_room().await;
+        let (through, cut) = relay(addr).await;
+        let ann = enter_full(
+            addr,
+            key,
+            "ann",
+            Some(400.0),
+            true,
+            false,
+            Some(SECRET),
+            no_replay,
+        );
+        let ben = enter_private(through, key, "ben", None);
+        ann.log.wait("* ben is here").await;
+        ben.log.wait("* ann is here").await;
+        ben.hears([true, false]).await;
+        cut.store(true, Ordering::Relaxed);
+        sleep(Duration::from_millis(500)).await;
+        cut.store(false, Ordering::Relaxed);
+        ben.hears([true, false]).await;
+        ann.typed.send(Wish::Mute).await.unwrap();
+        ann.log.wait("microphone is off").await;
+        // What was on its way.
+        for _ in 0..2 {
+            ben.listen([400.0, 1000.0]).await;
+        }
+        assert!(loudness(&ben).await < 0.01, "ann is muted");
+        (ann, ben, server)
+    }
+
+    #[tokio::test]
+    async fn what_the_network_lost_can_be_heard_afterwards() {
+        let (_ann, ben, _server) = half_a_second_lost(false).await;
+        ben.log.wait("s of ann got lost").await;
+        ben.typed.send("/replay ann".into()).await.unwrap();
+        ben.log.wait("playing what you missed of ann").await;
+        // Half a second, and half a second before and after it.
+        let heard = async { while ben.listen([400.0, 1000.0]).await.0[0] < 0.17 {} };
+        timeout(Duration::from_secs(10), heard)
+            .await
+            .expect("nothing was played");
+        // Whoever plays the sound has to go on for it to end.
+        let over = async {
+            loop {
+                ben.listen([400.0, 1000.0]).await;
+            }
+        };
+        tokio::select! {
+            () = over => {}
+            () = ben.log.wait("that was what you missed of ann") => {}
+        }
+        // It is not offered again.
+        ben.typed.send("/replay ann".into()).await.unwrap();
+        ben.log.wait("nothing of ann is missing").await;
+    }
+
+    #[tokio::test]
+    async fn who_does_not_want_their_voice_kept_is_not_asked_for_it() {
+        let (_ann, ben, _server) = half_a_second_lost(true).await;
+        sleep(HEALTH_EVERY + Duration::from_millis(500)).await;
+        let said = ben.log.0.lock().unwrap().clone();
+        assert!(!said.iter().any(|l| l.contains("got lost")), "{said:?}");
+        // Also if we ask all the same.
+        ben.typed.send("/replay ann".into()).await.unwrap();
+        ben.log.wait("nothing of ann is missing").await;
     }
 }

@@ -365,7 +365,7 @@ pub enum Got {
     /// About files, for us.
     File(Vec<u8>),
     /// They understand `codec`, and maybe want to know whether we do.
-    Hears { asks: bool },
+    Hears { asks: bool, can: u8 },
     /// Not genuine, or of somebody without the secret.
     Refused,
 }
@@ -507,7 +507,9 @@ impl Private {
             return Got::Handshake(None);
         }
         if kind == HEARS {
-            return Got::Hears { asks: all };
+            // Older programs say no more than that.
+            let can = rest.first().copied().unwrap_or(0);
+            return Got::Hears { asks: all, can };
         }
         if kind == FILE {
             let Some(Peer::Met(friend)) = self.peers.get_mut(&from) else {
@@ -654,9 +656,12 @@ pub(crate) fn route(body: &[u8]) -> Route {
     }
 }
 /// Tells one member or `ALL` that we understand `codec`. Who hears it that way answers.
-pub(crate) fn hears(to: u32) -> Vec<u8> {
-    message(HEARS, to, &[])
+/// `can` are the bits below. Older programs do not look at them.
+pub(crate) fn hears(to: u32, can: u8) -> Vec<u8> {
+    message(HEARS, to, &[can])
 }
+/// We keep the last of what we say, for who lost a part of it. See `replay`.
+pub(crate) const REPLAYS: u8 = 1;
 /// Asks the room whether it knows `route`.
 pub(crate) fn ask_route() -> [u8; 2] {
     [MARK, ASK]
