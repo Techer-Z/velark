@@ -933,7 +933,8 @@ impl Endpoint {
             return None;
         }
         // One dial may produce several valid INITs, with different cookies or from different
-        // addresses. Its message is delivered with the first and only confirmed to the others.
+        // addresses. Its message is delivered with the first and only confirmed to the others,
+        // also if the client has become a stranger meanwhile. Else it would send it again.
         let early = responder
             .early()
             .filter(|(channel, data)| {
@@ -947,7 +948,7 @@ impl Endpoint {
             .map(|(channel, data)| (channel, Zeroizing::new(data.to_vec())));
         let dial = (peer, init.cid, init.nonce);
         let room = self.delivered.room(now);
-        let repeated = early.is_some() && self.delivered.contains(&dial);
+        let repeated = self.delivered.contains(&dial);
         if early.is_some() && !repeated && !room {
             // What cannot be remembered must not be delivered.
             return None;
@@ -960,7 +961,7 @@ impl Endpoint {
         }
         let extra = match init.extended {
             true => Some((
-                early.is_some(),
+                early.is_some() || repeated,
                 self.tokens.issue(ip, secs, self.random()?)?,
             )),
             false => None,

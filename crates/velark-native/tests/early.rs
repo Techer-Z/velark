@@ -556,3 +556,24 @@ fn early_data_has_to_fit_even_if_it_is_queued_after_dialing() {
             .is_ok()
     );
 }
+
+/// The client is revoked after its message arrived, while the answer got lost. As a stranger
+/// it may not send early messages, but must not be told to send this one again.
+#[test]
+fn a_revocation_during_the_handshake_does_not_repeat_the_message() {
+    let mut w = World::new(true);
+    let mut config = World::server_config(&w.keys, true);
+    config.max_strangers = 1;
+    w.server = Peer::new(w.now, w.server.addr, config);
+    let first = w.dial(None, Some(b"pay"));
+    let cookie = w.up(&first);
+    let asked = w.down(&cookie);
+    let _lost = w.up(&asked);
+    assert_eq!(w.server.take(), [Connected, say("pay")]);
+    w.server.end.revoke(&w.keys.0.public());
+    w.server.tick(w.now);
+    assert_eq!(w.server.take(), [Closed(CloseReason::Superseded)]);
+    w.settle(asked);
+    assert_eq!(w.client.take(), [Connected]);
+    assert_eq!(w.server.take(), [Connected]);
+}
