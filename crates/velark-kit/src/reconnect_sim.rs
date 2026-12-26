@@ -505,7 +505,7 @@ fn sessions_that_drop_at_random_leave_everyone_agreeing() {
     ];
     assert!(all.iter().all(|&n| n > 10), "{all:?}");
     // Most are lost 10 to 30 at once, in few of the seeds or in none.
-    assert!(s.answered > 100 && s.unknown > 5, "{} {}", s.answered, s.unknown);
+    assert!(s.answered > 100 && s.unknown > 5);
 }
 
 /// One client in one room "a" that holds `values`.
