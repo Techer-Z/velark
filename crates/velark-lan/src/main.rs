@@ -113,6 +113,11 @@ impl Arguments {
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    let first = std::env::args().nth(1);
+    if matches!(first.as_deref(), Some("help" | "--help" | "-h")) {
+        println!("{USAGE}");
+        return ExitCode::SUCCESS;
+    }
     let done = match Arguments::read(std::env::args().skip(1)) {
         Ok(arguments) => match arguments.words.first().map(String::as_str) {
             Some("create") => run(&arguments, Start::Create).await,
@@ -125,10 +130,6 @@ async fn main() -> ExitCode {
                 None => Err("join needs an invite".into()),
             },
             None => run(&arguments, Start::Resume).await,
-            Some("help") => {
-                println!("{USAGE}");
-                Ok(())
-            }
             Some(_) => tell(&arguments.state(), &arguments.words.join(" ")),
         },
         Err(e) => Err(e),

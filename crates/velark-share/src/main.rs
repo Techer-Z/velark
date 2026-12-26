@@ -48,6 +48,10 @@ fn run() -> Result<(), Failure> {
     match args.split_first() {
         Some((command, rest)) if command == "host" => runtime.block_on(host(rest)),
         Some((command, rest)) if command == "join" => runtime.block_on(join(rest)),
+        Some((command, _)) if matches!(command.as_str(), "help" | "--help" | "-h") => {
+            println!("velark-share {USAGE}");
+            Ok(())
+        }
         _ => Err(USAGE.into()),
     }
 }
