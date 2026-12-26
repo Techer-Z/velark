@@ -17,8 +17,11 @@ retransmission. For the server to use them, the tests simulate a 40 ms round tri
 a 30 ms deadline and regular loss. Its sums had two-byte masks only, so the client
 reads eight-byte ones only from itself.
 
+The client also moves to another address and answers the challenge. Answers with a
+wrong token or from elsewhere do not move the session.
+
 Tests use the base datagram size and ignore periodic packet skips. They omit early
-data, migration, congestion control and socket I/O.
+data, congestion control and socket I/O.
 
 ## Fixed vectors
 
@@ -69,3 +72,5 @@ reads the frames.
   the form of the symbol's length were missing.
 * A sum over its own carrier is not excluded by the frame layout. `Endpoint`
   ends the session for one whose carrier has no small frames.
+* A packet from a third address displaces the unproved one and its token. The
+  sizes given for a challenge and for the smallest packet causing one were wrong.

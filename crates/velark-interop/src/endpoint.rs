@@ -1,10 +1,16 @@
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::{Duration, Instant};
 use velark_native::*;
 
 use super::client::{Client, Dial, PRIVATE};
 
+/// The address the client dials from.
+pub(super) const HOME: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 7000);
+
 pub(super) struct Server {
     pub now: Instant,
+    /// Where the client's datagrams come from.
+    pub from: SocketAddr,
     pub end: Endpoint,
     pub conn: Option<ConnId>,
     pub messages: Vec<(u8, Vec<u8>)>,
@@ -47,6 +53,7 @@ impl Server {
         }
         let mut server = Self {
             now,
+            from: HOME,
             end: Endpoint::new(now, config).unwrap(),
             conn: None,
             messages: vec![],
@@ -71,21 +78,19 @@ impl Server {
 
     pub fn feed(&mut self, packet: &[u8]) -> Option<Vec<u8>> {
         let mut out = [0; MAX_DATAGRAM];
-        let from = ([192, 0, 2, 1], 7000).into();
-        let n =
-            self.end.receive(
-                self.now,
-                from,
-                &mut packet.to_vec(),
-                &mut out,
-                |event| match event {
-                    Event::Connected { conn, .. } => assert!(self.conn.replace(conn).is_none()),
-                    Event::Message {
-                        channel, payload, ..
-                    } => self.messages.push((channel, payload.to_vec())),
-                    Event::Closed { reason, .. } => self.closed = Some(reason),
-                },
-            )?;
+        let n = self.end.receive(
+            self.now,
+            self.from,
+            &mut packet.to_vec(),
+            &mut out,
+            |event| match event {
+                Event::Connected { conn, .. } => assert!(self.conn.replace(conn).is_none()),
+                Event::Message {
+                    channel, payload, ..
+                } => self.messages.push((channel, payload.to_vec())),
+                Event::Closed { reason, .. } => self.closed = Some(reason),
+            },
+        )?;
         Some(out[..n].to_vec())
     }
 
@@ -164,9 +169,14 @@ impl Server {
     }
 
     pub fn poll(&mut self) -> Option<Vec<u8>> {
+        self.poll_to().map(|(_, packet)| packet)
+    }
+
+    /// The next datagram and where it goes.
+    pub fn poll_to(&mut self) -> Option<(SocketAddr, Vec<u8>)> {
         let mut out = [0; MAX_DATAGRAM];
-        let (n, _) = self.end.poll_transmit(self.now, &mut out)?;
-        Some(out[..n].to_vec())
+        let (n, to) = self.end.poll_transmit(self.now, &mut out)?;
+        Some((to, out[..n].to_vec()))
     }
 }
 

@@ -202,6 +202,8 @@ pub(super) struct Delivery {
     pub data: usize,
     /// Packets rebuilt from sums.
     pub rebuilt: Vec<u64>,
+    /// Token of a PATH_CHALLENGE, to be returned.
+    pub challenge: Option<[u8; 8]>,
 }
 
 impl Client {
@@ -245,6 +247,11 @@ impl Client {
     pub fn packet_with_sum(&mut self, row: u8, packets: &[(u64, &[u8])], frames: &[u8]) -> Bytes {
         let pn = self.next;
         self.seal(&[frames, &repair::sum(row, pn, packets)].concat())
+    }
+
+    /// Answer a PATH_CHALLENGE.
+    pub fn path_response(&mut self, token: [u8; 8]) -> Bytes {
+        self.seal(&[&[5][..], &token].concat())
     }
 
     /// Report received packets immediately, optionally forcing a full ACK.
@@ -372,6 +379,7 @@ impl Client {
                         small.extend(frame);
                     }
                 }
+                4 => out.challenge = Some(take(&mut input)?),
                 7 => {
                     out.ack = true;
                     self.sums.read(pn, &mut input)?;

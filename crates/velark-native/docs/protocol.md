@@ -315,8 +315,9 @@ session, its keys and its reliable data survive.
 
 Path frames are not acknowledged. Each further packet from the unproved address
 earns another challenge with the same token. The server remembers one unproved
-address per session. A challenge is 34 bytes and the smallest packet that can
-cause one is 26 bytes.
+address per session: a newer packet from a third one takes its place, with a new token.
+A challenge is 32 bytes, or 34 with a long packet number. A packet of 24 bytes, holding
+one PING, can cause one.
 
 Only the accepting side follows an address change. A client accepts packets only
 from the server address it dialed, and a half-open session cannot move. During
