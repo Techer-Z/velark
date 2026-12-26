@@ -846,8 +846,8 @@ impl Recovery {
         }
     }
     /// A round lasts as long as the queue, too long to wait for its end when the line itself
-    /// became much slower. What arrives says at once how much it holds now. Rivals do not take
-    /// that much within a round trip.
+    /// became much slower. What arrives says at once how much it holds now. If it was a rival
+    /// after all, the queue stays, and `steer` goes back.
     fn follow_a_slower_line(&mut self, now: Instant, next_pn: u64) {
         let (since, bytes) = self.lately;
         let took = now.saturating_duration_since(since);
@@ -868,8 +868,19 @@ impl Recovery {
         {
             return;
         }
+        self.drain = Some(Drain {
+            refresh: false,
+            queue: least.saturating_sub(self.min_rtt.0),
+            window: self.window,
+            ours: (
+                Duration::from_secs_f64(least.as_secs_f64() / 2.0),
+                rate / 2.0,
+            ),
+            floor: Duration::MAX,
+            rounds: 0,
+        });
         (self.window, self.threshold) = (holds, holds);
-        (self.climb, self.drain) = (None, None);
+        self.climb = None;
         self.recovering_since = Some(now);
         (self.arrival, self.earlier) = (rate, rate);
         // What is under way says nothing of the new window.
