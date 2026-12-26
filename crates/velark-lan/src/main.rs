@@ -34,6 +34,8 @@ For create and join:
                        Nextcloud which address you have, and you knock with a friend's code
   --no-adapter         take part without a network adapter, to try it out
   --relay-only         never connect to others directly
+  --lan-games on|off   Windows: whether broadcasts of games go into the network rather than
+                       to the physical LAN. Kept, on at first
 
 create and join add a network to those kept, and run them all. The other commands speak to
 the program that runs with the same --state, and can also be typed into it, as can join.";
@@ -58,8 +60,16 @@ impl Arguments {
             "map-port",
             "door",
         ];
-        const VALUES: [&str; 8] = [
-            "network", "password", "subnet", "name", "state", "bind", "address", "port",
+        const VALUES: [&str; 9] = [
+            "network",
+            "password",
+            "subnet",
+            "name",
+            "state",
+            "bind",
+            "address",
+            "port",
+            "lan-games",
         ];
         let mut words = Vec::new();
         let mut options = Vec::new();
@@ -268,7 +278,8 @@ impl Program<'_> {
             network.attach(device);
             tap = Some(other);
         } else {
-            let adapter = tun::open(network.address()).map_err(|e| e.to_string())?;
+            let adapter = tun::open(network.address(), velark_lan::lan_games(&self.state))
+                .map_err(|e| e.to_string())?;
             network.attach(adapter);
         }
         let one = One {
@@ -356,6 +367,13 @@ async fn run(arguments: &Arguments, start: Start<'_>) -> Result<(), String> {
     if kept.is_empty() && matches!(start, Start::Resume) {
         println!("{USAGE}");
         return Ok(());
+    }
+    match arguments.get("lan-games") {
+        Some(choice @ ("on" | "off")) => {
+            velark_lan::set_lan_games(&state, choice == "on").map_err(said)?;
+        }
+        Some(_) => return Err("--lan-games takes on or off".into()),
+        None => {}
     }
     let (events, mut happened) = mpsc::channel(256);
     let program = Program {

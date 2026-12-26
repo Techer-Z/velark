@@ -393,7 +393,7 @@ fn without_wintun_the_error_says_what_to_do() {
         .unwrap()
         .with_file_name("wintun.dll");
     assert!(!beside.exists());
-    let error = velark_lan::tun::open(Ipv4Addr::new(10, 77, 0, 1));
+    let error = velark_lan::tun::open(Ipv4Addr::new(10, 77, 0, 1), true);
     let error = error.err().unwrap().to_string();
     assert!(error.contains("wintun.net"), "{error}");
 }

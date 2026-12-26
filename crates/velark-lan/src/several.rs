@@ -95,6 +95,27 @@ pub fn new_network(folder: &Path) -> io::Result<PathBuf> {
     Err(io::ErrorKind::OutOfMemory.into())
 }
 
+/// The file whose presence turns [`lan_games`] off, which is the unusual choice.
+const NO_LAN_GAMES: &str = "no-lan-games";
+
+/// "LAN games find each other": whether adapters of the networks in `folder` take the
+/// broadcasts of this computer, see [`crate::tun::open`]. On unless turned off.
+pub fn lan_games(folder: &Path) -> bool {
+    !folder.join(NO_LAN_GAMES).exists()
+}
+/// Kept in `folder`, and in effect for adapters made from now on.
+pub fn set_lan_games(folder: &Path, on: bool) -> io::Result<()> {
+    let file = folder.join(NO_LAN_GAMES);
+    if !on {
+        std::fs::create_dir_all(folder)?;
+        return std::fs::write(file, "");
+    }
+    match std::fs::remove_file(file) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

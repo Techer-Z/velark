@@ -28,7 +28,7 @@ use std::{
 use tokio::sync::{mpsc, oneshot};
 
 pub use saved::{Kept, kept};
-pub use several::{Subnets, networks, new_network};
+pub use several::{Subnets, lan_games, networks, new_network, set_lan_games};
 pub use switch::{MTU, Protocol};
 pub use velark_native::PublicKey;
 pub use velark_portmap::stun::SERVERS as STUN_SERVERS;

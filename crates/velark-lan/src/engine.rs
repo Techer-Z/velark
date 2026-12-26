@@ -292,12 +292,93 @@ struct Ways {
     /// Where the host is, for datagrams it has to pass on.
     host: Option<SocketAddr>,
     wrap: Vec<u8>,
+    batch: Batch,
 }
 impl Ways {
-    fn raw(&self, data: &[u8], to: SocketAddr) {
-        // What the system does not take is lost, as on any network.
-        let _ = self.socket.try_send_to(data, to);
+    fn raw(&mut self, data: &[u8], to: SocketAddr) {
+        self.batch.add(&self.socket, data, to);
     }
+    /// Send what [`Ways::raw`] still holds. Called before the engine waits.
+    fn flush(&mut self) {
+        self.batch.flush(&self.socket);
+    }
+}
+
+/// What the system does not take is lost, as on any network.
+fn send_one(socket: &tokio::net::UdpSocket, data: &[u8], to: SocketAddr) {
+    let _ = socket.try_send_to(data, to);
+}
+
+/// Datagrams of one size to one place, which Windows takes in one call. Elsewhere each is
+/// sent at once: Linux would also join those that arrive, which needs another way of reading.
+#[cfg(windows)]
+struct Batch {
+    system: velark_sys::udp::Batch,
+    data: Vec<u8>,
+    size: usize,
+    to: SocketAddr,
+    /// A shorter one was added, which has to be the last.
+    ended: bool,
+}
+#[cfg(windows)]
+impl Batch {
+    /// The most bytes and datagrams in one call, well within what Windows takes.
+    const BYTES: usize = 60_000;
+    const DATAGRAMS: usize = 48;
+
+    fn new(socket: &tokio::net::UdpSocket) -> Self {
+        Self {
+            system: velark_sys::udp::Batch::new(socket),
+            data: Vec::with_capacity(Self::BYTES),
+            size: 0,
+            to: SocketAddr::from(([0; 4], 0)),
+            ended: false,
+        }
+    }
+    fn add(&mut self, socket: &tokio::net::UdpSocket, data: &[u8], to: SocketAddr) {
+        if self.system.segments() < 2 || data.is_empty() {
+            send_one(socket, data, to);
+            return;
+        }
+        let most = Self::DATAGRAMS.min(self.system.segments());
+        let fits = to == self.to
+            && !self.ended
+            && data.len() <= self.size
+            && self.data.len() + data.len() <= Self::BYTES
+            && self.data.len() < most * self.size;
+        if !fits {
+            self.flush(socket);
+            self.size = data.len();
+            self.to = to;
+        }
+        self.ended = data.len() < self.size;
+        self.data.extend_from_slice(data);
+    }
+    fn flush(&mut self, socket: &tokio::net::UdpSocket) {
+        if self.data.is_empty() {
+            return;
+        }
+        if self.data.len() <= self.size {
+            send_one(socket, &self.data, self.to);
+        } else {
+            let _ = self.system.send(socket, &self.data, self.size, self.to);
+        }
+        self.data.clear();
+        self.ended = false;
+    }
+}
+
+#[cfg(not(windows))]
+struct Batch;
+#[cfg(not(windows))]
+impl Batch {
+    fn new(_: &tokio::net::UdpSocket) -> Self {
+        Self
+    }
+    fn add(&mut self, socket: &tokio::net::UdpSocket, data: &[u8], to: SocketAddr) {
+        send_one(socket, data, to);
+    }
+    fn flush(&mut self, _: &tokio::net::UdpSocket) {}
 }
 
 struct Engine {
@@ -564,6 +645,7 @@ impl Engine {
         let status = Arc::new(Mutex::new(Status::default()));
         let engine = Self {
             ways: Ways {
+                batch: Batch::new(&socket),
                 socket,
                 host: None,
                 wrap: Vec::with_capacity(2048),
@@ -779,6 +861,7 @@ impl Engine {
         tokio::pin!(timer);
         self.tick(Instant::now());
         self.flush(Instant::now());
+        self.ways.flush();
         while !self.done {
             let due = self.endpoint.next_timeout();
             if let Some(due) = due {
@@ -813,6 +896,7 @@ impl Engine {
                 }
             }
             self.flush(Instant::now());
+            self.ways.flush();
             self.deliver();
         }
         // Say goodbye, so that nobody has to wait for silence.
@@ -826,6 +910,7 @@ impl Engine {
             self.endpoint.close(conn, 0);
         }
         self.flush(Instant::now());
+        self.ways.flush();
         if let Some((stop, task)) = self.unmap.take() {
             let _ = stop.send(());
             // A router that does not answer must not keep the program from ending.
@@ -1644,7 +1729,7 @@ impl Engine {
             self.done = true;
         }
         if let Some(look) = &mut self.look {
-            let ways = &self.ways;
+            let ways = &mut self.ways;
             look.ask(now, |data, to| ways.raw(data, to));
         }
         if now.duration_since(self.knocked) >= KNOCK_EVERY {
@@ -1733,7 +1818,7 @@ impl Engine {
                 continue;
             }
             if self.direct {
-                let (ways, cut) = (&self.ways, self.cut);
+                let (ways, cut) = (&mut self.ways, self.cut);
                 way.due(now, |to, number| {
                     let ping = Probe {
                         pong: false,

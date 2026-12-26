@@ -112,9 +112,11 @@ The window app can use the library: `Network::create` and `Network::join`, `atta
   them, as on a LAN. It does not replace the firewall of the system.
 * Only the /24 of the network is given to the adapter. No default route, no gateway.
   A network that names public addresses is refused.
-* On Windows the adapter gets metric 1, so that games broadcast into the network. Programs
-  that broadcast without choosing an adapter then no longer reach the physical LAN while
-  velark-lan runs. On Linux, `255.255.255.255` still leaves by the default route; the
+* **LAN games find each other** (on at first, `--lan-games off` to change it): on Windows
+  the adapter gets metric 1, so that games broadcast into the network. Programs that
+  broadcast without choosing an adapter then **no longer reach the physical LAN** while
+  velark-lan runs. Off, they reach the physical LAN as before, and games find friends in
+  the network only if they look on every adapter; joining by address always works. On Linux, `255.255.255.255` still leaves by the default route; the
   broadcast address of the /24 goes into the network.
 * The password is all that keeps strangers out, together with the host's key, which only
   the invite tells. A ban is of a key: whoever has the password can make a new one, so
@@ -136,13 +138,15 @@ between the threads of the adapter and of the network, not a real adapter or a r
 
 | one way | direct | by way of the host |
 | --- | --- | --- |
-| 1120 bytes, median | 102 to 104 us | 139 to 142 us |
-| 1120 bytes, 99th percentile | 0.24 to 1.6 ms | 0.29 to 0.63 ms |
-| 100 bytes, median | 97 to 119 us | 127 to 138 us |
-| 1120 bytes, packets/s | 116 000 to 143 000 (1.0 to 1.3 Gbit/s) | 90 000 to 100 000 (0.8 to 0.9 Gbit/s) |
-| 100 bytes, packets/s | 119 000 to 159 000 | 200 000 to 255 000 |
+| 1120 bytes, median | 82 to 144 us | 97 to 116 us |
+| 1120 bytes, 99th percentile | 0.18 to 0.87 ms | 0.22 to 0.25 ms |
+| 1120 bytes, packets/s | 251 000 to 327 000 (2.3 to 2.9 Gbit/s) | 188 000 to 242 000 (1.7 to 2.2 Gbit/s) |
+| 100 bytes, packets/s | 306 000 to 394 000 | 544 000 to 564 000 |
 
-Two runs, the first with other builds running on the computer.
+Two runs each. Datagrams to one place are handed to Windows many at a time; sent one by one
+they reached 153 000 (1.4 Gbit/s) direct and 119 000 (1.1 Gbit/s) relayed, with the same
+latency. Linux sends one by one for now.
+
 Throughput was measured by offering more than gets through; the rest is lost.
 
 The adapter has an MTU of **1120**, so that a packet fits one datagram that every path

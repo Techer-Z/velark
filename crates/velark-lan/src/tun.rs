@@ -37,7 +37,7 @@ mod system {
 
     pub struct Adapter(File);
 
-    pub fn open(address: Ipv4Addr) -> io::Result<Adapter> {
+    pub fn open(address: Ipv4Addr, _: bool) -> io::Result<Adapter> {
         // The system puts in a number that is free.
         let (file, name) = tun::open("velark%d")?;
         let ip = Path::new("ip");
@@ -83,7 +83,7 @@ mod system {
 
     pub struct Adapter(wintun::Adapter);
 
-    pub fn open(address: Ipv4Addr) -> io::Result<Adapter> {
+    pub fn open(address: Ipv4Addr, lan_games: bool) -> io::Result<Adapter> {
         // No two networks have the same /24, so no two adapters the same name.
         let [a, b, c, _] = address.octets();
         let name = format!("Velark-{a}.{b}.{c}");
@@ -109,12 +109,14 @@ mod system {
             &netsh,
             &[&ip[..], &["subinterface", &interface, &mtu, "store=active"]].concat(),
         )?;
-        // Broadcasts, by which games find each other, leave by the adapter with the
-        // lowest number.
-        run(
-            &netsh,
-            &[&ip[..], &["interface", &interface, "metric=1"]].concat(),
-        )?;
+        // Games find each other by broadcast, and Windows sends one out by the adapter
+        // with the lowest metric only.
+        if lan_games {
+            run(
+                &netsh,
+                &[&ip[..], &["interface", &interface, "metric=1"]].concat(),
+            )?;
+        }
         Ok(Adapter(adapter))
     }
 
@@ -147,7 +149,7 @@ mod system {
 
     pub struct Adapter(std::convert::Infallible);
 
-    pub fn open(_: Ipv4Addr) -> io::Result<Adapter> {
+    pub fn open(_: Ipv4Addr, _: bool) -> io::Result<Adapter> {
         let _ = MTU;
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -167,6 +169,10 @@ mod system {
 pub use system::Adapter;
 
 /// Make an adapter for one network and give it `address`.
-pub fn open(address: Ipv4Addr) -> io::Result<Adapter> {
-    system::open(address)
+///
+/// `lan_games`, "LAN games find each other", matters on Windows only: broadcasts of
+/// programs that do not choose an adapter then go into the network, and no longer to the
+/// physical LAN. See [`crate::lan_games`] for what the user chose.
+pub fn open(address: Ipv4Addr, lan_games: bool) -> io::Result<Adapter> {
+    system::open(address, lan_games)
 }
