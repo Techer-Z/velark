@@ -1,7 +1,7 @@
 //! ChaCha20-Poly1305 (RFC 8439). Only the handshake uses it, for about a kilobyte, so it is
 //! written to be plain and to take the same time for all secrets, not to be fast.
 use std::hint::black_box;
-use zeroize::Zeroizing;
+use velark_sys::Zeroizing;
 
 pub const TAG: usize = 16;
 

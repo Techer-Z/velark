@@ -1,7 +1,0 @@
-[package]
-name = "velark-timer"
-version = "0.1.0"
-edition = "2024"
-license = "MIT"
-publish = false
-description = "Millisecond timers and lossless waits for datagrams on Windows"

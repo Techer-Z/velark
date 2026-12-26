@@ -4,12 +4,12 @@
 //! A socket starts out with the plain calls, which are the quickest for one datagram
 //! at a time. The first burst in either direction switches it over for good.
 use crate::{Endpoint, MAX_DATAGRAM, time::Instant};
-use quinn_udp::{RecvMeta, Transmit, UdpSocketState};
 use std::{
-    io::{self, ErrorKind, IoSliceMut},
+    io::{self, ErrorKind},
     net::SocketAddr,
 };
 use tokio::{io::Interest, net::UdpSocket};
+use velark_sys::udp::{self, MOST_MESSAGES, Received};
 
 /// Datagrams handed to the kernel at once. More would delay the first of them.
 const SEGMENTS: usize = 16;
@@ -17,8 +17,6 @@ const SEGMENTS: usize = 16;
 const SEND: usize = 65_000;
 /// The most a single message holds after the kernel joined datagrams.
 const RECEIVE: usize = 1 << 16;
-/// Messages per receive call. Their memory is not touched until traffic needs it.
-const MESSAGES: usize = 16;
 /// Datagrams sent in a row that make a burst.
 const BURST: usize = 4;
 /// Look for a second datagram waiting behind the first when this many were there
@@ -27,10 +25,9 @@ const LOOK_AFTER: u8 = 64;
 
 enum Mode {
     Plain,
-    /// The kernel may join datagrams that arrive, so only batched calls work now.
-    Batched(UdpSocketState),
-    /// Batching could not be set up.
-    Unsupported,
+    /// The kernel does what it can. It may join datagrams that arrive, so where there is a
+    /// batched call to receive, only that one works now.
+    Batched(udp::Batch),
 }
 
 pub(crate) struct Batch {
@@ -39,6 +36,7 @@ pub(crate) struct Batch {
     single: u8,
     /// The endpoint has yet to hear that datagrams are not fragmented.
     whole: bool,
+    /// Not touched until traffic needs it.
     rx: Box<[u8]>,
     /// Messages to ask for next. Asking for one is quickest when only one comes.
     expected: usize,
@@ -54,7 +52,7 @@ impl Batch {
             mode: Mode::Plain,
             single: 0,
             whole: false,
-            rx: vec![0; MESSAGES * RECEIVE].into(),
+            rx: vec![0; MOST_MESSAGES * RECEIVE].into(),
             expected: 1,
             tx: vec![0; SEND + MAX_DATAGRAM].into(),
             carried: None,
@@ -73,14 +71,10 @@ impl Batch {
     #[cold]
     fn enable(&mut self, socket: &UdpSocket) {
         if let Mode::Plain = self.mode {
-            self.mode = match UdpSocketState::new(socket.into()) {
-                Ok(state) => {
-                    // The socket was also told not to fragment.
-                    self.whole = !state.may_fragment();
-                    Mode::Batched(state)
-                }
-                Err(_) => Mode::Unsupported,
-            };
+            let system = udp::Batch::new(socket);
+            // The socket was also told not to fragment.
+            self.whole = system.whole();
+            self.mode = Mode::Batched(system);
         }
     }
 
@@ -101,8 +95,8 @@ impl Batch {
                 endpoint.allow_large_datagrams();
             }
             let limit = match &self.mode {
-                Mode::Batched(state) => SEGMENTS.min(state.max_gso_segments()),
-                _ => 1,
+                Mode::Batched(system) => SEGMENTS.min(system.segments()),
+                Mode::Plain => 1,
             };
             let (mut len, mut count) = (0, 0);
             let mut first = None;
@@ -147,18 +141,14 @@ impl Batch {
         size: usize,
         destination: SocketAddr,
     ) {
-        let Mode::Batched(state) = &self.mode else {
+        let Mode::Batched(system) = &self.mode else {
             return;
         };
-        let batch = Transmit {
-            destination,
-            ecn: None,
-            contents: &self.tx[..len],
-            segment_size: Some(size),
-            src_ip: None,
-        };
+        let data = &self.tx[..len];
         let _ = socket
-            .async_io(Interest::WRITABLE, || state.send(socket.into(), &batch))
+            .async_io(Interest::WRITABLE, || {
+                system.send(socket, data, size, destination)
+            })
             .await;
     }
 
@@ -169,41 +159,39 @@ impl Batch {
         socket: &UdpSocket,
         mut each: impl FnMut(SocketAddr, &mut [u8]),
     ) -> io::Result<()> {
-        let Mode::Batched(state) = &self.mode else {
-            // Longer than any valid datagram, so oversize input is noticed.
-            let buffer = &mut self.rx[..MAX_DATAGRAM + 1];
-            let (n, from) = socket
-                .try_recv_from(buffer)
-                .inspect_err(|_| self.single = 0)?;
-            each(from, &mut buffer[..n]);
-            self.single += 1;
-            if self.single == LOOK_AFTER {
-                self.single = 0;
-                // An error here is not worth more than the datagram already delivered.
-                if let Ok((n, from)) = socket.try_recv_from(buffer) {
-                    each(from, &mut buffer[..n]);
-                    self.enable(socket);
+        if let Mode::Batched(system) = &self.mode
+            && system.receives()
+        {
+            let mut got = [Received::default(); MOST_MESSAGES];
+            let want = self.expected;
+            let count = socket.try_io(Interest::READABLE, || {
+                system.receive(socket, &mut self.rx, RECEIVE, &mut got[..want])
+            })?;
+            self.expected = if count == want {
+                (want * 2).min(MOST_MESSAGES)
+            } else {
+                count.max(1)
+            };
+            for (m, buffer) in got[..count].iter().zip(self.rx.chunks_mut(RECEIVE)) {
+                for datagram in buffer[..m.len].chunks_mut(m.stride.max(1)) {
+                    each(m.from, datagram);
                 }
             }
             return Ok(());
-        };
-        let want = self.expected;
-        let mut meta = [RecvMeta::default(); MESSAGES];
-        let count = socket.try_io(Interest::READABLE, || {
-            let mut buffers = self.rx.chunks_mut(RECEIVE).map(IoSliceMut::new);
-            let mut buffers = std::array::from_fn::<_, MESSAGES, _>(|_| {
-                buffers.next().unwrap_or_else(|| IoSliceMut::new(&mut []))
-            });
-            state.recv(socket.into(), &mut buffers[..want], &mut meta[..want])
-        })?;
-        self.expected = if count == want {
-            (want * 2).min(MESSAGES)
-        } else {
-            count.max(1)
-        };
-        for (m, buffer) in meta[..count].iter().zip(self.rx.chunks_mut(RECEIVE)) {
-            for datagram in buffer[..m.len].chunks_mut(m.stride.max(1)) {
-                each(m.addr, datagram);
+        }
+        // Longer than any valid datagram, so oversize input is noticed.
+        let buffer = &mut self.rx[..MAX_DATAGRAM + 1];
+        let (n, from) = socket
+            .try_recv_from(buffer)
+            .inspect_err(|_| self.single = 0)?;
+        each(from, &mut buffer[..n]);
+        self.single += 1;
+        if self.single == LOOK_AFTER {
+            self.single = 0;
+            // An error here is not worth more than the datagram already delivered.
+            if let Ok((n, from)) = socket.try_recv_from(buffer) {
+                each(from, &mut buffer[..n]);
+                self.enable(socket);
             }
         }
         Ok(())

@@ -2,8 +2,7 @@
 //!
 //! Windows wakes sleeping threads on a tick of 15.6 ms unless a process asks for a finer
 //! one. Timers of a few milliseconds then fire up to three times too late. A receive that
-//! times out there can also take a datagram with it, see [`wait_readable`]. This crate
-//! holds the only unsafe code of the workspace, so that the others can forbid it.
+//! times out there can also take a datagram with it, see [`wait_readable`].
 
 use std::{io, net::UdpSocket, time::Duration};
 
