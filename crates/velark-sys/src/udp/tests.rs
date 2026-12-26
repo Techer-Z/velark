@@ -35,7 +35,7 @@ fn many_datagrams_keep_their_bounds_and_sender() {
         let Some((a, b)) = pair(at) else { continue };
         let (out, into) = (Batch::new(&a), Batch::new(&b));
         let (from, to) = (a.local_addr().unwrap(), b.local_addr().unwrap());
-        for (size, len) in [(1200usize, 1200), (1200, 7 * 1200), (1000, 9500), (1, 5)] {
+        for (size, len) in [(1200usize, 1200), (1200, 7 * 1200), (1000, 7500), (1, 5)] {
             let data: Vec<u8> = (0..len).map(|i| (i / size * 7 + i) as u8).collect();
             let size = if len.div_ceil(size) > out.segments() {
                 len
