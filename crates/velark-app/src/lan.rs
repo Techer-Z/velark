@@ -718,6 +718,7 @@ mod tests {
         panel.run_steps(8);
         panel
     }
+    #[track_caller]
     fn wait(panels: &mut [&mut Panel], what: &str) {
         for _ in 0..1000 {
             for panel in &mut *panels {
@@ -771,6 +772,8 @@ mod tests {
         assert!(ann.query_by_label_contains("offline").is_some());
         click(&mut ben, "Online");
         wait(&mut [&mut ann, &mut ben], "online, ");
+        // The list of members moves the button, so not before it is there.
+        wait(&mut [&mut ben, &mut ann], "online, ");
 
         click(&mut ben, "Leave");
         wait(&mut [&mut ann, &mut ben], "Nobody else is in it yet.");
