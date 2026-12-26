@@ -1,0 +1,11 @@
+[package]
+name = "velark-probe"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "Measures velark-native between two real devices"
+
+[dependencies]
+tokio = { version = "1", features = ["macros", "net", "rt", "time"] }
+velark-native = { path = "../velark-native", features = ["tokio"] }
