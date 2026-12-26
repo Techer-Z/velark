@@ -3,7 +3,7 @@
 use crate::{
     calls::Calls,
     event::{Event, Reason, SHUTDOWN},
-    hello::{Agreed, HELLO, Hello, LONG_WAYS, Limits, PATIENCE, WELCOME},
+    hello::{Agreed, HELLO, Hello, LONG_WAYS, Limits, PATIENCE, REJOINS, WELCOME},
     part::{Out, Part, PeerId, Role, RoomId, Violation},
     pipes::Pipes,
     quality::{EVERY, Meters},
@@ -360,13 +360,14 @@ impl Hub {
     }
     pub fn disconnect_all(&mut self) {
         self.redial = None;
-        // Tells a client that it may come back, unlike `disconnect`.
-        let code = match self.role {
-            Role::Server => SHUTDOWN,
-            Role::Client => 0,
-        };
-        let all: Vec<_> = self.sessions.keys().copied().collect();
-        for conn in all {
+        let all: Vec<_> = self.sessions.iter().map(|(&c, s)| (c, s.agreed)).collect();
+        for (conn, agreed) in all {
+            // Tells a client that it may come back, unlike `disconnect`.
+            let rejoins = agreed.is_some_and(|a| a.features & REJOINS != 0);
+            let code = match self.role {
+                Role::Server if rejoins => SHUTDOWN,
+                _ => 0,
+            };
             self.end(conn, Reason::Local, code);
         }
     }

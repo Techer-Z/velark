@@ -860,6 +860,7 @@ impl Driver {
                 }
                 Action::Dial => {
                     self.socket = None;
+                    self.unflushed = false;
                     self.dialing = self.target.as_ref().map(Target::dial);
                 }
                 Action::Stop(reason) => {

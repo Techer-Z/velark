@@ -792,3 +792,27 @@ fn a_lost_session_says_whether_the_client_will_dial_again() {
     let leave: fn(&mut Game) = |g| g.w.nodes[1].hub.disconnect_all();
     check(leave, 300, Reason::Local, false);
 }
+
+/// One of before takes the code for a stopping server for a violation.
+#[test]
+fn a_client_that_cannot_dial_again_is_not_told_that_the_server_stops() {
+    for (old, reason) in [(true, Reason::Remote(0)), (false, Reason::Shutdown)] {
+        let mut g = Game::new(3, 1, Link::good(), Limits::default());
+        if old {
+            g.w.nodes[1].hub.without_features();
+            g.w.lose(1);
+            g.w.lose(0);
+            g.run(Duration::from_secs(5));
+        }
+        g.w.nodes[1].events.clear();
+        g.w.nodes[0].hub.disconnect_all();
+        let said = events_of(&mut g, Duration::from_secs(5), |e| {
+            matches!(e, Event::Disconnected { .. })
+        });
+        assert!(
+            said.iter()
+                .any(|e| matches!(e, Event::Disconnected { reason: r, .. } if *r == reason)),
+            "{said:?}"
+        );
+    }
+}
