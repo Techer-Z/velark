@@ -130,6 +130,16 @@ for case in "20 100 40 0" "20 100 40 1" "100 20 40 0" "50 200 100 0" "50 200 100
     at c "$path" client 10.9.2.2:7000 "$key" 35 > "$logs/c" || bad=1
     wait $other || true
     echo "   Velark $(mean c 2 10 35) Mbit/s, small messages p50 $(mean c 9 10 35) worst $(mean c 10 10 35) ms; TCP $(mean t 2 13 37) Mbit/s"
+    # What a second TCP connection would get in our place.
+    start 1500; bottleneck $rate $queue $rtt $loss
+    at s "$path" tcp-server 10.9.2.2:7001 &
+    at s "$path" tcp-server 10.9.2.2:7002 &
+    sleep 0.5
+    at c "$path" tcp-client 10.9.2.2:7001 40 > "$logs/t" 2>/dev/null & other=$!
+    sleep 3
+    at c "$path" tcp-client 10.9.2.2:7002 35 > "$logs/c" || true
+    wait $other || true
+    echo "   A second TCP $(mean c 2 10 35) Mbit/s next to $(mean t 2 13 37) Mbit/s"
   fi
 done
 exit $bad
