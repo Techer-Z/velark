@@ -131,6 +131,17 @@ struct Packet {
     /// Recent bytes including this packet.
     burst: u32,
     segments: Segments,
+    /// Its segments were sent again before it was judged, so a verdict must not do so once more.
+    repeated: bool,
+}
+
+impl Packet {
+    /// Hand over the segments to send them again, but only once.
+    fn repeat(&mut self, lost: impl FnMut(Segment)) {
+        if !std::mem::replace(&mut self.repeated, true) {
+            self.segments.iter().for_each(lost);
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -640,6 +651,7 @@ impl Recovery {
             load: self.in_flight as u32,
             burst: self.recent_bytes as u32,
             segments,
+            repeated: false,
         });
         self.tokens -= bytes as f64;
         if free && self.tokens < 0.0 {
@@ -1103,7 +1115,7 @@ impl Recovery {
                 newest = Some(p.at);
                 self.fast = self.fast * (31.0 / 32.0) + 1.0 / 32.0;
                 self.path_moved = true;
-                p.segments.iter().for_each(&mut lost);
+                p.repeat(&mut lost);
             } else {
                 // Those sent later have more time left.
                 self.loss_time = Some(p.at + wait);
@@ -1230,7 +1242,16 @@ impl Recovery {
                 && now.saturating_duration_since(p.at) >= self.patience(p.lazy)
         };
         if self.timeouts == 0 && !self.sent.iter().any(due_a_verdict) {
-            // Asking again costs little, and the peer may only be waiting for its timer.
+            // The peer may only be waiting for its timer, so this is no verdict. But if the
+            // packet is gone, a question without its data would cost one more round trip.
+            let old = [false, true].map(|lazy| self.base_timeout(lazy));
+            let due = |p: &&mut Packet| {
+                let age = now.saturating_duration_since(p.at);
+                p.status == Status::Flying && !p.repeated && age >= old[usize::from(p.lazy)]
+            };
+            let probes = self.probes.into();
+            let sent = self.sent.iter_mut().filter(due).take(probes);
+            sent.for_each(|p| p.repeat(&mut lost));
             self.probed_at = Some(now);
             return;
         }
@@ -1258,7 +1279,7 @@ impl Recovery {
                 self.larger.lost(p.pn);
             }
             any = true;
-            p.segments.iter().for_each(&mut lost);
+            p.repeat(&mut lost);
         }
         self.probed_at = Some(now);
         if stalled {
@@ -1295,8 +1316,8 @@ impl Recovery {
         new_network: bool,
         mut lost: impl FnMut(Segment),
     ) {
-        for p in self.sent.drain(..).filter(|p| p.status == Status::Flying) {
-            p.segments.iter().for_each(&mut lost);
+        for mut p in self.sent.drain(..).filter(|p| p.status == Status::Flying) {
+            p.repeat(&mut lost);
         }
         self.in_flight = 0;
         self.loss_time = None;
@@ -1412,11 +1433,12 @@ mod tests {
             answered(&mut r, &mut now, pn, ms(1), ms(0));
         }
         let (window, sent) = (r.window(), now);
+        let mut again = vec![];
         send(&mut r, now, 50);
         // Silent until the peer's next tick of 15.6 ms.
         while r.deadline().unwrap() < sent + ms(16) {
             now = r.deadline().unwrap();
-            r.on_timeout(now, |_| panic!("lost"));
+            r.on_timeout(now, |s| again.push(s.number));
             assert!(r.can_probe());
         }
         now = sent + ms(16);
@@ -1426,14 +1448,16 @@ mod tests {
         };
         r.on_ack(now, 51, &ack, |_, _| {}).unwrap();
         assert_eq!((r.lost, r.window() >= window), (0, true));
+        assert_eq!(again, [50], "its data goes along, once");
         assert!(r.rtt().unwrap() < ms(2), "{:?}", r.rtt());
         // Silence beyond that is loss.
         send(&mut r, now, 51);
         while r.lost == 0 {
             now = r.deadline().unwrap();
-            r.on_timeout(now, |_| {});
+            r.on_timeout(now, |s| again.push(s.number));
             assert!(now < sent + ms(100));
         }
+        assert_eq!(again, [50, 51], "the verdict sends nothing twice");
     }
 
     #[test]
