@@ -513,18 +513,20 @@ pub mod tests {
         let rate = u32::from_le_bytes(wav[24..28].try_into().unwrap());
         assert_eq!(rate, RATE, "another rate would sound too high or too low");
         let sound: Vec<_> = wav[44..]
-            .chunks_exact(2)
-            .map(|s| i16::from_le_bytes([s[0], s[1]]))
+            .as_chunks()
+            .0
+            .iter()
+            .map(|s| i16::from_le_bytes(*s))
             .collect();
         let me = "Priya".to_owned();
         let (recorder, news) = start(folder("VELARK_SPEECH"), me, Arc::new(|| {}));
         (recorder.0)(Heard::Began);
         let mut at = Duration::ZERO;
-        for frame in sound.chunks_exact(FRAME) {
+        for frame in sound.as_chunks::<FRAME>().0 {
             (recorder.0)(Heard::Voice {
                 name: "Alex".into(),
                 at,
-                sound: Box::new(std::array::from_fn(|i| frame[i])),
+                sound: Box::new(*frame),
             });
             at += Duration::from_millis(20);
             // Five times as fast as somebody speaks.
