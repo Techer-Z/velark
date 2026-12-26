@@ -3,7 +3,7 @@
 use crate::{
     calls::Calls,
     event::{Event, Reason, SHUTDOWN},
-    hello::{Agreed, HELLO, Hello, Limits, PATIENCE, REJOINS, WELCOME},
+    hello::{Agreed, HELLO, Hello, LONG_WAYS, Limits, PATIENCE, REJOINS, WELCOME},
     part::{Out, Part, PeerId, Role, RoomId, Violation},
     pipes::Pipes,
     quality::{EVERY, Meters},
@@ -20,9 +20,20 @@ use std::{
 };
 use velark_native::{CloseReason, ConnId, PublicKey, SendError, Stats};
 
+/// See `Hub::much_to_send`. Far below what the engine keeps for one session.
+const MANY_ACTIONS: usize = 64;
+const MUCH_TO_SEND: usize = 64 << 10;
+
+/// Whether messages of these sizes are many, or large.
+fn much(sizes: impl ExactSizeIterator<Item = usize>) -> bool {
+    sizes.len() >= MANY_ACTIONS || sizes.sum::<usize>() >= MUCH_TO_SEND
+}
+
 /// What the driver has to do, in this order.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Action {
+    /// Have more room messages on the way than usual.
+    Widen(ConnId),
     Send(ConnId, Channel, Vec<u8>),
     Close(ConnId, u16),
     /// Start a new session with the server. Report it with `connected`, or `failed`.
@@ -174,6 +185,9 @@ impl Hub {
                         return Ok(());
                     };
                     s.agreed = Some(agreed);
+                    if agreed.features & LONG_WAYS != 0 {
+                        self.actions.push_back(Action::Widen(conn));
+                    }
                     let welcome = vec![WELCOME];
                     self.actions
                         .push_back(Action::Send(conn, Channel::Control, welcome));
@@ -224,6 +238,7 @@ impl Hub {
         for part in self.parts.all() {
             part.came(now, peer, &agreed, &mut self.out);
         }
+        self.parts.rooms.identify(peer, key);
     }
 
     /// The engine has ended a session. Returns the reason, which the application only hears
@@ -419,6 +434,20 @@ impl Hub {
         self.settle(now, None);
         next
     }
+    pub fn has_actions(&self) -> bool {
+        !self.actions.is_empty()
+    }
+    pub fn waiting_to_go(&self) -> usize {
+        self.actions.len()
+    }
+    /// Enough was added since `waiting_to_go` said `before` that it should go now.
+    pub fn much_to_send(&self, before: usize) -> bool {
+        much(self.actions.range(before..).map(|a| match a {
+            Action::Send(_, _, message) => message.len(),
+            _ => 0,
+        }))
+    }
+
     pub fn action(&mut self) -> Option<Action> {
         self.actions.pop_front()
     }
@@ -507,5 +536,19 @@ impl Hub {
     }
     pub fn agreed(&self) -> Vec<Agreed> {
         self.sessions.values().filter_map(|s| s.agreed).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn many_messages_or_large_ones_are_much_to_send() {
+        let of = |bytes, count| much(std::iter::repeat_n(bytes, count));
+        assert!(!of(1, MANY_ACTIONS - 1));
+        assert!(of(1, MANY_ACTIONS));
+        assert!(!of(MUCH_TO_SEND - 1, 1));
+        assert!(of(MUCH_TO_SEND, 1), "one large message");
     }
 }

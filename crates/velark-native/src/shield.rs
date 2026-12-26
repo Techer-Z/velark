@@ -153,6 +153,10 @@ impl Shield {
         self.cover = Cover::default();
         self.messages = 0;
     }
+    /// Bytes of small frames that the sum over the packet being written can still take.
+    pub fn room(&self) -> usize {
+        MAX_COVERED - self.staged.len()
+    }
     /// The packet being written holds this small frame.
     pub fn stage(&mut self, frame: &[u8], cover: &Cover) -> bool {
         if self.staged.len() + frame.len() > MAX_COVERED {
