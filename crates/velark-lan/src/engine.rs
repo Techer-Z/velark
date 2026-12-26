@@ -1889,6 +1889,7 @@ impl Engine {
                     })
                     .collect(),
                 connected,
+                online: self.online,
                 locked,
                 invite,
                 counters: self.counters,

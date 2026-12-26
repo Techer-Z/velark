@@ -143,6 +143,8 @@ pub struct Status {
     pub distrusted: Vec<Distrusted>,
     /// Whether the host is reached. Always true on the host.
     pub connected: bool,
+    /// Whether we are online by choice, see [`Network::set_online`].
+    pub online: bool,
     pub locked: bool,
     /// The host's, to hand to friends.
     pub invite: Option<Invite>,

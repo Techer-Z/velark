@@ -7,6 +7,7 @@ mod app;
 mod chimes;
 mod engine;
 mod files;
+mod lan;
 mod ptt;
 mod report;
 mod settings;

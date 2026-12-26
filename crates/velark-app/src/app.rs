@@ -1,4 +1,5 @@
 //! The window.
+use crate::lan::Networks;
 use crate::{
     chimes::Chimes,
     engine::{Call, Engine, Order, Update, Wake},
@@ -315,6 +316,8 @@ pub struct App {
     doubt: Option<(Room, bool)>,
     names: Names,
     sound_check: SoundCheck,
+    /// The virtual LAN, apart from the calls.
+    lan: Networks,
     /// How far the Sound card is unfolded, from 0 to 1.
     unfolded: f32,
     /// Waiting for the key to be pressed that is to be used.
@@ -337,10 +340,12 @@ impl App {
         dress(ctx);
         let settings = Settings::load(&engine.folder);
         let ctx = ctx.clone();
+        let wake: Wake = Arc::new(move || ctx.request_repaint());
         Self {
+            lan: Networks::new(&engine.folder, wake.clone()),
             engine,
             settings,
-            wake: Arc::new(move || ctx.request_repaint()),
+            wake,
             room: None,
             trouble: None,
             report: None,
@@ -541,6 +546,7 @@ impl App {
                         self.join_a_room(ui, ready);
                         self.rooms_nearby(ui, ready);
                         self.sound(ui);
+                        self.lan.show(ui);
                         self.last_call(ui);
                         ui.add_space(12.0);
                     });

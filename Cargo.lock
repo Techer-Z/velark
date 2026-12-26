@@ -4357,6 +4357,7 @@ dependencies = [
  "egui_kittest",
  "rfd",
  "tokio",
+ "velark-lan",
  "velark-voice",
  "winsafe",
 ]

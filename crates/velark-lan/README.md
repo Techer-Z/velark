@@ -72,6 +72,14 @@ The window app can use the library: `Network::create` and `Network::join`, `atta
 `tun::open`, `events`, `status` with the route of every member, `kick`, `ban`, `lock`,
 `approve`, `allow_port`, `set_online` and `leave`.
 
+## In the window
+
+velark-app has a folded card "Private network (virtual LAN)" on its first screen: create, join,
+online and offline, members with their addresses, and for the host approve, kick, ban, lock
+and a new password. It needs the same rights and, on Windows, `wintun.dll` next to
+`velark-app.exe`; without them it says so and the rest works. Networks are online as long as
+the program runs. Requests to join show on the first screen only, not during a call.
+
 ## What it does
 
 * Named networks with a password, which the invite can carry. Optionally the host is asked
