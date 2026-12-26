@@ -367,11 +367,17 @@ async fn a_reader_that_stands_still_holds_up_nobody() {
     sleep(Duration::from_millis(500)).await;
     there_and_back(open(&guest, b'e').await, pattern(1, 20 << 20)).await;
     // What was pushed waits in bounded buffers, and the service is held back.
-    let before = service.pushed.load(Ordering::SeqCst);
-    sleep(Duration::from_millis(500)).await;
-    let after = service.pushed.load(Ordering::SeqCst);
-    assert_eq!(before, after, "still flowing into a stalled reader");
-    assert!(after < 9 * (8 << 20), "{after}");
+    // A busy computer takes a while to fill them.
+    let mut before = service.pushed.load(Ordering::SeqCst);
+    loop {
+        sleep(Duration::from_millis(500)).await;
+        let after = service.pushed.load(Ordering::SeqCst);
+        assert!(after < 9 * (8 << 20), "{after} into stalled readers");
+        if after == before {
+            break;
+        }
+        before = after;
+    }
     // Once read, it goes on.
     let mut buffer = vec![0; 1 << 20];
     for _ in 0..8 {
