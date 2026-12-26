@@ -1,10 +1,7 @@
 //! Packet protection. This module owns the send counter, so a nonce cannot repeat.
 use crate::time::{Duration, Instant};
 use crate::wire::{HEADER, PKT_DATA, PKT_DATA_SHORT, SHORT_HEADER, TAG};
-use ring::{
-    aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey},
-    hkdf,
-};
+use ring::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 use velark_sys::Zeroizing;
 
 /// Each key protects at most 2^20 packets, far below the AES-GCM usage limit.
@@ -16,19 +13,8 @@ pub(crate) const KEY_GRACE: Duration = Duration::from_secs(3);
 /// Refuse to send near counter exhaustion. Unreachable in practice.
 const PN_LIMIT: u64 = 1 << 62;
 
-struct Len(usize);
-impl hkdf::KeyType for Len {
-    fn len(&self) -> usize {
-        self.0
-    }
-}
 fn expand<const N: usize>(secret: &[u8; 32], label: &[u8], context: &[u8]) -> Zeroizing<[u8; N]> {
-    let mut out = Zeroizing::new([0; N]);
-    hkdf::Prk::new_less_safe(hkdf::HKDF_SHA256, secret)
-        .expand(&[label, context], Len(N))
-        .and_then(|okm| okm.fill(&mut out[..]))
-        .expect("HKDF output length is a small constant");
-    out
+    crate::sha256::expand(secret, &[label, context])
 }
 
 struct Epoch {

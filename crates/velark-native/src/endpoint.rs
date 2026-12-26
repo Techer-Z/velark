@@ -13,13 +13,12 @@ use crate::{
         PKT_INIT, PKT_RESPONSE, PathToken,
     },
 };
-use ring::rand::{SecureRandom, SystemRandom};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     net::{IpAddr, SocketAddr},
     time,
 };
-use velark_sys::Zeroizing;
+use velark_sys::{Zeroizing, random};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const HANDSHAKE_RETRY: Duration = Duration::from_millis(250);
@@ -242,7 +241,6 @@ struct Entry {
 /// A client, a server, or both, without any I/O.
 pub struct Endpoint {
     config: Config,
-    rng: SystemRandom,
     /// Datagrams beyond the base size may be tried.
     large: bool,
     cookies: CookieJar,
@@ -279,10 +277,9 @@ impl Endpoint {
         let clock = Clock::new(now);
         let now = clock.read(now);
         config.check()?;
-        let rng = SystemRandom::new();
         let (mut key, mut token_key) = ([0; 32], [0; 32]);
-        rng.fill(&mut key).map_err(|_| ConfigError::Random)?;
-        rng.fill(&mut token_key).map_err(|_| ConfigError::Random)?;
+        random(&mut key).map_err(|_| ConfigError::Random)?;
+        random(&mut token_key).map_err(|_| ConfigError::Random)?;
         Ok(Self {
             large: false,
             cookies: CookieJar::new(&key),
@@ -292,7 +289,6 @@ impl Endpoint {
                 DIAL_LIFETIME,
                 (DIAL_LIFETIME as usize + 3).saturating_mul(config.handshakes_per_second as usize),
             ),
-            rng,
             clock,
             started: now,
             entries: Vec::new(),
@@ -350,7 +346,7 @@ impl Endpoint {
     }
     fn random<const N: usize>(&self) -> Option<[u8; N]> {
         let mut b = [0; N];
-        self.rng.fill(&mut b).ok()?;
+        random(&mut b).ok()?;
         Some(b)
     }
     /// Reserve a slot. The entry must be inserted immediately afterwards.
@@ -752,7 +748,6 @@ impl Endpoint {
     /// stays on the old address and each packet earns one small challenge.
     /// Reordered packets from an old address are not `newest` and change nothing.
     fn track_path(&mut self, now: Instant, id: ConnId, from: SocketAddr, newest: bool) {
-        let rng = self.rng.clone();
         let Some(Entry {
             addr,
             kind: Kind::Open(s),
@@ -779,7 +774,7 @@ impl Endpoint {
             }
             probe if newest => {
                 let mut token = PathToken::default();
-                if rng.fill(&mut token).is_ok() {
+                if random(&mut token).is_ok() {
                     *probe = Some(Probe {
                         addr: from,
                         token,
