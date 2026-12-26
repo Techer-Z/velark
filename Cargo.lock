@@ -1243,7 +1243,7 @@ dependencies = [
 name = "velark-direct"
 version = "0.1.0"
 dependencies = [
- "ring",
+ "velark-sys",
 ]
 
 [[package]]
@@ -1294,6 +1294,9 @@ dependencies = [
 [[package]]
 name = "velark-sys"
 version = "0.1.0"
+dependencies = [
+ "ring",
+]
 
 [[package]]
 name = "wasi"

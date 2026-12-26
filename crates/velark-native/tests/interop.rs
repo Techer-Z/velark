@@ -6,9 +6,6 @@
 #[path = "../src/crypto.rs"]
 mod crypto;
 #[allow(dead_code)]
-#[path = "../src/sha256.rs"]
-mod sha256;
-#[allow(dead_code)]
 #[path = "../src/time.rs"]
 mod time;
 #[path = "../../velark-interop/src/vectors.rs"]

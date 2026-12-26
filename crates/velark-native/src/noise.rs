@@ -16,7 +16,7 @@ const KEY: usize = 32;
 type Secret = Zeroizing<[u8; KEY]>;
 
 /// Compare without telling by time where the first difference is.
-pub(crate) fn equal<const N: usize>(a: &[u8; N], b: &[u8; N]) -> bool {
+fn equal<const N: usize>(a: &[u8; N], b: &[u8; N]) -> bool {
     black_box(a.iter().zip(b).fold(0, |d, (x, y)| d | (x ^ y))) == 0
 }
 

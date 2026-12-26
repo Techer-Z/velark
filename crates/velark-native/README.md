@@ -7,7 +7,7 @@ desktop, intended as a possible second engine for Velark. It does not use QUIC.
 its list of known gaps, before relying on it for anything.
 
 * Mutual authentication with pinned X25519 keys (Noise IK, written here),
-  AES-256-GCM through `ring`, keys derived by our own HKDF-SHA256, automatic rekeying and
+  AES-256-GCM and HKDF-SHA256 (also written here), automatic rekeying and
   replay protection.
 * Unordered, latest-wins and reliable-ordered channels that do not block each other.
 * Reliable without order, with `ChannelConfig::reliable(id).ordered(false)`: every message
