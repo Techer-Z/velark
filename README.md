@@ -43,6 +43,7 @@ One encrypted connection for games, voice, video, remote desktop and anything el
 | [`velark-portmap`](crates/velark-portmap/README.md) | – | Asks the home router to forward a UDP port: PCP, NAT-PMP, UPnP |
 | [`velark-compare`](crates/velark-compare/README.md) | – | Sends the same traffic over `velark-native`, Quinn, ENet and plain UDP |
 | [`velark-sys`](crates/velark-sys/src/lib.rs) | none | What Velark asks of the operating system, and all of its unsafe code |
+| [`velark-direct`](crates/velark-direct/README.md) | – | Finds a direct path between two devices behind home routers, for `velark-kit`. Tried behind Linux routers in CI, not yet in real homes |
 | [`velark-probe`](crates/velark-probe/README.md) | `velark-native` | Measures the connection between two real devices, next to plain UDP |
 
 The two libraries, `velark` and `velark-native`, have separate APIs and cannot talk to each other. `velark-kit` is built on the second. A server owns **rooms**. Their members send messages, see **shared state**, make **calls** to the server and send **streams** of voice or video frames. A client that loses the server dials again and joins its rooms again. The server sees everything that the members do not encrypt themselves, as `velark-voice` does. The [framework design](docs/framework.md) describes it.

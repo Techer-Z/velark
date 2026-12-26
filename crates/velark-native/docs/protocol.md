@@ -234,7 +234,11 @@ that packet arrived, rounded down and capped at the field maximum.
 
 Match the highest number to the latest number at or below the last sent
 with those low bits. For a short ACK, if this lands in the last jump on key
-change, search again just before the jump. Ignore a short ACK carried in a
+change, search again just before the jump. If it lands after the jump while
+the same bits also name a packet from before it that is not older than what was
+acknowledged already, it cannot be told which is meant; ignore it. That is over
+for all packets from the first on that reported one from after the jump. The same
+holds for REBUILT. Ignore a short ACK carried in a
 packet 32 or more behind the newest received. PING, LAZY, SUM and data frames
 trigger acknowledgements. ACK-only packets can appear in the bitmap without
 triggering a reply. CLOSE ends processing immediately.
@@ -458,13 +462,19 @@ An authenticated peer can make the other side hold state. It is bounded per sess
 | Duplicate detection, per channel | One fixed window |
 | Reliable receive, per channel | `window` segments of up to 1400 bytes and one message |
 | Sent messages awaiting acknowledgement, per unreliable channel | `queue_bytes` and 4096 messages |
-| Sent packets | 1024 and 16 probes |
+| Sent packets | 1984 and 16 probes, about 240 kB |
 | Parity plans, per channel | 32 |
 | Small frames for sums, once the peer sends sums | 64 packets of 640 bytes and 16 sums |
 | Sent small frames, while sums may still need them | 16 packets of 640 bytes |
 
-`Config::receive_memory_per_session` gives the payload total. The first fragment of a
-message allocates room for all of it, within that budget. Rebuilding a message
+`Config::receive_memory_per_session` gives the payload total. It counts the bytes held,
+not what was allocated for them: buffers are used again and grow by doubling, so they can
+take up to twice as much. Queues keep the size that their busiest moment needed, and
+`queue_bytes` does not count what is noted about each message, which for 4096 messages of
+a byte is a few hundred kB per channel. Measured figures are in
+[the benchmarks](benchmark.md#memory).
+
+The first fragment of a message allocates room for all of it, within that budget. Rebuilding a message
 costs at most 64 row operations over 143 KB, plus the inversion of a 64 by 64
 matrix. The Tokio driver holds 1 MiB of receive buffer per socket, not per session.
 
@@ -490,7 +500,10 @@ packet. Long-term private keys, the OS random source and both hosts are trusted.
 
 ### Known gaps
 
-* No audit, no formal analysis, no fuzzing campaign beyond the seeded tests.
+* No audit and no formal analysis. Fuzzing is random operations on the engine from
+  seeds (`src/endpoint/fuzz.rs`), about an hour of CPU time so far. Nothing is guided
+  by coverage, so parsers of handshakes and cookies see mostly valid input and bit
+  flips.
 * X25519 only. Recorded traffic is exposed to a future quantum attacker.
 * Rekeying is a one-way ratchet. It limits key use and protects earlier epochs,
   but an attacker who steals a live secret can follow the session. Reconnect to

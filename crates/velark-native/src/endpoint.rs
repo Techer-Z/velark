@@ -274,6 +274,9 @@ pub struct Endpoint {
     credit_at: Instant,
     /// Handshakes of this second by host, so that none uses up the credit of all.
     by_host: HashMap<IpAddr, u32>,
+    /// Makes ids and seeds repeatable in the fuzzer.
+    #[cfg(test)]
+    dice: std::cell::Cell<Option<u64>>,
 }
 /// The part of an address that one host cannot vary at will.
 fn host(ip: IpAddr) -> IpAddr {
@@ -320,6 +323,8 @@ impl Endpoint {
             credit_at: now,
             by_host: HashMap::new(),
             config,
+            #[cfg(test)]
+            dice: Default::default(),
         })
     }
 
@@ -361,6 +366,17 @@ impl Endpoint {
     }
     fn random<const N: usize>(&self) -> Option<[u8; N]> {
         let mut b = [0; N];
+        #[cfg(test)]
+        if let Some(mut x) = self.dice.get() {
+            for byte in &mut b {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                *byte = (x >> 24) as u8;
+            }
+            self.dice.set(Some(x));
+            return Some(b);
+        }
         self.rng.fill(&mut b).ok()?;
         Some(b)
     }
@@ -753,7 +769,13 @@ impl Endpoint {
         let Kind::Dialing(d) = &mut e.kind else {
             return None;
         };
-        if kind == PKT_COOKIE && d.cookies < MAX_COOKIES && d.initiator.cookie(datagram) {
+        // A dial past its time asks nothing more, though its timer may not have run yet: the
+        // server may no longer know that it delivered the message.
+        if kind == PKT_COOKIE
+            && now < d.deadline
+            && d.cookies < MAX_COOKIES
+            && d.initiator.cookie(datagram)
+        {
             d.cookies += 1;
             d.due = true;
             self.touch(id);
@@ -956,7 +978,8 @@ impl Endpoint {
             return None;
         }
         // One dial may produce several valid INITs, with different cookies or from different
-        // addresses. Its message is delivered with the first and only confirmed to the others.
+        // addresses. Its message is delivered with the first and only confirmed to the others,
+        // also if the client has become a stranger meanwhile. Else it would send it again.
         let early = responder
             .early()
             .filter(|(channel, data)| {
@@ -970,7 +993,7 @@ impl Endpoint {
             .map(|(channel, data)| (channel, Zeroizing::new(data.to_vec())));
         let dial = (peer, init.cid, init.nonce);
         let room = self.delivered.room(now);
-        let repeated = early.is_some() && self.delivered.contains(&dial);
+        let repeated = self.delivered.contains(&dial);
         if early.is_some() && !repeated && !room {
             // What cannot be remembered must not be delivered.
             return None;
@@ -983,7 +1006,7 @@ impl Endpoint {
         }
         let extra = match init.extended {
             true => Some((
-                early.is_some(),
+                early.is_some() || repeated,
                 self.tokens.issue(ip, secs, self.random()?)?,
             )),
             false => None,
@@ -1026,7 +1049,9 @@ impl Endpoint {
             })),
         });
         self.attempts.insert(attempt, id);
-        self.wake_at(id, now + HANDSHAKE_TIMEOUT);
+        // With an early message the session is live at once, and its own timers may be sooner.
+        let at = self.entry_mut(id)?.refresh();
+        self.wake_at(id, at);
         if let Some((channel, payload)) = taken {
             self.limit_peer(&peer);
             sink(Event::Connected { conn: id, peer });
@@ -1311,13 +1336,18 @@ impl Entry {
             Kind::Open(s) if s.half_open.is_some() && s.opened + HANDSHAKE_TIMEOUT <= now => {
                 Err(LATE)
             }
-            Kind::Open(s) => s.conn.on_timeout(now),
+            // Giving up on a dialer that never confirmed is a handshake that took too long.
+            Kind::Open(s) => {
+                (s.conn.on_timeout(now)).map_err(|e| if s.half_open.is_some() { LATE } else { e })
+            }
         }
     }
 }
 
 #[cfg(test)]
 mod churn;
+#[cfg(test)]
+mod fuzz;
 
 #[cfg(test)]
 mod tests {

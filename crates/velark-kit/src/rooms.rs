@@ -611,6 +611,12 @@ impl Rooms {
         self.server.rooms.insert(id, room);
     }
 
+    /// The record that only tests keep would count as memory that grows.
+    #[cfg(test)]
+    pub fn forget_moves(&mut self) {
+        self.moves = Vec::new();
+    }
+
     pub fn congested(&mut self, yes: bool) {
         self.congested = yes;
         if !yes {
@@ -1514,6 +1520,9 @@ mod video_sim;
 #[cfg(test)]
 #[path = "reconnect_sim.rs"]
 mod reconnect_sim;
+
+#[cfg(test)]
+mod fuzz;
 
 #[cfg(test)]
 mod tests {

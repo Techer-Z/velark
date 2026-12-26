@@ -4959,6 +4959,14 @@ dependencies = [
  "rusty_enet",
  "tokio",
  "velark-native",
+ "velark-sys",
+]
+
+[[package]]
+name = "velark-direct"
+version = "0.1.0"
+dependencies = [
+ "ring",
 ]
 
 [[package]]
@@ -4975,7 +4983,9 @@ name = "velark-kit"
 version = "0.1.0"
 dependencies = [
  "tokio",
+ "velark-direct",
  "velark-native",
+ "velark-sys",
 ]
 
 [[package]]

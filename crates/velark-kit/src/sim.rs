@@ -16,6 +16,8 @@ use velark_native::{
     CloseReason, Config, ConnId, Endpoint, Event as Engine, Identity, MAX_DATAGRAM, PublicKey, Sent,
 };
 
+mod memory;
+
 pub struct Link {
     pub delay: Duration,
     /// Up to this much more, which reorders.
@@ -237,6 +239,9 @@ impl World {
                         n.wide += usize::from(wide);
                     }
                     Action::Close(conn, code) => n.end.close(conn, code),
+                    Action::Look(conn, attempt) => {
+                        n.hub.looked(conn, attempt, n.end.address(conn));
+                    }
                     Action::Dial => {
                         if n.end.connect(now, server, key).is_none() {
                             n.hub.failed(now, Reason::Lost);

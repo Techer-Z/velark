@@ -151,6 +151,35 @@ if let Event::Pipe(offer) = server.next().await? {
 
 Simulated, one pipe on a line without loss: 9.6 of 10 Mbit/s at a round trip of 40 ms, 47 of 50 at 20 ms, 38 of 50 at 100 ms.
 
+## Straight to another client
+
+What goes through the server takes two ways instead of one. A server can introduce two of its clients, and if their routers let them, each gets a node of its own for the other.
+
+```rust,no_run
+use velark_kit::{Event, Limits, Node, PeerId};
+
+# async fn example(server: Node, mut client: Node, a: PeerId, b: PeerId) -> Result<(), Box<dyn std::error::Error>> {
+// The server suggests it. In the new connection `a` will be the server.
+server.introduce(a, b).await?;
+
+// Both clients hear of it. This tells the other the address of this device.
+if let Event::Introduced(introduction) = client.next().await? {
+    match client.meet(introduction, Limits::default()).await {
+        Ok(direct) => println!("straight to it from {}", direct.local_addr()),
+        Err(e) => println!("carry on through the server: {e}"),
+    }
+}
+# Ok(())
+# }
+```
+
+* **Encrypted between the two.** Each accepts only the key that the server named, and the server does not see what they send. It could name a wrong key, so compare `introduction.key()` with one you know if that matters.
+* **It takes about 2.5 s** once both go along, and each has half a minute for that. `meet` does not borrow the node, so carry on with `next` meanwhile.
+* **It does not work everywhere.** See [which routers](../velark-direct/README.md#simulated-routers). CI tries it behind routers of the Linux kernel, with IPv4 and IPv6, see `tests/routers.sh`. Not yet tried behind a router that one can buy: `cargo run -p velark-kit --example meet` is for that.
+* Rooms of the server are not moved. The two agree on what they send where.
+* A lost direct connection is not dialed again. Ask the server for a new introduction.
+* Both need a free session at the server for a moment, see `Limits::sessions_per_key`.
+
 ## Losing the connection
 
 A client that loses its session dials again by itself and joins its rooms again, with the same tickets. The application has to do little:
@@ -246,5 +275,6 @@ Defaults are in `Limits`. Fixed sizes are not configurable.
 | `wire.rs` | Channels, message kinds, reading and writing |
 | `hub.rs` | Sessions, the hello, and handing messages to the parts. No I/O and no clock |
 | `pipes.rs` | Bytes of any number, and how much of them is on the way |
+| `direct.rs` | Introducing two clients, and finding the way between them |
 | `bitrate.rs`, `quality.rs`, `video.rs` | The advised bit rate, the grade of a connection, and frames that build on each other |
 | `handle.rs` | `Handle`, which runs code in the task of the node, and `Room`, to which every part adds its own methods |
