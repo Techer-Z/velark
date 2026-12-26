@@ -5,7 +5,11 @@
 //! itself and depends on no other crate.
 mod erase;
 mod timer;
+#[cfg(target_os = "linux")]
+pub mod tun;
 pub mod udp;
+#[cfg(windows)]
+pub mod wintun;
 
 pub use erase::{Zeroize, Zeroizing};
 pub use timer::{FineTimer, wait_readable};

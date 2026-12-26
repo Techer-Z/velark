@@ -1,0 +1,1535 @@
+//! The task that moves packets between the socket, the sessions and the device.
+use crate::{
+    Command, Counters, Event, HostSettings, Member, Network, Options, Route, Status,
+    device::{BATCH, Device, Packets},
+    invite::{self, Invite},
+    path::{self, Path, Probe, member_of, stand_in},
+    registry::{self, Decision, Registry, hex, unhex, write_private},
+    switch::{self, MTU, Outbound, Switch},
+    wire::{self, Message, Refusal, tidy},
+};
+use ring::{
+    hmac,
+    rand::{SecureRandom, SystemRandom},
+};
+use std::{
+    collections::{BTreeMap, HashMap},
+    io::{self, ErrorKind},
+    net::{Ipv4Addr, SocketAddr, UdpSocket},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+use tokio::sync::{mpsc, oneshot};
+use velark_native::{
+    ChannelConfig, Config, ConnId, Endpoint, Event as Wired, Identity, MAX_DATAGRAM, PublicKey,
+    Sent,
+};
+use velark_sys::FineTimer;
+
+const CONTROL: u8 = 1;
+const DATA: u8 = 2;
+const TICK: Duration = Duration::from_millis(50);
+const IDLE: Duration = Duration::from_secs(8);
+const KEEPALIVE: Duration = Duration::from_secs(1);
+const REDIAL: Duration = Duration::from_secs(1);
+/// How long a stranger has to say what it wants.
+const SPEAK: Duration = Duration::from_secs(10);
+/// How long a removed member's session stays, so that it hears why.
+const FAREWELL: Duration = Duration::from_millis(500);
+const MOST_PENDING: usize = 16;
+
+fn config(identity: Identity, host: bool) -> Config {
+    let channels = vec![
+        ChannelConfig::reliable(CONTROL)
+            .priority(0)
+            .max_message(wire::LONGEST)
+            .window(512)
+            .queue_bytes(256 * 1024),
+        // What the programs send is theirs to repair. Old packets are of no use to them.
+        ChannelConfig::unordered(DATA)
+            .max_message(MTU)
+            .queue_bytes(1 << 20)
+            .max_age(Duration::from_millis(250))
+            .repair(false),
+    ];
+    let mut config = Config::new(identity, channels);
+    config.idle_timeout = IDLE;
+    config.keepalive = Some(KEEPALIVE);
+    config.max_sessions = 1024;
+    if host {
+        config.max_strangers = 32;
+        config.max_strangers_per_host = 16;
+    }
+    config
+}
+
+fn random<const N: usize>() -> io::Result<[u8; N]> {
+    let mut bytes = [0; N];
+    SystemRandom::new()
+        .fill(&mut bytes)
+        .map_err(|_| io::Error::other("no random numbers from the system"))?;
+    Ok(bytes)
+}
+
+/// The key of this computer, kept in the state directory if there is one.
+fn identity(state: Option<&std::path::Path>) -> io::Result<Identity> {
+    let Some(state) = state else {
+        return Ok(Identity::from_private(random()?));
+    };
+    std::fs::create_dir_all(state)?;
+    let file = state.join("key");
+    match std::fs::read_to_string(&file) {
+        Ok(text) => {
+            let key = unhex(text.trim()).and_then(|k| k.try_into().ok());
+            let damaged = || io::Error::new(ErrorKind::InvalidData, "the key file is damaged");
+            Ok(Identity::from_private(key.ok_or_else(damaged)?))
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            let private = random()?;
+            write_private(&file, hex(&private).as_bytes())?;
+            Ok(Identity::from_private(private))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Addresses of this computer, as the system would pick them to reach a few places. Sends
+/// nothing: connecting a UDP socket only looks up the way.
+fn own_addresses() -> Vec<Ipv4Addr> {
+    let places = [
+        "192.0.2.1:9",
+        "192.168.0.1:9",
+        "192.168.1.1:9",
+        "10.0.0.1:9",
+        "172.16.0.1:9",
+        "224.0.0.251:9",
+    ];
+    let mut all = Vec::new();
+    for place in places {
+        let found = UdpSocket::bind("0.0.0.0:0").and_then(|s| {
+            s.connect(place)?;
+            s.local_addr()
+        });
+        if let Ok(SocketAddr::V4(a)) = found
+            && !a.ip().is_unspecified()
+            && !a.ip().is_loopback()
+            && !all.contains(a.ip())
+        {
+            all.push(*a.ip());
+        }
+    }
+    all.truncate(3);
+    all
+}
+
+/// A /24 in 10.0.0.0/8 that follows from the key and that this computer is not in.
+fn choose_subnet(key: &PublicKey, used: &[Ipv4Addr]) -> [u8; 3] {
+    let tag = hmac::sign(
+        &hmac::Key::new(hmac::HMAC_SHA256, b"velark-lan subnet"),
+        key,
+    );
+    let (pairs, _) = tag.as_ref().as_chunks::<2>();
+    let free = |net: &[u8; 3]| !used.iter().any(|a| a.octets()[..3] == net[..]);
+    let subnets = pairs.iter().map(|&[a, b]| [10, a, b]);
+    subnets.into_iter().find(free).unwrap_or([10, 213, 77])
+}
+
+fn bind(local: SocketAddr) -> io::Result<tokio::net::UdpSocket> {
+    let socket = UdpSocket::bind(local)?;
+    // Only throughput depends on it.
+    let _ = velark_sys::udp::set_receive_buffer(&socket, 1 << 22);
+    socket.set_nonblocking(true)?;
+    tokio::net::UdpSocket::from_std(socket)
+}
+
+/// The addresses to tell others: those given, and those that the socket is bound to.
+fn advertised(options: &Options, port: u16) -> Vec<SocketAddr> {
+    let mut all = options.addresses.clone();
+    if options.bind.ip().is_unspecified() {
+        let own = own_addresses().into_iter();
+        all.extend(own.map(|ip| SocketAddr::from((ip, port))));
+    } else {
+        all.push(SocketAddr::new(options.bind.ip(), port));
+    }
+    all.truncate(wire::MOST_CANDIDATES);
+    all
+}
+
+struct Peer {
+    key: PublicKey,
+    name: String,
+    online: bool,
+    conn: Option<ConnId>,
+    /// Where the session was when last looked, which is where to pass datagrams to.
+    at: Option<SocketAddr>,
+    candidates: Vec<SocketAddr>,
+    /// Between two members, not between host and member.
+    path: Option<(hmac::Key, Path)>,
+    redial: Instant,
+    reported: Route,
+    /// Told of by the host since the last joining.
+    listed: bool,
+}
+impl Peer {
+    fn new(key: PublicKey, name: String, now: Instant) -> Self {
+        Self {
+            key,
+            name,
+            online: true,
+            conn: None,
+            at: None,
+            candidates: Vec::new(),
+            path: None,
+            redial: now,
+            reported: Route::Offline,
+            listed: true,
+        }
+    }
+    fn route(&self) -> Route {
+        match (&self.path, self.conn) {
+            _ if !self.online => Route::Offline,
+            (_, None) => Route::Offline,
+            (Some((_, path)), _) if path.direct().is_none() => Route::Relayed,
+            _ => Route::Direct,
+        }
+    }
+}
+
+struct Stranger {
+    key: PublicKey,
+    deadline: Instant,
+    /// Waiting for the owner of the host to say yes, with what it asked.
+    asked: Option<(String, Vec<SocketAddr>)>,
+}
+
+struct HostRole {
+    registry: Registry,
+    file: Option<std::path::PathBuf>,
+    master: hmac::Key,
+    strangers: HashMap<ConnId, Stranger>,
+    closing: Vec<(Instant, ConnId)>,
+}
+struct MemberRole {
+    host: PublicKey,
+    addresses: Vec<SocketAddr>,
+    password: String,
+    /// Tries that have not been answered yet.
+    dialing: HashMap<ConnId, SocketAddr>,
+    conn: Option<ConnId>,
+    redial: Instant,
+    welcomed: bool,
+    lost: bool,
+}
+enum Role {
+    Host(Box<HostRole>),
+    Member(MemberRole),
+}
+
+/// Something from the sessions that needs all of the engine.
+enum Note {
+    Connected(ConnId, PublicKey),
+    Control(ConnId, Message),
+    Closed(ConnId),
+}
+
+/// What it takes to send a datagram, apart from the sessions.
+struct Ways {
+    socket: tokio::net::UdpSocket,
+    /// Where the host is, for datagrams it has to pass on.
+    host: Option<SocketAddr>,
+    wrap: Vec<u8>,
+}
+impl Ways {
+    fn raw(&self, data: &[u8], to: SocketAddr) {
+        // What the system does not take is lost, as on any network.
+        let _ = self.socket.try_send_to(data, to);
+    }
+}
+
+struct Engine {
+    ways: Ways,
+    endpoint: Endpoint,
+    role: Role,
+    name: String,
+    network: String,
+    me: u8,
+    subnet: [u8; 3],
+    hub: bool,
+    peers: BTreeMap<u8, Peer>,
+    conns: HashMap<ConnId, u8>,
+    /// Real addresses of members, to know whose datagram one is.
+    by_address: HashMap<SocketAddr, u8>,
+    switch: Option<Switch>,
+    device: Option<Arc<dyn Device>>,
+    delivered: Packets,
+    advertised: Vec<SocketAddr>,
+    direct: bool,
+    cut: bool,
+    /// Of a hundred datagrams to members, how many to lose, and what decides which.
+    lose: (u8, u32),
+    online: bool,
+    counters: Counters,
+    events: mpsc::Sender<Event>,
+    status: Arc<Mutex<Status>>,
+    joined: Option<oneshot::Sender<io::Result<Ipv4Addr>>>,
+    /// Set to end the task.
+    done: bool,
+    tx: Box<[u8; MAX_DATAGRAM]>,
+    started: Instant,
+}
+
+pub(crate) async fn create(options: Options, settings: HostSettings) -> io::Result<Network> {
+    let identity = identity(options.state.as_deref())?;
+    let key = identity.public();
+    let file = options.state.as_deref().map(|d| d.join("network"));
+    let registry = match &file {
+        Some(file) => Registry::load(file)?,
+        None => None,
+    };
+    let registry = match registry {
+        Some(registry) => registry,
+        None => {
+            let password = match settings.password {
+                Some(password) => password,
+                None => invite::base32(&random::<8>()?),
+            };
+            if password.len() > invite::MOST_PASSWORD {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidInput,
+                    "the password is too long",
+                ));
+            }
+            let subnet = settings.subnet.unwrap_or_else(|| {
+                let used = if options.bind.ip().is_loopback() {
+                    Vec::new()
+                } else {
+                    own_addresses()
+                };
+                choose_subnet(&key, &used)
+            });
+            let mut registry = Registry::new(&settings.network, password, subnet);
+            registry.approve = settings.approve;
+            registry.hub = settings.hub;
+            if let Some(file) = &file {
+                registry.save(file)?;
+            }
+            registry
+        }
+    };
+    let master = hmac::Key::new(hmac::HMAC_SHA256, identity.private());
+    let master = hmac::sign(&master, b"velark-lan probe");
+    let master = hmac::Key::new(hmac::HMAC_SHA256, master.as_ref());
+    let mut config = config(identity, true);
+    for record in registry.members.values() {
+        config = config.allow(record.key);
+    }
+    let socket = bind(options.bind)?;
+    let port = socket.local_addr()?.port();
+    let invite = Invite {
+        addresses: advertised(&options, port),
+        key,
+        password: registry.password.clone(),
+    };
+    let now = Instant::now();
+    let subnet = registry.subnet;
+    let hub = registry.hub;
+    let network = registry.network.clone();
+    let mut peers = BTreeMap::new();
+    for (&id, record) in &registry.members {
+        let mut peer = Peer::new(record.key, record.name.clone(), now);
+        peer.online = false;
+        peers.insert(id, peer);
+    }
+    let role = Role::Host(Box::new(HostRole {
+        registry,
+        file,
+        master,
+        strangers: HashMap::new(),
+        closing: Vec::new(),
+    }));
+    let (mut engine, mut net, commands) = Engine::new(config, socket, role, &options)?;
+    engine.network = network;
+    engine.subnet = subnet;
+    engine.hub = hub;
+    engine.peers = peers;
+    let address = engine.address(0);
+    let mut switch = Switch::new(address, now);
+    for &id in engine.peers.keys() {
+        let [a, b, c] = subnet;
+        switch.set_member(u16::from(id), Ipv4Addr::new(a, b, c, id + 1), now);
+    }
+    engine.switch = Some(switch);
+    engine.publish();
+    net.address = address;
+    net.port = port;
+    net.invite = Some(invite);
+    tokio::spawn(engine.run(commands));
+    Ok(net)
+}
+
+pub(crate) async fn join(
+    options: Options,
+    invite: &Invite,
+    password: Option<&str>,
+) -> io::Result<Network> {
+    let identity = identity(options.state.as_deref())?;
+    if identity.public() == invite.key {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "this invite is your own",
+        ));
+    }
+    let config = config(identity, false);
+    let socket = bind(options.bind)?;
+    let port = socket.local_addr()?.port();
+    let role = Role::Member(MemberRole {
+        host: invite.key,
+        addresses: invite.addresses.clone(),
+        password: password.unwrap_or(&invite.password).to_owned(),
+        dialing: HashMap::new(),
+        conn: None,
+        redial: Instant::now(),
+        welcomed: false,
+        lost: false,
+    });
+    let (mut engine, mut net, commands) = Engine::new(config, socket, role, &options)?;
+    let (joined, answer) = oneshot::channel();
+    engine.joined = Some(joined);
+    tokio::spawn(engine.run(commands));
+    let dropped = || io::Error::other("the network task ended");
+    net.address = answer.await.map_err(|_| dropped())??;
+    net.port = port;
+    Ok(net)
+}
+
+impl Engine {
+    fn new(
+        config: Config,
+        socket: tokio::net::UdpSocket,
+        role: Role,
+        options: &Options,
+    ) -> io::Result<(Self, Network, mpsc::Receiver<Command>)> {
+        let now = Instant::now();
+        let port = socket.local_addr()?.port();
+        let endpoint =
+            Endpoint::new(now, config).map_err(|e| io::Error::new(ErrorKind::InvalidInput, e))?;
+        let (commands, command_queue) = mpsc::channel(256);
+        let (events, event_queue) = mpsc::channel(256);
+        let status = Arc::new(Mutex::new(Status::default()));
+        let engine = Self {
+            ways: Ways {
+                socket,
+                host: None,
+                wrap: Vec::with_capacity(2048),
+            },
+            endpoint,
+            role,
+            name: tidy(&options.name),
+            network: String::new(),
+            me: 0,
+            subnet: [0; 3],
+            hub: false,
+            peers: BTreeMap::new(),
+            conns: HashMap::new(),
+            by_address: HashMap::new(),
+            switch: None,
+            device: None,
+            delivered: Packets::default(),
+            advertised: advertised(options, port),
+            direct: options.direct,
+            cut: false,
+            lose: (0, 0x9e37_79b9),
+            online: true,
+            counters: Counters::default(),
+            events,
+            status: status.clone(),
+            joined: None,
+            done: false,
+            tx: Box::new([0; MAX_DATAGRAM]),
+            started: now,
+        };
+        let net = Network {
+            commands,
+            events: Some(event_queue),
+            status,
+            address: Ipv4Addr::UNSPECIFIED,
+            port: 0,
+            invite: None,
+        };
+        Ok((engine, net, command_queue))
+    }
+
+    fn address(&self, id: u8) -> Ipv4Addr {
+        let [a, b, c] = self.subnet;
+        Ipv4Addr::new(a, b, c, id.saturating_add(1))
+    }
+    fn event(&self, event: Event) {
+        let _ = self.events.try_send(event);
+    }
+
+    async fn run(mut self, mut commands: mpsc::Receiver<Command>) {
+        // Sessions need timers finer than the usual tick of Windows.
+        let _timer = FineTimer::request();
+        let (full, mut from_device) = mpsc::channel::<Packets>(4);
+        let (recycle, spent) = std::sync::mpsc::channel::<Packets>();
+        let mut reader = Some((full, spent));
+        let mut rx = vec![0; MAX_DATAGRAM + 1];
+        let mut tick = tokio::time::interval(TICK);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let timer = tokio::time::sleep(TICK);
+        tokio::pin!(timer);
+        self.tick(Instant::now());
+        self.flush(Instant::now());
+        while !self.done {
+            let due = self.endpoint.next_timeout();
+            if let Some(due) = due {
+                timer.as_mut().reset(due.into());
+            }
+            tokio::select! {
+                readable = self.ways.socket.readable() => {
+                    if readable.is_ok() {
+                        self.receive(&mut rx);
+                    }
+                }
+                Some(packets) = from_device.recv() => {
+                    self.outbound(packets, &recycle);
+                }
+                command = commands.recv() => match command {
+                    Some(Command::Attach(device)) => {
+                        if let Some((full, spent)) = reader.take() {
+                            self.device = Some(device.clone());
+                            std::thread::spawn(move || read_device(&*device, &full, &spent));
+                        }
+                    }
+                    Some(command) => self.command(command),
+                    // Nobody holds the network any more.
+                    None => self.done = true,
+                },
+                _ = tick.tick() => self.tick(Instant::now()),
+                () = &mut timer, if due.is_some() => {
+                    let mut notes = Vec::new();
+                    self.endpoint.on_timeout(Instant::now(), |e| note(e, &mut notes));
+                    self.attend(notes);
+                }
+            }
+            self.flush(Instant::now());
+            self.deliver();
+        }
+        // Say goodbye, so that nobody has to wait for silence.
+        let open: Vec<ConnId> = self.conns.keys().copied().collect();
+        for conn in open {
+            self.endpoint.close(conn, 0);
+        }
+        if let Role::Member(m) = &self.role
+            && let Some(conn) = m.conn
+        {
+            self.endpoint.close(conn, 0);
+        }
+        self.flush(Instant::now());
+    }
+
+    /// Send the datagram of `n` bytes in `tx` to `to`, which may stand for a member.
+    fn put(&mut self, n: usize, to: SocketAddr) {
+        if self.lose.0 > 0 {
+            let (percent, mut state) = self.lose;
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            self.lose.1 = state;
+            if state % 100 < u32::from(percent) {
+                return;
+            }
+        }
+        let data = &self.tx[..n];
+        let Some(id) = member_of(to) else {
+            self.ways.raw(data, to);
+            return;
+        };
+        let direct = self
+            .peers
+            .get(&id)
+            .and_then(|p| p.path.as_ref()?.1.direct());
+        match direct {
+            Some(to) if !self.cut => self.ways.raw(data, to),
+            _ => {
+                if let Some(host) = self.ways.host {
+                    let mut wrap = std::mem::take(&mut self.ways.wrap);
+                    wrap.clear();
+                    wrap.extend([path::RELAY, id]);
+                    wrap.extend_from_slice(data);
+                    self.ways.raw(&wrap, host);
+                    self.ways.wrap = wrap;
+                }
+            }
+        }
+    }
+    fn flush(&mut self, now: Instant) {
+        while let Some((n, to)) = self.endpoint.poll_transmit(now, &mut self.tx) {
+            self.put(n, to);
+        }
+    }
+    fn deliver(&mut self) {
+        if self.delivered.is_empty() {
+            return;
+        }
+        if let Some(device) = &self.device {
+            device.write(&self.delivered);
+        }
+        self.delivered.clear();
+    }
+
+    fn receive(&mut self, rx: &mut [u8]) {
+        // Not for ever, so that the device and the timers get their turn.
+        for _ in 0..BATCH * 2 {
+            match self.ways.socket.try_recv_from(rx) {
+                Ok((n, from)) => self.datagram(&mut rx[..n], from),
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                // Windows reports here that an earlier datagram did not arrive.
+                Err(_) => {}
+            }
+        }
+    }
+
+    fn datagram(&mut self, data: &mut [u8], from: SocketAddr) {
+        match data.first() {
+            Some(&path::PROBE) => self.probe(data, from),
+            Some(&path::RELAY) => self.pass_on(data, from),
+            Some(&path::RELAYED) => {
+                if self.ways.host == Some(from) && data.len() > 2 {
+                    let id = data[1];
+                    if self.peers.get(&id).is_some_and(|p| p.path.is_some()) {
+                        self.session_datagram(&mut data[2..], stand_in(id));
+                    }
+                }
+            }
+            Some(_) => {
+                let from = match &self.role {
+                    Role::Host(_) => from,
+                    Role::Member(m) => {
+                        match self.by_address.get(&from) {
+                            Some(&id) if !self.cut => stand_in(id),
+                            Some(_) => return,
+                            // Only the host is heard from without a probe before.
+                            None if self.ways.host == Some(from) || m.addresses.contains(&from) => {
+                                from
+                            }
+                            None => return,
+                        }
+                    }
+                };
+                self.session_datagram(data, from);
+            }
+            None => {}
+        }
+    }
+
+    fn session_datagram(&mut self, data: &mut [u8], from: SocketAddr) {
+        let now = Instant::now();
+        let mut notes = Vec::new();
+        let Self {
+            endpoint,
+            conns,
+            switch,
+            delivered,
+            counters,
+            tx,
+            online,
+            ..
+        } = self;
+        let reply = endpoint.receive(now, from, data, tx, |event| match event {
+            Wired::Message {
+                conn,
+                channel: DATA,
+                payload,
+            } => {
+                let (Some(&id), Some(switch), true) = (conns.get(&conn), switch.as_mut(), *online)
+                else {
+                    return;
+                };
+                delivered.push(payload);
+                match switch.inbound(u16::from(id), delivered.last_mut(), now) {
+                    Ok(()) => counters.received += 1,
+                    Err(why) => {
+                        delivered.pop();
+                        count(counters, why);
+                    }
+                }
+            }
+            event => note(event, &mut notes),
+        });
+        if let Some(n) = reply {
+            self.put(n, from);
+        }
+        self.attend(notes);
+        if self.delivered.len() >= BATCH {
+            self.deliver();
+        }
+    }
+
+    /// As the host: hand a datagram of one member to another. It is sealed between the two.
+    fn pass_on(&mut self, data: &mut [u8], from: SocketAddr) {
+        if !matches!(self.role, Role::Host(_)) || self.hub || data.len() < 3 {
+            return;
+        }
+        // Only from where a member's own session is, so that strangers cannot use us.
+        let Some(&sender) = self.by_address.get(&from) else {
+            return;
+        };
+        let Some(to) = self.peers.get(&data[1]).and_then(|p| p.at) else {
+            return;
+        };
+        data[0] = path::RELAYED;
+        data[1] = sender;
+        self.ways.raw(data, to);
+        self.counters.relayed += 1;
+    }
+
+    fn probe(&mut self, data: &[u8], from: SocketAddr) {
+        if self.cut || !self.direct {
+            return;
+        }
+        let me = self.me;
+        let Some(sender) = path::probe_sender(data) else {
+            return;
+        };
+        let Some((key, way)) = self.peers.get_mut(&sender).and_then(|p| p.path.as_mut()) else {
+            return;
+        };
+        let Some(probe) = path::read_probe(key, data, me) else {
+            return;
+        };
+        let now = Instant::now();
+        if probe.pong {
+            way.answered(probe.number, from, now);
+        } else {
+            let pong = Probe {
+                pong: true,
+                from: me,
+                number: probe.number,
+            };
+            self.ways.raw(&path::write_probe(key, &pong, sender), from);
+            // It may be seen from a port that nobody announced.
+            way.add(from);
+        }
+        if self.by_address.len() < 4096 {
+            self.by_address.insert(from, sender);
+        }
+    }
+
+    fn outbound(&mut self, mut packets: Packets, recycle: &std::sync::mpsc::Sender<Packets>) {
+        let now = Instant::now();
+        for i in 0..packets.len() {
+            let Some(switch) = self.switch.as_mut().filter(|_| self.online) else {
+                break;
+            };
+            let packet = packets.get_mut(i);
+            match switch.outbound(packet, now) {
+                Ok(Outbound::One(id)) => self.send_data(now, id as u8, packet),
+                Ok(Outbound::All) => {
+                    let ids: Vec<u8> = self.peers.keys().copied().collect();
+                    for id in ids {
+                        self.send_data(now, id, packet);
+                    }
+                }
+                Err(why) => count(&mut self.counters, why),
+            }
+        }
+        packets.clear();
+        let _ = recycle.send(packets);
+    }
+
+    fn send_data(&mut self, now: Instant, id: u8, packet: &[u8]) {
+        let Some(conn) = self.peers.get(&id).and_then(|p| p.conn) else {
+            self.counters.unsent += 1;
+            return;
+        };
+        match self.endpoint.send(now, conn, DATA, packet, &mut self.tx) {
+            Ok((sent, to)) => {
+                self.counters.sent += 1;
+                if let Sent::Datagram(n) = sent {
+                    self.put(n, to);
+                }
+            }
+            Err(_) => self.counters.unsent += 1,
+        }
+    }
+
+    fn control(&mut self, conn: ConnId, message: &Message) {
+        // Full only if the peer stopped reading, and then it times out.
+        let _ = self.send_control(conn, message);
+    }
+    fn send_control(&mut self, conn: ConnId, message: &Message) -> bool {
+        let now = Instant::now();
+        let bytes = message.to_bytes();
+        match self.endpoint.send(now, conn, CONTROL, &bytes, &mut self.tx) {
+            Ok((Sent::Datagram(n), to)) => {
+                self.put(n, to);
+                true
+            }
+            Ok(_) => true,
+            Err(_) => false,
+        }
+    }
+
+    fn attend(&mut self, notes: Vec<Note>) {
+        for note in notes {
+            match note {
+                Note::Connected(conn, key) => self.connected(conn, key),
+                Note::Closed(conn) => self.closed(conn),
+                Note::Control(conn, message) => match self.role {
+                    Role::Host(_) => self.asked(conn, message),
+                    Role::Member(_) => self.told(conn, message),
+                },
+            }
+        }
+    }
+
+    fn connected(&mut self, conn: ConnId, key: PublicKey) {
+        let now = Instant::now();
+        match &mut self.role {
+            Role::Host(host) => {
+                let stranger = Stranger {
+                    key,
+                    deadline: now + SPEAK,
+                    asked: None,
+                };
+                host.strangers.insert(conn, stranger);
+            }
+            Role::Member(m) if key == m.host => {
+                // The first address to answer wins.
+                m.dialing.remove(&conn);
+                if m.conn.is_some() {
+                    self.endpoint.close(conn, 0);
+                    return;
+                }
+                m.conn = Some(conn);
+                self.ways.host = self.endpoint.address(conn);
+                let join = Message::Join {
+                    password: m.password.clone(),
+                    name: self.name.clone(),
+                    candidates: self.advertised.clone(),
+                };
+                for other in m.dialing.drain() {
+                    self.endpoint.close(other.0, 0);
+                }
+                self.control(conn, &join);
+            }
+            Role::Member(_) => {
+                let found = self.peers.iter_mut().find(|(_, p)| p.key == key);
+                let Some((&id, peer)) = found else {
+                    self.endpoint.close(conn, 0);
+                    return;
+                };
+                if let Some(old) = peer.conn.replace(conn)
+                    && old != conn
+                {
+                    self.conns.remove(&old);
+                    self.endpoint.close(old, 0);
+                }
+                self.conns.insert(conn, id);
+            }
+        }
+    }
+
+    fn closed(&mut self, conn: ConnId) {
+        let now = Instant::now();
+        if let Some(id) = self.conns.remove(&conn)
+            && let Some(peer) = self.peers.get_mut(&id)
+            && peer.conn == Some(conn)
+        {
+            peer.conn = None;
+            peer.redial = now + REDIAL;
+            if matches!(self.role, Role::Host(_)) {
+                self.went_offline(id);
+            }
+        }
+        match &mut self.role {
+            Role::Host(host) => {
+                host.strangers.remove(&conn);
+            }
+            Role::Member(m) => {
+                m.dialing.remove(&conn);
+                if m.conn == Some(conn) {
+                    m.conn = None;
+                    m.redial = now + REDIAL;
+                    if m.welcomed && !m.lost {
+                        m.lost = true;
+                        self.event(Event::HostLost);
+                    }
+                    // The host is a member too, and gone with the session to it.
+                    if let Some(host) = self.peers.get_mut(&0) {
+                        host.conn = None;
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- The host ----
+
+    fn member_message(&self, to: u8, id: u8) -> Option<Message> {
+        let Role::Host(host) = &self.role else {
+            return None;
+        };
+        let (key, name, online, candidates) = if id == 0 {
+            let key = self.endpoint.public_key();
+            (key, self.name.clone(), true, Vec::new())
+        } else {
+            let p = self.peers.get(&id)?;
+            (p.key, p.name.clone(), p.online, p.candidates.clone())
+        };
+        let pair = [to.min(id), to.max(id)];
+        let mut signed = pair.to_vec();
+        for end in pair {
+            if let Some(p) = self.peers.get(&end) {
+                signed.extend(p.key);
+            }
+        }
+        let tag = hmac::sign(&host.master, &signed);
+        let mut probe_key = [0; 16];
+        probe_key.copy_from_slice(&tag.as_ref()[..16]);
+        Some(Message::Member(wire::Member {
+            id,
+            key,
+            online,
+            name,
+            probe_key,
+            candidates,
+        }))
+    }
+
+    /// Tell all other members about `id`.
+    fn announce(&mut self, id: u8) {
+        if self.hub {
+            return;
+        }
+        let others: Vec<(u8, ConnId)> = self
+            .peers
+            .iter()
+            .filter(|&(&other, _)| other != id)
+            .filter_map(|(&other, p)| Some((other, p.conn?)))
+            .collect();
+        for (other, conn) in others {
+            if let Some(message) = self.member_message(other, id) {
+                self.control(conn, &message);
+            }
+        }
+    }
+
+    fn went_offline(&mut self, id: u8) {
+        if let Some(peer) = self.peers.get_mut(&id) {
+            peer.online = false;
+            peer.at = None;
+        }
+        self.by_address.retain(|_, m| *m != id);
+        self.event(Event::MemberOffline(self.address(id)));
+        self.announce(id);
+    }
+
+    fn save(&mut self) {
+        if let Role::Host(host) = &self.role
+            && let Some(file) = &host.file
+            && let Err(e) = host.registry.save(file)
+        {
+            eprintln!("could not save the network: {e}");
+        }
+    }
+
+    fn asked(&mut self, conn: ConnId, message: Message) {
+        match message {
+            Message::Join {
+                password,
+                name,
+                candidates,
+            } => {
+                let now = Instant::now();
+                let from = self.endpoint.address(conn);
+                let Role::Host(host) = &mut self.role else {
+                    return;
+                };
+                let Some(from) = from else { return };
+                // Members that say it again keep their session.
+                let again = self.conns.get(&conn).copied();
+                let key = match (host.strangers.get(&conn), again) {
+                    (Some(s), _) => s.key,
+                    (None, Some(id)) => match self.peers.get(&id) {
+                        Some(p) => p.key,
+                        None => return,
+                    },
+                    (None, None) => return,
+                };
+                let name = tidy(&name);
+                match host.registry.decide(&key, &password, from.ip(), now) {
+                    Decision::Admit(_) => self.admit(conn, key, name, candidates),
+                    Decision::Ask => {
+                        let pending = host.strangers.values().filter(|s| s.asked.is_some());
+                        if pending.count() >= MOST_PENDING {
+                            self.refuse(conn, Refusal::Full);
+                        } else if let Some(s) = host.strangers.get_mut(&conn) {
+                            s.asked = Some((name.clone(), candidates));
+                            self.event(Event::JoinRequest { key, name });
+                            self.control(conn, &Message::Pending);
+                        }
+                    }
+                    Decision::Refuse(why) => self.refuse(conn, why),
+                }
+            }
+            Message::Leave => {
+                if let Some(&id) = self.conns.get(&conn) {
+                    self.remove(id, None);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn refuse(&mut self, conn: ConnId, why: Refusal) {
+        self.control(conn, &Message::Refused(why));
+        if let Role::Host(host) = &mut self.role {
+            host.strangers.remove(&conn);
+            host.closing.push((Instant::now() + FAREWELL, conn));
+        }
+    }
+
+    fn admit(&mut self, conn: ConnId, key: PublicKey, name: String, candidates: Vec<SocketAddr>) {
+        let now = Instant::now();
+        let at = self.endpoint.address(conn);
+        let Role::Host(host) = &mut self.role else {
+            return;
+        };
+        host.strangers.remove(&conn);
+        let Some(id) = host.registry.admit(key, &name) else {
+            self.refuse(conn, Refusal::Full);
+            return;
+        };
+        self.endpoint.allow(key);
+        self.save();
+        let address = self.address(id);
+        let mut peer = Peer::new(key, name, now);
+        peer.conn = Some(conn);
+        peer.at = at;
+        // Where the host sees it from first: behind a router only that one may work.
+        peer.candidates = at.into_iter().chain(candidates).collect();
+        peer.candidates.dedup();
+        peer.candidates.truncate(wire::MOST_CANDIDATES);
+        if let Some(old) = self.peers.insert(id, peer).and_then(|p| p.conn)
+            && old != conn
+        {
+            self.conns.remove(&old);
+            self.endpoint.close(old, 0);
+        }
+        self.conns.insert(conn, id);
+        if let Some(at) = at {
+            self.by_address.retain(|_, m| *m != id);
+            self.by_address.insert(at, id);
+        }
+        if let Some(switch) = &mut self.switch {
+            switch.set_member(u16::from(id), address, now);
+        }
+        let welcome = Message::Welcome {
+            id,
+            subnet: self.subnet,
+            hub: self.hub,
+            network: self.network.clone(),
+        };
+        self.control(conn, &welcome);
+        let others: Vec<u8> = std::iter::once(0)
+            .chain(self.peers.keys().copied())
+            .filter(|&other| other != id && (other == 0 || !self.hub))
+            .collect();
+        for other in others {
+            if let Some(message) = self.member_message(id, other) {
+                self.control(conn, &message);
+            }
+        }
+        self.control(conn, &Message::Listed);
+        self.announce(id);
+        self.event(Event::MemberOnline(address));
+    }
+
+    /// Take a member out, and tell it why unless it left by itself.
+    fn remove(&mut self, id: u8, banned: Option<bool>) {
+        let Some(peer) = self.peers.remove(&id) else {
+            return;
+        };
+        let Role::Host(host) = &mut self.role else {
+            return;
+        };
+        host.registry.remove(&peer.key);
+        if let Some(conn) = peer.conn {
+            host.closing.push((Instant::now() + FAREWELL, conn));
+            self.conns.remove(&conn);
+            if let Some(banned) = banned {
+                self.control(conn, &Message::Removed { banned });
+            }
+        }
+        self.by_address.retain(|_, m| *m != id);
+        if let Some(switch) = &mut self.switch {
+            switch.remove_member(u16::from(id));
+        }
+        self.save();
+        if !self.hub {
+            let conns: Vec<ConnId> = self.peers.values().filter_map(|p| p.conn).collect();
+            for conn in conns {
+                self.control(conn, &Message::Gone(id));
+            }
+        }
+        self.event(Event::MemberOffline(self.address(id)));
+    }
+
+    // ---- A member ----
+
+    fn told(&mut self, conn: ConnId, message: Message) {
+        let now = Instant::now();
+        let Role::Member(m) = &mut self.role else {
+            return;
+        };
+        // Only the host says how things are.
+        if m.conn != Some(conn) {
+            return;
+        }
+        match message {
+            Message::Pending => self.event(Event::Waiting),
+            Message::Refused(why) => {
+                self.event(Event::Refused(why));
+                if let Some(joined) = self.joined.take() {
+                    let text = match why {
+                        Refusal::Password => "wrong password",
+                        Refusal::Banned => "you are banned from this network",
+                        Refusal::Locked => "the network is locked against new members",
+                        Refusal::Full => "the network is full",
+                        Refusal::Denied => "the host said no",
+                    };
+                    let error = io::Error::new(ErrorKind::PermissionDenied, text);
+                    let _ = joined.send(Err(error));
+                }
+                self.done = true;
+            }
+            Message::Welcome {
+                id,
+                subnet,
+                hub,
+                network,
+            } => {
+                let again = m.welcomed;
+                if again && (self.me != id || self.subnet != subnet) {
+                    // The adapter has the old address. Better to stop than to look alive.
+                    self.event(Event::Removed { banned: false });
+                    self.done = true;
+                    return;
+                }
+                m.welcomed = true;
+                if std::mem::take(&mut m.lost) {
+                    self.event(Event::HostBack);
+                }
+                self.me = id;
+                self.subnet = subnet;
+                self.hub = hub;
+                self.network = tidy(&network);
+                for peer in self.peers.values_mut() {
+                    peer.listed = false;
+                }
+                let address = self.address(id);
+                if !again {
+                    self.switch = Some(Switch::new(address, now));
+                }
+            }
+            Message::Member(member) => self.learn(conn, member, now),
+            Message::Listed => {
+                let gone: Vec<u8> = self
+                    .peers
+                    .iter()
+                    .filter(|(_, p)| !p.listed)
+                    .map(|(&id, _)| id)
+                    .collect();
+                for id in gone {
+                    self.forget(id);
+                }
+                let address = self.address(self.me);
+                if let Some(joined) = self.joined.take() {
+                    self.publish();
+                    let _ = joined.send(Ok(address));
+                }
+            }
+            Message::Gone(id) => self.forget(id),
+            Message::Removed { banned } => {
+                self.event(Event::Removed { banned });
+                self.done = true;
+            }
+            _ => {}
+        }
+    }
+
+    fn learn(&mut self, host: ConnId, member: wire::Member, now: Instant) {
+        let id = member.id;
+        if id == self.me || id > registry::MOST_MEMBERS as u8 || self.switch.is_none() {
+            return;
+        }
+        if self.peers.get(&id).is_some_and(|p| p.key != member.key) {
+            self.forget(id);
+        }
+        let address = self.address(id);
+        let known = self.peers.contains_key(&id);
+        let number = now.duration_since(self.started).as_nanos() as u64;
+        let peer = self
+            .peers
+            .entry(id)
+            .or_insert_with(|| Peer::new(member.key, String::new(), now));
+        let was = known && peer.online;
+        peer.name = member.name;
+        peer.online = member.online;
+        peer.listed = true;
+        if id == 0 {
+            peer.conn = Some(host);
+            self.conns.insert(host, 0);
+        } else {
+            let key = hmac::Key::new(hmac::HMAC_SHA256, &member.probe_key);
+            let (probe_key, way) = peer
+                .path
+                .get_or_insert_with(|| (key.clone(), Path::new(number, now)));
+            *probe_key = key;
+            if self.direct {
+                way.set_candidates(&member.candidates, now);
+            }
+            self.endpoint.allow(member.key);
+        }
+        // A member that went away without a word would otherwise look alive for a while.
+        if !member.online
+            && id != 0
+            && let Some(conn) = peer.conn.take()
+        {
+            self.conns.remove(&conn);
+            self.endpoint.close(conn, 0);
+        }
+        if !known && let Some(switch) = &mut self.switch {
+            switch.set_member(u16::from(id), address, now);
+        }
+        if member.online != was {
+            self.event(if member.online {
+                Event::MemberOnline(address)
+            } else {
+                Event::MemberOffline(address)
+            });
+        }
+    }
+
+    fn forget(&mut self, id: u8) {
+        let Some(peer) = self.peers.remove(&id) else {
+            return;
+        };
+        if id != 0 {
+            self.endpoint.revoke(&peer.key);
+        }
+        if let Some(conn) = peer.conn {
+            self.conns.remove(&conn);
+        }
+        self.by_address.retain(|_, m| *m != id);
+        if let Some(switch) = &mut self.switch {
+            switch.remove_member(u16::from(id));
+        }
+        self.event(Event::MemberOffline(self.address(id)));
+    }
+
+    // ---- Time and commands ----
+
+    fn tick(&mut self, now: Instant) {
+        match &mut self.role {
+            Role::Host(host) => {
+                let late: Vec<ConnId> = host
+                    .strangers
+                    .iter()
+                    .filter(|(_, s)| s.asked.is_none() && s.deadline <= now)
+                    .map(|(&conn, _)| conn)
+                    .collect();
+                for conn in late {
+                    host.strangers.remove(&conn);
+                    self.endpoint.close(conn, 0);
+                }
+                let endpoint = &mut self.endpoint;
+                host.closing.retain(|&(at, conn)| {
+                    let stay = at > now;
+                    if !stay {
+                        endpoint.close(conn, 0);
+                    }
+                    stay
+                });
+                // Members may move to another network and another address.
+                for (&id, peer) in &mut self.peers {
+                    let at = peer.conn.and_then(|c| self.endpoint.address(c));
+                    if at != peer.at {
+                        peer.at = at;
+                        self.by_address.retain(|_, m| *m != id);
+                        if let Some(at) = at {
+                            self.by_address.insert(at, id);
+                        }
+                    }
+                }
+            }
+            Role::Member(m) => {
+                if m.conn.is_none() && self.online && m.redial <= now {
+                    // Tries take some seconds to give up.
+                    m.redial = now + REDIAL;
+                    for &address in &m.addresses {
+                        if m.dialing.values().any(|&a| a == address) {
+                            continue;
+                        }
+                        if let Some(conn) = self.endpoint.connect(now, address, m.host) {
+                            m.dialing.insert(conn, address);
+                        }
+                    }
+                }
+                self.probe_and_dial(now);
+            }
+        }
+        self.publish();
+    }
+
+    fn probe_and_dial(&mut self, now: Instant) {
+        let me = self.me;
+        for (&id, peer) in &mut self.peers {
+            let Some((key, way)) = &mut peer.path else {
+                continue;
+            };
+            if !peer.online || !self.online {
+                continue;
+            }
+            if self.direct {
+                let (ways, cut) = (&self.ways, self.cut);
+                way.due(now, |to, number| {
+                    let ping = Probe {
+                        pong: false,
+                        from: me,
+                        number,
+                    };
+                    if !cut {
+                        ways.raw(&path::write_probe(key, &ping, id), to);
+                    }
+                });
+            }
+            // One of the two starts the session: the one with the lower number.
+            if me < id && peer.conn.is_none() && peer.redial <= now {
+                peer.redial = now + IDLE;
+                if let Some(conn) = self.endpoint.connect(now, stand_in(id), peer.key) {
+                    self.conns.insert(conn, id);
+                }
+            }
+        }
+    }
+
+    fn publish(&mut self) {
+        let mut members = Vec::with_capacity(self.peers.len());
+        let mut changed = Vec::new();
+        let [a, b, c] = self.subnet;
+        for (&id, peer) in &mut self.peers {
+            let address = Ipv4Addr::new(a, b, c, id + 1);
+            let route = peer.route();
+            if route != peer.reported {
+                peer.reported = route;
+                changed.push(Event::Route(address, route));
+            }
+            let stats = peer.conn.and_then(|conn| self.endpoint.stats(conn));
+            members.push(Member {
+                address,
+                name: peer.name.clone(),
+                key: peer.key,
+                route,
+                round_trip: stats.as_ref().and_then(|s| s.smoothed_rtt),
+                loss_ppm: stats.map_or(0, |s| s.loss_ppm),
+            });
+        }
+        for event in changed {
+            self.event(event);
+        }
+        let (connected, locked) = match &self.role {
+            Role::Host(host) => (true, host.registry.locked),
+            Role::Member(m) => (m.conn.is_some(), false),
+        };
+        if let Ok(mut status) = self.status.lock() {
+            *status = Status {
+                network: self.network.clone(),
+                members,
+                connected,
+                locked,
+                counters: self.counters,
+            };
+        }
+    }
+
+    fn id_of(&self, key: &PublicKey) -> Option<u8> {
+        let found = self.peers.iter().find(|(_, p)| p.key == *key);
+        found.map(|(&id, _)| id)
+    }
+
+    fn command(&mut self, command: Command) {
+        match command {
+            // Handled where the reader is started.
+            Command::Attach(_) => {}
+            Command::Kick(key) => {
+                if let Some(id) = self.id_of(&key) {
+                    self.remove(id, Some(false));
+                }
+            }
+            Command::Ban(key) => {
+                if let Some(id) = self.id_of(&key) {
+                    self.remove(id, Some(true));
+                }
+                if let Role::Host(host) = &mut self.role {
+                    host.registry.ban(key);
+                    self.endpoint.revoke(&key);
+                    self.save();
+                }
+            }
+            Command::Unban(key) => {
+                if let Role::Host(host) = &mut self.role {
+                    host.registry.unban(&key);
+                    self.save();
+                }
+            }
+            Command::Lock(locked) => {
+                if let Role::Host(host) = &mut self.role {
+                    host.registry.locked = locked;
+                    self.save();
+                }
+            }
+            Command::Approve(key) | Command::Deny(key) => {
+                let approve = matches!(command, Command::Approve(_));
+                let Role::Host(host) = &mut self.role else {
+                    return;
+                };
+                let found = host
+                    .strangers
+                    .iter_mut()
+                    .find(|(_, s)| s.key == key && s.asked.is_some());
+                let Some((&conn, stranger)) = found else {
+                    return;
+                };
+                match stranger.asked.take() {
+                    Some((name, candidates)) if approve => {
+                        self.admit(conn, key, name, candidates);
+                    }
+                    _ => self.refuse(conn, Refusal::Denied),
+                }
+            }
+            Command::Password(password) => {
+                if let Role::Host(host) = &mut self.role
+                    && password.len() <= invite::MOST_PASSWORD
+                {
+                    host.registry.password = password;
+                    self.save();
+                }
+            }
+            Command::Port(protocol, port, allow) => {
+                if let Some(switch) = &mut self.switch {
+                    if allow {
+                        switch.allow_port(protocol, port);
+                    } else {
+                        switch.guard_port(protocol, port);
+                    }
+                }
+            }
+            Command::Name(name) => {
+                self.name = tidy(&name);
+                match &self.role {
+                    Role::Host(_) => self.announce(0),
+                    Role::Member(m) => {
+                        if let Some(conn) = m.conn {
+                            let join = Message::Join {
+                                password: m.password.clone(),
+                                name: self.name.clone(),
+                                candidates: self.advertised.clone(),
+                            };
+                            self.control(conn, &join);
+                        }
+                    }
+                }
+            }
+            Command::Online(online) => {
+                self.online = online;
+                if let Role::Member(m) = &mut self.role {
+                    if online {
+                        m.redial = Instant::now();
+                    } else if let Some(conn) = m.conn {
+                        let open: Vec<ConnId> = self.conns.keys().copied().collect();
+                        for open in open.into_iter().chain([conn]) {
+                            self.endpoint.close(open, 0);
+                            self.closed(open);
+                        }
+                    }
+                }
+            }
+            Command::CutDirect(cut) => self.cut = cut,
+            Command::Lose(percent) => self.lose.0 = percent,
+            Command::Unchecked(to, packet) => {
+                let id = to.octets()[3].wrapping_sub(1);
+                self.send_data(Instant::now(), id, &packet);
+            }
+            Command::Leave(done) => {
+                if let Role::Member(m) = &self.role
+                    && let Some(conn) = m.conn
+                {
+                    self.control(conn, &Message::Leave);
+                    self.flush(Instant::now());
+                }
+                self.done = true;
+                // The sender is dropped with the engine's goodbye still to come, so wait
+                // a moment for the message to be on its way.
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    let _ = done.send(());
+                });
+            }
+        }
+    }
+}
+
+fn note(event: Wired<'_>, notes: &mut Vec<Note>) {
+    match event {
+        Wired::Connected { conn, peer } => notes.push(Note::Connected(conn, peer)),
+        Wired::Closed { conn, .. } => notes.push(Note::Closed(conn)),
+        Wired::Message {
+            conn,
+            channel: CONTROL,
+            payload,
+        } => {
+            if let Some(message) = Message::from_bytes(payload) {
+                notes.push(Note::Control(conn, message));
+            }
+        }
+        Wired::Message { .. } => {}
+    }
+}
+
+fn count(counters: &mut Counters, why: switch::Drop) {
+    *match why {
+        switch::Drop::Malformed => &mut counters.malformed,
+        switch::Drop::Spoofed => &mut counters.spoofed,
+        switch::Drop::Elsewhere => &mut counters.elsewhere,
+        switch::Drop::Firewall => &mut counters.firewalled,
+        switch::Drop::Flood => &mut counters.flooded,
+    } += 1;
+}
+
+/// Reads the device on a thread of its own, which may block.
+fn read_device(
+    device: &dyn Device,
+    full: &mpsc::Sender<Packets>,
+    spent: &std::sync::mpsc::Receiver<Packets>,
+) {
+    let mut packets = Packets::default();
+    while !full.is_closed() {
+        if let Err(e) = device.read(&mut packets) {
+            eprintln!("the network adapter stopped: {e}");
+            return;
+        }
+        if packets.is_empty() {
+            continue;
+        }
+        let next = spent.try_recv().unwrap_or_default();
+        if full
+            .blocking_send(std::mem::replace(&mut packets, next))
+            .is_err()
+        {
+            return;
+        }
+    }
+}

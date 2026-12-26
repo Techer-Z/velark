@@ -1,0 +1,13 @@
+[package]
+name = "velark-lan"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "A virtual LAN for friends: see each other's computers as if on one network"
+
+[dependencies]
+ring = "0.17.14"
+tokio = { version = "1", features = ["macros", "net", "rt", "rt-multi-thread", "signal", "sync", "time"] }
+velark-native = { path = "../velark-native", default-features = false }
+velark-sys = { path = "../velark-sys" }
