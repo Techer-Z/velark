@@ -538,13 +538,15 @@ impl Connection {
         true
     }
 
-    /// Send with no queueing when nothing stands in the way, else queue.
+    /// Send with no queueing when nothing stands in the way, else queue. With `later`,
+    /// always queue, so that what follows can share the datagram.
     #[inline]
     pub fn send(
         &mut self,
         now: Instant,
         channel: u8,
         payload: &[u8],
+        later: bool,
         out: &mut [u8; MAX_DATAGRAM],
         emit: impl FnOnce(&[u8]),
     ) -> Result<Sent, SendError> {
@@ -561,7 +563,8 @@ impl Connection {
         }
         // After a jump of numbers there are two acknowledgements to carry.
         let taken = if self.overtaken.is_some() { MAX_ACK } else { 0 };
-        let direct = !self.backlog.any()
+        let direct = !later
+            && !self.backlog.any()
             && payload.len() + taken <= MAX_FRAGMENT
             && c.idle()
             && self.recovery.can_send(now);
@@ -848,8 +851,15 @@ impl Connection {
                     let before = w.at;
                     let allow_parity = self.credit >= redundant + MAX_FRAGMENT;
                     let mut small = false;
+                    // A small message that a sum could not take in waits for the next
+                    // packet, so that sharing a packet never costs it that protection.
+                    let sum_room = match c.cover.wanted() {
+                        true => self.shield.room(),
+                        false => usize::MAX,
+                    };
                     let result = c.next_frame(now, &capacity, allow_parity, |d| {
-                        let fits = d.header_len(true) + d.payload.len() <= w.room();
+                        let len = d.header_len(true) + d.payload.len();
+                        let fits = len <= w.room() && (!d.small() || len <= sum_room);
                         if fits {
                             d.write(&mut w, true);
                             small = d.small();
@@ -1439,5 +1449,39 @@ mod tests {
             small > 500 && short > 5000 && full > 500,
             "{small} {short} {full}"
         );
+    }
+
+    #[test]
+    fn queued_messages_share_datagrams_but_never_outgrow_their_sum() {
+        let now = Instant::now();
+        let keys = Keys {
+            send: Default::default(),
+            recv: Default::default(),
+            transcript: vec![0; 32],
+            remote_cid: 1,
+        };
+        let tuning = Tuning {
+            padding: 0,
+            idle: Duration::from_secs(10),
+            keepalive: None,
+            max_datagram: BASE_DATAGRAM,
+            session_queue_bytes: usize::MAX,
+        };
+        let datagrams = |covered: bool| {
+            let channels = [ChannelConfig::unordered(1)];
+            let mut c = Connection::new(now, &keys, &channels, tuning.clone(), 1);
+            if covered {
+                c.channels[0].cover.prompts = 1;
+            }
+            let mut out = [0; MAX_DATAGRAM];
+            for _ in 0..10 {
+                let sent = c.send(now, 1, &[7; 100], true, &mut out, |_| {});
+                assert_eq!(sent, Ok(Sent::Queued));
+            }
+            std::iter::from_fn(|| c.poll_transmit(now, &mut out)).count()
+        };
+        // Ten messages of 100 bytes fit one datagram, six of them one sum.
+        assert_eq!(datagrams(false), 1);
+        assert_eq!(datagrams(true), 2);
     }
 }

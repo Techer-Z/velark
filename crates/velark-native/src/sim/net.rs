@@ -247,7 +247,10 @@ impl Net {
     pub fn send(&mut self, end: usize, channel: u8, payload: &[u8]) -> bool {
         let mut out = [0; MAX_DATAGRAM];
         let now = self.now;
-        match self.conn(end).send(now, channel, payload, &mut out, |_| {}) {
+        match self
+            .conn(end)
+            .send(now, channel, payload, false, &mut out, |_| {})
+        {
             Ok(Sent::Datagram(n)) => self.launch(end, out[..n].to_vec()),
             Ok(Sent::Queued) => self.flush(end),
             Err(_) => return false,
