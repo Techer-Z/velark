@@ -71,7 +71,8 @@ Missing so far: messages with the handshake.
 cargo build --release -p velark-c --features kit
 ```
 
-[examples/room.c](examples/room.c) is a whole program. What differs from the sockets above:
+[examples/room.c](examples/room.c) is a whole program. For C# take
+[csharp/VelarkKit.cs](csharp/VelarkKit.cs) as well. What differs from the sockets above:
 
 * **It has a thread of its own** for the network. Repairs and acknowledgements do not wait for
   your frames, and a client that lost its server dials again by itself.
