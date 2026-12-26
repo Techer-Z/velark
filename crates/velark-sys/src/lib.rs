@@ -8,4 +8,4 @@ mod timer;
 pub mod udp;
 
 pub use erase::{Zeroize, Zeroizing};
-pub use timer::FineTimer;
+pub use timer::{FineTimer, wait_readable};
