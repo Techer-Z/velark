@@ -239,6 +239,9 @@ struct Entry {
     kind: Kind,
 }
 
+/// Client key, connection id and nonce.
+type Dial = (PublicKey, u32, [u8; 8]);
+
 /// A client, a server, or both, without any I/O.
 pub struct Endpoint {
     config: Config,
@@ -247,9 +250,8 @@ pub struct Endpoint {
     large: bool,
     cookies: CookieJar,
     tokens: TokenJar,
-    /// Dials that brought an early message, by client key, connection id and nonce, and
-    /// whether it was delivered.
-    decided: Spent<((PublicKey, u32, [u8; 8]), bool)>,
+    /// Dials that brought an early message, and whether it was delivered.
+    decided: Spent<(Dial, bool)>,
     clock: Clock,
     started: Instant,
     entries: Vec<Option<Entry>>,
