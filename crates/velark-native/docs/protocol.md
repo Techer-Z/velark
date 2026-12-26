@@ -466,10 +466,11 @@ initial window. It departs from it for interactive traffic on lossy links.
   queue, the window grows by one packet per round trip, then two, four and so on, up to an
   eighth. For 25 round trips after congestion it does so only up to what the path held
   then.
-* **A slower line.** If for 50 ms less than 0.4 of the rate of the last two rounds arrives, behind
-  a queue of more than 50 ms, the window becomes what arrives in the shortest round trip
-  and 10 ms, provided that this halves it at least. It does not wait for the end of the
-  round, which lasts as long as the queue.
+* **A slower line.** If for 50 ms less than 0.4 of the rate of the last two rounds
+  arrives, behind a queue of more than 50 ms, the window becomes what arrives in the
+  shortest round trip and 10 ms, provided that this halves it at least. It does not wait
+  for the end of the round, which lasts as long as the queue. If the queue stays all the
+  same, it was somebody else's, and the window goes back to what it was.
 * **Pacing** lets bursts of ten packets or 2 ms of data through. It does not apply
   while fewer than ten packets are in flight, so request and response traffic never
   waits for it. If bursts themselves cause loss, it tightens to two packets or 2 ms of data.
