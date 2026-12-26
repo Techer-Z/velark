@@ -12,6 +12,7 @@ eframe = { version = "0.38", default-features = false, features = ["accesskit", 
 # The window of the system in which to choose a file.
 rfd = { version = "0.17", default-features = false, features = ["xdg-portal"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync"] }
+velark-lan = { path = "../velark-lan" }
 velark-portmap = { path = "../velark-portmap" }
 velark-recap = { path = "../velark-recap" }
 velark-report = { path = "../velark-report" }

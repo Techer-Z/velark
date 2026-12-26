@@ -12,7 +12,7 @@ If in doubt, wear headphones. The README in the package says more.
 * **Hear again what the network lost.** The last minute of each speaker can be asked for once more.
 * **How is the connection?** in plain words, and as numbers in the report that you can copy.
 * **Play LAN games together**: share one port with friends, each with an invite that you can take back.
-* **A virtual LAN** for the terminal, `velark-lan`, in the manner of Hamachi. New, and tried between two network namespaces on Linux only. On Windows it needs `wintun.dll` from wintun.net and administrator rights, and was not run with it yet.
+* **A virtual LAN** in the manner of Hamachi, in the window and as `velark-lan` for the terminal: networks with an invite and a password, addresses that stay, direct ways or through the host, approval, kick and ban. New, and tried between two network namespaces on Linux only. On Windows it needs `wintun.dll` from wintun.net and administrator rights, and was not run with it yet.
 
 Recaps, replay and being away need 0.11.0 on both sides. With older versions a call works as before.
 

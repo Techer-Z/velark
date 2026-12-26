@@ -8,9 +8,12 @@ use std::{io, net::Ipv4Addr};
 /// Run a program of the system to set up the adapter.
 #[cfg(any(windows, target_os = "linux"))]
 fn run(program: &std::path::Path, arguments: &[&str]) -> io::Result<()> {
-    let done = std::process::Command::new(program)
-        .args(arguments)
-        .output()?;
+    let mut command = std::process::Command::new(program);
+    command.args(arguments);
+    // Else a program with a window shows a terminal for a moment.
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000);
+    let done = command.output()?;
     if done.status.success() {
         return Ok(());
     }

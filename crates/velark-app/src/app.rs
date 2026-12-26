@@ -1,4 +1,5 @@
 //! The window.
+use crate::lan::Networks;
 use crate::{
     chimes::Chimes,
     engine::{Call, Engine, Order, Update, Wake},
@@ -11,9 +12,9 @@ use crate::{
     sound_check::SoundCheck,
 };
 use eframe::egui::{
-    self, Align, Button, CentralPanel, Color32, ComboBox, Context, CornerRadius, Frame, Key,
+    self, Align, Button, CentralPanel, Color32, ComboBox, Context, CornerRadius, Frame, Id, Key,
     Layout, Margin, Modal, Modifiers, Panel, RichText, ScrollArea, Sense, Slider, Stroke, TextEdit,
-    Ui, UserAttentionType, ViewportCommand, vec2,
+    Ui, UserAttentionType, ViewportCommand, Window, vec2,
 };
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
@@ -374,6 +375,10 @@ pub struct App {
     sound_check: SoundCheck,
     /// What recaps are made with.
     speech: recap::Store,
+    /// The virtual LAN, apart from the calls.
+    lan: Networks,
+    /// Whether both of them are open over a call.
+    games_open: bool,
     /// How far the Sound card is unfolded, from 0 to 1.
     unfolded: f32,
     /// Waiting for the key to be pressed that is to be used.
@@ -397,13 +402,14 @@ impl App {
         let settings = Settings::load(&engine.folder);
         let ctx = ctx.clone();
         let speech = recap::Store::new(engine.folder.join("speech"));
-        let repaint = ctx.clone();
-        let wake: Wake = Arc::new(move || repaint.request_repaint());
+        let wake: Wake = Arc::new(move || ctx.request_repaint());
         Self {
-            sharing: Sharing::new(engine.folder.join("share"), wake),
+            sharing: Sharing::new(engine.folder.join("share"), wake.clone()),
+            lan: Networks::new(&engine.folder, wake.clone()),
+            games_open: false,
             engine,
             settings,
-            wake: Arc::new(move || ctx.request_repaint()),
+            wake,
             room: None,
             trouble: None,
             report: None,
@@ -621,21 +627,27 @@ impl App {
                         self.join_a_room(ui, ready);
                         self.rooms_nearby(ui, ready);
                         self.sound(ui);
-                        card(ui, |ui| {
-                            let title = "Play a LAN game or share a program";
-                            let shown = ui.collapsing(title, |ui| self.sharing.show(ui));
-                            // It is low on the screen: follow it while it unfolds.
-                            if shown.openness > self.sharing.unfolded {
-                                shown.header_response.scroll_to_me(Some(Align::TOP));
-                            }
-                            self.sharing.unfolded = shown.openness;
-                        });
+                        self.games(ui);
                         self.last_call(ui);
                         ui.add_space(12.0);
                     });
                 });
             });
         });
+    }
+
+    /// What friends can play together, with or without a call.
+    fn games(&mut self, ui: &mut Ui) {
+        card(ui, |ui| {
+            let title = "Play a LAN game or share a program";
+            let shown = ui.collapsing(title, |ui| self.sharing.show(ui));
+            // It is low on the screen: follow it while it unfolds.
+            if shown.openness > self.sharing.unfolded {
+                shown.header_response.scroll_to_me(Some(Align::TOP));
+            }
+            self.sharing.unfolded = shown.openness;
+        });
+        self.lan.show(ui);
     }
 
     /// For when a call went wrong and somebody else is to find out why.
@@ -968,6 +980,15 @@ impl App {
                     ui.add_space(8.0);
                     ui.collapsing("How is the connection?", |ui| findings(ui, report));
                 }
+                ui.add_space(8.0);
+                let text = match self.lan.waiting() {
+                    0 => RichText::new("Games and networks"),
+                    // Somebody waits outside, and the call is where the user looks.
+                    n => RichText::new(format!("Games and networks: {n} waiting")).color(AMBER),
+                };
+                if ui.selectable_label(self.games_open, text).clicked() {
+                    self.games_open = !self.games_open;
+                }
             });
         room.recap.show(ui);
         let dropped = ui.input(|i| i.raw.dropped_files.clone());
@@ -979,6 +1000,15 @@ impl App {
         }
         if leave {
             room.leave();
+        }
+        if self.games_open {
+            let mut open = true;
+            Window::new("Games and networks")
+                .open(&mut open)
+                .default_size([460.0, 400.0])
+                .vscroll(true)
+                .show(ui.ctx(), |ui| self.games(ui));
+            self.games_open = open;
         }
     }
 
@@ -1890,6 +1920,17 @@ mod tests {
         let all = ben.state().report.as_ref().unwrap().0.findings();
         assert!(ben.query_by_label(all[0].headline).is_some());
         assert_ne!(all[0].kind, velark_report::Kind::TooShort);
+        // What friends play together is within reach during a call.
+        let game = "Play a LAN game or share a program";
+        assert!(ben.query_by_label(game).is_none());
+        click(&mut ben, "Games and networks");
+        ben.run_steps(10);
+        assert!(ben.query_by_label(game).is_some());
+        assert!(
+            ben.query_by_label("Private network (virtual LAN)")
+                .is_some()
+        );
+        ben.state_mut().games_open = false;
         click(&mut ben, "Leave");
         wait(&mut [&mut ben, &mut ann], "Copy report");
         let text = ben.state().report.as_ref().unwrap().0.text();

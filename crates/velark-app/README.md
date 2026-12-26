@@ -41,6 +41,8 @@ If your friends are not in your home, tick **Friends outside my home can join** 
 * The top left says when the connection is weak or bad. Rest the mouse on it to see how long the way takes and how much is lost. Whoever opened the room always sees **Connected**, since the room is on their computer.
 * If your microphone gives nothing but silence for the first ten seconds, the chat says so. Often it is muted, or the system keeps programs from using it.
 * **Play a LAN game or share a program** gives friends one port of your computer and nothing else, for games such as Minecraft or Factorio. Each friend gets an invite of their own, which you can take back. See [velark-share](../velark-share/README.md).
+* **Private network (virtual LAN)** puts friends in one network, as Hamachi does: everybody gets an address that stays, and games find each other by themselves. You decide who comes in. It needs administrator rights, and on Windows `wintun.dll` from wintun.net beside the program. Without them the window says what is missing. See [velark-lan](../velark-lan/README.md).
+* During a call, both are under **Games and networks**.
 * **Something wrong with the last call?** After a call, **Copy report** on the start screen copies what happened: when the connection got worse, whether the router let friends in, and how much sound was recorded, sent and received. Paste it into a bug report. It holds no names, messages, invites or addresses, and is gone when you close the program.
 * The window cuts a chat message at 2000 characters and keeps about the last 100 kB of chat.
 
