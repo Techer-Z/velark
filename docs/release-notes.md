@@ -9,6 +9,13 @@ Ready-made programs. No Rust needed.
 
 If in doubt, wear headphones. The README in the package says more.
 
+## New in 0.14.0
+
+For those who build on the engine from C, C++, C# or Python.
+
+* **Coming back is twice as fast.** The first message can travel with the handshake, and with a token of an earlier session its answer takes one round trip and not two: 102 ms where it was 204, at a round trip of 100 ms. It is off by default, because such a message is less well protected: whoever steals the key of the server can read it later, and can make one up. A first visit is no faster.
+* **C# can receive without garbage**, into a buffer of your own. It was up to about 1 KB for each message. Measured with .NET Framework, not inside Unity.
+
 ## New in 0.13.0
 
 * **Rooms, shared state, calls and streams from C, C++, C# and Python**, not only the bare engine. See `velark_kit.h`, `VelarkKit.cs` and `velark_kit.py` in `sdk`. Tested on one computer, not yet inside Unity, Unreal or Godot.
