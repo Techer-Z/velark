@@ -38,6 +38,10 @@ const FRAMES_WAITING: usize = 256;
 /// Bytes that may wait for the application in all, and on a server those that one client
 /// made happen. Whoever adds to more than that is disconnected as `Reason::Slow`.
 const MOST_WAITING: usize = 256 << 20;
+/// What `Limits::idle_timeout` is held to, and how long a silence draws a probe at most.
+const LEAST_IDLE: Duration = Duration::from_secs(1);
+const MOST_IDLE: Duration = Duration::from_secs(60);
+const KEEPALIVE: Duration = Duration::from_secs(5);
 const MOST_BY_PEER: usize = 4 << 20;
 /// How often to look through all that waits for calls whose time ran out.
 const PRUNE_EVERY: Duration = Duration::from_millis(100);
@@ -440,6 +444,12 @@ fn config(identity: Identity, limits: &Limits) -> Config {
     config.max_sessions = limits.sessions;
     config.max_sessions_per_peer = limits.sessions_per_key;
     config.max_strangers = limits.strangers;
+    config.max_strangers_per_host = limits.strangers_per_address;
+    // Outside this the engine refuses to start, or sessions would end between two probes.
+    let idle = limits.idle_timeout.clamp(LEAST_IDLE, MOST_IDLE);
+    config.idle_timeout = idle;
+    // Often enough that a quiet but living peer is heard several times in that time.
+    config.keepalive = Some((idle / 3).min(KEEPALIVE));
     config
 }
 
@@ -893,6 +903,72 @@ mod tests {
         let (cause, event) = message(1_000, 1);
         assert_ne!(waiting.push(cause, event), cause);
         check(&waiting);
+    }
+
+    #[tokio::test]
+    async fn one_address_gets_only_its_share_of_the_strangers() {
+        let key = Identity::generate().unwrap();
+        let server_key = key.public();
+        let limits = Limits {
+            strangers: 20,
+            strangers_per_address: 10,
+            ..Limits::default()
+        };
+        let local = "127.0.0.1:0".parse().unwrap();
+        let server = Node::listen(local, key, [], limits).await.unwrap();
+        let mut inside = vec![];
+        for _ in 0..10 {
+            let id = Identity::generate().unwrap();
+            let dial = Node::connect(server.local_addr(), server_key, id, limits);
+            inside.push(soon(dial).await.unwrap());
+        }
+        let id = Identity::generate().unwrap();
+        let eleventh = Node::connect(server.local_addr(), server_key, id, limits);
+        assert!(soon(eleventh).await.is_err());
+    }
+
+    #[test]
+    fn a_silly_idle_timeout_is_brought_into_range() {
+        let of = |idle| {
+            let limits = Limits {
+                idle_timeout: idle,
+                ..Limits::default()
+            };
+            let config = config(Identity::generate().unwrap(), &limits);
+            (config.idle_timeout, config.keepalive.unwrap())
+        };
+        let s = Duration::from_secs;
+        assert_eq!(of(Duration::ZERO), (s(1), s(1) / 3));
+        assert_eq!(of(s(15)), (s(15), s(5)));
+        assert_eq!(of(Duration::MAX), (s(60), s(5)));
+    }
+
+    #[tokio::test]
+    async fn a_quiet_session_outlasts_a_short_idle_timeout_on_either_side() {
+        let (s, c) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+        let (server_key, client_key) = (s.public(), c.public());
+        let short = Limits {
+            idle_timeout: Duration::from_secs(1),
+            ..Limits::default()
+        };
+        let local = "127.0.0.1:0".parse().unwrap();
+        // The other side keeps its default, and so probes far too rarely to help.
+        for (of_server, of_client) in [(short, Limits::default()), (Limits::default(), short)] {
+            let mut server = soon(Node::listen(local, s.clone(), [client_key], of_server))
+                .await
+                .unwrap();
+            let dial = Node::connect(server.local_addr(), server_key, c.clone(), of_client);
+            let mut client = soon(dial).await.unwrap();
+            for node in [&mut server, &mut client] {
+                assert!(matches!(
+                    soon(node.next()).await.unwrap(),
+                    Event::Connected { .. }
+                ));
+            }
+            let quiet = async { tokio::join!(server.next(), client.next()) };
+            let ended = timeout(Duration::from_millis(2500), quiet).await;
+            assert!(ended.is_err(), "{ended:?}");
+        }
     }
 
     #[tokio::test]
