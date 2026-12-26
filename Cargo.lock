@@ -4985,6 +4985,7 @@ dependencies = [
  "tokio",
  "velark-direct",
  "velark-native",
+ "velark-sys",
 ]
 
 [[package]]
