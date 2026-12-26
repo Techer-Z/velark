@@ -30,4 +30,4 @@ name = "replay"
 test = true
 
 [workspace]
-members = ["crates/velark-portmap", "crates/velark-compare", "crates/velark-interop", "crates/velark-kit", "crates/velark-native"]
+members = ["crates/velark-portmap", "crates/velark-compare", "crates/velark-interop", "crates/velark-kit", "crates/velark-native", "crates/velark-probe"]
