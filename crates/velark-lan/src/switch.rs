@@ -1,5 +1,5 @@
 //! Where a packet goes, and whether it may. No I/O, and time comes as an argument.
-use crate::packet::{self, Ipv4, TCP, UDP};
+use crate::packet::{self, ICMP, IGMP, Ipv4, TCP, UDP};
 use std::{
     collections::{HashMap, HashSet},
     net::Ipv4Addr,
@@ -162,7 +162,9 @@ impl Switch {
         let (protocol, guarded) = match ip.protocol {
             TCP => (Protocol::Tcp, &GUARDED_TCP[..]),
             UDP => (Protocol::Udp, &GUARDED_UDP[..]),
-            _ => return Ok(()),
+            ICMP | IGMP => return Ok(()),
+            // Such as a tunnel, inside of which nobody would see a guarded port.
+            _ => return Err(Drop::Firewall),
         };
         // A first fragment too short to name its port would slip past.
         let port = ip.destination_port(packet).ok_or(Drop::Malformed)?;
@@ -248,6 +250,13 @@ mod tests {
         );
         let mut smb = packet::build(BEA, ME, TCP, &[0x80, 0, 1, 0xbd]);
         assert_eq!(s.inbound(1, &mut smb, now), Err(Drop::Firewall));
+        // 4 and 41 carry whole packets inside, 47 can.
+        for protocol in [4, 41, 47] {
+            let mut tunnel = packet::build(BEA, ME, protocol, &[0x80, 0, 0, 7]);
+            assert_eq!(s.inbound(1, &mut tunnel, now), Err(Drop::Firewall));
+        }
+        let mut ping = packet::build(BEA, ME, ICMP, &[8, 0, 0, 0]);
+        assert_eq!(s.inbound(1, &mut ping, now), Ok(()));
         let mut tiny = packet::build(BEA, ME, TCP, &[0x80, 0]);
         assert_eq!(s.inbound(1, &mut tiny, now), Err(Drop::Malformed));
     }

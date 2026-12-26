@@ -2,6 +2,7 @@
 use std::net::Ipv4Addr;
 
 pub const ICMP: u8 = 1;
+pub const IGMP: u8 = 2;
 pub const TCP: u8 = 6;
 pub const UDP: u8 = 17;
 
