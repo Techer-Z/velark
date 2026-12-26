@@ -66,7 +66,7 @@ The [mixed workload](docs/mixed.md) shows what happens to voice and controls whe
 
 On one Android phone over loopback, a small echo takes about 0.03 ms with `velark-native`, 0.10 ms with Quinn and 0.02 ms with raw UDP. `velark` adds a few microseconds to Quinn. See the [native benchmarks](crates/velark-native/docs/benchmark.md) and the [loopback experiment](docs/loopback.md).
 
-The [transport comparison](crates/velark-compare/README.md) sends game traffic over simulated bad connections. `velark-native` gets lost messages through sooner than Quinn, ENet and KCP there, and uses 1.1 to 3.8 times their bandwidth.
+The [transport comparison](crates/velark-compare/README.md) sends game traffic over simulated bad connections. `velark-native` gets lost messages through sooner than Quinn, ENet and KCP there, and uses 1.1 to 3.7 times their bandwidth.
 
 Before a release, follow [security validation](https://github.com/YVL113/velark/issues/9) and [realistic network comparisons](https://github.com/YVL113/velark/issues/10). Applications still need their own codecs, audio loss concealment, authorization, connection discovery and network traversal.
 

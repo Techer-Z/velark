@@ -45,109 +45,103 @@ with 4 cores and Linux, one path on each, all transports at once.
 | Transport | Voice missed % | Voice p99 ms | Event p50 ms | Event p99 ms | Event p99.5 ms | Events lost | Wire / payload |
 |---|--:|--:|--:|--:|--:|--:|--:|
 | **no loss, 10 ms RTT** | | | | | | | |
-| raw UDP | 0.00 (0.00) | 5.2 (5.2) | 5.1 (5.1) | 5.1 (5.2) | 5.3 (5.4) | 0 | 1.29 |
-| raw UDP, last 3 in each packet | 0.00 (0.00) | 5.2 (5.2) | 5.1 (5.1) | 5.2 (5.2) | 5.2 (5.4) | 0 | 3.29 |
-| velark-native | 0.00 (0.00) | 5.1 (5.2) | 5.1 (5.1) | 5.2 (5.2) | 5.3 (5.4) | 0 | 1.85 |
-| Quinn, datagrams | 0.00 (0.00) | 5.2 (5.2) | 5.1 (5.1) | 5.2 (5.3) | 5.4 (5.7) | 0 | 1.85 |
-| Quinn, stream per message | 0.00 (0.00) | 5.2 (5.2) | 5.1 (5.1) | 5.3 (5.3) | 5.5 (5.5) | 0 | 1.90 |
-| ENet, unreliable | 0.00 (0.00) | 5.2 (5.2) | 5.1 (5.1) | 5.2 (5.3) | 5.4 (5.5) | 0 | 1.53 |
-| ENet, reliable | 0.00 (0.00) | 5.2 (5.2) | 5.1 (5.1) | 5.2 (5.2) | 5.3 (5.5) | 0 | 1.76 |
-| KCP, reliable | 0.00 (0.00) | 5.1 (5.2) | 5.1 (5.1) | 5.2 (5.2) | 5.4 (5.4) | 0 | 2.07 |
+| raw UDP | 0.00 (0.00) | 5.2 (5.2) | 5.1 (5.1) | 5.2 (5.2) | 5.2 (5.2) | 0 | 1.29 |
+| raw UDP, last 3 in each packet | 0.00 (0.00) | 5.2 (5.2) | 5.1 (5.1) | 5.2 (5.2) | 5.2 (5.2) | 0 | 3.29 |
+| velark-native | 0.00 (0.00) | 5.2 (5.2) | 5.1 (5.1) | 5.2 (5.2) | 5.2 (5.2) | 0 | 1.84 |
+| Quinn, datagrams | 0.00 (0.00) | 5.2 (5.2) | 5.1 (5.1) | 5.2 (5.2) | 5.2 (5.2) | 0 | 1.85 |
+| Quinn, stream per message | 0.00 (0.00) | 5.2 (5.2) | 5.1 (5.1) | 5.2 (5.2) | 5.2 (5.2) | 0 | 1.89 |
+| ENet, unreliable | 0.00 (0.00) | 5.2 (5.2) | 5.1 (5.1) | 5.2 (5.2) | 5.2 (5.2) | 0 | 1.53 |
+| ENet, reliable | 0.00 (0.00) | 5.2 (5.2) | 5.1 (5.1) | 5.2 (5.2) | 5.2 (5.2) | 0 | 1.76 |
+| KCP, reliable | 0.00 (0.00) | 5.2 (5.2) | 5.1 (5.1) | 5.2 (5.2) | 5.2 (5.2) | 0 | 2.07 |
 | **no loss, 40 ms RTT** | | | | | | | |
-| raw UDP | 0.00 (0.00) | 20.2 (20.2) | 20.1 (20.1) | 20.2 (20.2) | 20.2 (20.3) | 0 | 1.29 |
-| raw UDP, last 3 in each packet | 0.00 (0.00) | 20.2 (20.2) | 20.1 (20.1) | 20.2 (20.2) | 20.2 (20.3) | 0 | 3.29 |
-| velark-native | 0.00 (0.00) | 20.2 (20.2) | 20.1 (20.1) | 20.2 (20.2) | 20.3 (20.3) | 0 | 1.85 |
-| Quinn, datagrams | 0.00 (0.00) | 20.3 (20.3) | 20.2 (20.2) | 20.3 (20.3) | 20.3 (20.3) | 0 | 1.83 |
-| Quinn, stream per message | 0.00 (0.00) | 20.3 (20.3) | 20.2 (20.2) | 20.2 (20.3) | 20.3 (20.3) | 0 | 1.89 |
-| ENet, unreliable | 0.00 (0.00) | 20.2 (20.2) | 20.1 (20.1) | 20.2 (20.2) | 20.3 (20.3) | 0 | 1.53 |
-| ENet, reliable | 0.00 (0.00) | 20.2 (20.3) | 20.1 (20.1) | 20.2 (20.2) | 20.3 (20.4) | 0 | 1.76 |
-| KCP, reliable | 0.00 (0.00) | 20.2 (20.2) | 20.1 (20.1) | 20.2 (20.2) | 20.3 (20.7) | 0 | 2.07 |
+| raw UDP | 0.00 (0.00) | 20.1 (20.1) | 20.1 (20.1) | 20.1 (20.1) | 20.1 (20.2) | 0 | 1.29 |
+| raw UDP, last 3 in each packet | 0.00 (0.00) | 20.1 (20.1) | 20.1 (20.1) | 20.1 (20.1) | 20.2 (20.2) | 0 | 3.29 |
+| velark-native | 0.00 (0.00) | 20.1 (20.2) | 20.1 (20.1) | 20.1 (20.2) | 20.2 (20.2) | 0 | 1.85 |
+| Quinn, datagrams | 0.00 (0.00) | 20.2 (20.2) | 20.1 (20.1) | 20.2 (20.2) | 20.2 (20.2) | 0 | 1.83 |
+| Quinn, stream per message | 0.00 (0.00) | 20.2 (20.2) | 20.1 (20.1) | 20.2 (20.2) | 20.2 (20.2) | 0 | 1.88 |
+| ENet, unreliable | 0.00 (0.00) | 20.1 (20.1) | 20.1 (20.1) | 20.1 (20.2) | 20.2 (20.2) | 0 | 1.53 |
+| ENet, reliable | 0.00 (0.00) | 20.2 (20.2) | 20.1 (20.1) | 20.2 (20.2) | 20.2 (20.2) | 0 | 1.76 |
+| KCP, reliable | 0.00 (0.00) | 20.1 (20.2) | 20.1 (20.1) | 20.2 (20.2) | 20.2 (20.2) | 0 | 2.07 |
 | **1 % loss, 10 ms RTT** | | | | | | | |
-| raw UDP | 1.15 (1.25) | lost (lost) | 5.1 (5.1) | 5.3 (6.0) | lost (lost) | 31 | 1.29 |
-| raw UDP, last 3 in each packet | 0.00 (0.00) | 25.1 (25.2) | 5.1 (5.1) | 5.3 (5.8) | 54.4 (55.4) | 0 | 3.29 |
-| velark-native | 0.00 (0.00) | 5.3 (17.4) | 5.1 (5.1) | 5.2 (7.2) | 7.2 (7.2) | 0 | 2.31 |
-| Quinn, datagrams | 1.00 (1.15) | 7.9 (lost) | 5.2 (5.2) | 24.5 (25.6) | 25.7 (35.5) | 0 | 1.86 |
-| Quinn, stream per message | 0.00 (0.00) | 7.9 (25.6) | 5.2 (5.2) | 24.5 (25.8) | 25.7 (35.7) | 0 | 1.92 |
-| ENet, unreliable | 1.00 (1.20) | 5.7 (lost) | 5.1 (5.1) | 6.5 (27.8) | 27.9 (28.8) | 0 | 1.53 |
-| ENet, reliable | 0.00 (0.00) | 9.3 (27.8) | 5.1 (5.1) | 27.8 (27.8) | 27.8 (28.8) | 0 | 1.80 |
-| KCP, reliable | 0.00 (0.00) | 24.5 (34.5) | 5.1 (5.1) | 7.6 (35.7) | 35.5 (44.7) | 0 | 2.10 |
+| raw UDP | 1.15 (1.25) | lost (lost) | 5.1 (5.1) | 5.1 (5.5) | lost (lost) | 31 | 1.29 |
+| raw UDP, last 3 in each packet | 0.00 (0.00) | 24.2 (25.1) | 5.1 (5.1) | 5.2 (5.2) | 54.4 (55.3) | 0 | 3.29 |
+| velark-native | 0.00 (0.00) | 6.0 (18.4) | 5.1 (5.1) | 5.2 (7.2) | 7.2 (7.2) | 0 | 2.32 |
+| Quinn, datagrams | 1.00 (1.15) | 5.3 (lost) | 5.1 (5.1) | 25.4 (25.5) | 34.5 (35.4) | 0 | 1.85 |
+| Quinn, stream per message | 0.00 (0.00) | 25.3 (34.4) | 5.1 (5.1) | 5.2 (24.4) | 25.4 (35.4) | 0 | 1.92 |
+| ENet, unreliable | 1.05 (1.20) | lost (lost) | 5.1 (5.1) | 5.2 (26.8) | 27.6 (27.8) | 0 | 1.53 |
+| ENet, reliable | 0.00 (0.00) | 9.2 (27.7) | 5.1 (5.1) | 27.5 (27.6) | 27.7 (28.8) | 0 | 1.79 |
+| KCP, reliable | 0.00 (0.00) | 34.4 (35.3) | 5.1 (5.1) | 5.2 (35.4) | 35.4 (35.5) | 0 | 2.11 |
 | **5 % loss, 10 ms RTT** | | | | | | | |
 | raw UDP | 5.05 (5.35) | lost (lost) | 5.1 (5.1) | lost (lost) | lost (lost) | 179 | 1.29 |
 | raw UDP, last 3 in each packet | 0.00 (0.05) | 25.2 (25.3) | 5.1 (5.1) | 55.4 (55.4) | 55.4 (55.4) | 0 | 3.29 |
-| velark-native | 0.00 (0.00) | 23.2 (23.2) | 5.1 (5.1) | 7.2 (7.2) | 7.2 (7.3) | 0 | 2.93 |
-| Quinn, datagrams | 4.85 (5.40) | lost (lost) | 5.1 (5.1) | 35.6 (54.8) | 55.8 (65.7) | 0 | 1.88 |
-| Quinn, stream per message | 0.00 (0.00) | 35.6 (35.7) | 5.1 (5.1) | 35.7 (35.7) | 45.5 (45.9) | 0 | 2.01 |
-| ENet, unreliable | 4.85 (5.45) | lost (lost) | 5.1 (5.1) | 28.9 (654.8) | 28.9 (854.6) | 0 | 1.56 |
-| ENet, reliable | 0.10 (3.40) | 51.4 (1105.7) | 5.1 (5.1) | 29.7 (655.8) | 72.8 (855.5) | 0 | 1.94 |
-| KCP, reliable | 0.00 (0.00) | 44.6 (44.7) | 5.1 (5.1) | 44.7 (44.7) | 44.7 (54.7) | 0 | 2.24 |
+| velark-native | 0.00 (0.00) | 22.4 (23.2) | 5.1 (5.1) | 7.2 (7.2) | 7.2 (7.2) | 0 | 2.92 |
+| Quinn, datagrams | 5.05 (5.35) | lost (lost) | 5.1 (5.1) | 35.7 (35.8) | 45.0 (55.1) | 0 | 1.88 |
+| Quinn, stream per message | 0.00 (0.00) | 35.7 (35.7) | 5.1 (5.1) | 35.6 (45.7) | 35.8 (55.9) | 0 | 2.01 |
+| ENet, unreliable | 4.65 (5.50) | lost (lost) | 5.1 (5.1) | 29.9 (654.6) | 29.9 (854.5) | 0 | 1.56 |
+| ENet, reliable | 0.00 (3.40) | 28.8 (1103.7) | 5.1 (5.1) | 27.9 (654.1) | 28.9 (854.0) | 0 | 1.94 |
+| KCP, reliable | 0.00 (0.00) | 44.7 (44.9) | 5.1 (5.1) | 35.6 (44.7) | 44.6 (85.1) | 0 | 2.24 |
 | **5 % loss, 40 ms RTT** | | | | | | | |
 | raw UDP | 5.05 (5.35) | lost (lost) | 20.1 (20.1) | lost (lost) | lost (lost) | 179 | 1.29 |
-| raw UDP, last 3 in each packet | 0.00 (0.05) | 40.2 (40.3) | 20.1 (20.1) | 70.4 (70.4) | 70.4 (70.4) | 0 | 3.29 |
-| velark-native | 0.00 (0.05) | 67.6 (67.6) | 20.1 (20.1) | 24.2 (24.2) | 24.2 (64.4) | 0 | 3.07 |
-| Quinn, datagrams | 5.00 (5.15) | lost (lost) | 20.1 (20.1) | 81.0 (110.5) | 110.6 (110.9) | 0 | 1.86 |
-| Quinn, stream per message | 0.05 (0.05) | 80.5 (100.6) | 20.1 (20.1) | 80.5 (90.6) | 100.0 (110.7) | 0 | 1.98 |
-| ENet, unreliable | 5.10 (5.55) | lost (lost) | 20.1 (20.1) | 73.7 (177.0) | 73.8 (319.3) | 0 | 1.56 |
-| ENet, reliable | 0.70 (3.55) | 117.1 (1119.8) | 20.1 (20.1) | 75.9 (220.0) | 128.3 (319.9) | 0 | 1.93 |
-| KCP, reliable | 0.15 (0.25) | 79.6 (80.3) | 20.1 (20.1) | 70.4 (100.5) | 79.4 (150.8) | 0 | 2.25 |
+| raw UDP, last 3 in each packet | 0.00 (0.05) | 40.2 (40.2) | 20.1 (20.1) | 70.4 (70.4) | 70.4 (70.4) | 0 | 3.29 |
+| velark-native | 0.00 (0.05) | 67.6 (67.6) | 20.1 (20.1) | 24.2 (24.2) | 24.2 (24.2) | 0 | 3.08 |
+| Quinn, datagrams | 4.95 (5.20) | lost (lost) | 20.1 (20.1) | 80.6 (90.5) | 110.5 (110.5) | 0 | 1.85 |
+| Quinn, stream per message | 0.00 (0.05) | 80.6 (80.7) | 20.1 (20.1) | 80.5 (80.8) | 90.4 (110.5) | 0 | 1.98 |
+| ENet, unreliable | 4.85 (5.50) | lost (lost) | 20.1 (20.1) | 75.7 (176.8) | 126.3 (318.9) | 0 | 1.55 |
+| ENet, reliable | 0.80 (3.75) | 137.4 (1119.3) | 20.1 (20.1) | 76.8 (177.8) | 127.3 (319.9) | 0 | 1.93 |
+| KCP, reliable | 0.10 (0.40) | 79.6 (100.5) | 20.1 (20.1) | 79.4 (79.5) | 100.4 (100.5) | 0 | 2.26 |
 | **5 % loss, 100 ms RTT** | | | | | | | |
 | raw UDP | 5.05 (5.35) | lost (lost) | 50.1 (50.1) | lost (lost) | lost (lost) | 179 | 1.29 |
-| raw UDP, last 3 in each packet | 0.00 (0.05) | 70.2 (70.2) | 50.1 (50.1) | 100.3 (100.3) | 100.3 (100.4) | 0 | 3.29 |
-| velark-native | 0.05 (0.05) | 70.2 (70.2) | 50.1 (50.1) | 57.2 (57.2) | 58.1 (89.9) | 0 | 3.37 |
-| Quinn, datagrams | 4.95 (5.25) | lost (lost) | 50.1 (50.1) | 180.3 (220.5) | 190.4 (280.5) | 0 | 1.85 |
-| Quinn, stream per message | 4.95 (5.30) | 170.4 (170.6) | 50.1 (50.1) | 179.3 (230.3) | 229.4 (280.3) | 0 | 1.97 |
-| ENet, unreliable | 4.85 (5.00) | lost (lost) | 50.1 (50.1) | 341.0 (600.6) | 389.7 (800.9) | 0 | 1.56 |
-| ENet, reliable | 9.75 (12.95) | 435.2 (1150.2) | 50.1 (50.1) | 286.4 (600.0) | 336.3 (800.2) | 0 | 1.93 |
-| KCP, reliable | 6.25 (9.20) | 210.2 (300.3) | 50.1 (50.1) | 160.7 (180.6) | 199.6 (240.3) | 0 | 2.25 |
+| raw UDP, last 3 in each packet | 0.00 (0.05) | 70.2 (70.2) | 50.1 (50.1) | 100.4 (100.4) | 100.4 (100.4) | 0 | 3.29 |
+| velark-native | 0.05 (0.10) | 70.2 (70.2) | 50.1 (50.1) | 57.2 (57.5) | 80.1 (99.6) | 0 | 3.39 |
+| Quinn, datagrams | 4.90 (5.35) | lost (lost) | 50.1 (50.1) | 170.6 (240.5) | 190.2 (280.7) | 0 | 1.86 |
+| Quinn, stream per message | 4.90 (5.40) | 170.4 (170.9) | 50.1 (50.1) | 189.5 (210.5) | 210.3 (260.6) | 0 | 1.97 |
+| ENet, unreliable | 5.00 (5.10) | lost (lost) | 50.1 (50.1) | 186.4 (735.4) | 286.6 (835.4) | 0 | 1.56 |
+| ENet, reliable | 9.10 (11.55) | 555.0 (1149.8) | 50.1 (50.1) | 386.7 (600.4) | 455.0 (800.8) | 0 | 1.93 |
+| KCP, reliable | 7.70 (9.30) | 240.3 (269.5) | 50.1 (50.1) | 169.7 (180.5) | 170.4 (250.4) | 0 | 2.25 |
 | **20 % loss, 100 ms RTT** | | | | | | | |
 | raw UDP | 20.55 (21.55) | lost (lost) | 50.1 (50.1) | lost (lost) | lost (lost) | 735 | 1.29 |
 | raw UDP, last 3 in each packet | 0.85 (1.20) | 90.4 (lost) | 50.1 (50.1) | 150.7 (150.7) | lost (lost) | 28 | 3.29 |
-| velark-native | 0.20 (0.30) | 89.4 (89.8) | 50.1 (50.1) | 77.3 (100.6) | 95.6 (104.9) | 0 | 6.25 |
-| Quinn, datagrams | 20.45 (21.15) | lost (lost) | 70.2 (79.9) | 456.3 (530.7) | 520.5 (601.9) | 0 | 1.92 |
-| Quinn, stream per message | 20.75 (23.40) | 433.4 (791.5) | 80.0 (90.2) | 539.9 (1595.0) | 640.1 (1794.8) | 0 | 2.19 |
-| ENet, unreliable | 20.40 (74.05) | lost (lost) | 442.3 (lost) | 13104.4 (lost) | 13304.6 (lost) | 729 | 1.63 |
-| ENet, reliable | 94.90 (97.60) | lost (lost) | 11768.8 (lost) | lost (lost) | lost (lost) | 1144 | 2.35 |
-| KCP, reliable | 43.70 (49.50) | 440.2 (510.3) | 61.4 (89.5) | 489.8 (700.4) | 610.0 (760.3) | 0 | 2.80 |
+| velark-native | 0.15 (0.30) | 89.4 (89.6) | 50.1 (50.1) | 89.5 (100.5) | 99.7 (120.0) | 0 | 6.07 |
+| Quinn, datagrams | 19.25 (20.85) | lost (lost) | 70.3 (81.0) | 450.5 (468.0) | 500.3 (541.0) | 0 | 1.93 |
+| Quinn, stream per message | 19.35 (21.55) | 369.9 (420.3) | 70.7 (100.3) | 480.3 (500.9) | 548.7 (585.1) | 0 | 2.21 |
+| ENet, unreliable | 21.15 (69.40) | lost (lost) | 236.9 (lost) | 5855.8 (lost) | 6056.5 (lost) | 477 | 1.63 |
+| ENet, reliable | 79.05 (94.95) | 5079.0 (22833.4) | 246.1 (5167.4) | 2645.0 (23073.0) | 9259.8 (lost) | 6 | 2.39 |
+| KCP, reliable | 45.95 (47.95) | 520.5 (590.0) | 60.2 (80.5) | 459.8 (549.8) | 460.5 (650.0) | 0 | 2.80 |
 | **10 % loss in outages of 80 ms, 100 ms RTT** | | | | | | | |
-| raw UDP | 9.45 (11.10) | lost (lost) | 50.1 (50.1) | lost (lost) | lost (lost) | 378 | 1.29 |
-| raw UDP, last 3 in each packet | 5.20 (6.95) | lost (lost) | 50.1 (50.1) | lost (lost) | lost (lost) | 98 | 3.29 |
-| velark-native | 4.60 (7.65) | lost (lost) | 50.1 (50.1) | 278.2 (370.6) | 328.5 (470.7) | 0 | 4.80 |
-| Quinn, datagrams | 10.00 (12.75) | lost (lost) | 50.1 (50.2) | 538.8 (1087.6) | 589.8 (1287.7) | 0 | 1.81 |
-| Quinn, stream per message | 10.55 (13.50) | 559.9 (1305.1) | 50.1 (50.2) | 570.1 (1084.8) | 669.7 (1285.0) | 0 | 1.95 |
-| ENet, unreliable | 9.65 (11.05) | lost (lost) | 50.1 (50.1) | 691.9 (3156.3) | 743.2 (3356.0) | 0 | 1.58 |
-| ENet, reliable | 19.40 (28.40) | 1351.9 (5060.7) | 50.1 (50.1) | 1201.6 (6771.3) | 1401.5 (6970.9) | 0 | 2.11 |
-| KCP, reliable | 11.85 (13.65) | 440.8 (481.2) | 50.1 (50.1) | 460.2 (479.7) | 520.1 (579.7) | 0 | 2.51 |
+| raw UDP | 9.60 (11.15) | lost (lost) | 50.1 (50.1) | lost (lost) | lost (lost) | 376 | 1.29 |
+| raw UDP, last 3 in each packet | 5.15 (6.90) | lost (lost) | 50.1 (50.1) | lost (lost) | lost (lost) | 100 | 3.29 |
+| velark-native | 4.65 (7.65) | lost (lost) | 50.1 (50.1) | 277.9 (370.1) | 330.1 (470.1) | 0 | 4.75 |
+| Quinn, datagrams | 10.10 (13.15) | lost (lost) | 50.1 (50.1) | 514.1 (1087.9) | 590.0 (1287.8) | 0 | 1.80 |
+| Quinn, stream per message | 10.70 (13.85) | 587.6 (1483.3) | 50.1 (50.1) | 580.5 (1083.7) | 680.6 (1283.6) | 0 | 1.95 |
+| ENet, unreliable | 9.50 (11.15) | lost (lost) | 50.1 (50.1) | 682.1 (3125.1) | 736.9 (3324.5) | 0 | 1.58 |
+| ENet, reliable | 16.55 (25.00) | 1330.5 (3690.0) | 50.1 (50.1) | 1201.2 (3690.0) | 1400.6 (3890.1) | 0 | 2.12 |
+| KCP, reliable | 11.70 (13.70) | 459.8 (480.9) | 50.1 (50.1) | 460.7 (480.2) | 529.7 (580.0) | 0 | 2.51 |
 
 "Lost" as a percentile means that more messages than that never arrived. Wire bytes
 count both directions and include 28 bytes of IP and UDP headers per packet.
 
-**At 20 % loss this table is unfair to ENet.** Each run stopped a fixed time after the last
-message, while ENet was still repairing, and counted what was missing as lost. It now gets up to a
-minute more. Measured again on a Windows PC, 5 runs of 30 s: with unreliable voice it lost no event
-and their 99th percentile was 5.8 s (worst run 12.2 s). With reliable voice 319 events still did not
-arrive, and the percentile was 10.2 s. The other blocks lost no events and are not affected.
-
 ## What this shows
 
-* **Reliable events arrive sooner than with Quinn, ENet or KCP on every path with loss.** Their
-  99th percentile was 5.2 to 7.2 ms at 10 ms RTT, where the best of the others took 6.5 to 28.9.
-  At 40 and 100 ms RTT it was 3 to 6 times shorter than Quinn's at random loss and 1.9 times in
+* **Reliable events arrive sooner than with Quinn, ENet or KCP from 5 % loss on.** Their 99th
+  percentile was 7.2 ms at 10 ms RTT, where the best of the others took 27.9.
+  At 40 and 100 ms RTT it was 3 to 5 times shorter than Quinn's at random loss and 1.8 times in
   outages. The path alone takes half the RTT, so none of this leaves room for much larger factors.
 * **At 1 % loss that percentile is a matter of luck** for every protocol that waits for a
   retransmission, since one message in a hundred is lost. The 99.5th shows it better: 7.2 ms
-  against 26 for Quinn, 28 for ENet and 36 for KCP.
+  against 25 for Quinn, 28 for ENet and 35 for KCP.
 * **velark-native delivers voice in time where the others do not**, once a repair has to fit into
-  a long round trip. At 20 % loss it missed 0.2 %, Quinn 20 % and KCP 44 %.
+  a long round trip. At 20 % loss it missed 0.2 %, Quinn 19 % and KCP 46 %.
 * **KCP repairs everything, but its voice is ordered**, so each loss delays what follows. At 40 ms
-  RTT that hardly matters for a deadline of 150 ms. At 100 ms and 5 % loss it missed 6 %.
-* **velark-native pays with bandwidth once packets get lost**: 1.2 to 1.7 times as much as Quinn at
-  1 and 5 % loss and round trips up to 40 ms, 1.8 to 3.3 times at 100 ms. Without loss it uses
+  RTT that hardly matters for a deadline of 150 ms. At 100 ms and 5 % loss it missed 8 %.
+* **velark-native pays with bandwidth once packets get lost**: 1.3 to 1.7 times as much as Quinn at
+  1 and 5 % loss and round trips up to 40 ms, 1.8 to 3.1 times at 100 ms. Without loss it uses
   about as much as Quinn and 11 % less than KCP. ENet, which does not encrypt, uses the least.
 * **Repeating the two messages before in every packet** loses hardly any voice up to 5 % loss
   either, and at 40 ms RTT it is faster: 40 against 68 ms. It needs more traffic at 10 and
   40 ms and half as much at 20 % loss, where it misses 0.9 %. Its events come later or not at
   all, and it has neither encryption nor congestion control.
 * **Nobody rides out an outage of 80 ms well** with a deadline of 150 ms and 100 ms of
-  round trip. velark-native missed 4.6 % of the voice there, the best of the others 5.2 %, and the
+  round trip. velark-native missed 4.7 % of the voice there, the best of the others 5.2 %, and the
   ranges of the runs overlap.
 * **Without loss all of them are equal**, apart from their overhead.
 
@@ -156,6 +150,8 @@ arrive, and the percentile was 10.2 s. The other blocks lost no events and are n
 * Every transport runs in the modes that suit this traffic. ENet's packet throttle and
   its early disconnect are turned off. By default it dropped 4 % of the voice even
   without loss, because delays vary on a busy machine, and gave up at 20 % loss.
+* ENet gets up to a minute more to finish its repairs, so that what is late does not count as
+  lost. At 20 % loss that was not always enough.
 * ENet doubles its timeout with every loss of a message, and its reliable channels wait
   for the missing one. Three losses in a row stall such a channel for about two seconds.
   A busy machine inflates its timeout further.
