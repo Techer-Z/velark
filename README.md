@@ -36,6 +36,10 @@ One encrypted connection for games, voice, video, remote desktop and anything el
 | [`velark-kit`](crates/velark-kit/README.md) | `velark-native` | The framework on top: rooms, shared state, calls, voice and video streams, reconnecting |
 | [`velark-app`](crates/velark-app/README.md) | `velark-voice` | The voice chat with a window |
 | [`velark-voice`](crates/velark-voice/README.md) | `velark-kit` | A small voice chat with microphone and speakers |
+| [`velark-share`](crates/velark-share/README.md) | `velark-native` | Play a LAN game with friends elsewhere: shares single ports, encrypted, with an invite for each friend |
+| [`velark-lan`](crates/velark-lan/README.md) | `velark-native` | A virtual LAN in the manner of Hamachi: everybody gets an address, directly or through the host |
+| [`velark-report`](crates/velark-report/README.md) | `velark-native` | Private diagnostics: numbers only, explained in plain words, and replayed with made-up traffic |
+| [`velark-recap`](crates/velark-recap/README.md) | – | Writes speech down on this computer and picks out what matters |
 | [`velark-portmap`](crates/velark-portmap/README.md) | – | Asks the home router to forward a UDP port: PCP, NAT-PMP, UPnP |
 | [`velark-compare`](crates/velark-compare/README.md) | – | Sends the same traffic over `velark-native`, Quinn, ENet and plain UDP |
 | [`velark-sys`](crates/velark-sys/src/lib.rs) | none | What Velark asks of the operating system, and all of its unsafe code |

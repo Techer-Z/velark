@@ -6,6 +6,16 @@ Ready-made programs. No Rust needed.
 
 If in doubt, wear headphones. The README in the package says more.
 
+## New in 0.11.0
+
+* **Be right back.** One press, and your computer writes down what the others say until you return. Then you get a recap with decisions, tasks, questions and what was said to you. It all stays on your computer, everybody sees it, and everybody can say no.
+* **Hear again what the network lost.** The last minute of each speaker can be asked for once more.
+* **How is the connection?** in plain words, and as numbers in the report that you can copy.
+* **Play LAN games together**: share one port with friends, each with an invite that you can take back.
+* **A virtual LAN** for the terminal, `velark-lan`, in the manner of Hamachi. New, and tried between two network namespaces on Linux only. On Windows it needs `wintun.dll` from wintun.net and administrator rights, and was not run with it yet.
+
+Recaps, replay and being away need 0.11.0 on both sides. With older versions a call works as before.
+
 ## New in 0.10.0
 
 * **Windows 11 no longer slows programs down that have no visible window.** It took the precise clock away from them after about three seconds. By what Microsoft writes that includes a minimised window, though only programs without any were measured. Files then crawled: on a line of 20 Mbit/s they went at about 6, and now at 19. All timing in a call runs on the same clock.

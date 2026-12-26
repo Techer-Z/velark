@@ -22,6 +22,13 @@ If your friends are not in your home, tick **Friends outside my home can join** 
   * On **Windows** it also works while a game is in front, and the game still gets the key. A letter you type in another program counts too, so pick a key that writes nothing if you type while in a room. A game that runs as administrator hides the key from Velark unless Velark runs as administrator too.
   * On **macOS and Linux** it works only while the Velark window is in front.
   * A letter you write in Velark's own chat box does not count.
+* **Be right back** (Ctrl+B or Cmd+B) turns your microphone off and tells the others. Until you press **I'm back**, your computer writes down what they say, and then shows a recap: what was decided, what is to be done, questions, what was said to you, and every sentence with its time.
+  * It happens **on your computer only**. The sound is not kept, and the text is gone when you delete it or close the window.
+  * Everybody sees that you are away and that a recap is made, and can untick **My voice in ...'s recap**. That also takes out what they said before. Nobody is written down before their program has answered. Under **Sound** you can say no to all recaps, for good.
+  * The first time, press **Get recaps**: a speech model of 154 MB comes from huggingface.co. Without it you are only shown as away.
+  * It is made for English, picks out sentences by their words and can mishear. In some places the law wants everybody to agree before a call is written down: ask them.
+* **Play the seconds you missed** appears when the network swallowed part of a voice. The speaker's program keeps the last minute in memory and sends the missing part again. Under **Sound** you can keep nothing of yours.
+* **How is the connection?** says in plain words what is wrong with it, such as a full upload or a Wi-Fi that stops for a moment.
 * **File** offers a file of up to 1 GiB to everybody in the room, and so does dropping it on the window. Nothing is sent until somebody presses **Save**, and then only to them, end-to-end encrypted. It goes to your Downloads folder, never over another file, and is not opened. Look at the whole name before you open what somebody sent: a file that ends in `.exe` is a program. Files need a room that is end-to-end encrypted, and everybody needs version 0.6.0 or newer. Who comes later does not see earlier offers, and a lost connection ends them. A file that stops coming is given up after a minute.
 * The slider under a name sets how loud *you* hear that person, from silent to twice as loud. It is remembered until you close the program.
 * A link in the chat opens in your browser, but only one to a website, and it always shows where it leads. While you look elsewhere, the title of the window counts the new messages. A message that nobody got comes back to where you typed it.
@@ -33,6 +40,7 @@ If your friends are not in your home, tick **Friends outside my home can join** 
 * If the connection breaks, it dials again by itself.
 * The top left says when the connection is weak or bad. Rest the mouse on it to see how long the way takes and how much is lost. Whoever opened the room always sees **Connected**, since the room is on their computer.
 * If your microphone gives nothing but silence for the first ten seconds, the chat says so. Often it is muted, or the system keeps programs from using it.
+* **Play a LAN game or share a program** gives friends one port of your computer and nothing else, for games such as Minecraft or Factorio. Each friend gets an invite of their own, which you can take back. See [velark-share](../velark-share/README.md).
 * **Something wrong with the last call?** After a call, **Copy report** on the start screen copies what happened: when the connection got worse, whether the router let friends in, and how much sound was recorded, sent and received. Paste it into a bug report. It holds no names, messages, invites or addresses, and is gone when you close the program.
 * The window cuts a chat message at 2000 characters and keeps about the last 100 kB of chat.
 

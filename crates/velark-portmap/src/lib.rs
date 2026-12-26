@@ -9,6 +9,7 @@
 mod gateway;
 mod http;
 mod pmp;
+pub mod stun;
 #[cfg(test)]
 mod tests;
 mod upnp;
