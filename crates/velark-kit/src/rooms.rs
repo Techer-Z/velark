@@ -252,10 +252,21 @@ impl Drop for Waiting {
     }
 }
 
-pub(crate) async fn join(handle: &Handle, name: &str, ticket: &[u8]) -> Result<Room, JoinError> {
+/// Nothing is sent until the future is first polled.
+pub(crate) fn join(
+    handle: Handle,
+    name: &str,
+    ticket: &[u8],
+) -> impl Future<Output = Result<Room, JoinError>> + Send + 'static + use<> {
     // Checked here too, so that nothing huge is copied.
-    check(name, ticket)?;
-    let (name, ticket) = (name.to_owned(), ticket.to_vec());
+    let wanted = check(name, ticket).map(|()| (name.to_owned(), ticket.to_vec()));
+    async move {
+        let (name, ticket) = wanted?;
+        enter(handle, name, ticket).await
+    }
+}
+
+async fn enter(handle: Handle, name: String, ticket: Vec<u8>) -> Result<Room, JoinError> {
     let (back, runtime) = (handle.clone(), runtime::Handle::current());
     let mut waiting = handle
         .with(move |parts, _, out| {

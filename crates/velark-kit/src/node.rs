@@ -416,8 +416,13 @@ impl Node {
 
     /// Client only: ask to join the room of this name. Returns once the application of the
     /// server has decided. Cancelling it leaves nothing behind.
-    pub async fn join(&self, name: &str, ticket: &[u8]) -> Result<Room, JoinError> {
-        crate::rooms::join(&self.handle, name, ticket).await
+    /// The future does not borrow the node, so `next` can run at the same time.
+    pub fn join(
+        &self,
+        name: &str,
+        ticket: &[u8],
+    ) -> impl Future<Output = Result<Room, JoinError>> + Send + 'static + use<> {
+        crate::rooms::join(self.handle.clone(), name, ticket)
     }
 
     /// End the session with a peer and tell it `code`. Does nothing if the peer has left.
@@ -764,6 +769,34 @@ mod tests {
         let server = Node::listen(local, s, [client_key], limits).await.unwrap();
         let client = Node::connect(server.local_addr(), server_key, c, limits);
         (server, soon(client).await.unwrap(), client_key)
+    }
+
+    #[tokio::test]
+    async fn a_join_runs_beside_next() {
+        let (mut server, mut client, _) = pair().await;
+        // `next` needs the node for itself, so this only compiles if the join does not.
+        let joining = client.join("a", b"");
+        let (room, heard, _served) = tokio::join!(
+            soon(joining),
+            soon(async {
+                loop {
+                    if let Event::Message { body, .. } = client.next().await.unwrap() {
+                        return body;
+                    }
+                }
+            }),
+            soon(async {
+                loop {
+                    if let Event::JoinRequest(ask) = server.next().await.unwrap() {
+                        let room = ask.accept().await.unwrap();
+                        room.send(b"welcome").await.unwrap();
+                        return room;
+                    }
+                }
+            })
+        );
+        room.unwrap();
+        assert_eq!(heard, b"welcome");
     }
 
     #[tokio::test]
