@@ -189,6 +189,9 @@ impl Cutter {
 pub enum Chime {
     Joined,
     Left,
+    /// Somebody will be right back, and is back.
+    Away,
+    Back,
     Message,
 }
 /// Samples of one note, 80 ms.
@@ -201,6 +204,9 @@ impl Chime {
         match self {
             Self::Joined => &[523.25, 783.99],
             Self::Left => &[783.99, 523.25],
+            // Smaller steps, since they are not really gone.
+            Self::Away => &[659.25, 587.33],
+            Self::Back => &[587.33, 659.25],
             Self::Message => &[880.0],
         }
     }

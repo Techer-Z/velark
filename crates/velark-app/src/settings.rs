@@ -52,6 +52,8 @@ impl Settings {
                 "talk" => settings.devices.push_to_talk = value == "hold",
                 "key" => settings.talk_key = Some(value),
                 "sounds" => settings.quiet = value == "off",
+                "replay" => settings.devices.no_replay = value == "no",
+                "recaps" => settings.devices.no_recaps = value == "ask",
                 _ => {}
             }
         }
@@ -72,6 +74,10 @@ impl Settings {
         lines.push(("talk", talk));
         lines.extend(self.talk_key.as_deref().map(|k| ("key", k)));
         lines.push(("sounds", if self.quiet { "off" } else { "on" }));
+        let replay = if self.devices.no_replay { "no" } else { "yes" };
+        lines.push(("replay", replay));
+        let recaps = if self.devices.no_recaps { "ask" } else { "yes" };
+        lines.push(("recaps", recaps));
         let text: String = lines
             .iter()
             // The name of a device could be anything.
@@ -109,6 +115,8 @@ mod tests {
         settings.devices.push_to_talk = true;
         settings.talk_key = Some("Caps Lock".into());
         settings.quiet = true;
+        settings.devices.no_replay = true;
+        settings.devices.no_recaps = true;
         settings.save(&folder).unwrap();
         let back = Settings::load(&folder);
         assert_eq!(back.name, "ann");
@@ -117,7 +125,7 @@ mod tests {
         assert!(back.devices.speakers.is_none() && !back.devices.raw);
         assert!(back.devices.push_to_talk);
         assert_eq!(back.talk_key.as_deref(), Some("Caps Lock"));
-        assert!(back.quiet);
+        assert!(back.quiet && back.devices.no_replay && back.devices.no_recaps);
         // From before there were chimes.
         fs::write(folder.join(FILE), "name=ann\nraw=no\n").unwrap();
         assert!(!Settings::load(&folder).quiet);

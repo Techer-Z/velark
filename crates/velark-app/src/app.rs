@@ -23,6 +23,7 @@ use std::{
     time::{Duration, Instant},
 };
 use velark_voice::{
+    away,
     chat::{Grade, Link, News, Wish, good_name},
     invite::{self, Invite},
     nearby::{self, Known, Room},
@@ -77,6 +78,13 @@ struct InRoom {
     microphone: Option<bool>,
     /// Everybody is silenced for us.
     deaf: bool,
+    /// Since when we are away.
+    away: Option<Instant>,
+    /// Who else is, and whether our voice is in their recap, if there is one.
+    others_away: BTreeMap<String, (Instant, Option<bool>)>,
+    /// How much we missed of whom, and of whom that is being played.
+    missed: BTreeMap<String, Duration>,
+    replaying: Option<String>,
     chimes: Chimes,
     invite: Option<(String, bool)>,
     /// The codes that friends elsewhere send us, being typed. Only if they need one.
@@ -152,6 +160,7 @@ impl InRoom {
             }
             News::Left(name) => {
                 self.people.remove(&name);
+                self.others_away.remove(&name);
                 self.say(None, format!("{name} left."));
                 return Some(Chime::Left);
             }
@@ -183,8 +192,14 @@ impl InRoom {
             News::Unsent { text, why } => self.take_back(&text, &why),
             News::Microphone(on) => self.microphone = Some(on),
             News::Deaf(deaf) => self.deaf = deaf,
+            News::Away { name, state, live } => return self.somebody_away(name, state, live),
+            News::WeAreAway { away, .. } => self.away = away.then(Instant::now),
+            News::Missed(all) => self.missed = all.into_iter().collect(),
+            News::Replay { from, on } => self.replaying = on.then_some(from),
             News::Lost { again } => {
                 self.lost = true;
+                // They are told of again once we are back.
+                self.others_away.clear();
                 let next = if again { ", trying again" } else { "" };
                 self.say(None, format!("The connection is gone{next}."));
             }
@@ -235,6 +250,41 @@ impl InRoom {
             News::Who(_) | News::Sound(_) => {}
         }
         None
+    }
+
+    fn somebody_away(&mut self, name: String, state: away::State, live: bool) -> Option<Chime> {
+        let (text, chime) = match state {
+            away::State::Here => {
+                self.others_away.remove(&name);
+                (format!("{name} is back."), Chime::Back)
+            }
+            away::State::Away { since, ours } => {
+                self.others_away.insert(name.clone(), (since, ours));
+                let recap = match ours {
+                    Some(true) => {
+                        " Their computer writes down what you say meanwhile, for a recap that \
+                         only they see. You can stay out of it on the left."
+                    }
+                    Some(false) => " You are not in the recap that their computer makes.",
+                    None => "",
+                };
+                let text = format!("{name} is away and will be right back.{recap}");
+                (text, Chime::Away)
+            }
+        };
+        // Also if it is no news: who comes in has to know that their words are written down.
+        if live
+            || matches!(
+                state,
+                away::State::Away {
+                    ours: Some(true),
+                    ..
+                }
+            )
+        {
+            self.say(None, text);
+        }
+        live.then_some(chime)
     }
 
     /// Ring for news. A message only when the window is not looked at.
@@ -406,6 +456,10 @@ impl App {
             draft: String::new(),
             microphone: None,
             deaf: false,
+            away: None,
+            others_away: BTreeMap::new(),
+            missed: BTreeMap::new(),
+            replaying: None,
             chimes: Chimes::default(),
             invite: None,
             code: None,
@@ -723,6 +777,23 @@ impl App {
                 }
                 let key = &mut self.settings.talk_key;
                 changed |= how_to_talk(ui, devices, key, &mut self.choosing_key, self.keys);
+                let mut keep = !devices.no_replay;
+                let text = "Friends can replay what the network lost of my voice";
+                changed |= ui
+                    .checkbox(&mut keep, text)
+                    .on_hover_text("The last minute stays in memory for that, and nowhere else.")
+                    .changed();
+                devices.no_replay = !keep;
+                let mut recaps = !devices.no_recaps;
+                let text = "My voice may be in the recap of a friend who is away";
+                changed |= ui
+                    .checkbox(&mut recaps, text)
+                    .on_hover_text(
+                        "The recap is made on their computer and only they see it. In the room \
+                         you can decide otherwise each time.",
+                    )
+                    .changed();
+                devices.no_recaps = !recaps;
                 self.sound_check.show(ui, devices, &self.wake);
                 let mut sounds = !self.settings.quiet;
                 let text = "Chime when somebody comes or goes, or writes while I look away";
@@ -924,13 +995,17 @@ impl eframe::App for App {
 /// The bar at the top. Returns whether to leave.
 fn bar(ui: &mut Ui, room: &mut InRoom) -> bool {
     // In a small window the buttons get a line of their own, or they would cover the state.
-    if ui.available_width() < 780.0 {
-        ui.horizontal(|ui| state(ui, room));
-        ui.horizontal(|ui| buttons(ui, room)).inner
+    if ui.available_width() < 900.0 {
+        ui.horizontal(|ui| {
+            state(ui, room);
+            let right = Layout::right_to_left(Align::Center);
+            ui.with_layout(right, |ui| away_button(ui, room));
+        });
+        ui.horizontal(|ui| buttons(ui, room, true)).inner
     } else {
         ui.horizontal(|ui| {
             state(ui, room);
-            buttons(ui, room)
+            buttons(ui, room, false)
         })
         .inner
     }
@@ -972,80 +1047,108 @@ fn state(ui: &mut Ui, room: &InRoom) {
         .on_hover_text(hint);
 }
 
+/// How the key beside the letter is called for shortcuts.
+const COMMAND: &str = if cfg!(target_os = "macos") {
+    "Cmd"
+} else {
+    "Ctrl"
+};
+/// Held down, the key repeats, which would turn it on and off again and again.
+fn shortcut(ui: &Ui, wanted: Key) -> bool {
+    ui.input(|i| {
+        i.events.iter().any(|e| {
+            matches!(e, egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. }
+                if *key == wanted && modifiers.matches_logically(Modifiers::COMMAND))
+        })
+    })
+}
+
+fn away_button(ui: &mut Ui, room: &InRoom) {
+    let button = if room.away.is_some() {
+        Button::new(RichText::new("I'm back").color(Color32::BLACK)).fill(AMBER)
+    } else {
+        Button::new("Be right back")
+    };
+    let shown = ui
+        .add_enabled(room.private && !room.lost, button)
+        .on_hover_text(format!(
+            "Turns your microphone off and tells the others. {COMMAND}+B"
+        ))
+        .on_disabled_hover_text(
+            "This needs a room that is end-to-end encrypted, and a connection.",
+        );
+    if shown.clicked() || (shown.enabled() && shortcut(ui, Key::B)) {
+        room.call.wish(if room.away.is_some() {
+            Wish::Back
+        } else {
+            Wish::Away { recap: true }
+        });
+    }
+}
+
 /// From the right. Returns whether to leave.
-fn buttons(ui: &mut Ui, room: &mut InRoom) -> bool {
+fn buttons(ui: &mut Ui, room: &mut InRoom, narrow: bool) -> bool {
     let mut leave = false;
     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let (text, hint) = if room.own {
-                ("End the room", "You opened it, so it ends for everybody.")
-            } else {
-                ("Leave", "")
-            };
-            let button = Button::new(RichText::new(text).color(Color32::WHITE)).fill(DEEP_RED);
-            let button = ui.add(button);
-            leave = button.clicked();
-            if !hint.is_empty() {
-                button.on_hover_text(hint);
-            }
-            // Held down, the key repeats, which would turn it on and off again and again.
-            let shortcut = |ui: &Ui, wanted: Key| {
-                ui.input(|i| {
-                    i.events.iter().any(|e| {
-                        matches!(e, egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. }
-                            if *key == wanted && modifiers.matches_logically(Modifiers::COMMAND))
-                    })
-                })
-            };
-            let command = if cfg!(target_os = "macos") {
-                "Cmd"
-            } else {
-                "Ctrl"
-            };
-            let (mute, deafen) = (shortcut(ui, Key::M), shortcut(ui, Key::D));
-            let button = if room.deaf {
-                let text = RichText::new("Hear everyone").color(Color32::BLACK);
-                Button::new(text).fill(AMBER)
-            } else {
-                Button::new("Mute everyone")
-            };
-            let hint = format!("Silences all voices and your microphone. {command}+D");
-            if ui.add(button).on_hover_text(hint).clicked() || deafen {
-                room.call.wish(Wish::Deaf);
-            }
-            match room.microphone {
-                Some(on) => {
-                    let text = if on { "Mute" } else { "Unmute" };
-                    let button = if on {
-                        Button::new(text)
-                    } else {
-                        Button::new(RichText::new(text).color(Color32::BLACK)).fill(AMBER)
-                    };
-                    let hint = format!("{command}+M");
-                    if ui.add(button).on_hover_text(hint).clicked() || mute {
-                        room.call.wish(Wish::Mute);
-                    }
-                }
-                None => {
-                    ui.label(RichText::new("No microphone").color(AMBER));
-                }
-            }
-            if let Some((invite, anywhere)) = &room.invite {
-                let copied = room.copied.is_some_and(|at| at.elapsed().as_secs() < 2);
-                let text = if copied { "Copied" } else { "Copy invite" };
-                let hint = if *anywhere {
-                    "Works for friends anywhere."
+        let (text, hint) = if room.own {
+            ("End the room", "You opened it, so it ends for everybody.")
+        } else {
+            ("Leave", "")
+        };
+        let button = Button::new(RichText::new(text).color(Color32::WHITE)).fill(DEEP_RED);
+        let button = ui.add(button);
+        leave = button.clicked();
+        if !hint.is_empty() {
+            button.on_hover_text(hint);
+        }
+        let (mute, deafen) = (shortcut(ui, Key::M), shortcut(ui, Key::D));
+        let button = if room.deaf {
+            let text = RichText::new("Hear everyone").color(Color32::BLACK);
+            Button::new(text).fill(AMBER)
+        } else {
+            Button::new("Mute everyone")
+        };
+        let hint = format!("Silences all voices and your microphone. {COMMAND}+D");
+        if ui.add(button).on_hover_text(hint).clicked() || deafen {
+            room.call.wish(Wish::Deaf);
+        }
+        match room.microphone {
+            Some(on) => {
+                let text = if on { "Mute" } else { "Unmute" };
+                let button = if on {
+                    Button::new(text)
                 } else {
-                    "Works for friends in the same network."
+                    Button::new(RichText::new(text).color(Color32::BLACK)).fill(AMBER)
                 };
-                if ui.button(text).on_hover_text(hint).clicked() {
-                    ui.ctx().copy_text(invite.clone());
-                    room.copied = Some(Instant::now());
-                }
-                if copied {
-                    ui.ctx().request_repaint_after(Duration::from_millis(500));
+                let hint = format!("{COMMAND}+M");
+                if ui.add(button).on_hover_text(hint).clicked() || mute {
+                    room.call.wish(Wish::Mute);
                 }
             }
-        });
+            None => {
+                ui.label(RichText::new("No microphone").color(AMBER));
+            }
+        }
+        if !narrow {
+            away_button(ui, room);
+        }
+        if let Some((invite, anywhere)) = &room.invite {
+            let copied = room.copied.is_some_and(|at| at.elapsed().as_secs() < 2);
+            let text = if copied { "Copied" } else { "Copy invite" };
+            let hint = if *anywhere {
+                "Works for friends anywhere."
+            } else {
+                "Works for friends in the same network."
+            };
+            if ui.button(text).on_hover_text(hint).clicked() {
+                ui.ctx().copy_text(invite.clone());
+                room.copied = Some(Instant::now());
+            }
+            if copied {
+                ui.ctx().request_repaint_after(Duration::from_millis(500));
+            }
+        }
+    });
     leave
 }
 
@@ -1087,12 +1190,52 @@ fn people(ui: &mut Ui, room: &mut InRoom, volumes: &mut HashMap<String, f32>) {
                         name.clone()
                     };
                     ui.add(egui::Label::new(shown).truncate());
-                    if me && room.deaf {
+                    let away = match me {
+                        true => room.away,
+                        false => room.others_away.get(name).map(|(since, _)| *since),
+                    };
+                    if let Some(since) = away {
+                        let minutes = since.elapsed().as_secs() / 60;
+                        let text = match minutes {
+                            0 => "away".to_owned(),
+                            _ => format!("away {minutes} min"),
+                        };
+                        ui.label(RichText::new(text).color(AMBER));
+                        ui.ctx().request_repaint_after(Duration::from_secs(20));
+                    } else if me && room.deaf {
                         ui.label(RichText::new("hears nobody").color(AMBER));
                     } else if muted {
                         ui.label(RichText::new("muted").color(AMBER));
                     }
                 });
+                if let Some((_, Some(ours))) = room.others_away.get(name) {
+                    let mut ours = *ours;
+                    let shown = ui
+                        .checkbox(&mut ours, format!("My voice in {name}'s recap"))
+                        .on_hover_text(
+                            "It is made on their computer and only they see it. Without the \
+                             tick, what you said is also taken out again.",
+                        );
+                    if shown.changed() {
+                        room.call.wish(Wish::TakePart(name.clone(), ours));
+                    }
+                }
+                if room.replaying.as_ref() == Some(name) {
+                    if ui.button("Stop playing").clicked() {
+                        room.call.wish(Wish::StopReplay);
+                    }
+                } else if let Some(lost) = room.missed.get(name) {
+                    let text = format!("Play the {:.1} s you missed", lost.as_secs_f32());
+                    let shown = ui
+                        .add_enabled(room.replaying.is_none(), Button::new(text))
+                        .on_hover_text(
+                            "The network lost it. It comes from their computer, which keeps \
+                             the last minute. The others are quieter meanwhile.",
+                        );
+                    if shown.clicked() {
+                        room.call.wish(Wish::Replay(name.clone()));
+                    }
+                }
                 if !me {
                     let mut percent = volumes.get(name).copied().unwrap_or(1.0) * 100.0;
                     let slider = Slider::new(&mut percent, 0.0..=LOUDEST * 100.0)
@@ -1913,6 +2056,52 @@ mod tests {
     }
 
     #[test]
+    fn who_is_away_shows_and_everybody_decides_about_the_recap() {
+        let (mut ann, mut ben) = (window("ann"), window("ben"));
+        click(&mut ann, "Start");
+        wait(&mut [&mut ann], "Copy invite");
+        let invite = ann.state().room.as_ref().unwrap().invite.clone();
+        ben.state_mut().pasted = invite.unwrap().0;
+        ben.run_steps(2);
+        click(&mut ben, "Join");
+        wait(&mut [&mut ann, &mut ben], "ben is here");
+        wait(&mut [&mut ben, &mut ann], "ann is quiet");
+        click(&mut ben, "Be right back");
+        wait(
+            &mut [&mut ann, &mut ben],
+            "ben is away and will be right back",
+        );
+        wait(&mut [&mut ben, &mut ann], "I'm back");
+        click(&mut ben, "I'm back");
+        wait(&mut [&mut ann, &mut ben], "ben is back.");
+        wait(&mut [&mut ben, &mut ann], "Be right back");
+
+        // Ben's program makes no recap, so as one would that does.
+        let away = |ours| News::Away {
+            name: "ben".into(),
+            state: away::State::Away {
+                since: Instant::now(),
+                ours: Some(ours),
+            },
+            live: true,
+        };
+        assert!(rings(&mut ann, away(true)));
+        wait(&mut [&mut ann], "Their computer writes down what you say");
+        assert!(ann.query_by_label("My voice in ben's recap").is_some());
+        let missed = News::Missed(vec![("ben".into(), Duration::from_millis(1240))]);
+        assert!(!rings(&mut ann, missed));
+        wait(&mut [&mut ann], "Play the 1.2 s you missed");
+        assert!(!rings(
+            &mut ann,
+            News::Replay {
+                from: "ben".into(),
+                on: true
+            }
+        ));
+        wait(&mut [&mut ann], "Stop playing");
+    }
+
+    #[test]
     fn the_sounds_can_be_switched_off_for_good() {
         let mut ann = window("hush");
         ann.set_size(vec2(860.0, 900.0));
@@ -1952,7 +2141,13 @@ mod tests {
         room.microphone = Some(false);
         room.deaf = true;
         ann.run_steps(3);
-        let buttons = ["End the room", "Hear everyone", "Unmute", "Copy invite"];
+        let buttons = [
+            "End the room",
+            "Hear everyone",
+            "Unmute",
+            "Copy invite",
+            "Be right back",
+        ];
         let shown = ["Connected", "End-to-end encrypted"].iter().chain(&buttons);
         let rects: Vec<_> = shown.map(|l| (*l, ann.get_by_label(l).rect())).collect();
         for (i, (a, one)) in rects.iter().enumerate() {

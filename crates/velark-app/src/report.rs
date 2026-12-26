@@ -120,7 +120,17 @@ impl Report {
             News::Note(text) if TELLING.iter().any(|start| text.starts_with(start)) => {
                 without_addresses(text.trim_start_matches("* "))
             }
+            News::WeAreAway { away: true, .. } => "away".into(),
+            News::WeAreAway { away: false, .. } => "back from being away".into(),
+            News::Missed(all) if !all.is_empty() => {
+                let lost: Duration = all.iter().map(|(_, lost)| *lost).sum();
+                format!("{:.1} s of voices lost lately", lost.as_secs_f32())
+            }
+            News::Replay { on: true, .. } => "played what was missed".into(),
             News::Heard(_)
+            | News::Away { .. }
+            | News::Missed(_)
+            | News::Replay { .. }
             | News::Said { .. }
             | News::Who(_)
             | News::Offered { .. }

@@ -119,7 +119,7 @@ fn what_the_user_said_about_a_recap_is_kept() {
         assert!(matches!(state, State::Away { ours: Some(ours), .. } if ours == by_hand));
         // The next time is another time.
         assert!(matches!(
-            mine.told(4, (10, true, true, T * 0), now),
+            mine.told(4, (10, true, true, Duration::ZERO), now),
             (_, true, Some(Message::May { id: 10, yes })) if yes == !never
         ));
         assert_eq!(mine.take_part(8, true), None);
