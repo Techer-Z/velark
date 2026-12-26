@@ -220,9 +220,9 @@ async fn a_key_is_replaced_without_a_gap() {
 
     server.orders.send((new_key, None)).unwrap();
     let (mut to_new, _n) = member(&server, new, b'n').await;
-    let before = until(&mut to_ann, |s| matches!(s, Seen::Said(b'n', _))).await;
-    // The old one still talked when the new one began.
-    assert!(heard(&before, b'o') > 0);
+    until(&mut to_ann, |s| matches!(s, Seen::Said(b'n', _))).await;
+    // The old one still talks after the new one began.
+    until(&mut to_ann, |s| matches!(s, Seen::Said(b'o', _))).await;
     server.orders.send((old_key, Some(1))).unwrap();
     until(&mut to_old, |s| *s == Seen::Over(Reason::Remote(1))).await;
     until(&mut server.log, |s| {
