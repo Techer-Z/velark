@@ -4,6 +4,7 @@ use crate::{
     device::{BATCH, Device, Packets},
     invite::{self, Invite},
     path::{self, Path, Probe, member_of, stand_in},
+    pins::Pins,
     reach::{Look, PortNews, Seen},
     registry::{self, Decision, Registry, hex, unhex, write_private},
     switch::{self, MTU, Outbound, Switch},
@@ -299,6 +300,9 @@ struct Engine {
     subnet: [u8; 3],
     hub: bool,
     peers: BTreeMap<u8, Peer>,
+    pins: Pins,
+    /// What the host said of members whose keys are not the ones we know.
+    distrusted: BTreeMap<u8, wire::Member>,
     conns: HashMap<ConnId, u8>,
     /// Real addresses of members, to know whose datagram one is.
     by_address: HashMap<SocketAddr, u8>,
@@ -376,6 +380,8 @@ pub(crate) async fn create(options: Options, settings: HostSettings) -> io::Resu
     let master = hmac::Key::new(hmac::HMAC_SHA256, identity.private());
     let master = hmac::sign(&master, b"velark-lan probe");
     let master = hmac::Key::new(hmac::HMAC_SHA256, master.as_ref());
+    let mut registry = registry;
+    registry.host = tidy(&options.name);
     let mut config = config(identity, true);
     for record in registry.members.values() {
         config = config.allow(record.key);
@@ -453,12 +459,19 @@ pub(crate) async fn join(
     let (mut engine, mut net, commands) = Engine::new(config, socket, role, &options)?;
     let (joined, answer) = oneshot::channel();
     engine.joined = Some(joined);
+    engine.pins = pins(&options, &invite.key)?;
     engine.start(&options, port);
     tokio::spawn(engine.run(commands));
     let dropped = || io::Error::other("the network task ended");
     net.address = answer.await.map_err(|_| dropped())??;
     net.port = port;
     Ok(net)
+}
+
+/// The keys that names of the network of `host` had.
+fn pins(options: &Options, host: &PublicKey) -> io::Result<Pins> {
+    let file = options.state.as_ref();
+    Pins::load(file.map(|d| d.join(format!("known-{}", hex(&host[..8])))))
 }
 
 impl Engine {
@@ -492,6 +505,8 @@ impl Engine {
             subnet: [0; 3],
             hub: false,
             peers: BTreeMap::new(),
+            pins: Pins::default(),
+            distrusted: BTreeMap::new(),
             conns: HashMap::new(),
             by_address: HashMap::new(),
             switch: None,
@@ -1355,6 +1370,7 @@ impl Engine {
                 for peer in self.peers.values_mut() {
                     peer.listed = false;
                 }
+                self.distrusted.clear();
                 let address = self.address(id);
                 if !again {
                     self.switch = Some(Switch::new(address, now));
@@ -1377,7 +1393,10 @@ impl Engine {
                     let _ = joined.send(Ok(address));
                 }
             }
-            Message::Gone(id) => self.forget(id),
+            Message::Gone(id) => {
+                self.distrusted.remove(&id);
+                self.forget(id);
+            }
             Message::Removed { banned } => {
                 self.event(Event::Removed { banned });
                 self.done = true;
@@ -1391,6 +1410,24 @@ impl Engine {
         if id == self.me || id > registry::MOST_MEMBERS as u8 || self.switch.is_none() {
             return;
         }
+        // The host's own key is the one of the invite, whatever it says now.
+        if matches!(&self.role, Role::Member(m) if id == 0 && member.key != m.host) {
+            return;
+        }
+        if !self.pins.check(&member.name, &member.key) {
+            self.forget(id);
+            let told = crate::Distrusted {
+                name: member.name.clone(),
+                address: self.address(id),
+                key: member.key,
+            };
+            let news = self.distrusted.insert(id, member).map(|m| m.key) != Some(told.key);
+            if news {
+                self.event(Event::KeyChanged(told));
+            }
+            return;
+        }
+        self.distrusted.remove(&id);
         if self.peers.get(&id).is_some_and(|p| p.key != member.key) {
             self.forget(id);
         }
@@ -1609,6 +1646,15 @@ impl Engine {
             *status = Status {
                 network: self.network.clone(),
                 members,
+                distrusted: self
+                    .distrusted
+                    .values()
+                    .map(|m| crate::Distrusted {
+                        name: m.name.clone(),
+                        address: Ipv4Addr::new(a, b, c, m.id + 1),
+                        key: m.key,
+                    })
+                    .collect(),
                 connected,
                 locked,
                 invite,
@@ -1729,6 +1775,19 @@ impl Engine {
                     self.knocking.retain(|(old, _)| *old != at);
                     self.knocking.truncate(MOST_KNOCKING - 1);
                     self.knocking.push((at, Instant::now() + KNOCKING));
+                }
+            }
+            Command::Trust(name) => {
+                self.pins.forget(&name);
+                let Role::Member(MemberRole {
+                    conn: Some(conn), ..
+                }) = self.role
+                else {
+                    return;
+                };
+                let again: Vec<wire::Member> = self.distrusted.values().cloned().collect();
+                for member in again {
+                    self.learn(conn, member, Instant::now());
                 }
             }
             Command::CutDirect(cut) => self.cut = cut,

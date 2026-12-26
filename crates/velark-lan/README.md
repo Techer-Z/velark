@@ -85,9 +85,14 @@ The window app can use the library: `Network::create` and `Network::join`, `atta
   [velark-native](../velark-native/README.md) (Noise IK, AES-256-GCM). It is the same
   session when the host passes it on, so **the relaying host cannot read relayed
   traffic**. It sees who sends to whom, when and how much.
-* **The host decides who the members are.** It announces their keys. A host that wants to
-  read along can announce a key of its own in the place of a member's. Join only the
+* **The host decides who the members are.** It announces their keys, so every member
+  remembers which key each name had when it first saw it, in a file of its own in the
+  state directory. Another key under a known name is refused and reported, until `trust
+  NAME`. A host cannot put itself in a friend's place later without that warning. It can
+  still do so **at first sight**, or under a name you have not seen, so join only the
   networks of people you trust; `list` shows the start of each key, to compare by voice.
+  Names are compared without regard to case only: look-alike letters are another name.
+  The host adds a number to a name that another member has.
 * A member can send only from its own address, and can reach only the receiver's address,
   broadcast and multicast. Packets with source routing are dropped.
 * **A firewall is on:** other members cannot reach TCP ports 22, 135, 139, 445, 593, 3389,

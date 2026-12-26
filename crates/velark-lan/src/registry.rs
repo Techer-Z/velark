@@ -44,6 +44,8 @@ pub struct Registry {
     /// By number, which is the last byte of the address less one. It stays with the key.
     pub members: BTreeMap<u8, Record>,
     pub banned: Vec<PublicKey>,
+    /// The host's own name, which no member gets. Not saved.
+    pub host: String,
     /// Where members were last heard from outside, to knock at after a restart.
     pub seen: BTreeMap<u8, SocketAddr>,
     guesses: HashMap<IpAddr, u32>,
@@ -62,6 +64,7 @@ impl Registry {
             approve: false,
             members: BTreeMap::new(),
             banned: Vec::new(),
+            host: String::new(),
             seen: BTreeMap::new(),
             guesses: HashMap::new(),
             all_guesses: 0,
@@ -127,9 +130,31 @@ impl Registry {
     /// Take `key` in, and return its number.
     pub fn admit(&mut self, key: PublicKey, name: &str) -> Option<u8> {
         let id = self.id_of(&key).or_else(|| self.free())?;
-        let name = tidy(name);
+        let name = self.unused(&tidy(name), id);
         self.members.insert(id, Record { key, name });
         Some(id)
+    }
+    /// `name`, with a number if another member or the host has it: members tell each
+    /// other apart by names, and pin keys to them.
+    fn unused(&self, name: &str, id: u8) -> String {
+        let taken = |name: &str| {
+            let name = name.to_lowercase();
+            let others = self.members.iter().filter(|(other, _)| **other != id);
+            let mut names = others.map(|(_, r)| &r.name).chain([&self.host]);
+            !name.is_empty() && names.any(|n| n.to_lowercase() == name)
+        };
+        let mut unused = name.to_owned();
+        for number in 2.. {
+            if !taken(&unused) {
+                break;
+            }
+            let mut short = name.to_owned();
+            while short.len() > crate::wire::MOST_NAME - 4 {
+                short.pop();
+            }
+            unused = format!("{short} {number}");
+        }
+        unused
     }
     pub fn remove(&mut self, key: &PublicKey) -> Option<u8> {
         let id = self.id_of(key)?;
@@ -284,6 +309,18 @@ mod tests {
         );
         r.unban(&a);
         assert_eq!(r.decide(&a, "secret", IP, now), Decision::Ask);
+    }
+
+    #[test]
+    fn no_two_members_have_one_name() {
+        let mut r = Registry::new("us", "secret".into(), [10, 1, 2]);
+        r.host = "Hal".into();
+        r.admit([1; 32], "Bea");
+        r.admit([2; 32], "bea");
+        r.admit([3; 32], "hal");
+        r.admit([1; 32], "Bea");
+        let names: Vec<_> = r.members.values().map(|m| m.name.as_str()).collect();
+        assert_eq!(names, ["Bea", "bea 2", "hal 2"]);
     }
 
     #[test]

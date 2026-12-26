@@ -7,6 +7,7 @@ mod engine;
 pub mod invite;
 pub mod packet;
 mod path;
+mod pins;
 pub mod reach;
 mod registry;
 pub mod switch;
@@ -118,11 +119,21 @@ pub struct Counters {
     pub unsent: u64,
 }
 
+/// A member that the host presents with another key than that name had before. Nothing is
+/// sent to it or taken from it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Distrusted {
+    pub name: String,
+    pub address: Ipv4Addr,
+    pub key: PublicKey,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Status {
     pub network: String,
     /// All others that are known, by address.
     pub members: Vec<Member>,
+    pub distrusted: Vec<Distrusted>,
     /// Whether the host is reached. Always true on the host.
     pub connected: bool,
     pub locked: bool,
@@ -148,6 +159,8 @@ pub enum Event {
     Removed {
         banned: bool,
     },
+    /// See [`Distrusted`] and [`Network::trust`].
+    KeyChanged(Distrusted),
     HostLost,
     HostBack,
     /// The router forwards the port: others reach us here.
@@ -174,6 +187,7 @@ pub(crate) enum Command {
     Name(String),
     Online(bool),
     Knock(SocketAddr),
+    Trust(String),
     CutDirect(bool),
     Lose(u8),
     Unchecked(Ipv4Addr, Vec<u8>),
@@ -287,6 +301,11 @@ impl Network {
     /// Offline, others do not reach us, but our address is kept.
     pub fn set_online(&self, online: bool) {
         self.command(Command::Online(online));
+    }
+    /// Accept the new key that `name` has, after asking them that it is theirs: a friend
+    /// who installed anew has one.
+    pub fn trust(&self, name: &str) {
+        self.command(Command::Trust(name.into()));
     }
     /// For tests: lose everything that goes directly between members.
     #[doc(hidden)]

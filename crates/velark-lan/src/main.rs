@@ -15,7 +15,7 @@ use velark_lan::{
 const USAGE: &str = "velark-lan create [--network NAME] [--password WORD] [--subnet 10.A.B]
                   [--approve] [--hub]
 velark-lan join INVITE [--password WORD]
-velark-lan knock CODE
+velark-lan knock CODE | trust NAME
 velark-lan list | ping ADDRESS | invite | leave | stop
 velark-lan kick | ban | unban | approve | deny KEY
 velark-lan password NEW | lock | unlock | allow tcp|udp PORT | guard tcp|udp PORT | online | offline
@@ -309,6 +309,12 @@ fn report(event: &Event) {
         }
         Event::Waiting => println!("waiting for the host to let you in"),
         Event::Refused(_) | Event::Removed { .. } => println!("the host has put you out"),
+        Event::KeyChanged(who) => println!(
+            "WARNING: {} at {} now has another key than before. Either they installed anew, or \
+             the host put somebody in their place. Nothing is sent to them. Ask your friend, \
+             and if it is them: trust {}",
+            who.name, who.address, who.name
+        ),
         Event::HostLost => println!("lost the host, trying again"),
         Event::HostBack => println!("the host is back"),
         Event::PortOpen(at) => println!("your router forwards a port: {at}"),
@@ -376,6 +382,12 @@ fn list(network: &Network) -> String {
         }
         text += &format!("  key {}", &hex(&m.key)[..16]);
     }
+    for who in status.distrusted {
+        text += &format!(
+            "\n{:<15} REFUSED  {}: its key is not the one {} had. trust {} if it is them",
+            who.address, who.name, who.name, who.name
+        );
+    }
     text
 }
 
@@ -441,6 +453,10 @@ fn command(network: &Network, line: &str) -> Outcome {
                 }
                 Err(_) => "that is no port".into(),
             }
+        }
+        ["trust", ..] if words.len() > 1 => {
+            network.trust(&words[1..].join(" "));
+            done()
         }
         ["knock", code] => match network.knock(code) {
             Ok(()) => done(),

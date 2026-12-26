@@ -555,3 +555,42 @@ async fn the_port_stays_the_same_across_restarts() {
     assert_eq!(again.net.port(), port);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn another_key_under_a_known_name_is_refused_until_trusted() {
+    let dir = state("pins");
+    let (h, invite) = host(options("host"), settings()).await;
+    let ann = Options {
+        state: Some(dir.clone()),
+        ..options("ann")
+    };
+    let mut a = join(&invite, ann).await;
+    let mut events = a.net.events().unwrap();
+    let b = join(&invite, options("bob")).await;
+    reaches(&a, &b, b"the real bob").await;
+    // What a member sees when the host puts another key in the place of a friend's: the
+    // same name and address, and not the same key.
+    let address = b.address();
+    b.net.leave().await;
+    until("bob gone", || h.net.status().members.len() == 1).await;
+    let other = join(&invite, options("bob")).await;
+    assert_eq!(other.address(), address);
+    until("the warning", || a.net.status().distrusted.len() == 1).await;
+    let warned = loop {
+        let event = tokio::time::timeout(WAIT, events.recv()).await.unwrap();
+        if let Some(Event::KeyChanged(who)) = event {
+            break who;
+        }
+    };
+    assert_eq!((warned.name.as_str(), warned.address), ("bob", address));
+    assert!(a.net.member(address).is_none());
+    a.send(address, b"secret");
+    other.send(a.address(), b"let me in");
+    assert_eq!(other.read(SHORT), None);
+    assert_eq!(a.read(SHORT), None);
+
+    a.net.trust("bob");
+    until("trust", || a.route(&other) == Route::Direct).await;
+    reaches(&a, &other, b"after asking").await;
+    let _ = std::fs::remove_dir_all(dir);
+}
