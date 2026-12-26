@@ -5,14 +5,14 @@ use crate::{
     time::{Duration, Instant},
     wire::{BASE_DATAGRAM, PKT_COOKIE, PKT_INIT, PKT_RESPONSE, Reader},
 };
-use ring::aead::{AES_256_GCM, Aad, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
+
 use std::{
     collections::{HashSet, VecDeque},
     hash::Hash,
     io,
     net::{IpAddr, SocketAddr},
 };
-use velark_sys::Zeroizing;
+use velark_sys::{Aes256Gcm, Zeroizing};
 
 const LABEL: &[u8] = b"velark-native/2";
 /// Raise both numbers and `LABEL` with every incompatible change of the wire format, so that
@@ -25,6 +25,7 @@ const PREFIX: usize = 16;
 /// Issue time and HMAC-SHA256.
 pub(crate) const COOKIE: usize = 36;
 const COOKIE_LIFETIME: u32 = 10;
+const NONCE_LEN: usize = 12;
 /// e (32), encrypted s (48), empty payload tag (16).
 const MSG1: usize = 96;
 /// e (32), encrypted 4-byte connection id (20).
@@ -422,7 +423,7 @@ impl<K: Copy + Eq + Hash> Spent<K> {
 /// Issues and accepts resume tokens, which show that an IP address was reached by an
 /// authenticated session.
 pub(crate) struct TokenJar {
-    key: LessSafeKey,
+    key: Aes256Gcm,
     pub spent: Spent<TokenId>,
 }
 impl TokenJar {
@@ -430,9 +431,8 @@ impl TokenJar {
     /// A quarter of a megabyte.
     const MOST: usize = 4096;
     pub fn new(key: &[u8; 32]) -> Self {
-        let key = UnboundKey::new(&AES_256_GCM, key).expect("the key length is right");
         Self {
-            key: LessSafeKey::new(key),
+            key: Aes256Gcm::new(key),
             spent: Spent::new(Self::LIFETIME, Self::MOST),
         }
     }
@@ -444,15 +444,8 @@ impl TokenJar {
         head.copy_from_slice(&nonce);
         let (body, tag) = rest.split_at_mut(COOKIE - NONCE_LEN - 16);
         body[..4].copy_from_slice(&secs.to_be_bytes());
-        let sealed = self
-            .key
-            .seal_in_place_separate_tag(
-                Nonce::assume_unique_for_key(nonce),
-                Aad::from(octets(from)),
-                body,
-            )
-            .ok()?;
-        tag.copy_from_slice(sealed.as_ref());
+        let sealed = self.key.seal(&nonce, &octets(from), body);
+        tag.copy_from_slice(&sealed);
         Some(ResumeToken(token))
     }
     /// Whether the token is ours, for this address, and has not expired or been used.
@@ -465,12 +458,13 @@ impl TokenJar {
         let Some((nonce, body)) = body.split_first_chunk_mut::<NONCE_LEN>() else {
             return false;
         };
-        let nonce = Nonce::assume_unique_for_key(*nonce);
-        let plain = self
-            .key
-            .open_in_place(nonce, Aad::from(octets(from)), body)
-            .ok()
-            .and_then(|p| p.first_chunk());
+        let Some((body, tag)) = body.split_last_chunk_mut() else {
+            return false;
+        };
+        if !self.key.open(nonce, &octets(from), body, tag) {
+            return false;
+        }
+        let plain = body.first_chunk();
         let age = plain.and_then(|t| secs.checked_sub(u32::from_be_bytes(*t)));
         age.is_some_and(|a| a <= Self::LIFETIME)
     }

@@ -1,8 +1,7 @@
 //! Packet protection. This module owns the send counter, so a nonce cannot repeat.
 use crate::time::{Duration, Instant};
 use crate::wire::{HEADER, PKT_DATA, PKT_DATA_SHORT, SHORT_HEADER, TAG};
-use ring::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
-use velark_sys::Zeroizing;
+use velark_sys::{Aes256Gcm, Zeroizing};
 
 /// Each key protects at most 2^20 packets, far below the AES-GCM usage limit.
 pub(crate) const EPOCH_BITS: u32 = 20;
@@ -20,18 +19,17 @@ fn expand<const N: usize>(secret: &[u8; 32], label: &[u8], context: &[u8]) -> Ze
 struct Epoch {
     number: u64,
     secret: Zeroizing<[u8; 32]>,
-    key: LessSafeKey,
+    key: Aes256Gcm,
     iv: [u8; 12],
 }
 impl Epoch {
     fn new(number: u64, secret: Zeroizing<[u8; 32]>) -> Self {
         let key = expand::<32>(&secret, b"velark-native/1 key", &[]);
         let iv = expand::<12>(&secret, b"velark-native/1 iv", &[]);
-        let key = UnboundKey::new(&AES_256_GCM, &key[..]).expect("key length matches");
         Self {
             number,
             secret,
-            key: LessSafeKey::new(key),
+            key: Aes256Gcm::new(&key),
             iv: *iv,
         }
     }
@@ -43,12 +41,12 @@ impl Epoch {
         let secret = expand(&self.secret, b"velark-native/1 update", &[]);
         Self::new(self.number + 1, secret)
     }
-    fn nonce(&self, pn: u64) -> Nonce {
+    fn nonce(&self, pn: u64) -> [u8; 12] {
         let mut n = self.iv;
         for (a, b) in n[4..].iter_mut().zip(pn.to_be_bytes()) {
             *a ^= b;
         }
-        Nonce::assume_unique_for_key(n)
+        n
     }
 }
 
@@ -132,12 +130,8 @@ impl Sealer {
         }
         let (plain, rest) = rest.split_at_mut(end - head.len());
         let nonce = self.epoch.nonce(pn);
-        let tag = self
-            .epoch
-            .key
-            .seal_in_place_separate_tag(nonce, Aad::from(&*head), plain)
-            .ok()?;
-        rest[..TAG].copy_from_slice(tag.as_ref());
+        let tag = self.epoch.key.seal(&nonce, head, plain);
+        rest[..TAG].copy_from_slice(&tag);
         Some((pn, end + TAG))
     }
 }
@@ -176,17 +170,17 @@ impl Opener {
             (old.number == number).then_some(old)?
         };
         let nonce = epoch.nonce(pn);
-        let plain = epoch
-            .key
-            .open_in_place(nonce, Aad::from(&*head), body)
-            .ok()?;
+        let (body, tag) = body.split_last_chunk_mut()?;
+        if !epoch.key.open(&nonce, head, body, tag) {
+            return None;
+        }
         if number > self.current.number
             && let Some(next) = self.next.take()
         {
             let old = std::mem::replace(&mut self.current, next);
             self.previous = Some((old, now + KEY_GRACE));
         }
-        Some(plain)
+        Some(body)
     }
     /// When the previous key must be erased.
     pub fn expiry(&self) -> Option<Instant> {
