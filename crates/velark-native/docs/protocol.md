@@ -99,6 +99,8 @@ works once. A used, expired or foreign token is treated like a missing cookie.
 It is off by default, and both sides must turn it on per channel. The server
 delivers it together with `Connected`, before the client has confirmed the keys, and
 may answer at once. If the client never confirms, the session ends after 5 seconds.
+Whether it took the message holds for every copy of that dial, even if the client is
+admitted or revoked meanwhile. A token that came with a refused message is used up too.
 
 | First message of the client | arrives after | an answer returns after |
 | --- | ---: | ---: |
