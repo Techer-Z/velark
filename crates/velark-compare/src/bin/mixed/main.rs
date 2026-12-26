@@ -69,6 +69,12 @@ fn measure(
     })
 }
 
+/// A run is repeated if the machine held up the harness itself this much, judged by its
+/// own lateness and never by what it measured.
+const RELAY_BEHIND: Duration = Duration::from_millis(100);
+const SENDER_LATE: Duration = Duration::from_millis(10);
+const RETRIES: u32 = 3;
+
 /// The classes in the order of [`Outcome::ages`], with their deadlines.
 const CLASSES: [(&str, Kind); 4] = [
     ("positions, each", Kind::Position),
@@ -163,21 +169,32 @@ fn main() -> Result<(), Error> {
     for seed in 1..=seeds {
         for (&(name, path, shape), results) in chosen.iter().zip(&mut all) {
             for (kind, runs) in ALL.into_iter().zip(results) {
-                let o = measure(kind, path, shape, span, seed * 1000)
-                    .map_err(|e| format!("{name}, {}: {e}", kind.name()))?;
-                eprintln!(
-                    "run {seed}, {name}, {}: state p99 {:.0} ms, presses p99 {:.0} ms, video {:.1} %, \
-                     file {:.2} MB/s, wire {:.2}, sender late p99 {:.1} ms, \
-                     relay behind {:.0} ms",
-                    kind.name(),
-                    ms(o.ages[1].percentile(0.99)),
-                    ms(o.ages[2].percentile(0.99)),
-                    o.ages[3].in_time(Kind::Video.deadline()),
-                    o.file,
-                    o.wire,
-                    ms(o.late),
-                    ms(o.behind),
-                );
+                let mut tries = 0;
+                let o = loop {
+                    let o = measure(kind, path, shape, span, seed * 1000)
+                        .map_err(|e| format!("{name}, {}: {e}", kind.name()))?;
+                    eprintln!(
+                        "run {seed}, {name}, {}: state p99 {:.0} ms, presses p99 {:.0} ms, \
+                         video {:.1} %, file {:.2} MB/s, wire {:.2}, sender late p99 {:.1} ms, \
+                         relay behind {:.0} ms",
+                        kind.name(),
+                        ms(o.ages[1].percentile(0.99)),
+                        ms(o.ages[2].percentile(0.99)),
+                        o.ages[3].in_time(Kind::Video.deadline()),
+                        o.file,
+                        o.wire,
+                        ms(o.late),
+                        ms(o.behind),
+                    );
+                    // Without a limit the relay is the bottleneck, and behind by nature.
+                    let disturbed =
+                        shape.rate.is_some() && (o.behind > RELAY_BEHIND || o.late > SENDER_LATE);
+                    if !disturbed || tries == RETRIES {
+                        break o;
+                    }
+                    tries += 1;
+                    eprintln!("disturbed, repeating");
+                };
                 runs.push(o);
             }
         }
