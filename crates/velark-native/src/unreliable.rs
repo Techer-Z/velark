@@ -102,7 +102,8 @@ pub(crate) struct Outbox {
     path: Path,
     /// Parity counts already worked out for the current path.
     plans: Vec<(u16, u16)>,
-    parity: Box<[u8; MAX_FRAGMENT]>,
+    /// Room to write parity in. Empty until the first is sent: most channels never need it.
+    parity: Vec<u8>,
     /// Messages dropped before being sent completely.
     pub dropped: u64,
 }
@@ -124,7 +125,7 @@ impl Outbox {
             spare: Vec::new(),
             path: Path::default(),
             plans: Vec::new(),
-            parity: Box::new([0; MAX_FRAGMENT]),
+            parity: Vec::new(),
             dropped: 0,
         }
     }
@@ -423,6 +424,7 @@ impl Outbox {
             };
             (Some(shard), &m.data[start..end])
         } else {
+            self.parity.resize(MAX_FRAGMENT, 0);
             fec::encode(&m.data, unit - k, &mut self.parity[..]);
             let shard = Shard::Parity {
                 row: (unit - k) as u8,
@@ -538,8 +540,9 @@ pub(crate) struct Inbox {
     budget: usize,
     partials: Vec<Partial>,
     bytes: usize,
-    /// Sequence numbers already delivered, or too old to tell.
-    seen: Window<256>,
+    /// Sequence numbers already delivered, or too old to tell. 2 kB that a channel which
+    /// has received nothing does without, as a reliable one always does.
+    seen: Option<Box<Window<256>>>,
     newest: u64,
     /// Messages completed with the help of parity.
     pub rebuilt: u64,
@@ -558,7 +561,7 @@ impl Inbox {
             budget: Self::budget(cfg),
             partials: Vec::new(),
             bytes: 0,
-            seen: Window::default(),
+            seen: None,
             newest: 0,
             rebuilt: 0,
         }
@@ -566,8 +569,8 @@ impl Inbox {
     fn fresh(&self, seq: u64) -> bool {
         match self.mode {
             // Only something newer than the last delivery counts.
-            Mode::Latest => seq >= self.seen.next(),
-            _ => self.seen.fresh(seq),
+            Mode::Latest => seq >= self.seen.as_ref().map_or(0, |s| s.next()),
+            _ => self.seen.as_ref().is_none_or(|s| s.fresh(seq)),
         }
     }
     fn remove(&mut self, i: usize) -> Partial {
@@ -595,7 +598,7 @@ impl Inbox {
             }
             if self.fresh(seq) {
                 self.newest = self.newest.max(seq);
-                self.seen.commit(seq);
+                self.seen.get_or_insert_default().commit(seq);
                 deliver(d.payload);
             }
             return Ok(());
@@ -709,7 +712,7 @@ impl Inbox {
         if p.len > self.max_message {
             return Err(Violation);
         }
-        self.seen.commit(seq);
+        self.seen.get_or_insert_default().commit(seq);
         deliver(&p.data[..p.len]);
         if self.mode == Mode::Latest {
             // Nothing older can be delivered any more.
