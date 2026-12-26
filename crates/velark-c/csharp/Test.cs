@@ -61,6 +61,37 @@ static class Test
         Must(e.Data != buffer && e.Data.SequenceEqual(large), "a large one");
     }
 
+    /// A message with the handshake, then another with a token of the first session.
+    static void Early(Keys host, Keys guest)
+    {
+        using (Config serverConfig = Settings(host).Allow(guest.Public).Set(2, ChannelSetting.Early, 1),
+                      clientConfig = Settings(guest).Set(2, ChannelSetting.Early, 1))
+        using (Socket server = Socket.Listen(serverConfig, "127.0.0.1:0"))
+        {
+            byte[] token = null;
+            for (int round = 0; round < 2; round++)
+            {
+                uint session;
+                using (Socket client = Socket.ConnectEarly(clientConfig, server.LocalAddress, host.Public, 2,
+                                                           new byte[] { 7, 8 }, out session, token, "127.0.0.1:0"))
+                {
+                    Must(client.Token(session) == null, "no token yet");
+                    bool heard = false;
+                    Event e;
+                    for (int i = 0; i < 5000 && (!heard || client.Token(session) == null); i++)
+                    {
+                        client.Poll(out e, 1);
+                        if (server.Poll(out e, 1) && e.Kind == EventKind.Message)
+                            heard = e.Data.SequenceEqual(new byte[] { 7, 8 });
+                    }
+                    Must(heard, "an early message");
+                    token = client.Token(session);
+                    Must(token != null, "a token");
+                }
+            }
+        }
+    }
+
     static int Main(string[] arguments)
     {
         Keys host = Keys.Generate(), guest = Keys.Generate();
@@ -113,6 +144,7 @@ static class Test
             }
             Must(Fails(delegate { Socket.Listen(serverConfig, "localhost:1"); }) == Error.Address, "no names");
         }
+        Early(host, guest);
         Console.WriteLine("C#: all came back");
         TestKit.Run(arguments[0]);
         return 0;
