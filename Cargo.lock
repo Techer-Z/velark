@@ -1279,6 +1279,7 @@ name = "velark-kit"
 version = "0.1.0"
 dependencies = [
  "tokio",
+ "velark-direct",
  "velark-native",
  "velark-sys",
 ]
