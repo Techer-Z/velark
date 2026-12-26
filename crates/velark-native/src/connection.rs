@@ -116,6 +116,8 @@ pub struct Stats {
     pub queued_bytes: usize,
     /// Times the peer proved a new address.
     pub migrations: u64,
+    /// Bytes in the largest datagram that the path is known to carry for bulk data.
+    pub datagram_size: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -467,6 +469,7 @@ impl Connection {
             messages_dropped: self.channels.iter().map(|c| c.outbox.dropped).sum(),
             messages_rebuilt: self.channels.iter().map(|c| c.inbox.rebuilt).sum(),
             packets_rebuilt: self.rebuild.count,
+            datagram_size: self.mtu.size(),
             smoothed_rtt: self.recovery.rtt().map(Into::into),
             min_rtt: self.recovery.min_rtt().map(Into::into),
             rtt_variation: self.recovery.rtt_variation().into(),
