@@ -1516,6 +1516,9 @@ mod video_sim;
 mod reconnect_sim;
 
 #[cfg(test)]
+mod fuzz;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::{StateError, StreamError, StreamId, StreamKind, streams::Route};
