@@ -217,6 +217,18 @@ loop {
 * The server sees a newcomer and decides again. If it has not noticed the loss yet, the old member is still there for a while. [The example](examples/room.rs) puts it out when the same key comes back.
 * Streams are not opened again.
 
+## Who may connect
+
+`Node::listen` takes the keys that a server admits. `Node::allow` and `Node::revoke` change them while it runs.
+
+* **To shut somebody out**, `revoke(key, code)`. All sessions with that key end at once and hear `code`, so their clients do not dial again. `disconnect` only ends one session, and its owner may come back.
+* **To replace a key**, for example of a lost device: `allow` the new one, let the client connect with it, then `revoke` the old one. Nobody else notices.
+* The node keeps no list on disk. Give the next `listen` the keys that are still good.
+* With `Limits::strangers` above 0 a revoked key can return as a stranger. Look at the key in `Event::Connected` there.
+* The key of the server itself cannot change while it runs, and clients accept only the one that they know. Tell them the new one beforehand, and start a node with it.
+
+`tests/keys.rs` does the first two with a room under traffic.
+
 ## Promises
 
 These hold while the session lasts.

@@ -47,6 +47,12 @@ pub enum CloseReason {
     Superseded,
 }
 
+impl CloseReason {
+    /// The code in [`CloseReason::Peer`] when the peer ended the session because we broke
+    /// the protocol, usually with channels that are not the same as its own.
+    pub const VIOLATION: u16 = u16::MAX;
+}
+
 /// What happened to a message passed to `send`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Sent {
@@ -297,6 +303,12 @@ impl Backlog {
     fn first(&self) -> Option<usize> {
         let word = self.any().then(|| self.active.trailing_zeros() as usize)?;
         Some(word * 64 + self.slots[word].trailing_zeros() as usize)
+    }
+
+    /// Whether slot `i` or a later one is marked.
+    fn any_from(&self, i: usize) -> bool {
+        let first = self.slots.get(i / 64).is_some_and(|w| w >> (i % 64) != 0);
+        first || self.active.checked_shr(i as u32 / 64 + 1).unwrap_or(0) != 0
     }
 
     fn has(&self, i: usize) -> bool {
@@ -599,6 +611,10 @@ impl Connection {
         if !direct {
             if !c.enqueue(now, payload) {
                 return Err(SendError::Full);
+            }
+            let (_, less_important) = self.turns.equals[i as usize];
+            if self.backlog.any_from(less_important.into()) {
+                self.recovery.hurry(now);
             }
             self.backlog.mark(i as usize);
             return Ok(Sent::Queued);

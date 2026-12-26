@@ -302,7 +302,9 @@ impl World {
                 })
                 .collect();
             for (id, remote, peer) in found {
-                if self.seen.get(&(n, id)).is_some_and(|s| s.partner.is_some()) {
+                if let Some((_, known)) = self.seen.get(&(n, id)).and_then(|s| s.partner) {
+                    // The id of a session that ended before anybody heard of it came round again.
+                    self.void |= known != remote;
                     continue;
                 }
                 // Two clients may share a key, but only one of them dialed with this id.
