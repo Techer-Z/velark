@@ -243,20 +243,24 @@ The side that closed keeps the CLOSE packet for its idle timeout. It repeats it,
 byte, when a packet for that session comes from the address of the peer: at once the first
 time, then at most after 50 ms, 100 ms and so on.
 
-The low four bits of a data frame are flags. Undefined bits must be zero.
+The high four bits of a data frame name the mode of its channel, which the channel byte
+must match. All fragments of a message carry its message number. The low four bits are
+flags. Undefined bits must be zero.
 
 | Bit | Meaning |
 | --- | --- |
 | 0 | The length field is present. Without it the frame runs to the end of the packet |
 | 1 | Unordered and latest: a fragment header follows, index (2) and count (2). Reliable: the message continues in the next segment |
-| 2 | Unordered and latest: a parity header follows, row (1), fragment count (2) and length of the last fragment (2). Excludes bit 1. Reliable: the frame is one half of a segment, `00` for the first or `01` for the second (1) and the segment's length (2) |
+| 2 | Unordered and latest: a parity header follows, row (1), fragment count (2) and length of the last fragment (2). Excludes bit 1. Reliable: the frame is one half of a segment, `00` for the first or `01` for the second (1) and the segment's length (2). It comes before the length field |
 | 3 | Only the low 16 bits of the number are given. The receiver picks the closest to what it expects |
 
 A sender may add PING frames to packets that carry messages or sums, to hide their length.
 
 Unordered and latest frames carry at most 1120 bytes. Parity and every fragment but the
 last carry exactly that. A reliable segment has up to 1400 bytes. Halves only occur for
-segments longer than 1120, and the first one is the longer if the length is odd. A
+segments longer than 1120, and the first one is the longer if the length is odd. Both
+halves carry the segment's number and continuation bit. At 1200 bytes a sender cuts
+segments of 1120. A
 malformed frame, an undeclared channel, a mode mismatch or a window violation ends the
 session.
 

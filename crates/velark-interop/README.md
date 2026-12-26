@@ -6,10 +6,14 @@ before reading the engine. It exchanges datagrams with a real in-memory
 a network.
 
 The harness drives retries, acknowledgements and key changes explicitly. Channel
-1 is unordered, 2 latest and 3 reliable with a receive window of 64. The client
-sends one reliable message at a time. Tests use the base datagram size, turn off
-repair and end before periodic packet skips. They omit early data, fragmentation,
-migration, congestion control and socket I/O.
+1 is unordered, 2 latest, 3 reliable and 4 reliable without order, both reliable
+ones with a window of 64. Messages of several fragments or segments travel both
+ways. Halves of a segment travel to `Endpoint` only: it cuts them after a path
+stops carrying larger datagrams, which the in-memory harness cannot bring about,
+so the client's side of that is checked against itself.
+
+Tests use the base datagram size, turn off repair and end before periodic packet
+skips. They omit early data, migration, congestion control and socket I/O.
 
 ## Fixed vectors
 
@@ -40,5 +44,10 @@ engine API for setting keys is needed.
   LAZY itself requests an ACK.
 * Channel counters start at zero. Reliable numbers expand near the next
   missing segment, unreliable near the newest seen. Both widths wrap.
-  The reliable window includes its base and unordered uses 960 positions.
+  The reliable window includes its base.
 * The high bit of a two-byte length marks the big-endian form.
+* The high nibble of a data frame is the mode, not the channel. The first
+  client confused the two, and dropped unordered numbers at the 960 packets of
+  the replay window rather than 16320.
+* All fragments share a message number. A half header precedes the length. At
+  1200 bytes segments are cut at 1120, although they may hold 1400.

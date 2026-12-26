@@ -4,4 +4,6 @@
 
 mod client;
 mod endpoint;
+mod fragments;
+mod message;
 mod vectors;

@@ -1,9 +1,11 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 use ring::{aead, hmac};
 
-type Bytes = Vec<u8>;
+use super::message::{Channels, FRAGMENT};
+
+pub(super) type Bytes = Vec<u8>;
 type Key = [u8; 32];
 const MTU: usize = 1200;
 const EPOCH: u64 = 1 << 20;
@@ -110,13 +112,13 @@ impl Traffic {
     }
 }
 
-fn take<const N: usize>(input: &mut &[u8]) -> Option<[u8; N]> {
+pub(super) fn take<const N: usize>(input: &mut &[u8]) -> Option<[u8; N]> {
     let (head, tail) = input.split_first_chunk()?;
     *input = tail;
     Some(*head)
 }
 
-fn number(input: &mut &[u8], short: bool, expected: u64) -> Option<u64> {
+pub(super) fn number(input: &mut &[u8], short: bool, expected: u64) -> Option<u64> {
     let delta = if short {
         u16::from_be_bytes(take(input)?).wrapping_sub(expected as u16) as i16 as i64
     } else {
@@ -180,11 +182,9 @@ pub(super) struct Client {
     confirmed: u64,
     gap: std::ops::Range<u64>,
     packets: Window,
-    sent: [u32; 3],
-    pending: Option<(Window, Bytes)>,
-    incoming: [Window; 2],
-    ordered: BTreeMap<u64, Bytes>,
-    wanted: u64,
+    /// Unacknowledged reliable frames and the packets that carried each.
+    pending: Vec<(Window, Bytes)>,
+    channels: Channels,
     closed: bool,
 }
 
@@ -233,26 +233,39 @@ impl Client {
         self.seal(&self.packets.ack(long).unwrap())
     }
 
-    /// One outstanding reliable message keeps the test sender simple.
+    /// Send a message that fits one packet.
     pub fn send(&mut self, channel: u8, body: &[u8]) -> Bytes {
-        assert!((1..=3).contains(&channel) && body.len() <= 1120);
-        let n = &mut self.sent[(channel - 1) as usize];
-        let mut frame = vec![channel << 4, channel];
-        frame.extend(n.to_be_bytes());
-        *n = n.wrapping_add(1);
-        frame.extend(body);
-        if channel == 3 {
-            assert!(self.pending.is_none());
-            let mut copies = Window::default();
-            copies.insert(self.next);
-            self.pending = Some((copies, frame.clone()));
+        if channel < 3 {
+            assert!(body.len() <= FRAGMENT);
+            let frames = self.channels.fragments(channel, body);
+            return self.seal(&frames[0]);
         }
-        self.seal(&frame)
+        let frames = self.channels.segments(channel, body, FRAGMENT);
+        assert_eq!(frames.len(), 1);
+        self.reliable(&frames[0])
     }
 
-    /// Retransmit the same segment with a fresh packet number.
+    /// Frames of an unreliable message, to be sealed by the caller.
+    pub fn fragments(&mut self, channel: u8, body: &[u8]) -> Vec<Bytes> {
+        self.channels.fragments(channel, body)
+    }
+
+    /// Frames of a reliable message, to be sent with `reliable`.
+    pub fn segments(&mut self, channel: u8, body: &[u8], size: usize) -> Vec<Bytes> {
+        self.channels.segments(channel, body, size)
+    }
+
+    /// Seal a segment or half and keep it until it is acknowledged.
+    pub fn reliable(&mut self, frame: &[u8]) -> Bytes {
+        let mut copies = Window::default();
+        copies.insert(self.next);
+        self.pending.push((copies, frame.to_vec()));
+        self.seal(frame)
+    }
+
+    /// Retransmit the oldest unacknowledged frame with a fresh packet number.
     pub fn retry(&mut self) -> Option<Bytes> {
-        let (copies, frame) = self.pending.as_mut()?;
+        let (copies, frame) = self.pending.first_mut()?;
         copies.insert(self.next);
         let frame = frame.clone();
         Some(self.seal(&frame))
@@ -318,9 +331,9 @@ impl Client {
                     break;
                 }
                 3 | 0x40..=0x43 => self.read_ack(kind, &mut input, outdated)?,
-                0x10..=0x3f if kind & 6 == 0 => {
+                0x10..=0x3f | 0x50..=0x6f => {
                     out.ack = true;
-                    self.message(kind, &mut input, &mut out)?;
+                    self.channels.receive(kind, &mut input, &mut out.messages)?;
                 }
                 _ => return None,
             }
@@ -371,70 +384,12 @@ impl Client {
             return None;
         }
         self.confirmed = self.confirmed.max(high + 1);
-        if let Some((copies, _)) = &self.pending
-            && copies.0.range(high.saturating_sub(255)..=high).any(|&pn| {
+        self.pending.retain(|(copies, _)| {
+            !copies.0.range(high.saturating_sub(255)..=high).any(|&pn| {
                 let i = (high - pn) as usize;
                 words[i / 64] & (1 << (i % 64)) != 0
             })
-        {
-            self.pending = None;
-        }
-        Some(())
-    }
-
-    fn message(&mut self, kind: u8, input: &mut &[u8], out: &mut Delivery) -> Option<()> {
-        let [channel] = take(input)?;
-        if channel != kind >> 4 {
-            return None;
-        }
-        let expected = match channel {
-            3 => self.wanted,
-            _ => self.incoming[(channel - 1) as usize]
-                .expected()
-                .saturating_sub(1),
-        };
-        let short = kind & 8 != 0;
-        if input.len() < if short { 2 } else { 4 } {
-            return None;
-        }
-        let n = number(input, short, expected);
-        let len = if kind & 1 == 0 {
-            input.len()
-        } else {
-            let [first] = take(input)?;
-            if first < 128 {
-                first as usize
-            } else {
-                u16::from_be_bytes([first & 127, take::<1>(input)?[0]]) as usize
-            }
-        };
-        if len > if channel == 3 { 1400 } else { 1120 } {
-            return None;
-        }
-        let (bytes, rest) = input.split_at_checked(len)?;
-        *input = rest;
-        let Some(n) = n else { return Some(()) };
-        if n == u64::MAX {
-            return None;
-        }
-        if channel == 3 {
-            if n.saturating_sub(self.wanted) >= 64 {
-                return None;
-            }
-            if n >= self.wanted {
-                self.ordered.entry(n).or_insert_with(|| bytes.to_vec());
-                while let Some(body) = self.ordered.remove(&self.wanted) {
-                    out.messages.push((channel, body));
-                    self.wanted += 1;
-                }
-            }
-        } else {
-            let window = &mut self.incoming[(channel - 1) as usize];
-            if window.fresh(n) && (channel == 1 || n >= window.expected()) {
-                window.insert(n);
-                out.messages.push((channel, bytes.to_vec()));
-            }
-        }
+        });
         Some(())
     }
 }
@@ -448,7 +403,13 @@ fn bounded_frames() {
         &[0x29, 2, 0, 0, 2, 1],
         &[0x38, 3, 0, 64],
         &[0x38, 0, 0, 0],
-        &[0x3a, 3, 0, 0],
+        // Mode and channel disagree.
+        &[0x19, 4, 0, 0],
+        // Fragment index past the count, a short fragment that is not the last.
+        &[0x1a, 1, 0, 0, 0, 0, 0, 2, 0, 2],
+        &[0x1a, 1, 0, 0, 0, 0, 0, 0, 0, 2, 7],
+        // A half of a segment that is small enough to travel whole.
+        &[0x3c, 3, 0, 0, 0, 4, 96],
         &[0x40, 0, 0, 0, 0],
     ] {
         assert!(client.frames(bad, false).is_none());
@@ -488,12 +449,12 @@ fn ack_holes_and_truncation() {
             assert!(client.frames(&frame[..n], false).is_none());
         }
         assert!(!client.frames(&frame, false).unwrap().ack);
-        assert!(client.pending.is_some());
+        assert!(client.pending.len() == 1);
     }
     client.retry().unwrap();
     window.insert(0);
     client.frames(&window.ack(true).unwrap(), false).unwrap();
-    assert!(client.pending.is_none());
+    assert!(client.pending.is_empty());
 }
 
 #[test]
@@ -508,7 +469,7 @@ fn data_vectors() {
         rx: Traffic::new(&split, &hash),
         // The last packet acknowledges numbers 9 and 0.
         next: 10,
-        pending: Some((Window(BTreeSet::from([0])), vec![])),
+        pending: vec![(Window(BTreeSet::from([0])), vec![])],
         ..Client::default()
     };
     for p in packets {
@@ -529,7 +490,7 @@ fn data_vectors() {
             1 => assert_eq!(got.messages, [(1, vec![0xaa]), (3, vec![0xbb])]),
             EPOCH => {
                 assert_eq!(got.close, Some(0x1234));
-                assert!(rx.pending.is_none());
+                assert!(rx.pending.is_empty());
             }
             _ => panic!("unexpected vector"),
         }
@@ -556,8 +517,8 @@ fn counter_boundaries() {
     c.seal(&[1]);
     let ack = [0x40, 0, 1, 0, 0, 1];
     c.frames(&ack, true).unwrap();
-    assert!(c.pending.is_some());
+    assert!(c.pending.len() == 1);
     c.frames(&ack, false).unwrap();
-    assert!(c.pending.is_none());
+    assert!(c.pending.is_empty());
     assert_eq!(c.confirmed, 2);
 }
