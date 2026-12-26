@@ -22,7 +22,12 @@ velark-lan join vln...
 The program stays in the foreground. Commands can be typed into it or given to it from a
 second terminal with the same `--state`: `list`, `ping ADDRESS`, `kick KEY`, `ban KEY`,
 `lock`, `password NEW`, `approve KEY`, `allow tcp 445`, `offline`, `leave`, `stop`. `velark-lan help` lists
-all of them. Running it again brings back the same network and the same addresses.
+all of them.
+
+`velark-lan` alone is in the network again, as it was left: the state directory keeps the
+invite and password, readable by their owner only on Unix, and `offline` stays offline. A
+`leave` that the host has not acknowledged is told the next time it runs. Being kicked or
+banned deletes what was kept.
 
 `--no-adapter` takes part without an adapter and without any rights, to try the rest out.
 
@@ -44,13 +49,14 @@ As a systemd service, with the state in `/var/lib/velark-lan`:
 
 ```ini
 [Service]
-ExecStart=/usr/local/bin/velark-lan create --state /var/lib/velark-lan
+ExecStart=/usr/local/bin/velark-lan --state /var/lib/velark-lan
 Restart=on-failure
 [Install]
 WantedBy=multi-user.target
 ```
 
-A service that hosts prints its invite, with the password, into the journal.
+Run `velark-lan create` or `join` once by hand with that `--state` first. A service that
+hosts prints its invite, with the password, into the journal.
 
 **Linux** needs `/dev/net/tun`, the `ip` program and root (`CAP_NET_ADMIN`).
 **Windows** needs an administrator and `wintun.dll` beside `velark-lan.exe`: the signed one
@@ -155,5 +161,4 @@ and both have to arrive.
 * Gateway mode (a whole physical LAN behind a member).
 * A relay or rendezvous server for when no router helps: then the host cannot be reached.
 * macOS (utun), IPv6 inside the network, several networks at once in one program.
-* A member does not save the invite: a service that joins needs it on its command line.
 * One /24 per network, and a network is bound to the computer that hosts it.

@@ -53,6 +53,8 @@ pub enum Message {
     Removed {
         banned: bool,
     },
+    /// The host has taken note that we left.
+    Left,
 }
 
 /// A name without what would upset a terminal, and not too long.
@@ -146,6 +148,7 @@ impl Message {
             Self::Listed => b.push(7),
             Self::Gone(id) => b.extend([8, *id]),
             Self::Removed { banned } => b.extend([9, u8::from(*banned)]),
+            Self::Left => b.push(10),
         }
         b
     }
@@ -194,6 +197,7 @@ impl Message {
             9 => Self::Removed {
                 banned: flag(rest)?,
             },
+            10 => Self::Left,
             _ => return None,
         };
         rest.is_empty().then_some(message)
@@ -233,6 +237,7 @@ mod tests {
             Message::Listed,
             Message::Gone(9),
             Message::Removed { banned: true },
+            Message::Left,
         ];
         for message in all {
             let bytes = message.to_bytes();

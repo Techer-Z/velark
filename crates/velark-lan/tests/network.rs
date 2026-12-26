@@ -329,7 +329,7 @@ async fn offline_online_and_leaving() {
     until("bob back", || a.route(&b) == Route::Direct).await;
     reaches(&a, &b, b"back").await;
     let address = b.address();
-    b.net.leave().await;
+    assert!(b.net.leave().await);
     until("bob forgotten", || {
         h.net.member(address).is_none() && a.net.member(address).is_none()
     })
@@ -571,7 +571,7 @@ async fn another_key_under_a_known_name_is_refused_until_trusted() {
     // What a member sees when the host puts another key in the place of a friend's: the
     // same name and address, and not the same key.
     let address = b.address();
-    b.net.leave().await;
+    assert!(b.net.leave().await);
     until("bob gone", || h.net.status().members.len() == 1).await;
     let other = join(&invite, options("bob")).await;
     assert_eq!(other.address(), address);
@@ -593,4 +593,59 @@ async fn another_key_under_a_known_name_is_refused_until_trusted() {
     until("trust", || a.route(&other) == Route::Direct).await;
     reaches(&a, &other, b"after asking").await;
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_resumes_with_nothing_typed_and_offline_stays_offline() {
+    let (host_dir, dir) = (state("resume-host"), state("resume"));
+    let hosting = |bind: SocketAddr| Options {
+        bind,
+        state: Some(host_dir.clone()),
+        ..options("host")
+    };
+    let (h, invite) = host(hosting("127.0.0.1:0".parse().unwrap()), settings()).await;
+    let port = h.net.port();
+    let kept = || Options {
+        state: Some(dir.clone()),
+        ..options("")
+    };
+    let a = join(&invite, kept()).await;
+    let address = a.address();
+    let remembered = velark_lan::kept(&dir).unwrap().unwrap();
+    assert!(remembered.online && !remembered.hosting && remembered.network == "us");
+    a.net.shutdown().await;
+
+    let a = Computer::new(Network::resume(kept()).await.unwrap());
+    assert_eq!(a.address(), address);
+    reaches(&a, &h, b"back").await;
+    a.net.set_online(false);
+    until("offline", || h.route(&a) == Route::Offline).await;
+    a.net.shutdown().await;
+    assert!(!velark_lan::kept(&dir).unwrap().unwrap().online);
+    let a = Computer::new(Network::resume(kept()).await.unwrap());
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(!a.net.status().connected);
+    assert_eq!(h.route(&a), Route::Offline);
+    a.net.set_online(true);
+    reaches(&a, &h, b"online").await;
+    a.net.shutdown().await;
+
+    // Leaving while the host is away is told the next time.
+    h.net.shutdown().await;
+    let a = Network::resume(kept()).await.unwrap();
+    assert!(!a.leave().await);
+    assert!(velark_lan::kept(&dir).unwrap().unwrap().leaving);
+    let (h, _) = host(
+        hosting(SocketAddr::from(([127, 0, 0, 1], port))),
+        HostSettings::default(),
+    )
+    .await;
+    assert_eq!(h.net.status().members.len(), 1);
+    let a = Network::resume(kept()).await.unwrap();
+    assert!(a.leave().await);
+    assert_eq!(velark_lan::kept(&dir).unwrap(), None);
+    until("forgotten", || h.net.status().members.is_empty()).await;
+    for dir in [dir, host_dir] {
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

@@ -10,6 +10,7 @@ mod path;
 mod pins;
 pub mod reach;
 mod registry;
+mod saved;
 pub mod switch;
 pub mod tun;
 mod wire;
@@ -25,6 +26,7 @@ use std::{
 };
 use tokio::sync::{mpsc, oneshot};
 
+pub use saved::{Kept, kept};
 pub use switch::{MTU, Protocol};
 pub use velark_native::PublicKey;
 pub use velark_portmap::stun::SERVERS as STUN_SERVERS;
@@ -191,8 +193,8 @@ pub(crate) enum Command {
     CutDirect(bool),
     Lose(u8),
     Unchecked(Ipv4Addr, Vec<u8>),
-    Leave(oneshot::Sender<()>),
-    Shutdown(oneshot::Sender<()>),
+    Leave(oneshot::Sender<bool>),
+    Shutdown(oneshot::Sender<bool>),
 }
 
 /// Being in a network. [`Network::shutdown`] goes offline and keeps our place,
@@ -220,6 +222,12 @@ impl Network {
         password: Option<&str>,
     ) -> io::Result<Self> {
         engine::join(options, invite, password).await
+    }
+
+    /// Be in the network again that is kept in [`Options::state`], see [`kept`]. Does not
+    /// wait for the host, and stays offline if that is how it was left.
+    pub async fn resume(options: Options) -> io::Result<Self> {
+        engine::resume(options).await
     }
 
     /// Our own address in the network. The others are in the same /24.
@@ -298,7 +306,7 @@ impl Network {
     pub fn set_name(&self, name: &str) {
         self.command(Command::Name(name.into()));
     }
-    /// Offline, others do not reach us, but our address is kept.
+    /// Offline, others do not reach us, but our address is kept, also across restarts.
     pub fn set_online(&self, online: bool) {
         self.command(Command::Online(online));
     }
@@ -322,12 +330,12 @@ impl Network {
     pub fn send_unchecked(&self, to: Ipv4Addr, packet: Vec<u8>) {
         self.command(Command::Unchecked(to, packet));
     }
-    /// Give up our place, or as a host close the network for now.
-    pub async fn leave(self) {
+    /// Give up our place, or as a host close the network for now. False if the host has not
+    /// heard it: with a state directory it is told the next time, after [`Network::resume`]
+    /// and another call of this.
+    pub async fn leave(self) -> bool {
         let (done, left) = oneshot::channel();
-        if self.commands.send(Command::Leave(done)).await.is_ok() {
-            let _ = left.await;
-        }
+        self.commands.send(Command::Leave(done)).await.is_ok() && left.await.unwrap_or(false)
     }
     /// Go offline, telling the others, and keep our place for next time.
     pub async fn shutdown(self) {

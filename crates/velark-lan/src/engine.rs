@@ -7,6 +7,7 @@ use crate::{
     pins::Pins,
     reach::{Look, PortNews, Seen},
     registry::{self, Decision, Registry, hex, unhex, write_private},
+    saved::Joined,
     switch::{self, MTU, Outbound, Switch},
     wire::{self, Message, Refusal, tidy},
 };
@@ -49,6 +50,8 @@ const KNOCKING: Duration = Duration::from_secs(120);
 /// And to friends of earlier times after a restart.
 const RETURNING: Duration = Duration::from_secs(5 * 60);
 const MOST_KNOCKING: usize = 32;
+/// How long a member waits for the host to take note that it leaves.
+const LEAVING: Duration = Duration::from_secs(5);
 
 fn config(identity: Identity, host: bool) -> Config {
     let channels = vec![
@@ -256,10 +259,16 @@ struct MemberRole {
     redial: Instant,
     welcomed: bool,
     lost: bool,
+    /// What to keep in the state directory, and that directory.
+    keep: Option<std::path::PathBuf>,
+    invite: Invite,
+    leaving: bool,
+    /// The session on which the host has told us all, so that it knows us.
+    known_by: Option<ConnId>,
 }
 enum Role {
     Host(Box<HostRole>),
-    Member(MemberRole),
+    Member(Box<MemberRole>),
 }
 
 /// News from tasks beside this one.
@@ -333,8 +342,10 @@ struct Engine {
     joined: Option<oneshot::Sender<io::Result<Ipv4Addr>>>,
     /// Set to end the task.
     done: bool,
-    /// Who waits for the goodbyes to have been sent.
-    finished: Option<oneshot::Sender<()>>,
+    /// Who waits for the goodbyes to have been sent, and what to tell.
+    finished: Option<(oneshot::Sender<bool>, bool)>,
+    /// Who waits for the host to hear that we leave, and until when.
+    leaver: Option<(oneshot::Sender<bool>, Instant)>,
     tx: Box<[u8; MAX_DATAGRAM]>,
     started: Instant,
 }
@@ -407,6 +418,9 @@ pub(crate) async fn create(options: Options, settings: HostSettings) -> io::Resu
     }));
     let (mut engine, mut net, commands) = Engine::new(config, socket, role, &options)?;
     engine.network = network;
+    if let Role::Host(host) = &engine.role {
+        engine.online = host.registry.online;
+    }
     engine.subnet = subnet;
     engine.hub = hub;
     engine.peers = peers;
@@ -446,16 +460,12 @@ pub(crate) async fn join(
     let config = config(identity, false);
     let socket = bind(options.bind, options.state.as_deref())?;
     let port = socket.local_addr()?.port();
-    let role = Role::Member(MemberRole {
-        host: invite.key,
-        addresses: invite.addresses.clone(),
-        password: password.unwrap_or(&invite.password).to_owned(),
-        dialing: HashMap::new(),
-        conn: None,
-        redial: Instant::now(),
-        welcomed: false,
-        lost: false,
-    });
+    let password = password.unwrap_or(&invite.password).to_owned();
+    let role = Role::Member(Box::new(member_role(
+        invite,
+        password,
+        options.state.clone(),
+    )));
     let (mut engine, mut net, commands) = Engine::new(config, socket, role, &options)?;
     let (joined, answer) = oneshot::channel();
     engine.joined = Some(joined);
@@ -472,6 +482,57 @@ pub(crate) async fn join(
 fn pins(options: &Options, host: &PublicKey) -> io::Result<Pins> {
     let file = options.state.as_ref();
     Pins::load(file.map(|d| d.join(format!("known-{}", hex(&host[..8])))))
+}
+
+fn member_role(invite: &Invite, password: String, keep: Option<std::path::PathBuf>) -> MemberRole {
+    MemberRole {
+        host: invite.key,
+        addresses: invite.addresses.clone(),
+        password,
+        dialing: HashMap::new(),
+        conn: None,
+        redial: Instant::now(),
+        welcomed: false,
+        lost: false,
+        keep,
+        invite: invite.clone(),
+        leaving: false,
+        known_by: None,
+    }
+}
+
+pub(crate) async fn resume(mut options: Options) -> io::Result<Network> {
+    let nothing = || io::Error::new(ErrorKind::NotFound, "no network is kept there");
+    let state = options.state.clone().ok_or_else(nothing)?;
+    if state.join("network").exists() {
+        return create(options, HostSettings::default()).await;
+    }
+    let joined = Joined::load(&state)?.ok_or_else(nothing)?;
+    if options.name.is_empty() {
+        options.name = joined.name.clone();
+    }
+    let identity = identity(Some(&state))?;
+    let config = config(identity, false);
+    let socket = bind(options.bind, Some(&state))?;
+    let port = socket.local_addr()?.port();
+    let mut member = member_role(&joined.invite, joined.password.clone(), Some(state));
+    member.welcomed = true;
+    member.leaving = joined.leaving;
+    let (mut engine, mut net, commands) =
+        Engine::new(config, socket, Role::Member(Box::new(member)), &options)?;
+    engine.pins = pins(&options, &joined.invite.key)?;
+    engine.me = joined.id;
+    engine.subnet = joined.subnet;
+    engine.network = joined.network;
+    engine.online = joined.online;
+    let address = engine.address(joined.id);
+    engine.switch = Some(Switch::new(address, Instant::now()));
+    engine.start(&options, port);
+    engine.publish();
+    net.address = address;
+    net.port = port;
+    tokio::spawn(engine.run(commands));
+    Ok(net)
 }
 
 impl Engine {
@@ -531,6 +592,7 @@ impl Engine {
             joined: None,
             done: false,
             finished: None,
+            leaver: None,
             tx: Box::new([0; MAX_DATAGRAM]),
             started: now,
         };
@@ -654,6 +716,39 @@ impl Engine {
         let [a, b, c] = self.subnet;
         Ipv4Addr::new(a, b, c, id.saturating_add(1))
     }
+    /// Write down what it takes to be a member again.
+    fn keep(&self) {
+        let Role::Member(m) = &self.role else { return };
+        let Some(state) = m.keep.as_ref().filter(|_| m.welcomed) else {
+            return;
+        };
+        let joined = Joined {
+            invite: m.invite.clone(),
+            password: m.password.clone(),
+            online: self.online,
+            leaving: m.leaving,
+            id: self.me,
+            subnet: self.subnet,
+            network: self.network.clone(),
+            name: self.name.clone(),
+        };
+        if let Err(e) = joined.save(state) {
+            eprintln!("could not keep the network: {e}");
+        }
+    }
+    /// We are in the network no longer, so keep nothing of it.
+    fn gone(&mut self) {
+        if let Role::Member(m) = &self.role
+            && let Some(state) = &m.keep
+        {
+            Joined::delete(state);
+        }
+        if let Some((leaver, _)) = self.leaver.take() {
+            self.finished = Some((leaver, true));
+        }
+        self.done = true;
+    }
+
     fn event(&self, event: Event) {
         let _ = self.events.try_send(event);
     }
@@ -724,8 +819,8 @@ impl Engine {
             // A router that does not answer must not keep the program from ending.
             let _ = tokio::time::timeout(IDLE, task).await;
         }
-        if let Some(finished) = self.finished.take() {
-            let _ = finished.send(());
+        if let Some((finished, told)) = self.finished.take() {
+            let _ = finished.send(told);
         }
     }
 
@@ -1088,7 +1183,7 @@ impl Engine {
         };
         let (key, name, online, candidates) = if id == 0 {
             let key = self.endpoint.public_key();
-            (key, self.name.clone(), true, Vec::new())
+            (key, self.name.clone(), self.online, Vec::new())
         } else {
             let p = self.peers.get(&id)?;
             (p.key, p.name.clone(), p.online, p.candidates.clone())
@@ -1195,6 +1290,7 @@ impl Engine {
             }
             Message::Leave => {
                 if let Some(&id) = self.conns.get(&conn) {
+                    self.control(conn, &Message::Left);
                     self.remove(id, None);
                 }
             }
@@ -1312,7 +1408,12 @@ impl Engine {
         }
         match message {
             Message::Pending => self.event(Event::Waiting),
+            // Not a member any more, which is what leaving was for.
+            Message::Refused(_) if m.leaving => self.gone(),
             Message::Refused(why) => {
+                if m.welcomed {
+                    self.gone();
+                }
                 self.event(Event::Refused(why));
                 if let Some(joined) = self.joined.take() {
                     let text = match why {
@@ -1355,6 +1456,10 @@ impl Engine {
                 }
                 if again && (self.me != id || self.subnet != subnet) {
                     // The adapter has the old address. Better to stop than to look alive.
+                    // Kept, so that the next start has an adapter with the new one.
+                    self.me = id;
+                    self.subnet = subnet;
+                    self.keep();
                     self.event(Event::Removed { banned: false });
                     self.done = true;
                     return;
@@ -1375,6 +1480,7 @@ impl Engine {
                 if !again {
                     self.switch = Some(Switch::new(address, now));
                 }
+                self.keep();
             }
             Message::Member(member) => self.learn(conn, member, now),
             Message::Listed => {
@@ -1386,6 +1492,13 @@ impl Engine {
                     .collect();
                 for id in gone {
                     self.forget(id);
+                }
+                let Role::Member(m) = &mut self.role else {
+                    return;
+                };
+                m.known_by = Some(conn);
+                if m.leaving {
+                    self.control(conn, &Message::Leave);
                 }
                 let address = self.address(self.me);
                 if let Some(joined) = self.joined.take() {
@@ -1399,8 +1512,9 @@ impl Engine {
             }
             Message::Removed { banned } => {
                 self.event(Event::Removed { banned });
-                self.done = true;
+                self.gone();
             }
+            Message::Left => self.gone(),
             _ => {}
         }
     }
@@ -1496,6 +1610,10 @@ impl Engine {
     // ---- Time and commands ----
 
     fn tick(&mut self, now: Instant) {
+        if let Some((leaver, _)) = self.leaver.take_if(|(_, until)| *until <= now) {
+            self.finished = Some((leaver, false));
+            self.done = true;
+        }
         if let Some(look) = &mut self.look {
             let ways = &self.ways;
             look.ask(now, |data, to| ways.raw(data, to));
@@ -1557,7 +1675,8 @@ impl Engine {
                         self.done = true;
                     }
                 }
-                if m.conn.is_none() && self.online && m.redial <= now {
+                let wanted = self.online || m.leaving;
+                if m.conn.is_none() && wanted && m.redial <= now {
                     // Tries take some seconds to give up.
                     m.redial = now + REDIAL;
                     for &address in &m.addresses {
@@ -1737,8 +1856,15 @@ impl Engine {
             }
             Command::Name(name) => {
                 self.name = tidy(&name);
+                self.keep();
                 match &self.role {
-                    Role::Host(_) => self.announce(0),
+                    Role::Host(_) => {
+                        let name = self.name.clone();
+                        if let Role::Host(host) = &mut self.role {
+                            host.registry.host = name;
+                        }
+                        self.announce(0);
+                    }
                     Role::Member(m) => {
                         if let Some(conn) = m.conn {
                             let join = Message::Join {
@@ -1753,6 +1879,12 @@ impl Engine {
             }
             Command::Online(online) => {
                 self.online = online;
+                self.keep();
+                if let Role::Host(host) = &mut self.role {
+                    host.registry.online = online;
+                    self.save();
+                    self.announce(0);
+                }
                 if let Role::Member(m) = &mut self.role {
                     if online {
                         m.redial = Instant::now();
@@ -1779,12 +1911,10 @@ impl Engine {
             }
             Command::Trust(name) => {
                 self.pins.forget(&name);
-                let Role::Member(MemberRole {
-                    conn: Some(conn), ..
-                }) = self.role
-                else {
+                let Role::Member(m) = &self.role else {
                     return;
                 };
+                let Some(conn) = m.conn else { return };
                 let again: Vec<wire::Member> = self.distrusted.values().cloned().collect();
                 for member in again {
                     self.learn(conn, member, Instant::now());
@@ -1797,18 +1927,22 @@ impl Engine {
                 self.send_data(Instant::now(), id, &packet);
             }
             Command::Leave(done) => {
-                if let Role::Member(m) = &self.role
-                    && let Some(conn) = m.conn
-                {
+                let Role::Member(m) = &mut self.role else {
+                    self.finished = Some((done, true));
+                    self.done = true;
+                    return;
+                };
+                m.leaving = true;
+                m.redial = Instant::now();
+                self.leaver = Some((done, Instant::now() + LEAVING));
+                if let Some(conn) = m.known_by.filter(|&c| m.conn == Some(c)) {
                     self.control(conn, &Message::Leave);
-                    self.flush(Instant::now());
                 }
-                self.done = true;
-                self.finished = Some(done);
+                self.keep();
             }
             Command::Shutdown(done) => {
                 self.done = true;
-                self.finished = Some(done);
+                self.finished = Some((done, true));
             }
         }
     }

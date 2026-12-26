@@ -41,6 +41,8 @@ pub struct Registry {
     pub hub: bool,
     pub locked: bool,
     pub approve: bool,
+    /// Whether the host takes part itself.
+    pub online: bool,
     /// By number, which is the last byte of the address less one. It stays with the key.
     pub members: BTreeMap<u8, Record>,
     pub banned: Vec<PublicKey>,
@@ -62,6 +64,7 @@ impl Registry {
             hub: false,
             locked: false,
             approve: false,
+            online: true,
             members: BTreeMap::new(),
             banned: Vec::new(),
             host: String::new(),
@@ -185,6 +188,7 @@ impl Registry {
             u8::from(self.locked),
             u8::from(self.approve),
         );
+        text += &format!("online {}\n", u8::from(self.online));
         for (id, record) in &self.members {
             text += &format!("member {id} {} {}\n", hex(&record.key), record.name);
         }
@@ -207,6 +211,7 @@ impl Registry {
                 "hub" => registry.hub = rest == "1",
                 "locked" => registry.locked = rest == "1",
                 "approve" => registry.approve = rest == "1",
+                "online" => registry.online = rest == "1",
                 "member" => {
                     let mut parts = rest.splitn(3, ' ');
                     let id = parts.next()?.parse().ok()?;
@@ -268,7 +273,9 @@ pub fn write_private(path: &Path, data: &[u8]) -> io::Result<()> {
     use std::io::Write;
     let new = path.with_extension("new");
     let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    // Anew, so that it gets these rights and not those of one left behind.
+    let _ = std::fs::remove_file(&new);
+    options.write(true).create_new(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     options.open(&new)?.write_all(data)?;

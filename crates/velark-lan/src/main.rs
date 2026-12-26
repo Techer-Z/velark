@@ -15,6 +15,7 @@ use velark_lan::{
 const USAGE: &str = "velark-lan create [--network NAME] [--password WORD] [--subnet 10.A.B]
                   [--approve] [--hub]
 velark-lan join INVITE [--password WORD]
+velark-lan                       again in the network of before, as it was left
 velark-lan knock CODE | trust NAME
 velark-lan list | ping ADDRESS | invite | leave | stop
 velark-lan kick | ban | unban | approve | deny KEY
@@ -102,12 +103,13 @@ impl Arguments {
 async fn main() -> ExitCode {
     let done = match Arguments::read(std::env::args().skip(1)) {
         Ok(arguments) => match arguments.words.first().map(String::as_str) {
-            Some("create") => run(&arguments, None).await,
+            Some("create") => run(&arguments, Start::Create).await,
             Some("join") => match arguments.words.get(1) {
-                Some(invite) => run(&arguments, Some(invite)).await,
+                Some(invite) => run(&arguments, Start::Join(invite)).await,
                 None => Err("join needs an invite".into()),
             },
-            Some("help") | None => {
+            None => run(&arguments, Start::Resume).await,
+            Some("help") => {
                 println!("{USAGE}");
                 Ok(())
             }
@@ -154,13 +156,35 @@ fn tell(state: &Path, command: &str) -> Result<(), String> {
     Err("no answer. Is it still running?".into())
 }
 
-async fn run(arguments: &Arguments, invite: Option<&str>) -> Result<(), String> {
+enum Start<'a> {
+    Create,
+    Join(&'a str),
+    Resume,
+}
+
+async fn run(arguments: &Arguments, start: Start<'_>) -> Result<(), String> {
     let state = arguments.state();
-    let hosting = invite.is_none();
+    let said = |e: io::Error| e.to_string();
+    let kept = velark_lan::kept(&state).map_err(said)?;
+    let hosting = match start {
+        Start::Create => true,
+        Start::Join(_) => false,
+        Start::Resume => match &kept {
+            Some(kept) => kept.hosting,
+            None => {
+                println!("{USAGE}");
+                return Ok(());
+            }
+        },
+    };
     let default = SocketAddr::from(([0; 4], if hosting { 7700 } else { 0 }));
     let name = arguments.get("name").map(str::to_owned).unwrap_or_else(|| {
         let host = std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME"));
-        host.unwrap_or_else(|_| "friend".into())
+        // Resuming keeps the name of before.
+        match start {
+            Start::Resume if !hosting => String::new(),
+            _ => host.unwrap_or_else(|_| "friend".into()),
+        }
     });
     let mut bind: SocketAddr = arguments.parse("bind")?.unwrap_or(default);
     if let Some(port) = arguments.parse("port")? {
@@ -183,8 +207,9 @@ async fn run(arguments: &Arguments, invite: Option<&str>) -> Result<(), String> 
     };
     let said = |e: io::Error| e.to_string();
     let network = async {
-        Ok::<_, String>(match invite {
-            None => {
+        Ok::<_, String>(match start {
+            Start::Resume => Network::resume(options).await.map_err(said)?,
+            Start::Create => {
                 let subnet = match arguments.get("subnet") {
                     Some(text) => Some(subnet(text)?),
                     None => None,
@@ -198,7 +223,7 @@ async fn run(arguments: &Arguments, invite: Option<&str>) -> Result<(), String> 
                 };
                 Network::create(options, settings).await.map_err(said)?
             }
-            Some(invite) => {
+            Start::Join(invite) => {
                 let invite: Invite = invite.parse().map_err(|e| format!("{e}"))?;
                 let password = arguments.get("password");
                 println!("joining, this waits for the host");
@@ -216,6 +241,13 @@ async fn run(arguments: &Arguments, invite: Option<&str>) -> Result<(), String> 
             Some(event) = events.recv() => report(&event),
         }
     };
+    if kept.is_some_and(|k| k.leaving) && matches!(start, Start::Resume) {
+        println!("telling the host that you left");
+        return match network.leave().await {
+            true => Ok(()),
+            false => Err("the host is not reached. Run this again later".into()),
+        };
+    }
     // Held so that the adapter stays. Without one, packets have nowhere to go.
     let mut tap = None;
     if arguments.get("no-adapter").is_some() {
@@ -227,6 +259,13 @@ async fn run(arguments: &Arguments, invite: Option<&str>) -> Result<(), String> 
         network.attach(adapter);
     }
     println!("your address is {}", network.address());
+    if velark_lan::kept(&state)
+        .ok()
+        .flatten()
+        .is_some_and(|k| !k.online)
+    {
+        println!("you are offline, type online to come back");
+    }
     if let Some(invite) = network.invite() {
         println!("invite (holds the password, give it to friends only):\n{invite}");
     }
@@ -243,10 +282,10 @@ async fn run(arguments: &Arguments, invite: Option<&str>) -> Result<(), String> 
     let request = state.join("command");
     let _ = std::fs::remove_file(&request);
     let mut every = tokio::time::interval(Duration::from_millis(250));
-    let removed = loop {
+    let leaving = loop {
         tokio::select! {
             event = events.recv() => match event {
-                Some(Event::Removed { .. }) => break true,
+                Some(Event::Removed { .. }) => break false,
                 Some(event) => report(&event),
                 None => break false,
             },
@@ -276,10 +315,10 @@ async fn run(arguments: &Arguments, invite: Option<&str>) -> Result<(), String> 
         }
     };
     let _ = std::fs::remove_file(&status);
-    if removed {
-        network.leave().await;
-    } else {
+    if !leaving {
         network.shutdown().await;
+    } else if !network.leave().await {
+        println!("the host has not heard it yet: run velark-lan once more when it is up");
     }
     drop(tap);
     Ok(())
