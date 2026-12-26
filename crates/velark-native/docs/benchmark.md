@@ -150,6 +150,39 @@ acknowledgements. Half of the round-trip time is the least possible delay.
 * **Bursts stay hard.** Sums sent within a burst are lost with it. At 10 ms RTT they
   brought nothing for voice, and cost 70 % more traffic.
 
+### Outages
+
+The bursts above are counted in packets, so whoever sends little stays in one for long. A radio
+is gone for a time instead. Here 10 % of the time nothing gets through, in outages of random
+length with this mean, the same ones for both versions, 20 seeds of 120 seconds each. An
+event cannot arrive before the outage ends, so "best possible" is a delay that nobody can beat.
+Before → after a packet that leaves in the silence takes along what was not acknowledged:
+
+| Traffic | Outages ms | RTT ms | Best possible p99 ms | p99 ms | Mean beyond the best ms | Packets | Wire |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| events | 20 | 10 | 51 | 65 → 65 | 0.77 → 0.69 | 104+25 → 103+25 | 15.78 → 15.76 |
+| events | 20 | 40 | 66 | 104 → 88 | 1.72 → 1.29 | 92+23 → 91+22 | 14.12 → 14.18 |
+| events | 20 | 100 | 96 | 156 → 156 | 2.99 → 2.97 | 86+24 → 86+24 | 13.88 → 13.91 |
+| events | 80 | 10 | 186 | 215 → 215 | 3.00 → 2.91 | 94+22 → 94+22 | 14.45 → 14.52 |
+| events | 80 | 40 | 201 | 260 → 260 | 4.28 → 3.29 | 89+21 → 88+21 | 13.86 → 14.05 |
+| events | 80 | 100 | 231 | 274 → 268 | 6.48 → 5.52 | 84+22 → 84+22 | 13.62 → 13.84 |
+| events | 300 | 10 | 666 | 715 → 715 | 4.15 → 4.14 | 80+20 → 80+20 | 12.80 → 12.85 |
+| events | 300 | 40 | 681 | 760 → 760 | 6.36 → 6.00 | 79+20 → 79+20 | 12.78 → 12.95 |
+| events | 300 | 100 | 711 | 824 → 824 | 9.29 → 7.99 | 78+20 → 78+20 | 12.89 → 13.11 |
+| voice and events | 20 | 10 | 51 | 65 → 65 | 0.81 → 0.79 | 159+60 → 160+60 | 6.45 → 6.65 |
+| voice and events | 20 | 40 | 66 | 102 → 102 | 2.05 → 2.05 | 146+59 → 146+59 | 7.40 → 7.40 |
+| voice and events | 20 | 100 | 96 | 124 → 124 | 1.82 → 1.82 | 135+26 → 135+26 | 6.35 → 6.35 |
+| voice and events | 80 | 10 | 186 | 215 → 215 | 2.03 → 2.00 | 143+57 → 144+57 | 4.72 → 4.87 |
+| voice and events | 80 | 40 | 201 | 260 → 260 | 4.55 → 4.51 | 136+56 → 136+56 | 6.20 → 6.20 |
+| voice and events | 80 | 100 | 231 | 300 → 300 | 6.60 → 6.56 | 115+22 → 115+22 | 4.33 → 4.33 |
+| voice and events | 300 | 10 | 666 | 691 → 691 | 2.64 → 2.63 | 126+51 → 126+51 | 3.50 → 3.56 |
+| voice and events | 300 | 40 | 681 | 740 → 740 | 5.23 → 5.09 | 127+52 → 127+52 | 3.71 → 3.70 |
+| voice and events | 300 | 100 | 711 | 824 → 824 | 9.43 → 9.19 | 117+20 → 117+20 | 3.05 → 3.06 |
+
+* **Most of the wait is the outage itself.** What is left comes mostly from the time between two
+  probes, which grows to 200 ms.
+* Traffic without outages, and next to other flows, stays the same.
+
 ### Does it still back off?
 
 Bulk transfer over a bottleneck of about 20 Mbit/s, alone or against simulated Reno

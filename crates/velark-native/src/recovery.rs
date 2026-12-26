@@ -46,6 +46,8 @@ const LONGEST_RTT: Duration = Duration::from_secs(15);
 /// A timer that runs this late means that the application did not let us listen. What waited
 /// in the socket meanwhile would make the round trip look longer than it is.
 const STALL: Duration = Duration::from_millis(250);
+/// Packets closer together than this share their fate, so repeating one in the other is of no use.
+const APART: Duration = Duration::from_millis(8);
 /// Longest wait between tail probes. A blackout ends within this time.
 const MAX_PROBE_WAIT: Duration = Duration::from_millis(200);
 /// Stop growing the window once this much queueing delay has built up.
@@ -1372,6 +1374,20 @@ impl Recovery {
             };
             Some(hasty.map_or(due(oldest), |p| due(p).min(due(oldest))))
         })
+    }
+    /// While nothing is heard, whatever leaves may be the first packet that arrives again. Hand
+    /// over what a few small packets before it held, so that it goes along and need not wait for
+    /// a probe or another round trip.
+    pub fn go_along(&mut self, now: Instant, mut lost: impl FnMut(Segment)) {
+        if self.timeouts == 0 || self.in_flight > MTU {
+            return;
+        }
+        let old = |p: &&mut Packet| {
+            // Not what left in this very moment.
+            p.status == Status::Flying && now.saturating_duration_since(p.at) >= APART
+        };
+        let sent = self.sent.iter_mut().filter(old);
+        sent.for_each(|p| p.repeat(&mut lost));
     }
     /// Run expired timers. `lost` receives frames to retransmit.
     pub fn on_timeout(&mut self, now: Instant, mut lost: impl FnMut(Segment)) {
