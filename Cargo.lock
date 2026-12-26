@@ -1280,6 +1280,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "velark-probe"
+version = "0.1.0"
+dependencies = [
+ "tokio",
+ "velark-native",
+]
+
+[[package]]
 name = "velark-timer"
 version = "0.1.0"
 

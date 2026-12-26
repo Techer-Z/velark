@@ -14,6 +14,7 @@ Each kind of data gets the delivery it needs. A player position only matters whi
 | [`velark-native`](crates/velark-native/README.md) | Its own protocol directly on UDP | The newer engine: lower latency, repair of lost data, moving between networks |
 | [`velark-kit`](crates/velark-kit/README.md) | `velark-native` | The start of the framework. Nodes connect, join rooms and talk in them, ask each other for things, share the state of a room, and send voice and video |
 | [`velark-compare`](crates/velark-compare/README.md) | – | Sends the same traffic over `velark-native`, Quinn, ENet and plain UDP |
+| [`velark-probe`](crates/velark-probe/README.md) | `velark-native` | Measures the connection between two real devices, next to plain UDP |
 
 The two libraries have separate APIs and cannot talk to each other. The plan is a framework on top with **rooms, shared state, remote calls, and direct connections through home routers**. Of it, `velark-kit` has the skeleton, rooms, calls, shared state and streams so far. The [framework design](docs/framework.md) describes the rest.
 
