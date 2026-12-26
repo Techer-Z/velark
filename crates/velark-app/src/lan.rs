@@ -768,7 +768,9 @@ mod tests {
         wait(&mut [&mut ann, &mut ben], "offline");
         drop(ben);
         let mut ben = panel(&second, "ben", false);
-        wait(&mut [&mut ben, &mut ann], "the usual");
+        // Its name is there while it still connects, the box only afterwards.
+        wait(&mut [&mut ben, &mut ann], "Online");
+        assert!(ben.query_by_label_contains("the usual").is_some());
         assert!(ann.query_by_label_contains("offline").is_some());
         click(&mut ben, "Online");
         wait(&mut [&mut ann, &mut ben], "online, ");
