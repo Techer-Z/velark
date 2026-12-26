@@ -1,7 +1,8 @@
 //! Hosting, entering and finding rooms, with the devices of this computer. What a program
 //! with a window and one for the terminal have in common.
 use crate::{
-    chat::{Failure, News, Tell, Visit, Voices, Wish, join, listen, serve},
+    away::Recorder,
+    chat::{Failure, Line, News, Tell, Visit, Voices, Wish, join, listen, serve},
     device,
     door::{self, Door, NoDoor, Way},
     invite::{self, Invite},
@@ -50,6 +51,14 @@ pub struct Devices {
     pub raw: bool,
     /// Send only while a key is held: see `Wish::Talk`.
     pub push_to_talk: bool,
+    /// Keep nothing of what we say for who lost a part of it: see `Visit::no_replay`.
+    pub no_replay: bool,
+    /// Makes the recap of what is said while the user is away. Without it there is none.
+    pub recorder: Option<Recorder>,
+    /// Is told how the connection is, for a report.
+    pub line: Option<Line>,
+    /// Stay out of the recaps of others unless the user says yes to one.
+    pub no_recaps: bool,
     /// How loud to play people from the start, by name: see `Visit::volumes`.
     pub volumes: HashMap<String, f32>,
 }
@@ -423,6 +432,10 @@ pub async fn host(
                 name,
                 raw: devices.raw,
                 push_to_talk: devices.push_to_talk,
+                no_replay: devices.no_replay,
+                recorder: devices.recorder.clone(),
+                line: devices.line.clone(),
+                no_recaps: devices.no_recaps,
                 volumes: devices.volumes.clone(),
             };
             talk(visit, devices, wishes, news, || {}).await
@@ -474,6 +487,10 @@ pub async fn enter_nearby(
         name,
         raw: devices.raw,
         push_to_talk: devices.push_to_talk,
+        no_replay: devices.no_replay,
+        recorder: devices.recorder.clone(),
+        line: devices.line.clone(),
+        no_recaps: devices.no_recaps,
         volumes: devices.volumes.clone(),
     };
     let news = tell.clone();
@@ -525,6 +542,10 @@ pub async fn enter(
         name,
         raw: devices.raw,
         push_to_talk: devices.push_to_talk,
+        no_replay: devices.no_replay,
+        recorder: devices.recorder.clone(),
+        line: devices.line.clone(),
+        no_recaps: devices.no_recaps,
         volumes: devices.volumes.clone(),
     };
     let entered = || knocking.outside.store(false, Ordering::Relaxed);

@@ -186,7 +186,7 @@ async fn go(net: &Shared, kind: Kind, room: &Hosted, tell: bool) -> Option<(Node
         });
     }
     let node = reach::connect(&[], Some(way.dial), room.key);
-    let node = timeout(Duration::from_secs(8), node).await.ok()?.unwrap();
+    let (node, _) = timeout(Duration::from_secs(8), node).await.ok()?.unwrap();
     // More than a handshake gets through.
     let name = format!("friend{}", way.public.ip()).replace('.', "-");
     node.join("voice", name.as_bytes()).await.unwrap();

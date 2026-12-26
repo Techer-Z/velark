@@ -75,17 +75,19 @@ jobs:
       - name: Need nothing else on Windows
         if: runner.os == 'Windows'
         run: echo "RUSTFLAGS=-C target-feature=+crt-static" >> "$GITHUB_ENV"
-      - run: cargo +stable build --locked --release -p velark-app -p velark-voice
+      - run: cargo +stable build --locked --release -p velark-app -p velark-voice -p velark-share -p velark-lan
       - run: cargo +stable build --locked --release -p velark-kit --example room
       - name: See that they run
         run: |
           target/release/velark-app --version | grep -q "velark-app"
           target/release/velark-voice | grep -q "velark-voice host"
           target/release/examples/room selftest
+          target/release/velark-share --help | grep -q "velark-share"
+          target/release/velark-lan --help | grep -q "velark-lan"
       - name: See that they need no runtime
         if: runner.os == 'Windows'
         run: |
-          for file in target/release/velark-{app,voice}.exe target/release/examples/room.exe; do
+          for file in target/release/velark-{app,voice,share,lan}.exe target/release/examples/room.exe; do
             if grep -aqi "vcruntime140" "$file"; then echo "$file needs VCRUNTIME140.dll"; exit 1; fi
           done
       - name: Pack
@@ -105,14 +107,16 @@ jobs:
           else
             cp "target/release/velark-app$exe" "$pack/"
           fi
-          cp "target/release/velark-voice$exe" "$pack/"
+          for one in voice share lan; do cp "target/release/velark-$one$exe" "$pack/"; done
           cp "target/release/examples/room$exe" "$pack/velark-room$exe"
           cp LICENSE "$pack/"
           python=$(command -v python3 || command -v python)
-          "$python" .github/licenses.py velark-app velark-voice velark-kit > "$pack/LICENSES-OF-OTHERS.txt"
+          "$python" .github/licenses.py velark-app velark-voice velark-kit velark-share velark-lan > "$pack/LICENSES-OF-OTHERS.txt"
           grep -q "SIL OPEN FONT LICENSE" "$pack/LICENSES-OF-OTHERS.txt"
           cp crates/velark-app/README.md "$pack/README.md"
           cp crates/velark-voice/README.md "$pack/README-terminal.md"
+          cp crates/velark-share/README.md "$pack/README-share.md"
+          cp crates/velark-lan/README.md "$pack/README-lan.md"
           if [ "$RUNNER_OS" = Windows ]; then
             7z a "$pack.zip" "$pack" > /dev/null
           else

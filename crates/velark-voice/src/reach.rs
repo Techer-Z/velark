@@ -6,6 +6,7 @@ use std::{
 };
 use tokio::{task::JoinSet, time::sleep};
 use velark_kit::{Identity, Limits, Node, PublicKey};
+use velark_report::Route;
 
 /// The most addresses of its own that a room hands out, which leaves one for the internet.
 pub const MOST_OWN: usize = 3;
@@ -51,6 +52,21 @@ fn distinct(found: impl Iterator<Item = IpAddr>) -> Vec<IpAddr> {
     all
 }
 
+/// What kind of way leads to an address.
+fn route(to: IpAddr) -> Route {
+    let near = match to.to_canonical() {
+        IpAddr::V4(ip) => ip.is_private() || ip.is_link_local(),
+        IpAddr::V6(ip) => ip.is_unique_local() || ip.is_unicast_link_local(),
+    };
+    if to.to_canonical().is_loopback() {
+        Route::SameComputer
+    } else if near {
+        Route::Lan
+    } else {
+        Route::Direct
+    }
+}
+
 /// The session with whichever address answers first with the right key. The others are
 /// tried side by side, each a little after the one before, and then given up. `door` is tried
 /// again and again, since somebody has to open it first.
@@ -58,7 +74,7 @@ pub async fn connect(
     addrs: &[SocketAddr],
     door: Option<SocketAddr>,
     key: PublicKey,
-) -> Result<Node, Failure> {
+) -> Result<(Node, Route), Failure> {
     let mut tries = JoinSet::new();
     if let Some(door) = door {
         tries.spawn(async move {
@@ -67,7 +83,7 @@ pub async fn connect(
                 let identity = Identity::generate().map_err(std::io::Error::other)?;
                 match Node::connect(door, key, identity, Limits::default()).await {
                     Err(_) if started.elapsed() < LET_IN => {}
-                    done => return done,
+                    done => return done.map(|node| (node, Route::Direct)),
                 }
                 // An answer can also be a refusal, which comes at once.
                 sleep(HEAD_START).await;
@@ -78,14 +94,15 @@ pub async fn connect(
         let identity = Identity::generate()?;
         tries.spawn(async move {
             sleep(HEAD_START * n as u32).await;
-            Node::connect(addr, key, identity, Limits::default()).await
+            let node = Node::connect(addr, key, identity, Limits::default()).await?;
+            Ok((node, route(addr.ip())))
         });
     }
     let mut why = None;
     while let Some(done) = tries.join_next().await {
         match done {
             // Dropping the set ends the other tries.
-            Ok(Ok(node)) => return Ok(node),
+            Ok(Ok(done)) => return Ok(done),
             Ok(Err(e)) => why = Some(e.to_string()),
             Err(e) => why = Some(e.to_string()),
         }
@@ -106,6 +123,26 @@ pub async fn connect(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_kind_of_way_is_told_by_the_address() {
+        let of = |ip: &str| route(ip.parse().unwrap());
+        for ip in [
+            "192.168.0.7",
+            "10.1.2.3",
+            "169.254.1.1",
+            "fe80::1",
+            "fd00::1",
+        ] {
+            assert_eq!(of(ip), Route::Lan, "{ip}");
+        }
+        assert_eq!(of("::ffff:192.168.0.7"), Route::Lan);
+        assert_eq!(of("127.0.0.1"), Route::SameComputer);
+        assert_eq!(of("::1"), Route::SameComputer);
+        assert_eq!(of("203.0.113.9"), Route::Direct);
+        assert_eq!(of("2001:db8::1"), Route::Direct);
+    }
+
     use crate::chat::listen;
 
     async fn room() -> (Node, PublicKey) {

@@ -25,6 +25,8 @@ const LEAVING: u32 = 48;
 pub const LOUDEST: f32 = 2.0;
 /// A new volume is reached in about 10 ms.
 const TURNING: f32 = 1.0 / 240.0;
+/// How much of the live voices is heard beside a clip.
+const BESIDE: f32 = 0.3;
 /// Frames in a row that are made up when they are missing. `Conceal` fades out over these.
 const MADE_UP: u32 = 3;
 
@@ -187,6 +189,9 @@ impl Cutter {
 pub enum Chime {
     Joined,
     Left,
+    /// Somebody will be right back, and is back.
+    Away,
+    Back,
     Message,
 }
 /// Samples of one note, 80 ms.
@@ -199,6 +204,9 @@ impl Chime {
         match self {
             Self::Joined => &[523.25, 783.99],
             Self::Left => &[783.99, 523.25],
+            // Smaller steps, since they are not really gone.
+            Self::Away => &[659.25, 587.33],
+            Self::Back => &[587.33, 659.25],
             Self::Message => &[880.0],
         }
     }
@@ -242,6 +250,10 @@ pub struct Mixer<K> {
     /// Whether all voices are silenced, and how much of them is still heard.
     deaf: bool,
     hearing: f32,
+    /// Something said before, played over the live voices, and how much of those is heard
+    /// meanwhile.
+    clip: VecDeque<f32>,
+    beside: f32,
     /// The newest samples that were played, not yet taken.
     played: VecDeque<f32>,
     taken: bool,
@@ -254,6 +266,8 @@ impl<K> Default for Mixer<K> {
             chime: None,
             deaf: false,
             hearing: 1.0,
+            clip: VecDeque::new(),
+            beside: 1.0,
             // So that the audio callback never has to grow it.
             played: VecDeque::with_capacity(REMEMBERED),
             taken: false,
@@ -325,6 +339,18 @@ impl<K: std::hash::Hash + Eq> Mixer<K> {
     pub fn ring(&mut self, chime: Chime) {
         self.chime.get_or_insert((chime, 0));
     }
+    /// Play this after what is left of the clip. The live voices go on, quieter meanwhile.
+    pub fn play_clip(&mut self, samples: &[i16], volume: f32) {
+        let volume = volume.clamp(0.0, LOUDEST) / 32768.0;
+        self.clip
+            .extend(samples.iter().map(|s| f32::from(*s) * volume));
+    }
+    pub fn stop_clip(&mut self) {
+        self.clip.clear();
+    }
+    pub fn has_clip(&self) -> bool {
+        !self.clip.is_empty()
+    }
     /// Silence all voices, or hear them again. They are still taken in as they come, so that
     /// nothing old plays afterwards.
     pub fn deafen(&mut self, deaf: bool) {
@@ -363,6 +389,10 @@ impl<K: std::hash::Hash + Eq> Mixer<K> {
                 }
             };
         }
+        let clip = self.clip.pop_front();
+        let to = if clip.is_some() { BESIDE } else { 1.0 };
+        self.beside += (to - self.beside) * TURNING;
+        sum = sum * self.beside + clip.unwrap_or(0.0);
         let to = if self.deaf { 0.0 } else { 1.0 };
         self.hearing += (to - self.hearing).clamp(-TURNING, TURNING);
         sum *= self.hearing;

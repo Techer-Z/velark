@@ -23,7 +23,7 @@ name = "replay"
 test = true
 
 [workspace]
-members = ["crates/velark-app", "crates/velark-compare", "crates/velark-interop", "crates/velark-kit", "crates/velark-native", "crates/velark-portmap", "crates/velark-sys", "crates/velark-voice"]
+members = ["crates/velark-app", "crates/velark-compare", "crates/velark-interop", "crates/velark-kit", "crates/velark-lan", "crates/velark-native", "crates/velark-portmap", "crates/velark-probe", "crates/velark-recap", "crates/velark-report", "crates/velark-share", "crates/velark-sys", "crates/velark-voice"]
 
 # Handshakes are many times slower unoptimised, too slow for tests with thousands.
 [profile.dev.package.curve25519-dalek]
@@ -38,3 +38,17 @@ opt-level = 3
 # The sound processing and its simulations are many times slower unoptimised.
 [profile.dev.package.velark-voice]
 opt-level = 2
+
+# Speech recognition unoptimised takes many times as long as the speech.
+[profile.dev.package.velark-recap]
+opt-level = 2
+[profile.dev.package.candle-core]
+opt-level = 3
+[profile.dev.package.candle-nn]
+opt-level = 3
+[profile.dev.package.candle-transformers]
+opt-level = 3
+[profile.dev.package.gemm-common]
+opt-level = 3
+[profile.dev.package.gemm-f32]
+opt-level = 3

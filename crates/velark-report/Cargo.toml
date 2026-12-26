@@ -1,0 +1,11 @@
+[package]
+name = "velark-report"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "Records how a connection went, explains it in plain words, and replays it with made-up traffic"
+
+[dependencies]
+tokio = { version = "1", features = ["macros", "rt", "time", "net"] }
+velark-native = { path = "../velark-native", features = ["tokio"] }

@@ -725,12 +725,24 @@ fn a_key_for_files_is_never_used_twice_for_the_same_count() {
 fn who_understands_the_codec_says_so_and_is_answered() {
     let mut ann = person(7, "ann");
     let asks = |got| match got {
-        Got::Hears { asks } => Some(asks),
+        Got::Hears { asks, can } => Some((asks, can)),
         _ => None,
     };
-    assert_eq!(asks(ann.receive(8, &hears(ALL))), Some(true));
-    assert_eq!(asks(ann.receive(8, &hears(7))), Some(false));
-    assert_eq!(asks(ann.receive(8, &hears(9))), None, "it is for another");
-    assert_eq!(route(&hears(ALL)), Route::Others);
-    assert_eq!(route(&hears(7)), Route::One(7));
+    assert_eq!(
+        asks(ann.receive(8, &hears(ALL, REPLAYS))),
+        Some((true, REPLAYS))
+    );
+    assert_eq!(asks(ann.receive(8, &hears(7, 0))), Some((false, 0)));
+    assert_eq!(
+        asks(ann.receive(8, &hears(9, 0))),
+        None,
+        "it is for another"
+    );
+    // From programs of before there was more to say.
+    assert_eq!(
+        asks(ann.receive(8, &message(HEARS, 7, &[]))),
+        Some((false, 0))
+    );
+    assert_eq!(route(&hears(ALL, 0)), Route::Others);
+    assert_eq!(route(&hears(7, 0)), Route::One(7));
 }

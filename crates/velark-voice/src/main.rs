@@ -186,6 +186,7 @@ async fn run() -> Result<(), Failure> {
     let nearby = take_flag(&mut args, "--nearby")?;
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let print: Tell = Arc::new(|news| match news {
+        News::Missed(all) if all.is_empty() => {}
         News::Heard(_) | News::FileMoves { .. } | News::Health(_) | News::Sound(_) => {}
         News::Microphone(true) => println!("{news}, /mute turns it off"),
         news => println!("{news}"),

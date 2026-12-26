@@ -4,10 +4,12 @@ use std::{
     collections::VecDeque,
     fmt::Write,
     net::{IpAddr, SocketAddr},
+    sync::{MutexGuard, PoisonError},
     time::{Duration, Instant},
 };
+use velark_report::{Finding, explain};
 use velark_voice::{
-    chat::{Grade, Health, News},
+    chat::{Grade, Health, Line, News},
     session::Devices,
 };
 
@@ -43,6 +45,8 @@ const TELLING: [&str; 21] = [
 pub struct Report {
     began: Instant,
     head: String,
+    /// Second by second, in numbers only.
+    pub connection: Line,
     lines: VecDeque<(Duration, String)>,
     grade: Option<Grade>,
     /// How often we were told of the connection, and what adds up over the call.
@@ -75,6 +79,7 @@ impl Report {
         Self {
             began: Instant::now(),
             head,
+            connection: Line::default(),
             lines: VecDeque::new(),
             grade: None,
             told: 0,
@@ -120,7 +125,17 @@ impl Report {
             News::Note(text) if TELLING.iter().any(|start| text.starts_with(start)) => {
                 without_addresses(text.trim_start_matches("* "))
             }
+            News::WeAreAway { away: true, .. } => "away".into(),
+            News::WeAreAway { away: false, .. } => "back from being away".into(),
+            News::Missed(all) if !all.is_empty() => {
+                let lost: Duration = all.iter().map(|(_, lost)| *lost).sum();
+                format!("{:.1} s of voices lost lately", lost.as_secs_f32())
+            }
+            News::Replay { on: true, .. } => "played what was missed".into(),
             News::Heard(_)
+            | News::Away { .. }
+            | News::Missed(_)
+            | News::Replay { .. }
             | News::Said { .. }
             | News::Who(_)
             | News::Offered { .. }
@@ -186,7 +201,23 @@ impl Report {
                 percent(self.most_lost)
             );
         }
+        let connection = self.connection().report();
+        if !connection.windows.is_empty() {
+            for finding in explain(&connection) {
+                let _ = writeln!(text, "{} {}", finding.headline, finding.evidence);
+            }
+            let _ = write!(text, "\n{}", connection.to_text());
+        }
         text
+    }
+
+    fn connection(&self) -> MutexGuard<'_, velark_report::Recorder> {
+        let line = self.connection.lock();
+        line.unwrap_or_else(PoisonError::into_inner)
+    }
+    /// What there is to say about the connection, worst first.
+    pub fn findings(&self) -> Vec<Finding> {
+        explain(&self.connection().report())
     }
 }
 

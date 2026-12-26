@@ -2,6 +2,7 @@
 //! `velark-voice` for the terminal and `velark-app` with a window are built on it.
 #![forbid(unsafe_code)]
 
+pub mod away;
 pub mod chat;
 pub mod check;
 mod codec;
@@ -20,6 +21,7 @@ mod pour;
 pub mod private;
 mod process;
 mod reach;
+mod replay;
 pub mod session;
 #[cfg(test)]
 mod simulation;

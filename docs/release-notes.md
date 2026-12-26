@@ -2,9 +2,20 @@ Ready-made programs. No Rust needed.
 
 * **`velark-app`: talk to each other in a window.** Unpack, start it, type your name, press Start, and send your friends the invite. They paste it and press Join. On a Mac it is `Velark.app`.
 * `velark-voice`: the same in a terminal, also for a room that runs on its own.
+* `velark-share` and `velark-lan`: LAN games with friends, in the terminal.
 * `velark-room`: chat, positions and reconnecting without sound, to try the framework.
 
 If in doubt, wear headphones. The README in the package says more.
+
+## New in 0.11.0
+
+* **Be right back.** One press, and your computer writes down what the others say until you return. Then you get a recap with decisions, tasks, questions and what was said to you. It all stays on your computer, everybody sees it, and everybody can say no.
+* **Hear again what the network lost.** The last minute of each speaker can be asked for once more.
+* **How is the connection?** in plain words, and as numbers in the report that you can copy.
+* **Play LAN games together**: share one port with friends, each with an invite that you can take back.
+* **A virtual LAN** in the manner of Hamachi, in the window and as `velark-lan` for the terminal: networks with an invite and a password, addresses that stay, direct ways or through the host, approval, kick and ban. New, and tried between two network namespaces on Linux only. On Windows it needs `wintun.dll` from wintun.net and administrator rights, and was not run with it yet.
+
+Recaps, replay and being away need 0.11.0 on both sides. With older versions a call works as before.
 
 ## New in 0.10.0
 
