@@ -1,7 +1,7 @@
 //! Both sides send checks and answer them independently.
 use crate::usable;
-use ring::hmac;
 use std::{net::SocketAddr, time::Duration};
+use velark_sys::Hmac;
 
 const SOCKETS: usize = 2;
 // Local, public and at most one new port per advertised public IP.
@@ -104,10 +104,10 @@ impl Path {
         }
     }
 
-    fn packet(&self, key: &hmac::Key, header: [u8; 4]) -> Transmit {
+    fn packet(&self, key: &Hmac, header: [u8; 4]) -> Transmit {
         let mut data = [0; 36];
         data[..4].copy_from_slice(&header);
-        data[4..].copy_from_slice(hmac::sign(key, &header).as_ref());
+        data[4..].copy_from_slice(&key.sign(&[&header])[..]);
         Transmit {
             local: self.local,
             to: self.peer,
@@ -118,7 +118,7 @@ impl Path {
 
 /// One attempt. All times are elapsed since the local start of this attempt.
 pub struct Punch {
-    key: hmac::Key,
+    key: Hmac,
     side: u8,
     /// All of our sockets are bound to loopback.
     inside: bool,
@@ -148,7 +148,7 @@ impl Punch {
             }
         }
         let mut punch = Self {
-            key: hmac::Key::new(hmac::HMAC_SHA256, &secret),
+            key: Hmac::new(&secret),
             side: side as u8,
             inside,
             own: own.to_vec(),
@@ -213,7 +213,9 @@ impl Punch {
         if self.now >= DEADLINE || data.len() != 36 || data[1] != (self.side ^ 1) {
             return None;
         }
-        hmac::verify(&self.key, &data[..4], &data[4..]).ok()?;
+        if !self.key.verify(&[&data[..4]], &data[4..]) {
+            return None;
+        }
         let (round, slot) = (usize::from(data[2]), usize::from(data[3]));
         if round >= ROUNDS || slot >= PATHS {
             return None;

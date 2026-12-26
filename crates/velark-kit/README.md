@@ -11,7 +11,7 @@ use velark_kit::{Event, Identity, Limits, Node};
 let (server, client) = (Identity::generate()?, Identity::generate()?);
 let server_key = server.public();
 
-// The engine only accepts keys that it knows in advance.
+// Only the owners of these keys get in. `allow` and `revoke` change them later.
 let allowed = vec![client.public()];
 let mut host = Node::listen("127.0.0.1:0".parse()?, server, allowed, Limits::default()).await?;
 
@@ -76,7 +76,7 @@ loop {
 
 * **Bit rate.** `Stream::bitrate` is what the way to the server and on to the listeners can carry, between `Limits::video_floor` and `video_ceiling` (0.1 and 8 Mbit/s; it starts at 1 Mbit/s). It falls fast and rises slowly, about 8 % a second. The slowest fifth of the listeners is left out, see [the design](../../docs/framework.md#bit-rate). The server has to be new enough, else only the way to the server counts.
 * **Frames that build on others.** Send them with `push_video` and nobody is shown a delta frame whose reference is missing. Answer `KeyFrameWanted` with a key frame. Plain `push` works as before.
-* **Quality.** `Node::quality(peer)`, or `server_quality` on a client, gives round trip, its variation, loss and drops of the last five seconds, and a grade: good, fair or poor. `Event::Quality` says when the grade changes. Loss is of what this side sends, so a client that only watches learns little from it.
+* **Quality.** `Node::quality(peer)`, or `server_quality` on a client, gives round trip, its variation, loss and drops of the last five seconds, and a grade: good, fair or poor. `Event::Quality` says when the grade changes. Loss is of what this side sends, so a client that only watches learns little from it. `stats` and `server_stats` give the engine's counters behind it.
 * **Incoming streams.** `room.stream_stats(member, stream)` counts frames played, late, lost and held back, and gives the delay of the jitter buffer.
 
 ## Files, pictures and everything else that is large
@@ -180,9 +180,36 @@ loop {
 * The server sees a newcomer and decides again. If it has not noticed the loss yet, the old member is still there for a while.
 * Streams and pipes are not opened again.
 
+## Who may connect
+
+`Node::listen` takes the keys that a server admits. `Node::allow` and `Node::revoke` change them while it runs.
+
+* **To shut somebody out**, `revoke(key, code)`. All sessions with that key end at once and hear `code`, so their clients do not dial again. `disconnect` only ends one session, and its owner may come back.
+* **To replace a key**, for example of a lost device: `allow` the new one, let the client connect with it, then `revoke` the old one. Nobody else notices.
+* The node keeps no list on disk. Give the next `listen` the keys that are still good.
+* With `Limits::strangers` above 0 a revoked key can return as a stranger. Look at the key in `Event::Connected` there.
+* The key of the server itself cannot change while it runs, and clients accept only the one that they know. Tell them the new one beforehand, and start a node with it.
+
+`tests/keys.rs` does the first two with a room under traffic.
+
 ## What to expect
 
 It has the limits of the engine: experimental, unaudited, and never tested on a real network.
+
+One server uses one thread. This is what it carried over loopback, with everybody talking in rooms of 8, a call a second from each client, and 20 changing values per room. "Before" is the same code without collecting what a busy server has for one client into shared datagrams ([#213](https://github.com/YVL113/velark/pull/213)). Medians of five runs each:
+
+| Clients | | voice missing | voice, p99 | calls, p50 / p99 | server CPU, of one core |
+|--:|---|--:|--:|--:|--:|
+| 64 | before | 0 % | 12.7 ms | 0.6 / 1.6 ms | 23 % |
+| | now | 0 % | 13.0 ms | 0.6 / 1.4 ms | 20 % |
+| 256 | before | 0 % | 12.7 ms | 2.3 / 13.4 ms | 84 % |
+| | now | 0 % | 12.7 ms | 1.3 / 6.2 ms | 80 % |
+| 384 | before | 20 % | 298 ms | 2.6 / 3.7 s | 92 % |
+| | now | 0 % | 18 ms | 6.4 / 16.0 ms | 90 % |
+| 512 | before | 44 % | 585 ms | 2.4 / 4.3 s | 91 % |
+| | now | 0.03 % | 164 ms | 2.8 / 4.0 s | 89 % |
+
+So 384 clients were fine and 512 are too many. The machine was a desktop PC with 8 cores (16 threads) and Windows 11. The clients ran on it too, and loopback loses and delays nothing, so a real network will give other numbers. `cargo run --release -p velark-kit --example load` measures yours.
 
 ## For those who build the parts
 

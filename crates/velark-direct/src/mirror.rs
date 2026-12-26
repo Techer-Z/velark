@@ -1,22 +1,22 @@
 //! The application already has a validated server path for signalling.
 use crate::usable;
-use ring::hmac;
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     time::Duration,
 };
+use velark_sys::Hmac;
 
 const QUERY: u8 = 0x51;
 const ANSWER: u8 = 0x52;
 const LIFETIME: u64 = 10;
 
 /// Stateless discovery on the server's existing UDP socket.
-pub struct Mirror(hmac::Key);
+pub struct Mirror(Hmac);
 
 impl Mirror {
     /// Use a fresh random server-only key and seconds since server start.
     pub fn new(key: [u8; 32]) -> Self {
-        Self(hmac::Key::new(hmac::HMAC_SHA256, &key))
+        Self(Hmac::new(&key))
     }
 
     /// Issue a query for a return address already validated by the transport.
@@ -28,7 +28,7 @@ impl Mirror {
         let mut query = [0; 41];
         query[0] = QUERY;
         query[1..9].copy_from_slice(&now.as_secs().to_be_bytes());
-        let tag = hmac::sign(&self.0, &binding(&query, validated));
+        let tag = self.0.sign(&[&binding(&query, validated)]);
         query[9..].copy_from_slice(tag.as_ref());
         Some(query)
     }
@@ -40,7 +40,9 @@ impl Mirror {
         if query[0] != QUERY || !usable(from) || now.as_secs().checked_sub(issued)? >= LIFETIME {
             return None;
         }
-        hmac::verify(&self.0, &binding(query, from), &query[9..]).ok()?;
+        if !self.0.verify(&[&binding(query, from)], &query[9..]) {
+            return None;
+        }
         let mut reply = [0; 36];
         reply[0] = ANSWER;
         reply[1..17].copy_from_slice(&query[9..25]);

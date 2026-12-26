@@ -153,6 +153,10 @@ impl Shield {
         self.cover = Cover::default();
         self.messages = 0;
     }
+    /// Bytes of small frames that the sum over the packet being written can still take.
+    pub fn room(&self) -> usize {
+        MAX_COVERED - self.staged.len()
+    }
     /// The packet being written holds this small frame.
     pub fn stage(&mut self, frame: &[u8], cover: &Cover) -> bool {
         if self.staged.len() + frame.len() > MAX_COVERED {
@@ -543,6 +547,35 @@ impl Rebuild {
     }
 }
 const _: () = assert!(MAX_SUM < 1 << 15 && F_REPAIR == 7);
+
+#[cfg(test)]
+impl Shield {
+    pub fn check(&self) {
+        assert!(self.kept.len() <= COVERED && self.spare.len() <= SPARE);
+        assert!((0.0..=MAX_DEBT).contains(&self.debt));
+    }
+}
+#[cfg(test)]
+impl Rebuild {
+    pub fn check(&self) {
+        assert!(self.known.len() <= KEPT && self.rows.len() <= MAX_ROWS);
+        assert!(self.known.iter().all(|k| k.1.len() <= MAX_SUM));
+        assert!(self.rows.iter().all(|r| r.data.len() <= MAX_SUM));
+    }
+}
+/// A sum over packet `pn` alone, which hands `frames` to a receiver that misses it.
+#[cfg(test)]
+pub(crate) fn forged_sum(row: u8, pn: u64, back: u8, frames: &[u8], w: &mut Writer<'_>) {
+    let len = 2 + frames.len();
+    if len > MAX_SUM || w.room() < 16 + len {
+        return;
+    }
+    Repair::write_head(row, back, 1, len, w);
+    let start = w.at;
+    w.buf[start..start + len].fill(0);
+    w.at += len;
+    add_source(&mut w.buf[start..start + len], factor(row, pn), frames);
+}
 
 #[cfg(test)]
 pub(crate) mod tests {

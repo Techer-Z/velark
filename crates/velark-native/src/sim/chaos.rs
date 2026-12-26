@@ -25,7 +25,10 @@ impl Pick {
     }
     fn channel(&mut self, id: u8) -> ChannelConfig {
         let window = self.of(&[4, 32, 256]);
-        let reliable = ChannelConfig::reliable(id).window(window);
+        let reliable = ChannelConfig::reliable(id)
+            .window(window)
+            .accept(self.of(&[0, 100, 1000]))
+            .ordered(self.below(2) == 0);
         let kinds = [
             ChannelConfig::unordered(id),
             ChannelConfig::latest(id),
@@ -80,6 +83,14 @@ fn session(seed: u64) -> Result<(), String> {
             net.conn(0).path_changed(now, pick.below(2) == 0);
             net.flush(0);
         }
+        // A window changes at any time, up to what the peer accepts.
+        let channel = &channels[pick.below(count.into()) as usize];
+        if channel.mode == Mode::Reliable {
+            let most = channel.window.max(channel.accept) as u64;
+            let segments = 1 + pick.below(most) as usize;
+            net.conn(pick.below(2) as usize)
+                .set_window(channel.id, segments);
+        }
         let every = pick.of(&[1, 5, 20, 200]);
         for tick in 0..200 + pick.below(2500) {
             if tick % every == 0 {
@@ -97,6 +108,13 @@ fn session(seed: u64) -> Result<(), String> {
 
     // On a good path everything has to come to an end. Then the session may time out.
     net.link = Link::clean(10 * MS);
+    for (end, c) in [0, 1]
+        .into_iter()
+        .flat_map(|e| channels.iter().map(move |c| (e, c)))
+    {
+        // With a window of one, thousands of small messages would take minutes.
+        net.conn(end).set_window(c.id, c.window.max(c.accept));
+    }
     if net.run(net.now + MS * 10_000).is_ok() {
         for end in [0, 1] {
             let stats = net.conn(end).stats();
@@ -119,14 +137,22 @@ fn session(seed: u64) -> Result<(), String> {
         let channel = &channels[usize::from(*id) - 1];
         let got = net.inbox[end ^ 1].iter().filter(|m| m.channel == *id);
         let got: Vec<_> = got.map(|m| (m.number, m.len)).collect();
-        judge(channel.mode, sent, got).map_err(|e| format!("{channel:?} {e}"))?;
+        judge(channel, sent, got).map_err(|e| format!("{channel:?} {e}"))?;
     }
     Ok(())
 }
 fn died(net: &Net, e: &Fatal) -> String {
     format!("died after {:?}: {e:?}", net.now - net.start)
 }
-fn judge(mode: Mode, sent: &[(u32, usize)], got: Vec<(u32, usize)>) -> Result<(), String> {
+fn judge(
+    channel: &ChannelConfig,
+    sent: &[(u32, usize)],
+    mut got: Vec<(u32, usize)>,
+) -> Result<(), String> {
+    let mode = channel.mode;
+    if !channel.ordered {
+        got.sort_unstable();
+    }
     if mode == Mode::Reliable && got != sent {
         return Err(format!("delivered {} of {}", got.len(), sent.len()));
     }

@@ -14,7 +14,7 @@ use std::{
 use tokio::sync::{mpsc, oneshot};
 
 /// Requests of the application that may wait for the task.
-const COMMANDS: usize = 256;
+pub(crate) const COMMANDS: usize = 256;
 
 pub(crate) type Command = Box<dyn FnOnce(&mut Hub) + Send>;
 
