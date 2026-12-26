@@ -381,6 +381,11 @@ impl Room {
         self.run(move |rooms, id, out| rooms.kick(id, member, code, out))
             .await
     }
+    /// Who is in the room, in order, ourselves included. On a client this can be ahead of
+    /// the `MemberJoined` and `MemberLeft` that still wait.
+    pub async fn members(&self) -> Result<Vec<MemberId>, RoomError> {
+        self.run(|rooms, id, _| rooms.members(id)).await
+    }
     /// Client only: the id that the server gave us.
     pub async fn me(&self) -> Result<MemberId, RoomError> {
         self.run(|rooms, id, _| rooms.me(id)).await
@@ -937,6 +942,17 @@ impl Rooms {
     }
 
     // ---- messages of our application ----
+
+    fn members(&self, id: RoomId) -> Result<Vec<MemberId>, RoomError> {
+        if self.role == Role::Server {
+            let room = self.server.rooms.get(&id).ok_or(RoomError::Gone)?;
+            return Ok(room.members.keys().copied().collect());
+        }
+        let room = self.client.rooms.get(&id).ok_or(RoomError::Gone)?;
+        let mut all = room.others.clone();
+        all.insert(room.me);
+        Ok(all.into_iter().collect())
+    }
 
     /// Send to some members of a room, to all of them or to none.
     fn relay(
@@ -1565,6 +1581,29 @@ mod tests {
             _ => None,
         };
         events.iter().filter_map(message).collect()
+    }
+    #[test]
+    fn both_sides_name_the_same_members() {
+        let mut w = world(3, 3, Link::good());
+        let ids: Vec<_> = (1..4).map(|i| enter(&mut w, i, "a")).collect();
+        let room = ids[0].0;
+        let all: Vec<_> = ids.iter().map(|i| i.1).collect();
+        for node in 0..4 {
+            assert_eq!(
+                with(&mut w, node, |r, _| r.members(room)).as_ref(),
+                Ok(&all)
+            );
+        }
+        with(&mut w, 1, |r, out| r.leave(room, None, out)).unwrap();
+        settle(&mut w);
+        assert_eq!(
+            with(&mut w, 1, |r, _| r.members(room)),
+            Err(RoomError::Gone)
+        );
+        for node in [0, 2, 3] {
+            let left = with(&mut w, node, |r, _| r.members(room)).unwrap();
+            assert_eq!(left, all[1..]);
+        }
     }
     fn server_members(w: &mut World, id: RoomId) -> Vec<u32> {
         with(w, 0, |r, _| {
