@@ -866,6 +866,12 @@ impl Recovery {
     fn grow(&mut self, now: Instant, bytes: u64) {
         let least = self.recent.iter().min().copied().unwrap_or_default();
         let queue = least.saturating_sub(self.min_rtt.0);
+        // Few packets show the jitter rather than the queue. More of them also see the least
+        // delay, and with this allowance they would fill the queue.
+        let noise = match self.window < 2 * MIN_WINDOW {
+            true => self.reorder / 2,
+            false => Duration::ZERO,
+        };
         if self.window < self.threshold {
             // Doubling overshoots, so leave slow start at the first sign of a queue.
             let hint = QUEUE_EVIDENCE.max(self.min_rtt.0 / 8);
@@ -873,7 +879,7 @@ impl Recovery {
                 self.threshold = self.window;
             }
             self.window += bytes;
-        } else if queue <= DELAY_TARGET + self.reorder / 2 || self.contended.is_some() {
+        } else if queue <= DELAY_TARGET + noise || self.contended.is_some() {
             // Matches the average rate of a sender that halves and adds one packet.
             let (earned, price) = (MTU * bytes * 53 + self.unspent, 100 * self.window);
             self.window += earned / price;
@@ -1676,7 +1682,7 @@ mod tests {
                     .unwrap();
             }
         }
-        assert!(r.window > 2 * MIN_WINDOW, "{}", r.window);
+        assert!(r.window >= 2 * MIN_WINDOW, "{}", r.window);
     }
 
     #[test]
