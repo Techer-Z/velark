@@ -496,10 +496,10 @@ packet. Long-term private keys, the OS random source and both hosts are trusted.
   but an attacker who steals a live secret can follow the session. Reconnect to
   get fresh Diffie-Hellman keys.
 * `ring` does not promise to erase expanded AES keys from memory.
-* The handshake (X25519, ChaCha20-Poly1305, BLAKE2s) is our own code. It passes the
-  published examples, agrees with `ring` and completes handshakes with `snow`, but
-  nobody independent has reviewed it, and that it runs in constant time is by
-  construction, not measured.
+* The handshake (X25519, ChaCha20-Poly1305, BLAKE2s) and the key derivation (SHA-256, HMAC,
+  HKDF) are our own code. They pass the published examples and agree with `ring`, and the
+  handshake completes with `snow`, but nobody independent has reviewed them, and that they
+  run in constant time is by construction, not measured.
 * Session ids and packet numbers are in the clear, so an observer can link
   packets, count them and see timing and sizes. `Config::padding` hides the length of
   messages, but not when they are sent, how many share a packet or how long pauses are.

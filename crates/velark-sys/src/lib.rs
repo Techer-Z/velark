@@ -4,8 +4,10 @@
 //! it. Everything it exports is safe to call. It declares the few system calls it needs
 //! itself and depends on no other crate.
 mod erase;
+mod random;
 mod timer;
 pub mod udp;
 
 pub use erase::{Zeroize, Zeroizing};
-pub use timer::FineTimer;
+pub use random::random;
+pub use timer::{FineTimer, wait_readable};
