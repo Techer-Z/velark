@@ -12,8 +12,13 @@ ways. Halves of a segment travel to `Endpoint` only: it cuts them after a path
 stops carrying larger datagrams, which the in-memory harness cannot bring about,
 so the client's side of that is checked against itself.
 
-Tests use the base datagram size, turn off repair and end before periodic packet
-skips. They omit early data, migration, congestion control and socket I/O.
+Parity and sums repair dropped packets in both directions, and REBUILT stops the
+retransmission. For the server to use them, the tests simulate a 40 ms round trip,
+a 30 ms deadline and regular loss. Its sums had two-byte masks only, so the client
+reads eight-byte ones only from itself.
+
+Tests use the base datagram size and ignore periodic packet skips. They omit early
+data, migration, congestion control and socket I/O.
 
 ## Fixed vectors
 
@@ -29,6 +34,14 @@ engine API for setting keys is needed.
   and final handshake hash, independent of INIT. Each following row gives the
   full packet number, plaintext frames and sealed packet in hex. The receiver
   id is `74657374`. Both codecs seal and open each row in order.
+* [parity.txt](vectors/parity.txt) gives the length of the last of four fragments
+  of unordered message 0, then the byte that fills each. A row is the parity row,
+  the frame header, and the parity byte up to that length and after it.
+* [sum.txt](vectors/sum.txt) has three packet numbers with one small frame each,
+  then two SUM frames over the first and third, one with each mask length.
+
+The client computes both and `Endpoint` rebuilds from them. The native codec only
+reads the frames.
 
 ## What the first implementation needed clarified
 
@@ -51,3 +64,8 @@ engine API for setting keys is needed.
   the replay window rather than 16320.
 * All fragments share a message number. A half header precedes the length. At
   1200 bytes segments are cut at 1120, although they may hold 1400.
+* The sum factor overflowed for rows of 128 and more: the high bit only selects
+  the mask length. Mask and REBUILT bit order, what the distance counts from and
+  the form of the symbol's length were missing.
+* A sum over its own carrier is not excluded by the frame layout. `Endpoint`
+  ends the session for one whose carrier has no small frames.

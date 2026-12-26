@@ -4,6 +4,7 @@ use std::time::Duration;
 use ring::{aead, hmac};
 
 use super::message::{Channels, FRAGMENT};
+use super::repair::{self, SYMBOL, Sums};
 
 pub(super) type Bytes = Vec<u8>;
 type Key = [u8; 32];
@@ -184,7 +185,10 @@ pub(super) struct Client {
     packets: Window,
     /// Unacknowledged reliable frames and the packets that carried each.
     pending: Vec<(Window, Bytes)>,
-    channels: Channels,
+    pub channels: Channels,
+    sums: Sums,
+    /// Rebuilt packets still to be reported.
+    rebuilt: Vec<u64>,
     closed: bool,
 }
 
@@ -194,6 +198,10 @@ pub(super) struct Delivery {
     pub messages: Vec<(u8, Bytes)>,
     pub close: Option<u16>,
     pub ack: bool,
+    /// Message frames in the datagram itself.
+    pub data: usize,
+    /// Packets rebuilt from sums.
+    pub rebuilt: Vec<u64>,
 }
 
 impl Client {
@@ -202,6 +210,11 @@ impl Client {
         self.tx = self.tx.next();
         self.gap = self.next..self.tx.epoch * EPOCH;
         self.next = self.gap.end;
+    }
+
+    /// The number that the next packet gets.
+    pub fn next_pn(&self) -> u64 {
+        self.next
     }
 
     /// Assign the next packet number and authenticate the complete header.
@@ -228,9 +241,26 @@ impl Client {
         header
     }
 
+    /// A packet with `frames` and a sum over earlier packets' small frames.
+    pub fn packet_with_sum(&mut self, row: u8, packets: &[(u64, &[u8])], frames: &[u8]) -> Bytes {
+        let pn = self.next;
+        self.seal(&[frames, &repair::sum(row, pn, packets)].concat())
+    }
+
     /// Report received packets immediately, optionally forcing a full ACK.
     pub fn acknowledge(&mut self, long: bool) -> Bytes {
-        self.seal(&self.packets.ack(long).unwrap())
+        let mut frames = self.packets.ack(long).unwrap();
+        if let Some(&newest) = self.rebuilt.iter().max() {
+            let bitmap = self
+                .rebuilt
+                .drain(..)
+                .filter(|pn| newest - pn < 16)
+                .fold(0u16, |bits, pn| bits | 1 << (newest - pn));
+            frames.push(8);
+            frames.extend((newest as u16).to_be_bytes());
+            frames.extend(bitmap.to_be_bytes());
+        }
+        self.seal(&frames)
     }
 
     /// Send a message that fits one packet.
@@ -315,14 +345,16 @@ impl Client {
             self.previous = Some((old, now.saturating_add(Duration::from_secs(3))));
         }
         self.packets.insert(pn);
-        let result = self.frames(plain, self.packets.expected() - pn > 32);
+        let result = self.frames(pn, plain, self.packets.expected() - pn > 32);
         self.closed = result.as_ref().is_none_or(|r| r.close.is_some());
         result
     }
 
-    fn frames(&mut self, mut input: &[u8], outdated: bool) -> Option<Delivery> {
+    fn frames(&mut self, pn: u64, mut input: &[u8], outdated: bool) -> Option<Delivery> {
         let mut out = Delivery::default();
+        let mut small = Bytes::new();
         while !input.is_empty() {
+            let start = input;
             let [kind] = take(&mut input)?;
             match kind {
                 1 | 6 => out.ack = true,
@@ -333,12 +365,49 @@ impl Client {
                 3 | 0x40..=0x43 => self.read_ack(kind, &mut input, outdated)?,
                 0x10..=0x3f | 0x50..=0x6f => {
                     out.ack = true;
-                    self.channels.receive(kind, &mut input, &mut out.messages)?;
+                    out.data += 1;
+                    let covered = self.channels.receive(kind, &mut input, &mut out.messages)?;
+                    let frame = &start[..start.len() - input.len()];
+                    if covered && small.len() + frame.len() <= SYMBOL {
+                        small.extend(frame);
+                    }
                 }
+                7 => {
+                    out.ack = true;
+                    self.sums.read(pn, &mut input)?;
+                }
+                8 => self.read_rebuilt(&mut input)?,
                 _ => return None,
             }
         }
+        self.sums.keep(pn, &small);
+        for (pn, frames) in self.sums.solve()? {
+            let mut input = &frames[..];
+            while !input.is_empty() {
+                let [kind @ (0x10..=0x3f | 0x50..=0x6f)] = take(&mut input)? else {
+                    return None;
+                };
+                self.channels.receive(kind, &mut input, &mut out.messages)?;
+            }
+            self.rebuilt.push(pn);
+            out.rebuilt.push(pn);
+        }
         Some(out)
+    }
+
+    /// The peer rebuilt these packets, so what they carried needs no repeat.
+    fn read_rebuilt(&mut self, input: &mut &[u8]) -> Option<()> {
+        let low = u16::from_be_bytes(take(input)?);
+        let bitmap = u16::from_be_bytes(take(input)?);
+        let last = self.next.checked_sub(1)?;
+        let newest = last.checked_sub(u64::from((last as u16).wrapping_sub(low)))?;
+        self.pending.retain(|(copies, _)| {
+            !(0..16).any(|i| {
+                let pn = newest.checked_sub(i);
+                bitmap & (1 << i) != 0 && pn.is_some_and(|pn| copies.0.contains(&pn))
+            })
+        });
+        Some(())
     }
 
     fn read_ack(&mut self, kind: u8, input: &mut &[u8], outdated: bool) -> Option<()> {
@@ -412,19 +481,19 @@ fn bounded_frames() {
         &[0x3c, 3, 0, 0, 0, 4, 96],
         &[0x40, 0, 0, 0, 0],
     ] {
-        assert!(client.frames(bad, false).is_none());
+        assert!(client.frames(0, bad, false).is_none());
     }
     let mut data = vec![0x19, 1, 0, 0, 0x80, 128];
     data.extend([7; 128]);
     data.extend([0x28, 2, 0, 1, 9]);
     assert_eq!(
-        client.frames(&data, false).unwrap().messages,
+        client.frames(0, &data, false).unwrap().messages,
         [(1, vec![7; 128]), (2, vec![9])]
     );
-    assert!(client.frames(&data, false).unwrap().messages.is_empty());
+    assert!(client.frames(0, &data, false).unwrap().messages.is_empty());
     assert!(
         client
-            .frames(&[0x28, 2, 0, 0, 8], false)
+            .frames(0, &[0x28, 2, 0, 0, 8], false)
             .unwrap()
             .messages
             .is_empty()
@@ -438,7 +507,7 @@ fn ack_holes_and_truncation() {
     client.seal(&[1]);
     assert!(
         client
-            .frames(&[3, 0, 0, 0, 1, 0, 0, 0, 0, 255], false)
+            .frames(0, &[3, 0, 0, 0, 1, 0, 0, 0, 0, 255], false)
             .is_none()
     );
     let mut window = Window::default();
@@ -446,14 +515,14 @@ fn ack_holes_and_truncation() {
     for long in [false, true] {
         let frame = window.ack(long).unwrap();
         for n in 1..frame.len() {
-            assert!(client.frames(&frame[..n], false).is_none());
+            assert!(client.frames(0, &frame[..n], false).is_none());
         }
-        assert!(!client.frames(&frame, false).unwrap().ack);
+        assert!(!client.frames(0, &frame, false).unwrap().ack);
         assert!(client.pending.len() == 1);
     }
     client.retry().unwrap();
     window.insert(0);
-    client.frames(&window.ack(true).unwrap(), false).unwrap();
+    client.frames(0, &window.ack(true).unwrap(), false).unwrap();
     assert!(client.pending.is_empty());
 }
 
@@ -516,9 +585,9 @@ fn counter_boundaries() {
     c.rotate();
     c.seal(&[1]);
     let ack = [0x40, 0, 1, 0, 0, 1];
-    c.frames(&ack, true).unwrap();
+    c.frames(0, &ack, true).unwrap();
     assert!(c.pending.len() == 1);
-    c.frames(&ack, false).unwrap();
+    c.frames(0, &ack, false).unwrap();
     assert!(c.pending.is_empty());
     assert_eq!(c.confirmed, 2);
 }

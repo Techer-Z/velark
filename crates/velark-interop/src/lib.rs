@@ -6,4 +6,6 @@ mod client;
 mod endpoint;
 mod fragments;
 mod message;
+mod repair;
+mod repairing;
 mod vectors;

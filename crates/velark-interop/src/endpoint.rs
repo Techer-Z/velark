@@ -13,6 +13,19 @@ pub(super) struct Server {
 
 impl Server {
     pub fn connect(cookie: bool) -> (Self, Client) {
+        let channels = vec![
+            ChannelConfig::unordered(1).repair(false),
+            ChannelConfig::latest(2).repair(false),
+            ChannelConfig::reliable(3).window(64).repair(false),
+            ChannelConfig::reliable(4)
+                .ordered(false)
+                .window(64)
+                .repair(false),
+        ];
+        Self::with(channels, cookie)
+    }
+
+    pub fn with(channels: Vec<ChannelConfig>, cookie: bool) -> (Self, Client) {
         let now = Instant::now();
         let identity = Identity::from_private([33; 32]);
         let mut dial = Dial::new(identity.public());
@@ -27,15 +40,6 @@ impl Server {
         init.resize(1200, 0);
         assert_eq!(dial.init.as_slice(), init);
 
-        let channels = vec![
-            ChannelConfig::unordered(1).repair(false),
-            ChannelConfig::latest(2).repair(false),
-            ChannelConfig::reliable(3).window(64).repair(false),
-            ChannelConfig::reliable(4)
-                .ordered(false)
-                .window(64)
-                .repair(false),
-        ];
         let mut config =
             Config::new(identity, channels).allow(Identity::from_private(PRIVATE).public());
         if cookie {

@@ -363,7 +363,8 @@ for as long as a message is useful. That is `max_age`, or 500 ms without one.
   more than it has fragments. They form a systematic Reed-Solomon code over GF(2^8)
   with polynomial `11d`. Row `r` weights fragment `i` with the scaled Cauchy coefficient
   `(255 XOR i) / ((255 - r) XOR i)`, so row 0 is a plain XOR. The last fragment is
-  padded with zeros. Any `count` of the frames rebuild the message.
+  padded with zeros. Rows count from 0, and each frame carries the message number. Any
+  `count` of the frames, fragments or parity, rebuild the message.
 * **Sums.** Small frames, meaning whole messages or segments of up to 300 bytes, are
   protected together, see below.
 The sender chooses the amount of parity from measured loss, burst length and round-trip
@@ -384,18 +385,22 @@ A copy of a small message repairs only that message. A sum repairs whichever of 
 packets was lost, and it is no longer than the small frames of the largest of them.
 
 * The source symbol of a packet is the concatenation of its small frames, in order, as
-  far as they fit into 640 bytes. A frame that does not fit is skipped. A length of two
-  bytes goes in front, and zeros fill it up to the longest symbol in the sum.
+  far as they fit into 640 bytes, each exactly as encoded in the packet. A frame that does
+  not fit is skipped. The 300 bytes above count payload only. The total length goes in
+  front as a plain two-byte integer, and zeros fill it up to the longest symbol in the sum.
 * A sum is `Σ f(row, p) · symbol(p)` over GF(2^8) with the polynomial above, where `p` is
-  the packet number and `f(row, p) = 1 / ((128 + row) XOR (p mod 128))`. That is a Cauchy
-  matrix, so any `n` sums over the same packets rebuild any `n` of them. The mask names
-  the packets.
+  the packet number and `f(row, p) = 1 / ((128 + (row mod 128)) XOR (p mod 128))`. That is
+  a Cauchy matrix, so any `n` sums over the same packets rebuild any `n` of them.
+* The newest packet of a sum is the carrier's number minus the distance. Bit `i` of the
+  mask, a big-endian integer, names the packet `newest - i`. A sender only names packets
+  sent before the carrier.
 * A receiver starts to keep small frames when the first sum arrives: those of 64 packets.
   It solves for the missing ones as sums and packets arrive. It holds at most 16 unsolved
   sums with at most 32 unknown packets each, and takes at most 3 sums per packet.
 * A rebuilt symbol may hold nothing but message frames. They pass through the same
   duplicate detection as any other, so a packet that was only late delivers nothing twice.
-* Rebuilt packets are not acknowledged but reported in REBUILT. The sender then does not
+* Rebuilt packets are not acknowledged but reported in REBUILT: bit `i` of its big-endian
+  bitmap stands for the packet `i` before the newest one. The sender then does not
   send their messages again, but still treats the packet as lost for congestion control.
 
 Sums ride in packets that leave anyway if there is room. The sender chooses their number:
