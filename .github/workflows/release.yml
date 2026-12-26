@@ -79,11 +79,12 @@ jobs:
       - run: cargo +stable build --locked --release -p velark-kit --example room
       - name: See that they run
         run: |
-          target/release/velark-app --version | grep -q "velark-app"
-          target/release/velark-voice | grep -q "velark-voice host"
+          # Not grep -q: it leaves at the first match, and what still prints then fails.
+          target/release/velark-app --version | grep "velark-app" > /dev/null
+          target/release/velark-voice | grep "velark-voice host" > /dev/null
           target/release/examples/room selftest
-          target/release/velark-share --help | grep -q "velark-share"
-          target/release/velark-lan --help | grep -q "velark-lan"
+          target/release/velark-share --help | grep "velark-share" > /dev/null
+          target/release/velark-lan --help | grep "velark-lan" > /dev/null
       - name: See that they need no runtime
         if: runner.os == 'Windows'
         run: |
