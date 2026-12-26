@@ -37,6 +37,7 @@ test = true
 
 [[test]]
 name = "ipv6"
+name = "path"
 required-features = ["tokio"]
 
 [[test]]
