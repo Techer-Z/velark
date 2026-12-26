@@ -264,21 +264,22 @@ at 5 % loss.
 ### What this shows
 
 * **velark-native kept every class usable on every path with a limit**: presses all arrived,
-  at least 99.4 % of video frames were in time, and so were at least 99.5 % of positions, except
-  while the rate dropped (96.3 %, the queue overflows then).
+  at least 99.4 % of video frames were in time in every run, and at least 98.9 % of positions,
+  except where the rate dropped (96.3 % in the median run, the queue overflows then).
 * **The file does not starve it, or the others starve the file.** With up to 5 % loss or with
   jitter it moved 1.8 to 2.1 MB/s of the 2.25 left by video, 1.6 where the rate dropped for 5 s.
-* **Quinn with Cubic is level or close without random loss** (on the clean path and the dip,
-  where its file is as fast). Under loss Cubic backs off: at 1 % the file gets 0.17 MB/s, at 5 %
+* **Quinn with Cubic is close on the clean path**, and its file is as fast through the drop in
+  rate, though only 72 % of positions are in time there. Under random loss Cubic backs off: at 1 % the file gets 0.17 MB/s, at 5 %
   none, and 19 % of the video is in time. That is what Cubic does with random loss, not a fault
   in the mapping.
-* **Quinn with BBR keeps the file moving under loss**, at up to 2.1 times velark-native's bytes on
+* **Quinn with BBR keeps the file moving under loss**, at up to 2.3 times velark-native's bytes on
   the wire here, and loses a third or more of the video on most paths with a limit, also without
   any loss.
 * **Positions and presses are not held up by the file** in velark-native: their ages stay near
   those of the path plus the queue that the file builds.
 * **Where velark-native is behind**: without a limit its file was slower in the median (262
-  against 286 MB/s, figures that mostly measure the relay). With jitter its positions are older
+  against 286 MB/s, figures that mostly measure the relay). Through the drop in rate it loses
+  more positions (21 of 1080 against 2 with Cubic, whose positions arrive late instead). With jitter its positions are older
   than Quinn's with Cubic (54 against 35 ms at the median), because Cubic sends almost nothing
   there and leaves the queue empty. At 1 % loss Quinn with BBR moved the file faster (2.12 against
   1.85 MB/s), for twice the bytes.
