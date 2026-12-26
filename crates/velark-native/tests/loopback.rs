@@ -76,6 +76,31 @@ fn blocking_sockets_echo_every_mode() {
     thread.join().unwrap();
 }
 
+/// An application that queues, sleeps and queues again, like a game with its ticks.
+#[tokio::test]
+async fn queued_messages_do_not_make_the_path_look_slow() {
+    let any = "127.0.0.1:0".parse().unwrap();
+    let (c, s) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+    let channels = || vec![ChannelConfig::reliable(1)];
+    let config = Config::new(s.clone(), channels()).allow(c.public());
+    let mut server = AsyncSocket::listen(any, config).await.unwrap();
+    let at = server.local_addr().unwrap();
+    tokio::spawn(async move { while server.recv(|_| {}).await.is_ok() {} });
+    let config = Config::new(c, channels());
+    let connecting = AsyncSocket::connect(any, at, s.public(), config);
+    let (mut client, id) = connecting.await.unwrap();
+    for _ in 0..10 {
+        client.flush().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        client.queue(id, 1, b"tick").unwrap();
+        while client.endpoint().stats(id).unwrap().queued_bytes > 0 {
+            client.recv(|_| {}).await.unwrap();
+        }
+    }
+    let rtt = client.endpoint().stats(id).unwrap().smoothed_rtt.unwrap();
+    assert!(rtt < Duration::from_millis(40), "{rtt:?}");
+}
+
 #[tokio::test]
 async fn tokio_sockets_move_bulk_and_interactive_data() {
     let (c, s) = configs();
@@ -264,9 +289,11 @@ async fn drivers_send_with_the_handshake() {
 }
 
 /// Bulk data finds the largest datagram, also again on a new socket.
+/// The end of each message goes out in a datagram that is mostly empty, so the average is less
+/// than the largest, but more than the next smaller size could give.
 #[tokio::test]
 async fn bulk_grows_its_datagrams() {
-    for (largest, average) in [(1200, 1000), (1452, 1300), (8952, 4000)] {
+    for (largest, average) in [(1200, 1000), (1452, 1200), (8952, 4000)] {
         let (mut c, s) = configs();
         c.max_datagram = largest;
         let key = s.identity.public();
@@ -294,14 +321,27 @@ async fn bulk_grows_its_datagrams() {
             stats.packets_sent - stats.packets_lost
         };
         let mut sent = 0;
-        for round in 1..=2 {
-            let before = arrived(&mut client);
-            while sent < round * 200 {
+        for _ in 0..2 {
+            // How long the search takes depends on what else the machine does. What counts is
+            // that it ends with the largest, and that this one is used.
+            let started = std::time::Instant::now();
+            let (mut before, mut counted) = (None, 0);
+            while counted < 200 {
                 if client.send(id, 2, &[sent as u8; 20_000]).await.is_ok() {
                     sent += 1;
+                    counted += usize::from(before.is_some());
                 }
                 let _ = tokio::time::timeout(Duration::from_micros(50), client.recv(|_| {})).await;
+                let size = client.endpoint().stats(id).unwrap().datagram_size;
+                if before.is_none() && size == largest {
+                    while client.endpoint().stats(id).unwrap().bytes_in_flight > 0 {
+                        client.recv(|_| {}).await.unwrap();
+                    }
+                    before = Some(arrived(&mut client));
+                }
+                assert!(started.elapsed().as_secs() < 20, "still {size}");
             }
+            let before = before.unwrap();
             while client.endpoint().stats(id).unwrap().bytes_in_flight > 0 {
                 client.recv(|_| {}).await.unwrap();
             }
@@ -353,4 +393,163 @@ async fn the_end_of_a_session_does_not_wait_for_the_network() {
         .unwrap();
     assert_eq!(ended, Some(CloseReason::Local));
     serve.abort();
+}
+
+#[tokio::test]
+async fn queued_messages_share_a_datagram_and_waiting_ones_are_taken_without_sending() {
+    let (c, s) = configs();
+    let key = s.identity.public();
+    let mut server = AsyncSocket::listen(any(), s).await.unwrap();
+    let to = server.local_addr().unwrap();
+    let serve = tokio::spawn(async move {
+        let mut peer = None;
+        while peer.is_none() {
+            let connected = |e: Event<'_>| {
+                if let Event::Connected { conn, .. } = e {
+                    peer = Some(conn);
+                }
+            };
+            server.recv(connected).await.unwrap();
+        }
+        (server, peer.unwrap())
+    });
+    let (mut client, id) = AsyncSocket::connect(any(), to, key, c).await.unwrap();
+    client.send(id, 3, b"hello").await.unwrap();
+    let (mut server, peer) = serve.await.unwrap();
+    // Take what the handshake and the greeting left behind.
+    while tokio::time::timeout(WAIT, server.recv(|_| {}))
+        .await
+        .is_ok()
+    {}
+    while tokio::time::timeout(WAIT, client.recv(|_| {}))
+        .await
+        .is_ok()
+    {}
+
+    let before = server.endpoint().stats(peer).unwrap().packets_sent;
+    for i in 0..5u8 {
+        server.queue(peer, 3, &[i; 50]).unwrap();
+    }
+    assert_eq!(server.endpoint().stats(peer).unwrap().packets_sent, before);
+    server.flush().await.unwrap();
+    assert_eq!(
+        server.endpoint().stats(peer).unwrap().packets_sent,
+        before + 1
+    );
+
+    // They arrive as separate messages, in one take and without the client sending.
+    let sent = client.endpoint().stats(id).unwrap().packets_sent;
+    let mut got = vec![];
+    for _ in 0..100 {
+        let more = client
+            .try_recv(|e| {
+                if let Event::Message { payload, .. } = e {
+                    got.push(payload[0]);
+                }
+            })
+            .unwrap();
+        if !more {
+            if got.len() == 5 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+    assert_eq!(got, [0, 1, 2, 3, 4]);
+    assert_eq!(client.endpoint().stats(id).unwrap().packets_sent, sent);
+}
+
+/// A connected pair. The server has taken the first message and nothing is left over.
+async fn pair() -> (AsyncSocket, ConnId, AsyncSocket) {
+    let (c, s) = configs();
+    let key = s.identity.public();
+    let mut server = AsyncSocket::listen(any(), s).await.unwrap();
+    let to = server.local_addr().unwrap();
+    let serve = tokio::spawn(async move {
+        let mut greeted = false;
+        while !greeted {
+            let got = |e: Event<'_>| greeted |= matches!(e, Event::Message { .. });
+            server.recv(got).await.unwrap();
+        }
+        server
+    });
+    let (mut client, id) = AsyncSocket::connect(any(), to, key, c).await.unwrap();
+    client.send(id, 3, b"hello").await.unwrap();
+    (client, id, serve.await.unwrap())
+}
+
+#[tokio::test]
+async fn what_was_queued_leaves_before_a_close() {
+    let (mut client, id, mut server) = pair().await;
+    client.queue(id, 2, b"last words").unwrap();
+    client.close(id, 3).await.unwrap();
+    let (mut said, mut ended) = (vec![], false);
+    while !ended {
+        let hear = server.recv(|e| match e {
+            Event::Message { payload, .. } => said.push(payload.to_vec()),
+            Event::Closed { .. } => ended = true,
+            Event::Connected { .. } => {}
+        });
+        tokio::time::timeout(Duration::from_secs(5), hear)
+            .await
+            .expect("not told")
+            .unwrap();
+    }
+    assert_eq!(said, [b"last words"]);
+}
+
+#[tokio::test]
+async fn queued_and_direct_messages_keep_their_order_whatever_is_flushed_when() {
+    let (mut client, id, mut server) = pair().await;
+    let (mut seed, mut sent, mut next) = (7u64, 0u32, 0u32);
+    let done = async {
+        while next < 400 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            // Some larger than a datagram.
+            let size = [4, 100, 1100, 5000][(seed >> 8) as usize % 4];
+            let mut data = vec![0; size];
+            data[..4].copy_from_slice(&sent.to_be_bytes());
+            let taken = match seed % 8 {
+                0..=2 if sent < 400 => Some(client.queue(id, 2, &data)),
+                3 if sent < 400 => Some(client.send(id, 2, &data).await),
+                4 => {
+                    client.flush().await.unwrap();
+                    None
+                }
+                // Nothing flushes what the last round queued but this.
+                _ => {
+                    client.flush().await.unwrap();
+                    let hear = |e: Event<'_>| {
+                        if let Event::Message {
+                            channel: 2,
+                            payload,
+                            ..
+                        } = e
+                        {
+                            assert_eq!(payload[..4], next.to_be_bytes());
+                            next += 1;
+                        }
+                    };
+                    if seed & 64 == 0 {
+                        let _ = server.try_recv(hear).unwrap();
+                        server.flush().await.unwrap();
+                    } else {
+                        let _ =
+                            tokio::time::timeout(Duration::from_millis(2), server.recv(hear)).await;
+                    }
+                    let _ =
+                        tokio::time::timeout(Duration::from_millis(1), client.recv(|_| {})).await;
+                    None
+                }
+            };
+            // A full queue refuses, and then it does not count.
+            if taken.is_some_and(|result| result.is_ok()) {
+                sent += 1;
+            }
+        }
+    };
+    let done = tokio::time::timeout(Duration::from_secs(60), done).await;
+    assert!(done.is_ok(), "{next} of {sent} arrived");
 }

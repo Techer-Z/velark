@@ -1668,7 +1668,10 @@ mod tests {
         let (handle, mut commands) = Handle::new();
         tokio::spawn(async move {
             let mut hub = Hub::new(Role::Server, &Limits::default());
-            hub.with(Instant::now(), |p, _, _| p.state.open(ROOM));
+            hub.with(Instant::now(), |p, _, _| {
+                p.rooms.test_room(ROOM);
+                p.state.open(ROOM);
+            });
             while let Some(command) = commands.recv().await {
                 command(&mut hub);
             }

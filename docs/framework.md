@@ -105,7 +105,8 @@ bytes. A `serde` feature adds typed helpers on top and does not change the forma
 largest room message accepted (4), most calls in flight accepted (2). Peers use the lower
 version and the features both have. Without a common version the session closes with a code
 that says so. Fields that a later version adds at the end are ignored. Feature bit 2 says that
-a node knows pipes and their channel, and bit 3 the same for streams of data, see below. Bit 0,
+a node knows pipes and their channel, and bit 3 the same for streams of data, see below. Bit 1
+says that it takes 512 segments of room messages at once and not only 128. Bit 0,
 video feedback, is for the message kinds `0x44`, `0x45`, `0x4c`, `0x4d` and `0x4e`. A kind that
 a peer does not know ends its session, so it is only sent what it has the bit for. An older
 listener gets chained frames as plain video (`0x4b`), and a client of an older server sends
@@ -318,10 +319,7 @@ state change is offered again.
 
 ## What the engine lacks
 
-1. **Clients unknown in advance.** `Config::allowed_peers` is fixed at the start, so a public
-   server is impossible. It needs `Endpoint::allow` at run time, and an opt-in mode that
-   admits any key into a small, separately limited pool until the application decides.
-2. **Relaying without copies** would help large rooms. Optional.
+1. **Relaying without copies** would help large rooms. Optional.
 
 ## Building it
 

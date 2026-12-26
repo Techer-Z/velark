@@ -9,6 +9,8 @@ const OLDEST: u16 = 1;
 /// Advice on the bit rate of video, frames that say what they need, and asking for key
 /// frames. Messages for these are only sent to a peer that has this bit.
 pub(crate) const VIDEO_FEEDBACK: u32 = 1;
+/// It accepts `MANY` segments of room messages.
+pub(crate) const LONG_WAYS: u32 = 2;
 /// It dials again if the server says that it stops. A node from before takes the code
 /// that says so for a violation, so it is not sent one.
 pub(crate) const REJOINS: u32 = 16;
@@ -19,7 +21,7 @@ pub(crate) const DATA: u32 = 8;
 /// It can be introduced to another client.
 pub(crate) const DIRECT: u32 = 32;
 /// Optional abilities, one bit each.
-const FEATURES: u32 = VIDEO_FEEDBACK | PIPES | DATA | REJOINS | DIRECT;
+const FEATURES: u32 = VIDEO_FEEDBACK | LONG_WAYS | PIPES | DATA | REJOINS | DIRECT;
 /// How long a session may last without agreement.
 pub(crate) const PATIENCE: Duration = Duration::from_secs(10);
 
@@ -38,11 +40,17 @@ pub(crate) const SEEN: u8 = 0x04;
 pub struct Limits {
     /// Sessions at the same time, 1 to 65535.
     pub sessions: usize,
+    /// How long a session lasts without a word from the peer, held to 1 to 60 seconds.
+    pub idle_timeout: Duration,
     /// Sessions at the same time with one key.
     pub sessions_per_key: usize,
     /// How many of the sessions may have keys that the server does not know. The
     /// application tells them from others by the key in `Event::Connected`. 0 admits none.
     pub strangers: usize,
+    /// How many of those may come from one address, or one IPv6 /64. Everybody behind one
+    /// home, school or office router counts together. A higher number lets one host take
+    /// more of `strangers`.
+    pub strangers_per_address: usize,
     /// Largest room message in bytes, at most 64,000.
     pub message: u32,
     /// Calls that one peer may have in flight.
@@ -76,8 +84,10 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             sessions: 1024,
+            idle_timeout: Duration::from_secs(15),
             sessions_per_key: 4,
             strangers: 0,
+            strangers_per_address: 8,
             message: 64_000,
             calls: 64,
             rooms: 8,

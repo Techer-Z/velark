@@ -4,7 +4,7 @@ use crate::{
     calls::Calls,
     direct::{Direct, IntroduceError, write},
     event::{Event, Reason, SHUTDOWN},
-    hello::{Agreed, HELLO, Hello, LOOK, Limits, PATIENCE, REJOINS, SEEN, WELCOME},
+    hello::{Agreed, HELLO, Hello, LONG_WAYS, LOOK, Limits, PATIENCE, REJOINS, SEEN, WELCOME},
     part::{Out, Part, PeerId, Role, RoomId, Violation},
     pipes::Pipes,
     quality::{EVERY, Meters},
@@ -22,10 +22,23 @@ use std::{
 };
 use velark_native::{CloseReason, ConnId, PublicKey, SendError, Stats};
 
+/// See `Hub::much_to_send`. Far below what the engine keeps for one session.
+const MANY_ACTIONS: usize = 64;
+const MUCH_TO_SEND: usize = 64 << 10;
+
+/// Whether messages of these sizes are many, or large.
+fn much(sizes: impl ExactSizeIterator<Item = usize>) -> bool {
+    sizes.len() >= MANY_ACTIONS || sizes.sum::<usize>() >= MUCH_TO_SEND
+}
+
 /// What the driver has to do, in this order.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Action {
+    /// Have more room messages on the way than usual.
+    Widen(ConnId),
     Send(ConnId, Channel, Vec<u8>),
+    /// Admit the owner of this key from now on, or no longer.
+    Admit(PublicKey, bool),
     Close(ConnId, u16),
     /// Find out where the peer of this session is, and report it with `looked`.
     Look(ConnId, u32),
@@ -183,6 +196,9 @@ impl Hub {
                         return Ok(());
                     };
                     s.agreed = Some(agreed);
+                    if agreed.features & LONG_WAYS != 0 {
+                        self.actions.push_back(Action::Widen(conn));
+                    }
                     let welcome = vec![WELCOME];
                     self.actions
                         .push_back(Action::Send(conn, Channel::Control, welcome));
@@ -283,6 +299,7 @@ impl Hub {
         for part in self.parts.all() {
             part.came(now, peer, &agreed, &mut self.out);
         }
+        self.parts.rooms.identify(peer, key);
     }
 
     /// The engine has ended a session. Returns the reason, which the application only hears
@@ -394,6 +411,24 @@ impl Hub {
         self.settle(now, None);
         result
     }
+    /// Only a server admits anybody.
+    pub fn allow(&mut self, key: PublicKey) {
+        if self.role == Role::Server {
+            self.actions.push_back(Action::Admit(key, true));
+        }
+    }
+    pub fn revoke(&mut self, key: PublicKey, code: u8) {
+        if self.role != Role::Server {
+            return;
+        }
+        let theirs = self.sessions.iter().filter(|(_, s)| s.key == key);
+        // Also those that have not agreed on anything yet.
+        for conn in theirs.map(|(&conn, _)| conn).collect::<Vec<_>>() {
+            self.end(conn, Reason::Local, code.into());
+        }
+        // After the farewell, or the client would take it for an accident and dial again.
+        self.actions.push_back(Action::Admit(key, false));
+    }
     pub fn disconnect(&mut self, peer: PeerId, code: u8) {
         if let Some(&conn) = self.announced.get(&peer) {
             self.end(conn, Reason::Local, code.into());
@@ -478,6 +513,20 @@ impl Hub {
         self.settle(now, None);
         next
     }
+    pub fn has_actions(&self) -> bool {
+        !self.actions.is_empty()
+    }
+    pub fn waiting_to_go(&self) -> usize {
+        self.actions.len()
+    }
+    /// Enough was added since `waiting_to_go` said `before` that it should go now.
+    pub fn much_to_send(&self, before: usize) -> bool {
+        much(self.actions.range(before..).map(|a| match a {
+            Action::Send(_, _, message) => message.len(),
+            _ => 0,
+        }))
+    }
+
     pub fn action(&mut self) -> Option<Action> {
         self.actions.pop_front()
     }
@@ -542,6 +591,15 @@ impl Hub {
     pub fn stale(&self, room: &crate::Room) -> bool {
         self.parts.rooms.stale(room.id, room.handle.era())
     }
+    /// Heed nothing more from any peer, as a hostile one would not, and go on talking.
+    pub fn stop_listening(&mut self) {
+        for s in self.sessions.values_mut() {
+            s.closing = Some(Reason::Local);
+        }
+    }
+    pub fn peers(&self) -> Vec<PeerId> {
+        self.announced.keys().copied().collect()
+    }
     pub fn all_conns(&self) -> Vec<ConnId> {
         self.sessions.keys().copied().collect()
     }
@@ -566,5 +624,19 @@ impl Hub {
     }
     pub fn agreed(&self) -> Vec<Agreed> {
         self.sessions.values().filter_map(|s| s.agreed).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn many_messages_or_large_ones_are_much_to_send() {
+        let of = |bytes, count| much(std::iter::repeat_n(bytes, count));
+        assert!(!of(1, MANY_ACTIONS - 1));
+        assert!(of(1, MANY_ACTIONS));
+        assert!(!of(MUCH_TO_SEND - 1, 1));
+        assert!(of(MUCH_TO_SEND, 1), "one large message");
     }
 }
