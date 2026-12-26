@@ -1,7 +1,6 @@
 //! The packets of the handshake, plus the stateless address-validation cookie.
 use crate::{
     noise::{self, Client, Finished, Server},
-    sha256::Hmac,
     time::{Duration, Instant},
     wire::{BASE_DATAGRAM, PKT_COOKIE, PKT_INIT, PKT_RESPONSE, Reader},
 };
@@ -12,7 +11,7 @@ use std::{
     io,
     net::{IpAddr, SocketAddr},
 };
-use velark_sys::{Aes256Gcm, Zeroizing};
+use velark_sys::{Aes256Gcm, Hmac, Zeroizing};
 
 const LABEL: &[u8] = b"velark-native/2";
 /// Raise both numbers and `LABEL` with every incompatible change of the wire format, so that
@@ -510,12 +509,9 @@ impl CookieJar {
         let Some((time, tag)) = init.cookie.split_first_chunk::<4>() else {
             return false;
         };
-        let Some(tag) = tag.as_array() else {
-            return false;
-        };
         let age = secs.checked_sub(u32::from_be_bytes(*time));
         age.is_some_and(|a| a <= COOKIE_LIFETIME)
-            && noise::equal(tag, &self.key.sign(&[&Self::input(from, init, *time)]))
+            && self.key.verify(&[&Self::input(from, init, *time)], tag)
     }
 }
 

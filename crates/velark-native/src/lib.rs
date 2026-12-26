@@ -33,7 +33,6 @@ mod noise;
 mod recovery;
 mod repair;
 mod replay;
-mod sha256;
 mod shield;
 mod time;
 mod unreliable;

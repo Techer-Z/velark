@@ -1243,7 +1243,7 @@ dependencies = [
 name = "velark-direct"
 version = "0.1.0"
 dependencies = [
- "ring",
+ "velark-sys",
 ]
 
 [[package]]

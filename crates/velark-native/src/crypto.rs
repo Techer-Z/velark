@@ -13,7 +13,7 @@ pub(crate) const KEY_GRACE: Duration = Duration::from_secs(3);
 const PN_LIMIT: u64 = 1 << 62;
 
 fn expand<const N: usize>(secret: &[u8; 32], label: &[u8], context: &[u8]) -> Zeroizing<[u8; N]> {
-    crate::sha256::expand(secret, &[label, context])
+    velark_sys::expand(secret, &[label, context])
 }
 
 struct Epoch {

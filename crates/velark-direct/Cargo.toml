@@ -7,4 +7,4 @@ publish = false
 description = "Experimental UDP address discovery and direct path checks"
 
 [dependencies]
-ring = "0.17.14"
+velark-sys = { path = "../velark-sys" }

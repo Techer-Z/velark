@@ -1,9 +1,10 @@
 //! SHA-256 (FIPS 180-4), HMAC (RFC 2104) and the second half of HKDF (RFC 5869). What it
 //! does and which memory it touches depends on lengths only, never on content.
-use velark_sys::{Zeroize, Zeroizing};
+use crate::{Zeroize, Zeroizing};
+use std::hint::black_box;
 
 const BLOCK: usize = 64;
-pub(crate) const HASH: usize = 32;
+const HASH: usize = 32;
 
 /// The first 32 bits of the fractional parts of the cube roots of the first 64 primes.
 #[rustfmt::skip]
@@ -100,7 +101,7 @@ impl Sha256 {
 
 /// A key for HMAC-SHA-256, already mixed into both hashes.
 #[derive(Clone)]
-pub(crate) struct Hmac {
+pub struct Hmac {
     inner: Sha256,
     outer: Sha256,
 }
@@ -119,6 +120,13 @@ impl Hmac {
             outer: with(0x5c),
         }
     }
+    /// Whether this is the tag of all parts together, without telling by time how close it is.
+    #[must_use]
+    pub fn verify(&self, parts: &[&[u8]], tag: &[u8]) -> bool {
+        let ours = self.sign(parts);
+        let differs = ours.iter().zip(tag).fold(0, |d, (a, b)| d | (a ^ b));
+        tag.len() == HASH && black_box(differs) == 0
+    }
     /// The tag of all parts together.
     pub fn sign(&self, parts: &[&[u8]]) -> Zeroizing<[u8; HASH]> {
         let (mut inner, mut outer) = (self.inner.clone(), self.outer.clone());
@@ -129,7 +137,7 @@ impl Hmac {
 }
 
 /// HKDF-Expand for output of no more than one hash.
-pub(crate) fn expand<const N: usize>(secret: &[u8; HASH], info: &[&[u8]]) -> Zeroizing<[u8; N]> {
+pub fn expand<const N: usize>(secret: &[u8; HASH], info: &[&[u8]]) -> Zeroizing<[u8; N]> {
     const { assert!(N <= HASH) };
     let mut hmac = Hmac::new(secret);
     info.iter().for_each(|p| hmac.inner.feed(p));
@@ -151,6 +159,23 @@ mod tests {
         let mut h = Sha256::new();
         h.feed(data);
         h.finish().to_vec()
+    }
+
+    #[test]
+    fn only_the_right_tag_is_accepted() {
+        let key = Hmac::new(&[7; 32]);
+        let tag = key.sign(&[b"to be", b" sure"]);
+        assert!(key.verify(&[b"to be sure"], &tag[..]));
+        assert!(!key.verify(&[b"to be sore"], &tag[..]));
+        assert!(!Hmac::new(&[8; 32]).verify(&[b"to be sure"], &tag[..]));
+        for bit in 0..256 {
+            let mut bad = *tag;
+            bad[bit / 8] ^= 1 << (bit % 8);
+            assert!(!key.verify(&[b"to be sure"], &bad));
+        }
+        for len in 0..HASH {
+            assert!(!key.verify(&[b"to be sure"], &tag[..len]));
+        }
     }
 
     #[test]
