@@ -35,6 +35,8 @@ pub(crate) struct Membership {
     pub room: RoomId,
     pub peer: PeerId,
     pub member: MemberId,
+    /// Which membership of a client this is, see `Rooms::stale`. 0 on a server.
+    pub era: u32,
     /// False if it left.
     pub inside: bool,
 }
