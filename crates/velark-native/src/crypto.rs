@@ -5,7 +5,7 @@ use ring::{
     aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey},
     hkdf,
 };
-use zeroize::Zeroizing;
+use velark_sys::Zeroizing;
 
 /// Each key protects at most 2^20 packets, far below the AES-GCM usage limit.
 pub(crate) const EPOCH_BITS: u32 = 20;

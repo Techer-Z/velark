@@ -8,16 +8,13 @@ description = "Experimental, unaudited low-latency encrypted UDP transport"
 
 [features]
 default = ["tokio"]
-tokio = ["dep:tokio", "dep:quinn-udp"]
+tokio = ["dep:tokio"]
 
 [dependencies]
-quinn-udp = { version = "0.5.16", default-features = false, optional = true }
 ring = "0.17.14"
-socket2 = "0.6"
 snow = { version = "0.10", default-features = false, features = ["std", "use-curve25519", "use-getrandom", "use-chacha20poly1305", "use-blake2", "risky-raw-split"] }
 tokio = { version = "1", features = ["net", "rt", "time", "macros"], optional = true }
-velark-timer = { path = "../velark-timer" }
-zeroize = "1"
+velark-sys = { path = "../velark-sys" }
 
 [dev-dependencies]
 velark = { path = "../.." }

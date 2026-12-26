@@ -19,7 +19,7 @@ use std::{
     net::{IpAddr, SocketAddr},
     time,
 };
-use zeroize::Zeroizing;
+use velark_sys::Zeroizing;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const HANDSHAKE_RETRY: Duration = Duration::from_millis(250);

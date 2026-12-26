@@ -115,7 +115,9 @@ knows pipes and their channel, and bit 3 the same for streams of data, see below
 and `0x4e` below. A kind that a peer does not know ends its session, so they are sent only
 to a peer that has the bit. So the version stays 1: a node from before them is never sent
 one. An older listener gets chained frames as plain video (`0x4b`), and a client of an older
-server sends them as plain video (`0x43`).
+server sends them as plain video (`0x43`). Bit 4 says that a client dials again when a
+server stops. A server that stops closes such sessions with code `0xff04`, and others with 0,
+since they would take the new code for a violation.
 
 **Welcome** answers a hello and is empty. A peer sends nothing else before the welcome,
 because channels do not wait for each other: a call could overtake a hello that got lost.

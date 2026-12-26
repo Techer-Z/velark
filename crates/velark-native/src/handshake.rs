@@ -17,7 +17,7 @@ use std::{
     hash::Hash,
     net::{IpAddr, SocketAddr},
 };
-use zeroize::Zeroizing;
+use velark_sys::Zeroizing;
 
 const PATTERN: &str = "Noise_IK_25519_ChaChaPoly_BLAKE2s";
 const LABEL: &[u8] = b"velark-native/2";
