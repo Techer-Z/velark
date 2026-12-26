@@ -29,6 +29,10 @@ required-features = ["tokio"]
 name = "load"
 required-features = ["tokio"]
 
+[[example]]
+name = "path"
+required-features = ["tokio"]
+
 [[test]]
 name = "ipv6"
 required-features = ["tokio"]
