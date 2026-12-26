@@ -105,6 +105,28 @@ pub(crate) fn verified(folder: &Path, file: &ModelFile) -> Result<Vec<u8>, Error
     Ok(bytes)
 }
 
+/// The `curl` of the system, with what every call needs.
+fn curl() -> Command {
+    // Windows would look beside the program first, and that may be a folder of downloads.
+    #[cfg(windows)]
+    let mut curl = {
+        use std::os::windows::process::CommandExt;
+        let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+        let mut curl = Command::new(Path::new(&root).join(r"System32\curl.exe"));
+        // Without a console window over the window of the app: CREATE_NO_WINDOW.
+        curl.creation_flags(0x0800_0000);
+        curl
+    };
+    #[cfg(not(windows))]
+    let mut curl = Command::new("curl");
+    // The first has to come first: leave out the user's own settings.
+    curl.args(["--disable", "--fail", "--silent", "--show-error"]);
+    curl.args(["--location", "--connect-timeout", "20"]);
+    // Give up on what stands still for a minute.
+    curl.args(["--speed-limit", "1000", "--speed-time", "60"]);
+    curl
+}
+
 /// Downloads a model into `folder`, with the `curl` that Windows, macOS and Linux bring
 /// along. Ask the user first: show them `about`, `licence`, and the files with their size.
 /// Takes as long as the download.
@@ -115,8 +137,7 @@ pub fn fetch(spec: &ModelSpec, folder: &Path) -> Result<(), Error> {
             continue;
         }
         let part = folder.join(format!("{}.part", file.name));
-        let status = Command::new("curl")
-            .args(["--fail", "--silent", "--show-error", "--location"])
+        let status = curl()
             .args([
                 "--proto",
                 "=https",
@@ -159,6 +180,18 @@ mod tests {
             assert!(verified(&folder, &file).is_err());
         }
         fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn curl_understands_what_it_is_asked() {
+        // Nobody listens there. 2 would mean an option that it does not know.
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("https://{}/", port.local_addr().unwrap());
+        drop(port);
+        let Ok(done) = curl().args(["--proto", "=https", &url]).output() else {
+            return; // Not every machine for tests has it.
+        };
+        assert_eq!(done.status.code(), Some(7), "{done:?}");
     }
 
     #[test]
