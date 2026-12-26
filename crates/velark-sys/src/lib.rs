@@ -4,6 +4,7 @@
 //! it. Everything it exports is safe to call. It declares the few system calls it needs
 //! itself and depends on no other crate.
 mod erase;
+pub mod heap;
 mod timer;
 pub mod udp;
 
