@@ -1251,6 +1251,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_server_learns_at_once_which_member_it_let_in() {
+        let (mut server, client, _) = pair().await;
+        let asks = tokio::spawn(async move {
+            let room = client.join("a", b"").await.unwrap();
+            let me = room.me().await.unwrap();
+            (client, me)
+        });
+        let ask = loop {
+            if let Event::JoinRequest(ask) = soon(server.next()).await.unwrap() {
+                break ask;
+            }
+        };
+        let (room, member) = ask.admit().await.unwrap();
+        assert_eq!(room.members().await.unwrap(), [member]);
+        assert!(ask.admit().await.is_err(), "let in twice");
+        let (_client, me) = soon(asks).await.unwrap();
+        assert_eq!(me, member);
+    }
+
+    #[tokio::test]
     async fn a_join_request_says_whose_it_is() {
         let (mut server, client, key) = pair().await;
         let asks = tokio::spawn(async move { client.join("a", b"").await });
