@@ -486,6 +486,16 @@ impl Node {
         }
     }
 
+    /// The room with this `Room::number`. Nothing is looked up yet: if there is no such room,
+    /// all that is done with it fails with `Gone`.
+    pub fn room(&self, number: u64) -> Room {
+        let era = (number >> 16) as u32;
+        Room {
+            id: RoomId(number as u16),
+            handle: self.handle.at(era),
+        }
+    }
+
     /// Client only: ask to join the room of this name. Returns once the application of the
     /// server has decided. Cancelling it leaves nothing behind.
     /// The future does not borrow the node, so `next` can run at the same time.
@@ -1248,6 +1258,22 @@ mod tests {
         );
         room.unwrap();
         assert_eq!(heard, b"welcome");
+    }
+
+    #[tokio::test]
+    async fn a_room_survives_the_way_through_a_number() {
+        let (mut server, client, _) = pair().await;
+        let (room, served) = tokio::join!(soon(client.join("a", b"")), let_in(&mut server));
+        let (room, served) = (room.unwrap(), served.number());
+        let again = client.room(room.number());
+        assert_eq!(again.me().await, room.me().await);
+        assert_eq!(server.room(served).members().await.unwrap().len(), 1);
+        // The same id, and another room or membership.
+        assert_eq!(client.room(1 << 40).me().await, Err(RoomError::Gone));
+        let other = server.room(served + (1 << 16));
+        assert_eq!(other.members().await, Err(RoomError::Gone));
+        again.leave().await.unwrap();
+        assert_eq!(room.me().await, Err(RoomError::Gone));
     }
 
     #[tokio::test]
