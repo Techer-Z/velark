@@ -168,7 +168,10 @@ impl Outbox {
     #[inline(always)]
     fn insert(&mut self, now: Instant, payload: &[u8], parity: usize) -> &mut Message {
         let k = payload.len().div_ceil(MAX_FRAGMENT).max(1);
-        let (mut data, mut many) = self.spare.pop().unwrap_or_default();
+        // Not the buffer of a much larger message: `queue_bytes` would not count the rest.
+        let most = (2 * payload.len()).max(64);
+        let fits = self.spare.iter().rposition(|s| s.0.capacity() <= most);
+        let (mut data, mut many) = fits.map(|i| self.spare.swap_remove(i)).unwrap_or_default();
         data.clear();
         data.extend_from_slice(payload);
         many.clear();
@@ -925,6 +928,25 @@ mod tests {
                 assert_eq!(o.bytes, o.kept.iter().map(|m| m.data.len()).sum::<usize>());
             }
         }
+    }
+
+    /// The peer chooses what it acknowledges, so large messages can leave their buffers to
+    /// small ones that then stay.
+    #[test]
+    fn a_small_message_does_not_keep_the_buffer_of_a_large_one() {
+        let now = Instant::now();
+        let mut o = Outbox::new(&ChannelConfig::unordered(1));
+        for _ in 0..100 {
+            o.enqueue(now, &[1; 32 * 1024]);
+            for (.., sent) in drain(&mut o, now, false) {
+                o.acked(sent.number, sent.unit);
+            }
+            o.enqueue(now, b"x");
+            drain(&mut o, now, false);
+        }
+        assert_eq!(o.bytes, 100);
+        let held: usize = o.kept.iter().map(|m| m.data.capacity()).sum();
+        assert!(held <= 100 * 64, "{held} bytes held for {}", o.bytes);
     }
 
     #[test]
