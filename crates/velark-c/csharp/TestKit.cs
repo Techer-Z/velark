@@ -12,6 +12,7 @@ using Velark.Kit;
 
 static class TestKit
 {
+    static readonly byte[] buffer = new byte[4];
     static readonly Dictionary<Node, List<NodeEvent>> passed = new Dictionary<Node, List<NodeEvent>>();
 
     /// The next event of this kind. Others stay for later.
@@ -32,7 +33,10 @@ static class TestKit
             Test.Must(clock.Elapsed.TotalSeconds < 10,
                       kind + ", but " + string.Join(", ", waiting.Select(e => e.Kind.ToString()).ToArray()));
             NodeEvent next;
-            if (node.Next(out next, 100)) waiting.Add(next);
+            // What fits is in the buffer. The rest and what comes without one is the same.
+            if (!node.Next(buffer, out next, 100)) continue;
+            if (next.Data == buffer) next.Data = buffer.Take(next.Length).ToArray();
+            waiting.Add(next);
         }
     }
     static byte[] Bytes(string text) { return Encoding.UTF8.GetBytes(text); }

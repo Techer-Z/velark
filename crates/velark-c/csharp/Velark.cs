@@ -43,7 +43,7 @@ namespace Velark
         internal VelarkException(int code) : base(Native.Text(code)) { Code = (Error)code; }
     }
 
-    /// <summary>Something that happened. Data stays valid when the next one is polled.</summary>
+    /// <summary>Something that happened.</summary>
     public struct Event
     {
         public EventKind Kind;
@@ -54,6 +54,8 @@ namespace Velark
         public ushort Code;
         /// <summary>The message. Empty, but never null, for other kinds.</summary>
         public byte[] Data;
+        /// <summary>How much of Data is the message. All of it, unless Poll was given a buffer.</summary>
+        public int Length;
         /// <summary>Whose session it is, if Kind is Connected. Otherwise null.</summary>
         public byte[] Key;
     }
@@ -127,7 +129,6 @@ namespace Velark
 
     public sealed class Socket : IDisposable
     {
-        static readonly byte[] Nothing = new byte[0];
         IntPtr at;
 
         Socket(IntPtr at) { this.at = at; }
@@ -166,25 +167,25 @@ namespace Velark
             return new Socket(at);
         }
 
-        /// <summary>The next event, waiting up to waitMs for it. False if there was none.</summary>
-        public bool Poll(out Event e, uint waitMs = 0)
+        /// <summary>The next event, waiting up to waitMs for it. False if there was none. Each
+        /// message gets an array of its own, which is work for the garbage collector.</summary>
+        public bool Poll(out Event e, uint waitMs = 0) { return Poll(null, out e, waitMs); }
+        /// <summary>The same without garbage: a message is written to the start of your buffer,
+        /// which is then e.Data, until you use the buffer again. Only one that is longer than the
+        /// buffer gets an array of its own. So always read the first e.Length bytes of e.Data.</summary>
+        public bool Poll(byte[] buffer, out Event e, uint waitMs = 0)
         {
             Native.RawEvent raw;
             int got = Native.Check(Native.velark_poll(Open(), waitMs, out raw));
-            e = new Event { Data = Nothing };
+            e = new Event { Data = buffer ?? Native.Nothing };
             if (got == 0) return false;
             e.Kind = (EventKind)raw.Kind;
             e.Session = raw.Session;
             e.Channel = (byte)raw.Channel;
             e.Reason = (CloseReason)raw.Reason;
             e.Code = (ushort)raw.Code;
-            int length = checked((int)raw.Length.ToUInt64());
-            if (length > 0)
-            {
-                e.Data = new byte[length];
-                Marshal.Copy(raw.Data, e.Data, 0, length);
-            }
-            if (e.Kind == EventKind.Connected) e.Key = raw.Key;
+            e.Data = Native.Take(raw.Data, raw.Length, buffer, out e.Length);
+            if (e.Kind == EventKind.Connected) e.Key = raw.Key.ToArray();
             GC.KeepAlive(this);
             return true;
         }
@@ -267,7 +268,31 @@ namespace Velark
             public uint Kind, Session, Channel, Reason, Code;
             public IntPtr Data;
             public UIntPtr Length;
-            [MarshalAs(UnmanagedType.ByValArray, SizeConst = 32)] public byte[] Key;
+            public RawKey Key;
+        }
+        /// An array here would be made anew for every event.
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct RawKey
+        {
+            public uint a, b, c, d, e, f, g, h;
+            internal byte[] ToArray()
+            {
+                byte[] key = new byte[32];
+                uint[] parts = { a, b, c, d, e, f, g, h };
+                Buffer.BlockCopy(parts, 0, key, 0, 32);
+                return key;
+            }
+        }
+
+        internal static readonly byte[] Nothing = new byte[0];
+        /// Copy into the buffer if there is one and it is long enough, or else into a new array.
+        internal static byte[] Take(IntPtr from, UIntPtr size, byte[] buffer, out int length)
+        {
+            length = checked((int)size.ToUInt64());
+            if (length == 0) return buffer ?? Nothing;
+            if (buffer == null || buffer.Length < length) buffer = new byte[length];
+            Marshal.Copy(from, buffer, 0, length);
+            return buffer;
         }
 
         internal static int Check(int code)
