@@ -26,9 +26,19 @@ all of them. Running it again brings back the same network and the same addresse
 
 `--no-adapter` takes part without an adapter and without any rights, to try the rest out.
 
-The host has to be reachable: a forwarded UDP port (7700 by default), a public address, or
-the same LAN. The members connect to each other directly where their routers allow it, and
-by way of the host where not.
+The host has to be reachable. Members connect to each other directly where their routers
+allow it, and by way of the host where not. Ways to reach a host behind a router, all of
+them off unless asked for:
+
+* `--map-port` asks the router to forward the port (PCP, NAT-PMP or UPnP, through
+  [velark-portmap](../velark-portmap/README.md)), renews it, and takes it away at the end.
+* `--port 7700`, to forward in the router by hand. The port stays the same across
+  restarts anyway.
+* `--door`, for routers that do neither, as in velark-voice: both sides ask public STUN
+  servers (Google, Cloudflare, Nextcloud, which thereby learn their address) how they look
+  from outside. A friend who does not get in is shown a code to send to the host, who types
+  `knock CODE`; both then send to each other at once. Routers that use another port for
+  everybody defeat this. Start both sides with `--door`.
 
 As a systemd service, with the state in `/var/lib/velark-lan`:
 
@@ -132,13 +142,13 @@ and both have to arrive.
   `tests/netns.sh` checks it (ping, TCP, broadcast, firewall between two network
   namespaces) and CI runs it, but that has not happened yet.
 * Anything across two computers, a real router or the internet: that pings open the
-  routers is reasoning, not experience.
+  routers is reasoning, not experience. The port mapping and the door are tested with a
+  made-up router and made-up STUN servers only.
 
 ## Missing
 
 * Gateway mode (a whole physical LAN behind a member).
-* Finding the public address or forwarding the host's port by itself
-  (`velark-portmap` could), and a relay for when the host cannot be reached.
+* A relay or rendezvous server for when no router helps: then the host cannot be reached.
 * macOS (utun), IPv6 inside the network, several networks at once in one program.
 * A member does not save the invite: a service that joins needs it on its command line.
 * One /24 per network, and a network is bound to the computer that hosts it.

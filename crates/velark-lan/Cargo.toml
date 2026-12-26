@@ -9,5 +9,6 @@ description = "A virtual LAN for friends: see each other's computers as if on on
 [dependencies]
 ring = "0.17.14"
 tokio = { version = "1", features = ["macros", "net", "rt", "rt-multi-thread", "signal", "sync", "time"] }
+velark-portmap = { path = "../velark-portmap" }
 velark-native = { path = "../velark-native", default-features = false }
 velark-sys = { path = "../velark-sys" }

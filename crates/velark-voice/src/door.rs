@@ -26,14 +26,13 @@ use tokio::{
     time::{MissedTickBehavior, interval, sleep, timeout},
 };
 use velark_kit::Identity;
-use velark_portmap::is_public;
+#[cfg(test)]
+use velark_portmap::stun::COOKIE;
+use velark_portmap::{
+    is_public,
+    stun::{self, SERVERS},
+};
 
-/// Asked for our public address. Of different companies, since two have to agree.
-const SERVERS: [&str; 3] = [
-    "stun.l.google.com:19302",
-    "stun.cloudflare.com:3478",
-    "stun.nextcloud.com:3478",
-];
 /// How long to look for the servers, and how long to wait for their answers.
 const PATIENCE: Duration = Duration::from_secs(3);
 const ASK_AGAIN: Duration = Duration::from_millis(500);
@@ -380,8 +379,6 @@ fn forget_gone(
 
 // ---- how we look from outside ----
 
-const COOKIE: [u8; 4] = [0x21, 0x12, 0xa4, 0x42];
-
 /// The servers, and the number that only they know.
 struct Asked {
     servers: Vec<SocketAddr>,
@@ -400,48 +397,16 @@ impl Asked {
         self.servers.contains(&from)
     }
     async fn ask(&self, wire: &impl Wire) {
-        // A binding request without attributes.
-        let mut request = vec![0, 1, 0, 0];
-        request.extend(COOKIE);
-        request.extend(self.number);
+        let request = stun::request(&self.number);
         for server in &self.servers {
             wire.put(&request, *server).await;
         }
     }
     /// Our address in a server's answer. The number keeps others from making one up.
     fn answer(&self, data: &[u8], from: SocketAddr) -> Option<SocketAddr> {
-        let (head, mut rest) = data.split_first_chunk::<20>()?;
-        let ours = head[..2] == [1, 1] && head[4..8] == COOKIE && head[8..] == self.number;
-        if !ours || !self.is_server(from) {
-            return None;
-        }
-        let mut plain = None;
-        while let Some(([a, b, c, d], after)) = rest.split_first_chunk::<4>() {
-            let long = usize::from(u16::from_be_bytes([*c, *d]));
-            let value = after.get(..long)?;
-            // Family 1 is IPv4.
-            if let [_, 1, p, q, w, x, y, z] = *value {
-                match [*a, *b] {
-                    // Mixed with the cookie, since some routers rewrite addresses they see.
-                    [0, 0x20] => {
-                        let mix = |v: [u8; 4]| std::array::from_fn(|i| v[i] ^ COOKIE[i]);
-                        let ip: [u8; 4] = mix([w, x, y, z]);
-                        let [p, q, ..]: [u8; 4] = mix([p, q, 0, 0]);
-                        return usable(ip, [p, q]);
-                    }
-                    [0, 1] => plain = usable([w, x, y, z], [p, q]),
-                    _ => {}
-                }
-            }
-            rest = after.get(long.next_multiple_of(4)..).unwrap_or_default();
-        }
-        plain
+        let at = stun::answer(data, &self.number).filter(|at| can_be_a_friend(*at));
+        at.filter(|_| self.is_server(from))
     }
-}
-
-fn usable(ip: [u8; 4], port: [u8; 2]) -> Option<SocketAddr> {
-    let at = SocketAddr::from((ip, u16::from_be_bytes(port)));
-    can_be_a_friend(at).then_some(at)
 }
 
 /// Whether a room may be made to send to this address: only to what is out there, never to

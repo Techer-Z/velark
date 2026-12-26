@@ -89,7 +89,7 @@ async fn main() {
             ..HostSettings::default()
         };
         let host = Network::create(options(true), settings).await.unwrap();
-        let invite = host.invite().unwrap().clone();
+        let invite = host.invite().unwrap();
         let _host_tap = attach(&host);
         let a = Network::join(options(direct), &invite, None).await.unwrap();
         let b = Network::join(options(direct), &invite, None).await.unwrap();

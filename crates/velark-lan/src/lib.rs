@@ -7,6 +7,7 @@ mod engine;
 pub mod invite;
 pub mod packet;
 mod path;
+pub mod reach;
 mod registry;
 pub mod switch;
 pub mod tun;
@@ -25,6 +26,7 @@ use tokio::sync::{mpsc, oneshot};
 
 pub use switch::{MTU, Protocol};
 pub use velark_native::PublicKey;
+pub use velark_portmap::stun::SERVERS as STUN_SERVERS;
 pub use wire::Refusal;
 
 /// What anybody in a network chooses for themselves.
@@ -41,6 +43,15 @@ pub struct Options {
     pub state: Option<PathBuf>,
     /// Look for direct ways to the others. Without, everything goes by way of the host.
     pub direct: bool,
+    /// Have the router forward the port, with [`reach::Router`]. `None`, the default, leaves
+    /// the router alone.
+    pub map_port: Option<Arc<dyn reach::Mapper>>,
+    /// Open a door: ask these STUN servers, as `name:port`, how this computer looks from
+    /// outside, such as [`STUN_SERVERS`]. Then a friend who cannot get in sends a code to
+    /// the host, who [`Network::knock`]s. `None`, the default, asks nobody.
+    pub door: Option<Vec<String>>,
+    /// Where events go, instead of [`Network::events`]. For what happens while joining.
+    pub events: Option<mpsc::Sender<Event>>,
 }
 impl Default for Options {
     fn default() -> Self {
@@ -50,6 +61,9 @@ impl Default for Options {
             name: String::new(),
             state: None,
             direct: true,
+            map_port: None,
+            door: None,
+            events: None,
         }
     }
 }
@@ -112,6 +126,8 @@ pub struct Status {
     /// Whether the host is reached. Always true on the host.
     pub connected: bool,
     pub locked: bool,
+    /// The host's, to hand to friends.
+    pub invite: Option<Invite>,
     pub counters: Counters,
 }
 
@@ -134,6 +150,15 @@ pub enum Event {
     },
     HostLost,
     HostBack,
+    /// The router forwards the port: others reach us here.
+    PortOpen(SocketAddr),
+    PortFailed(String),
+    /// Public servers see us here.
+    Public(SocketAddr),
+    /// The router uses another port for everybody, so a door cannot work.
+    DoorUseless,
+    /// Send this code to the host, who opens the door with it.
+    Code(String),
 }
 
 pub(crate) enum Command {
@@ -148,6 +173,7 @@ pub(crate) enum Command {
     Port(Protocol, u16, bool),
     Name(String),
     Online(bool),
+    Knock(SocketAddr),
     CutDirect(bool),
     Lose(u8),
     Unchecked(Ipv4Addr, Vec<u8>),
@@ -164,7 +190,6 @@ pub struct Network {
     pub(crate) status: Arc<Mutex<Status>>,
     pub(crate) address: Ipv4Addr,
     pub(crate) port: u16,
-    pub(crate) invite: Option<Invite>,
 }
 
 impl Network {
@@ -191,9 +216,15 @@ impl Network {
     pub fn port(&self) -> u16 {
         self.port
     }
-    /// What to hand to friends. Only the host has one.
-    pub fn invite(&self) -> Option<&Invite> {
-        self.invite.as_ref()
+    /// What to hand to friends. Only the host has one. It changes when another address
+    /// becomes known or the password does.
+    pub fn invite(&self) -> Option<Invite> {
+        self.status().invite
+    }
+    /// As the host with a door: let in the friend who sent this [`invite::code`].
+    pub fn knock(&self, code: &str) -> Result<(), invite::Damaged> {
+        self.command(Command::Knock(invite::read_code(code)?));
+        Ok(())
     }
     /// Pass packets between the network and `device`.
     pub fn attach(&self, device: impl Device) {

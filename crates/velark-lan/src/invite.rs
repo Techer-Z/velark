@@ -87,6 +87,38 @@ impl std::str::FromStr for Invite {
     }
 }
 
+/// What a friend's own address starts with, as a word to send to the host of a door.
+const KNOCK: &str = "knk";
+
+pub fn code(at: SocketAddr) -> String {
+    let mut bytes = vec![VERSION];
+    write_address(&mut bytes, &at);
+    bytes.extend(crc32(&bytes).to_be_bytes());
+    format!("{KNOCK}{}", base32(&bytes))
+}
+
+/// Spaces and punctuation that came along are ignored.
+pub fn read_code(text: &str) -> Result<SocketAddr, Damaged> {
+    let text: String = text
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .take(100)
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    let digits = text.strip_prefix(KNOCK).ok_or(Damaged)?;
+    let bytes = unbase32(digits).ok_or(Damaged)?;
+    let (body, sum) = bytes.split_last_chunk::<4>().ok_or(Damaged)?;
+    if crc32(body) != u32::from_be_bytes(*sum) {
+        return Err(Damaged);
+    }
+    let mut rest = body;
+    let [version] = take(&mut rest).ok_or(Damaged)?;
+    let at = read_address(&mut rest).ok_or(Damaged)?;
+    (version == VERSION && rest.is_empty())
+        .then_some(at)
+        .ok_or(Damaged)
+}
+
 pub(crate) fn take<const N: usize>(rest: &mut &[u8]) -> Option<[u8; N]> {
     let (first, after) = rest.split_first_chunk::<N>()?;
     *rest = after;
@@ -160,6 +192,15 @@ fn crc32(data: &[u8]) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_code_brings_an_address_back() {
+        let at: SocketAddr = "192.0.2.7:7777".parse().unwrap();
+        let text = code(at);
+        assert_eq!(read_code(&format!(" {} .", text.to_uppercase())), Ok(at));
+        assert_eq!(read_code(&text[..text.len() - 2]), Err(Damaged));
+        assert_eq!(read_code("knk"), Err(Damaged));
+    }
 
     #[test]
     fn comes_back_as_it_was_and_damage_is_noticed() {

@@ -4397,6 +4397,7 @@ dependencies = [
  "ring",
  "tokio",
  "velark-native",
+ "velark-portmap",
  "velark-sys",
 ]
 

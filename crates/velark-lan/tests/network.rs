@@ -93,7 +93,7 @@ async fn reaches(from: &Computer, to: &Computer, text: &[u8]) {
 
 async fn host(options: Options, settings: HostSettings) -> (Computer, Invite) {
     let net = Network::create(options, settings).await.unwrap();
-    let invite = net.invite().unwrap().clone();
+    let invite = net.invite().unwrap();
     (Computer::new(net), invite)
 }
 async fn join(invite: &Invite, options: Options) -> Computer {
@@ -428,4 +428,130 @@ async fn a_hub_network_shows_members_only_the_host() {
     a.send(Ipv4Addr::BROADCAST, b"anyone?");
     assert_eq!(h.read(WAIT).as_deref(), Some(&b"anyone?"[..]));
     assert_eq!(b.read(SHORT), None);
+}
+
+/// A router that says yes, or a STUN server, both made up.
+#[derive(Debug, Default)]
+struct FakeRouter {
+    closed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+const FORWARDED: &str = "192.0.2.99:40000";
+impl velark_lan::reach::Mapper for FakeRouter {
+    fn run(
+        &self,
+        _: u16,
+        news: tokio::sync::mpsc::Sender<velark_lan::reach::PortNews>,
+        stop: tokio::sync::oneshot::Receiver<()>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+        let closed = self.closed.clone();
+        Box::pin(async move {
+            let at = FORWARDED.parse().unwrap();
+            let _ = news.send(velark_lan::reach::PortNews::Open(at)).await;
+            let _ = stop.await;
+            closed.store(true, std::sync::atomic::Ordering::SeqCst);
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_forwarded_port_goes_into_the_invite_and_is_closed_at_the_end() {
+    let router = std::sync::Arc::new(FakeRouter::default());
+    let closed = router.closed.clone();
+    let options = Options {
+        map_port: Some(router),
+        ..options("host")
+    };
+    let (h, _) = host(options, settings()).await;
+    let forwarded: SocketAddr = FORWARDED.parse().unwrap();
+    until("the forwarded address", || {
+        h.net.invite().unwrap().addresses.first() == Some(&forwarded)
+    })
+    .await;
+    h.net.shutdown().await;
+    assert!(closed.load(std::sync::atomic::Ordering::SeqCst));
+}
+
+/// Answers binding requests with the address they came from.
+fn stun_server() -> String {
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let at = socket.local_addr().unwrap().to_string();
+    std::thread::spawn(move || {
+        let mut buf = [0; 100];
+        while let Ok((n, SocketAddr::V4(from))) = socket.recv_from(&mut buf) {
+            if n == 20 && buf[..2] == [0, 1] {
+                let mut answer = vec![1, 1, 0, 12];
+                answer.extend(&buf[4..20]);
+                let [p, q] = from.port().to_be_bytes();
+                let [a, b, c, d] = from.ip().octets();
+                answer.extend([0, 1, 0, 8, 0, 1, p, q, a, b, c, d]);
+                let _ = socket.send_to(&answer, from);
+            }
+        }
+    });
+    at
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_door_tells_each_side_where_it_is_and_knocks() {
+    let servers = vec![stun_server(), stun_server()];
+    let with_door = |name| Options {
+        door: Some(servers.clone()),
+        ..options(name)
+    };
+    let (mut h, invite) = host(with_door("host"), settings()).await;
+    let mut events = h.net.events().unwrap();
+    loop {
+        let event = tokio::time::timeout(WAIT, events.recv()).await.unwrap();
+        if let Some(Event::Public(at)) = event {
+            assert_eq!(at.port(), h.net.port());
+            break;
+        }
+    }
+    // A friend whose host does not answer yet is given a code to send.
+    let silent = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let nobody = Invite {
+        addresses: vec![silent.local_addr().unwrap()],
+        ..invite.clone()
+    };
+    let (told, mut happens) = tokio::sync::mpsc::channel(64);
+    let friend = Options {
+        events: Some(told),
+        ..with_door("ann")
+    };
+    let joining = tokio::spawn(async move { Network::join(friend, &nobody, None).await });
+    let code = loop {
+        let event = tokio::time::timeout(WAIT, happens.recv()).await.unwrap();
+        if let Some(Event::Code(code)) = event {
+            break code;
+        }
+    };
+    joining.abort();
+    // Knocking sends to where the code says.
+    let friend = UdpSocket::bind("127.0.0.1:0").unwrap();
+    friend.set_read_timeout(Some(WAIT)).unwrap();
+    assert!(velark_lan::invite::read_code(&code).is_ok());
+    h.net
+        .knock(&velark_lan::invite::code(friend.local_addr().unwrap()))
+        .unwrap();
+    let mut buf = [0; 10];
+    let (n, from) = tokio::task::block_in_place(|| friend.recv_from(&mut buf)).unwrap();
+    assert_eq!((&buf[..n], from.port()), (&[0][..], h.net.port()));
+    // And joining through a door works as without.
+    let bob = join(&invite, with_door("bob")).await;
+    reaches(&bob, &h, b"in").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_port_stays_the_same_across_restarts() {
+    let dir = state("port");
+    let kept = || Options {
+        state: Some(dir.clone()),
+        ..options("host")
+    };
+    let (h, _) = host(kept(), settings()).await;
+    let port = h.net.port();
+    h.net.shutdown().await;
+    let (again, _) = host(kept(), settings()).await;
+    assert_eq!(again.net.port(), port);
+    let _ = std::fs::remove_dir_all(dir);
 }

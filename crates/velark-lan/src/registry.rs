@@ -5,7 +5,7 @@ use ring::hmac;
 use std::{
     collections::{BTreeMap, HashMap},
     io,
-    net::IpAddr,
+    net::{IpAddr, SocketAddr},
     path::Path,
     time::{Duration, Instant},
 };
@@ -44,6 +44,8 @@ pub struct Registry {
     /// By number, which is the last byte of the address less one. It stays with the key.
     pub members: BTreeMap<u8, Record>,
     pub banned: Vec<PublicKey>,
+    /// Where members were last heard from outside, to knock at after a restart.
+    pub seen: BTreeMap<u8, SocketAddr>,
     guesses: HashMap<IpAddr, u32>,
     all_guesses: u32,
     window: Option<Instant>,
@@ -60,6 +62,7 @@ impl Registry {
             approve: false,
             members: BTreeMap::new(),
             banned: Vec::new(),
+            seen: BTreeMap::new(),
             guesses: HashMap::new(),
             all_guesses: 0,
             window: None,
@@ -131,6 +134,7 @@ impl Registry {
     pub fn remove(&mut self, key: &PublicKey) -> Option<u8> {
         let id = self.id_of(key)?;
         self.members.remove(&id);
+        self.seen.remove(&id);
         Some(id)
     }
     pub fn ban(&mut self, key: PublicKey) -> Option<u8> {
@@ -159,6 +163,9 @@ impl Registry {
         for (id, record) in &self.members {
             text += &format!("member {id} {} {}\n", hex(&record.key), record.name);
         }
+        for (id, at) in &self.seen {
+            text += &format!("seen {id} {at}\n");
+        }
         for key in &self.banned {
             text += &format!("banned {}\n", hex(key));
         }
@@ -181,6 +188,10 @@ impl Registry {
                     let key = unhex(parts.next()?)?.try_into().ok()?;
                     let name = tidy(parts.next().unwrap_or(""));
                     registry.members.insert(id, Record { key, name });
+                }
+                "seen" => {
+                    let (id, at) = rest.split_once(' ')?;
+                    registry.seen.insert(id.parse().ok()?, at.parse().ok()?);
                 }
                 "banned" => registry.banned.push(unhex(rest)?.try_into().ok()?),
                 "" => {}

@@ -4,6 +4,7 @@ use crate::{
     device::{BATCH, Device, Packets},
     invite::{self, Invite},
     path::{self, Path, Probe, member_of, stand_in},
+    reach::{Look, PortNews, Seen},
     registry::{self, Decision, Registry, hex, unhex, write_private},
     switch::{self, MTU, Outbound, Switch},
     wire::{self, Message, Refusal, tidy},
@@ -39,6 +40,14 @@ const FAREWELL: Duration = Duration::from_millis(500);
 const MOST_PENDING: usize = 16;
 /// How long to try to reach a host before giving up on joining.
 const REACH: Duration = Duration::from_secs(20);
+/// The same where the host may first have to be given a code.
+const REACH_DOOR: Duration = Duration::from_secs(10 * 60);
+/// How often and how long the host sends to who is at the door.
+const KNOCK_EVERY: Duration = Duration::from_millis(250);
+const KNOCKING: Duration = Duration::from_secs(120);
+/// And to friends of earlier times after a restart.
+const RETURNING: Duration = Duration::from_secs(5 * 60);
+const MOST_KNOCKING: usize = 32;
 
 fn config(identity: Identity, host: bool) -> Config {
     let channels = vec![
@@ -136,8 +145,33 @@ fn choose_subnet(key: &PublicKey, used: &[Ipv4Addr]) -> [u8; 3] {
     subnets.into_iter().find(free).unwrap_or([10, 213, 77])
 }
 
-fn bind(local: SocketAddr) -> io::Result<tokio::net::UdpSocket> {
-    let socket = UdpSocket::bind(local)?;
+/// Bind, with a port of 0 to the same port as last time if that is free: the router may
+/// remember it, and a forwarded port and friends behind a door stay good.
+fn bind(
+    mut local: SocketAddr,
+    state: Option<&std::path::Path>,
+) -> io::Result<tokio::net::UdpSocket> {
+    let file = state.map(|d| d.join("port"));
+    let last = file
+        .as_ref()
+        .filter(|_| local.port() == 0)
+        .and_then(|file| {
+            let port = std::fs::read_to_string(file).ok()?;
+            port.trim().parse::<u16>().ok()
+        });
+    let socket = match last {
+        Some(port) => {
+            local.set_port(port);
+            UdpSocket::bind(local).or_else(|_| {
+                local.set_port(0);
+                UdpSocket::bind(local)
+            })?
+        }
+        None => UdpSocket::bind(local)?,
+    };
+    if let Some(file) = file {
+        write_private(&file, socket.local_addr()?.port().to_string().as_bytes())?;
+    }
     // Only throughput depends on it.
     let _ = velark_sys::udp::set_receive_buffer(&socket, 1 << 22);
     socket.set_nonblocking(true)?;
@@ -227,6 +261,13 @@ enum Role {
     Member(MemberRole),
 }
 
+/// News from tasks beside this one.
+enum Inner {
+    Port(PortNews),
+    /// The STUN servers have been looked up.
+    Servers(Vec<SocketAddr>),
+}
+
 /// Something from the sessions that needs all of the engine.
 enum Note {
     Connected(ConnId, PublicKey),
@@ -265,6 +306,16 @@ struct Engine {
     device: Option<Arc<dyn Device>>,
     delivered: Packets,
     advertised: Vec<SocketAddr>,
+    /// The addresses that need no router's help, and the one that the router forwards.
+    local: Vec<SocketAddr>,
+    forwarded: Option<SocketAddr>,
+    look: Option<Look>,
+    /// Who the host sends to so that the way in opens, and until when.
+    knocking: Vec<(SocketAddr, Instant)>,
+    knocked: Instant,
+    inner: Option<mpsc::Receiver<Inner>>,
+    /// To tell the task that forwards the port to take the forward away.
+    unmap: Option<(oneshot::Sender<()>, tokio::task::JoinHandle<()>)>,
     /// Bound to more than this computer's loopback, as anything but a test is.
     real: bool,
     direct: bool,
@@ -329,13 +380,8 @@ pub(crate) async fn create(options: Options, settings: HostSettings) -> io::Resu
     for record in registry.members.values() {
         config = config.allow(record.key);
     }
-    let socket = bind(options.bind)?;
+    let socket = bind(options.bind, options.state.as_deref())?;
     let port = socket.local_addr()?.port();
-    let invite = Invite {
-        addresses: advertised(&options, port),
-        key,
-        password: registry.password.clone(),
-    };
     let now = Instant::now();
     let subnet = registry.subnet;
     let hub = registry.hub;
@@ -365,10 +411,16 @@ pub(crate) async fn create(options: Options, settings: HostSettings) -> io::Resu
         switch.set_member(u16::from(id), Ipv4Addr::new(a, b, c, id + 1), now);
     }
     engine.switch = Some(switch);
+    if engine.look.is_some()
+        && let Role::Host(host) = &engine.role
+    {
+        let friends = host.registry.seen.values().take(MOST_KNOCKING);
+        engine.knocking = friends.map(|&at| (at, now + RETURNING)).collect();
+    }
+    engine.start(&options, port);
     engine.publish();
     net.address = address;
     net.port = port;
-    net.invite = Some(invite);
     tokio::spawn(engine.run(commands));
     Ok(net)
 }
@@ -386,7 +438,7 @@ pub(crate) async fn join(
         ));
     }
     let config = config(identity, false);
-    let socket = bind(options.bind)?;
+    let socket = bind(options.bind, options.state.as_deref())?;
     let port = socket.local_addr()?.port();
     let role = Role::Member(MemberRole {
         host: invite.key,
@@ -401,6 +453,7 @@ pub(crate) async fn join(
     let (mut engine, mut net, commands) = Engine::new(config, socket, role, &options)?;
     let (joined, answer) = oneshot::channel();
     engine.joined = Some(joined);
+    engine.start(&options, port);
     tokio::spawn(engine.run(commands));
     let dropped = || io::Error::other("the network task ended");
     net.address = answer.await.map_err(|_| dropped())??;
@@ -420,7 +473,10 @@ impl Engine {
         let endpoint =
             Endpoint::new(now, config).map_err(|e| io::Error::new(ErrorKind::InvalidInput, e))?;
         let (commands, command_queue) = mpsc::channel(256);
-        let (events, event_queue) = mpsc::channel(256);
+        let (events, event_queue) = match &options.events {
+            Some(events) => (events.clone(), mpsc::channel(1).1),
+            None => mpsc::channel(256),
+        };
         let status = Arc::new(Mutex::new(Status::default()));
         let engine = Self {
             ways: Ways {
@@ -442,6 +498,13 @@ impl Engine {
             device: None,
             delivered: Packets::default(),
             advertised: advertised(options, port),
+            local: advertised(options, port),
+            forwarded: None,
+            look: None,
+            knocking: Vec::new(),
+            knocked: now,
+            inner: None,
+            unmap: None,
             real: !options.bind.ip().is_loopback(),
             direct: options.direct,
             cut: false,
@@ -462,9 +525,114 @@ impl Engine {
             status,
             address: Ipv4Addr::UNSPECIFIED,
             port: 0,
-            invite: None,
         };
         Ok((engine, net, command_queue))
+    }
+
+    /// Set off what runs beside the engine. Needs the runtime.
+    fn start(&mut self, options: &Options, port: u16) {
+        let (news, inner) = mpsc::channel(16);
+        self.inner = Some(inner);
+        if let Some(mapper) = &options.map_port {
+            let (stop, stopped) = oneshot::channel();
+            let (told, mut hear) = mpsc::channel(16);
+            let run = mapper.run(port, told, stopped);
+            let news = news.clone();
+            let task = tokio::spawn(async move {
+                let pass = async {
+                    while let Some(told) = hear.recv().await {
+                        let _ = news.send(Inner::Port(told)).await;
+                    }
+                };
+                tokio::join!(run, pass);
+            });
+            self.unmap = Some((stop, task));
+        }
+        if let Some(servers) = &options.door
+            && let Ok(number) = random()
+        {
+            self.look = Some(Look::new(number, Instant::now()));
+            let servers = servers.clone();
+            tokio::spawn(async move {
+                let mut found = Vec::new();
+                for name in servers {
+                    let looked = tokio::time::timeout(IDLE, tokio::net::lookup_host(name));
+                    if let Ok(Ok(mut all)) = looked.await
+                        && let Some(at) = all.find(SocketAddr::is_ipv4)
+                    {
+                        found.push(at);
+                    }
+                }
+                let _ = news.send(Inner::Servers(found)).await;
+            });
+        }
+    }
+
+    /// What others are told has changed, or may have.
+    fn readdress(&mut self) {
+        let public = self.look.as_ref().and_then(|l| l.public);
+        let mut all: Vec<SocketAddr> = self.forwarded.into_iter().chain(public).collect();
+        all.extend(&self.local);
+        let mut seen = Vec::new();
+        all.retain(|a| {
+            !seen.contains(a) && {
+                seen.push(*a);
+                true
+            }
+        });
+        all.truncate(wire::MOST_CANDIDATES);
+        if all == self.advertised {
+            return;
+        }
+        self.advertised = all;
+        if let Role::Member(m) = &self.role
+            && m.welcomed
+            && let Some(conn) = m.conn
+        {
+            let join = Message::Join {
+                password: m.password.clone(),
+                name: self.name.clone(),
+                candidates: self.advertised.clone(),
+            };
+            self.control(conn, &join);
+        }
+    }
+
+    fn heard(&mut self, inner: Inner) {
+        match inner {
+            Inner::Port(PortNews::Open(at)) => {
+                self.forwarded = Some(at);
+                self.event(Event::PortOpen(at));
+                self.readdress();
+            }
+            Inner::Port(PortNews::Failed(why)) => self.event(Event::PortFailed(why)),
+            Inner::Servers(servers) => {
+                if let Some(look) = &mut self.look {
+                    look.servers = servers;
+                }
+            }
+        }
+    }
+
+    fn stun(&mut self, data: &[u8], from: SocketAddr) {
+        let real = self.real;
+        let usable = |at: SocketAddr| match at {
+            // Anything does on loopback, where only tests are.
+            SocketAddr::V4(at) => !real || velark_portmap::is_public(*at.ip()),
+            SocketAddr::V6(_) => false,
+        };
+        let seen = self.look.as_mut().and_then(|l| l.heard(data, from, usable));
+        match seen {
+            Some(Seen::Shifting) => self.event(Event::DoorUseless),
+            Some(Seen::Public(at)) => {
+                self.event(Event::Public(at));
+                if matches!(&self.role, Role::Member(m) if !m.welcomed) {
+                    self.event(Event::Code(invite::code(at)));
+                }
+                self.readdress();
+            }
+            None => {}
+        }
     }
 
     fn address(&self, id: u8) -> Ipv4Addr {
@@ -481,6 +649,7 @@ impl Engine {
         let (full, mut from_device) = mpsc::channel::<Packets>(4);
         let (recycle, spent) = std::sync::mpsc::channel::<Packets>();
         let mut reader = Some((full, spent));
+        let mut inner = self.inner.take().unwrap_or_else(|| mpsc::channel(1).1);
         let mut rx = vec![0; MAX_DATAGRAM + 1];
         let mut tick = tokio::time::interval(TICK);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -513,6 +682,7 @@ impl Engine {
                     // Nobody holds the network any more.
                     None => self.done = true,
                 },
+                Some(news) = inner.recv() => self.heard(news),
                 _ = tick.tick() => self.tick(Instant::now()),
                 () = &mut timer, if due.is_some() => {
                     let mut notes = Vec::new();
@@ -534,6 +704,11 @@ impl Engine {
             self.endpoint.close(conn, 0);
         }
         self.flush(Instant::now());
+        if let Some((stop, task)) = self.unmap.take() {
+            let _ = stop.send(());
+            // A router that does not answer must not keep the program from ending.
+            let _ = tokio::time::timeout(IDLE, task).await;
+        }
         if let Some(finished) = self.finished.take() {
             let _ = finished.send(());
         }
@@ -602,6 +777,15 @@ impl Engine {
     }
 
     fn datagram(&mut self, data: &mut [u8], from: SocketAddr) {
+        // Their answers look like the start of a session, so who sent them decides.
+        if self
+            .look
+            .as_ref()
+            .is_some_and(|l| l.servers.contains(&from))
+        {
+            self.stun(data, from);
+            return;
+        }
         match data.first() {
             Some(&path::PROBE) => self.probe(data, from),
             Some(&path::RELAY) => self.pass_on(data, from),
@@ -1022,6 +1206,9 @@ impl Engine {
             self.refuse(conn, Refusal::Full);
             return;
         };
+        if let Some(at) = at.filter(|_| self.look.is_some()) {
+            host.registry.seen.insert(id, at);
+        }
         self.endpoint.allow(key);
         self.save();
         let address = self.address(id);
@@ -1272,6 +1459,20 @@ impl Engine {
     // ---- Time and commands ----
 
     fn tick(&mut self, now: Instant) {
+        if let Some(look) = &mut self.look {
+            let ways = &self.ways;
+            look.ask(now, |data, to| ways.raw(data, to));
+        }
+        if now.duration_since(self.knocked) >= KNOCK_EVERY {
+            self.knocked = now;
+            let by_address = &self.by_address;
+            self.knocking
+                .retain(|(at, until)| now < *until && !by_address.contains_key(at));
+            for &(at, _) in &self.knocking {
+                // Opens our router for the answer. Nobody takes any notice of it.
+                self.ways.raw(&[0], at);
+            }
+        }
         match &mut self.role {
             Role::Host(host) => {
                 let late: Vec<ConnId> = host
@@ -1306,7 +1507,12 @@ impl Engine {
             }
             Role::Member(m) => {
                 let unreached = m.conn.is_none() && !m.welcomed;
-                if unreached && now.duration_since(self.started) >= REACH {
+                let reach = if self.look.is_some() {
+                    REACH_DOOR
+                } else {
+                    REACH
+                };
+                if unreached && now.duration_since(self.started) >= reach {
                     let text = "no answer from the host. Is it running, and can its address \
                                 be reached from here?";
                     if let Some(joined) = self.joined.take() {
@@ -1388,9 +1594,16 @@ impl Engine {
         for event in changed {
             self.event(event);
         }
-        let (connected, locked) = match &self.role {
-            Role::Host(host) => (true, host.registry.locked),
-            Role::Member(m) => (m.conn.is_some(), false),
+        let (connected, locked, invite) = match &self.role {
+            Role::Host(host) => {
+                let invite = Invite {
+                    addresses: self.advertised.clone(),
+                    key: self.endpoint.public_key(),
+                    password: host.registry.password.clone(),
+                };
+                (true, host.registry.locked, Some(invite))
+            }
+            Role::Member(m) => (m.conn.is_some(), false, None),
         };
         if let Ok(mut status) = self.status.lock() {
             *status = Status {
@@ -1398,6 +1611,7 @@ impl Engine {
                 members,
                 connected,
                 locked,
+                invite,
                 counters: self.counters,
             };
         }
@@ -1503,6 +1717,18 @@ impl Engine {
                             self.closed(open);
                         }
                     }
+                }
+            }
+            Command::Knock(at) => {
+                let outside = match at.ip() {
+                    std::net::IpAddr::V4(ip) => !self.real || velark_portmap::is_public(ip),
+                    std::net::IpAddr::V6(_) => false,
+                };
+                // Never into our own network, whatever a pasted code says.
+                if matches!(self.role, Role::Host(_)) && outside && at.port() != 0 {
+                    self.knocking.retain(|(old, _)| *old != at);
+                    self.knocking.truncate(MOST_KNOCKING - 1);
+                    self.knocking.push((at, Instant::now() + KNOCKING));
                 }
             }
             Command::CutDirect(cut) => self.cut = cut,

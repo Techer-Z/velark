@@ -4,15 +4,18 @@ use std::{
     net::{Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     process::ExitCode,
+    sync::Arc,
     time::Duration,
 };
 use velark_lan::{
-    Event, HostSettings, Network, Options, Protocol, Route, device, invite::Invite, tun,
+    Event, HostSettings, Network, Options, Protocol, Route, STUN_SERVERS, device, invite::Invite,
+    reach, tun,
 };
 
 const USAGE: &str = "velark-lan create [--network NAME] [--password WORD] [--subnet 10.A.B]
                   [--approve] [--hub]
 velark-lan join INVITE [--password WORD]
+velark-lan knock CODE
 velark-lan list | ping ADDRESS | invite | leave | stop
 velark-lan kick | ban | unban | approve | deny KEY
 velark-lan password NEW | lock | unlock | allow tcp|udp PORT | guard tcp|udp PORT | online | offline
@@ -22,14 +25,18 @@ For create and join:
   --state DIR          where the key and the network are kept
   --bind IP:PORT       default 0.0.0.0:0, or port 7700 for create
   --address IP:PORT    another address others reach you at, such as a forwarded port
+  --port N             the UDP port, to forward it in the router by hand
+  --map-port           ask the router to forward the port, until the program ends
+  --door               for when that does not work: asks servers of Google, Cloudflare and
+                       Nextcloud which address you have, and you knock with a friend's code
   --no-adapter         take part without a network adapter, to try it out
   --relay-only         never connect to others directly
 
 The other commands speak to the program that runs with the same --state, and can also be
 typed into it.";
 
-const HOST_ONLY: [&str; 8] = [
-    "kick", "ban", "unban", "approve", "deny", "lock", "unlock", "password",
+const HOST_ONLY: [&str; 9] = [
+    "kick", "ban", "unban", "approve", "deny", "lock", "unlock", "password", "knock",
 ];
 /// The longest a command waits to be picked up.
 const PATIENCE: Duration = Duration::from_secs(5);
@@ -40,9 +47,16 @@ struct Arguments {
 }
 impl Arguments {
     fn read(mut given: impl Iterator<Item = String>) -> Result<Self, String> {
-        const FLAGS: [&str; 4] = ["approve", "hub", "no-adapter", "relay-only"];
-        const VALUES: [&str; 7] = [
-            "network", "password", "subnet", "name", "state", "bind", "address",
+        const FLAGS: [&str; 6] = [
+            "approve",
+            "hub",
+            "no-adapter",
+            "relay-only",
+            "map-port",
+            "door",
+        ];
+        const VALUES: [&str; 8] = [
+            "network", "password", "subnet", "name", "state", "bind", "address", "port",
         ];
         let mut words = Vec::new();
         let mut options = Vec::new();
@@ -148,36 +162,58 @@ async fn run(arguments: &Arguments, invite: Option<&str>) -> Result<(), String> 
         let host = std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME"));
         host.unwrap_or_else(|_| "friend".into())
     });
+    let mut bind: SocketAddr = arguments.parse("bind")?.unwrap_or(default);
+    if let Some(port) = arguments.parse("port")? {
+        bind.set_port(port);
+    }
+    let (happens, mut events) = tokio::sync::mpsc::channel(256);
     let options = Options {
-        bind: arguments.parse("bind")?.unwrap_or(default),
+        bind,
+        map_port: arguments
+            .get("map-port")
+            .map(|_| Arc::new(reach::Router) as Arc<dyn reach::Mapper>),
+        door: arguments
+            .get("door")
+            .map(|_| STUN_SERVERS.map(str::to_owned).to_vec()),
+        events: Some(happens),
         addresses: arguments.parse("address")?.into_iter().collect(),
         name,
         state: Some(state.clone()),
         direct: arguments.get("relay-only").is_none(),
     };
     let said = |e: io::Error| e.to_string();
-    let mut network = match invite {
-        None => {
-            let subnet = match arguments.get("subnet") {
-                Some(text) => Some(subnet(text)?),
-                None => None,
-            };
-            let settings = HostSettings {
-                network: arguments.get("network").unwrap_or("velark").into(),
-                password: arguments.get("password").map(str::to_owned),
-                subnet,
-                approve: arguments.get("approve").is_some(),
-                hub: arguments.get("hub").is_some(),
-            };
-            Network::create(options, settings).await.map_err(said)?
-        }
-        Some(invite) => {
-            let invite: Invite = invite.parse().map_err(|e| format!("{e}"))?;
-            let password = arguments.get("password");
-            println!("joining, this waits for the host");
-            Network::join(options, &invite, password)
-                .await
-                .map_err(said)?
+    let network = async {
+        Ok::<_, String>(match invite {
+            None => {
+                let subnet = match arguments.get("subnet") {
+                    Some(text) => Some(subnet(text)?),
+                    None => None,
+                };
+                let settings = HostSettings {
+                    network: arguments.get("network").unwrap_or("velark").into(),
+                    password: arguments.get("password").map(str::to_owned),
+                    subnet,
+                    approve: arguments.get("approve").is_some(),
+                    hub: arguments.get("hub").is_some(),
+                };
+                Network::create(options, settings).await.map_err(said)?
+            }
+            Some(invite) => {
+                let invite: Invite = invite.parse().map_err(|e| format!("{e}"))?;
+                let password = arguments.get("password");
+                println!("joining, this waits for the host");
+                Network::join(options, &invite, password)
+                    .await
+                    .map_err(said)?
+            }
+        })
+    };
+    // Joining may take a code to be sent first, so say what happens meanwhile.
+    let mut network = std::pin::pin!(network);
+    let network = loop {
+        tokio::select! {
+            joined = &mut network => break joined?,
+            Some(event) = events.recv() => report(&event),
         }
     };
     // Held so that the adapter stays. Without one, packets have nowhere to go.
@@ -194,7 +230,6 @@ async fn run(arguments: &Arguments, invite: Option<&str>) -> Result<(), String> 
     if let Some(invite) = network.invite() {
         println!("invite (holds the password, give it to friends only):\n{invite}");
     }
-    let mut events = network.events().ok_or("no events")?;
     let (lines, mut typed) = tokio::sync::mpsc::channel::<String>(16);
     // Ends with the input, which a service does not have.
     std::thread::spawn(move || {
@@ -276,6 +311,13 @@ fn report(event: &Event) {
         Event::Refused(_) | Event::Removed { .. } => println!("the host has put you out"),
         Event::HostLost => println!("lost the host, trying again"),
         Event::HostBack => println!("the host is back"),
+        Event::PortOpen(at) => println!("your router forwards a port: {at}"),
+        Event::PortFailed(why) => println!("your router did not forward the port: {why}"),
+        Event::Public(at) => println!("from outside you are at {at}"),
+        Event::DoorUseless => println!("your router uses another port for everybody"),
+        Event::Code(code) => {
+            println!("if nothing happens, send the host this code to knock with:\n{code}")
+        }
     }
     let _ = io::stdout().flush();
 }
@@ -400,6 +442,10 @@ fn command(network: &Network, line: &str) -> Outcome {
                 Err(_) => "that is no port".into(),
             }
         }
+        ["knock", code] => match network.knock(code) {
+            Ok(()) => done(),
+            Err(e) => e.to_string(),
+        },
         ["password", new] if new.len() <= 64 => {
             network.set_password(new);
             done()
