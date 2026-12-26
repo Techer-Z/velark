@@ -170,18 +170,25 @@ impl JoinRequest {
     /// Let the peer in. Creates the room if it is the first. `Gone` if the request was
     /// answered before, or the peer has left or has asked again and got in.
     pub async fn accept(&self) -> Result<Room, RoomError> {
+        Ok(self.admit().await?.0)
+    }
+
+    /// The same, and which member the peer has become. For servers that keep something about
+    /// each member: [`Event::MemberJoined`] says it too, but only later.
+    pub async fn admit(&self) -> Result<(Room, MemberId), RoomError> {
         let handle = self.0.back.0.clone().ok_or(RoomError::Closed)?;
         let (peer, serial) = (self.0.peer, self.0.serial);
         let accepted = handle
             .with(move |parts, _, out| {
                 let id = parts.rooms.accept(peer, serial, out)?;
-                Ok((id, parts.rooms.era(id)))
+                let member = parts.rooms.member(id, peer).ok_or(RoomError::Gone)?;
+                Ok((id, parts.rooms.era(id), member))
             })
             .await;
         self.0.answered.store(true, Ordering::Relaxed);
-        let (id, era) = accepted.map_err(|_| RoomError::Closed)??;
+        let (id, era, member) = accepted.map_err(|_| RoomError::Closed)??;
         let handle = handle.at(era);
-        Ok(Room { id, handle })
+        Ok((Room { id, handle }, member))
     }
 
     /// Keep the peer out and tell it `code`.
@@ -959,6 +966,11 @@ impl Rooms {
     }
 
     // ---- messages of our application ----
+
+    /// Which member of a room a peer of the server is.
+    fn member(&self, id: RoomId, peer: PeerId) -> Option<MemberId> {
+        self.server.peers.get(&peer)?.rooms.get(&id).copied()
+    }
 
     fn members(&self, id: RoomId) -> Result<Vec<MemberId>, RoomError> {
         if self.role == Role::Server {
