@@ -394,12 +394,14 @@ fn listeners(route: Route) -> Listeners {
 
 struct Member {
     peer: PeerId,
+    era: u32,
     heard_by: Listeners,
 }
 
 /// A stream of a client, as the server knows it.
 struct Source {
     room: RoomId,
+    era: u32,
     member: MemberId,
     kind: StreamKind,
     heard_by: Option<Listeners>,
@@ -856,10 +858,14 @@ impl Streams {
         let Some(&member) = self.seats.get(&(peer, room)) else {
             return;
         };
+        let Some(era) = self.members.get(&(room, member)).map(|m| m.era) else {
+            return;
+        };
         let speaker = self.speakers.entry(peer).or_default();
         let muted = !SERVER_OPENS.take(&mut speaker.spent, now);
         let source = Source {
             room,
+            era,
             member,
             kind,
             heard_by: None,
@@ -881,7 +887,7 @@ impl Streams {
             }
         }
         out.event(Event::StreamOpened {
-            room: self.room(room, 0),
+            room: self.room(room, era),
             from: member,
             stream: StreamId(id),
             kind,
@@ -947,7 +953,7 @@ impl Streams {
             }
         }
         out.event(Event::StreamClosed {
-            room: self.room(room, 0),
+            room: self.room(room, source.era),
             from: member,
             stream: StreamId(id),
         });
@@ -1234,11 +1240,16 @@ impl Streams {
 
     fn entered(&mut self, m: Membership, out: &mut Out) {
         let Membership {
-            peer, room, member, ..
+            peer,
+            room,
+            member,
+            era,
+            ..
         } = m;
         self.seats.insert((peer, room), member);
         let new = Member {
             peer,
+            era,
             heard_by: None,
         };
         self.members.insert((room, member), new);
