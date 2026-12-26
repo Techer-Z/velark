@@ -3,9 +3,21 @@ Ready-made programs. No Rust needed.
 * **`velark-app`: talk to each other in a window.** Unpack, start it, type your name, press Start, and send your friends the invite. They paste it and press Join. On a Mac it is `Velark.app`.
 * `velark-voice`: the same in a terminal, also for a room that runs on its own.
 * `velark-share` and `velark-lan`: LAN games with friends, in the terminal.
+* **`sdk`: the engine for your own game or program**, in C, C++, C# (Unity too) or Python. The README in that folder shows how.
+* `velark-probe`: measures the connection between two devices.
 * `velark-room`: chat, positions and reconnecting without sound, to try the framework.
 
 If in doubt, wear headphones. The README in the package says more.
+
+## New in 0.12.0
+
+This one is about the engine.
+
+* **Use it from other languages.** The package has a library with one header for C and C++, and one file each for C# and Python. It starts no threads and never blocks a frame. Tested in all four on Linux and Windows, not yet inside Unity, Unreal or Godot.
+* **Direct ways are found sooner**, for programs built on the framework (`velark-kit`). It always took 2.4 seconds, and now about five round trips: 0.11 seconds where one takes 20 ms. Both ends need 0.12.0 for it. Simulated.
+* **Messages stay quick beside a big transfer**, and on lines whose speed goes up and down.
+* **The engine does its encryption itself now**, as in the original project, without outside packages. It agrees with two well-known libraries in every test, but nobody independent has reviewed it.
+* **`velark-probe`** is in the package: run it on two computers and it shows how good the way between them is.
 
 ## New in 0.11.0
 
