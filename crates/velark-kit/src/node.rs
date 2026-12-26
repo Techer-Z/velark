@@ -1073,6 +1073,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_join_request_says_whose_it_is() {
+        let (mut server, client, key) = pair().await;
+        let asks = tokio::spawn(async move { client.join("a", b"").await });
+        let asked = loop {
+            if let Event::JoinRequest(ask) = soon(server.next()).await.unwrap() {
+                break ask;
+            }
+        };
+        assert_eq!(asked.key(), key);
+        asked.accept().await.unwrap();
+        soon(asks).await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
     async fn two_nodes_meet_and_part() {
         let (mut server, mut client, key) = pair().await;
         let Event::Connected { peer, key: seen } = soon(server.next()).await.unwrap() else {

@@ -31,6 +31,7 @@ use std::{
     time::Instant,
 };
 use tokio::{runtime, sync::oneshot};
+use velark_native::PublicKey;
 
 const JOIN: u8 = 0x10;
 const LEAVE: u8 = 0x11;
@@ -127,6 +128,7 @@ pub struct JoinRequest(Arc<Ask>);
 #[derive(Debug)]
 struct Ask {
     peer: PeerId,
+    key: PublicKey,
     /// Ours, not the id of the client, so that an old request cannot answer a new one.
     serial: u64,
     name: String,
@@ -144,6 +146,10 @@ impl Eq for JoinRequest {}
 impl JoinRequest {
     pub fn peer(&self) -> PeerId {
         self.0.peer
+    }
+    /// The public key of the client that asks. It has proved that it owns it.
+    pub fn key(&self) -> PublicKey {
+        self.0.key
     }
     /// The name of the room.
     pub fn room(&self) -> &str {
@@ -390,6 +396,8 @@ struct Pending {
 }
 
 struct Peer {
+    /// The key that it proved to own.
+    key: PublicKey,
     /// It accepts less than we may send, so it cannot be in a room.
     too_small: bool,
     /// Join requests that the application has not answered, by our serial.
@@ -1002,6 +1010,13 @@ impl Rooms {
         self.relay(id, from, body, |m| m != from, out)
     }
 
+    /// Who a client is, for its join requests.
+    pub fn identify(&mut self, peer: PeerId, key: PublicKey) {
+        if let Some(state) = self.server.peers.get_mut(&peer) {
+            state.key = key;
+        }
+    }
+
     // ---- client: what the application asks ----
 
     fn join(&mut self, name: String, ticket: &[u8], out: &mut Out) -> Result<Answer, JoinError> {
@@ -1161,6 +1176,7 @@ impl Rooms {
         state.pending.insert(serial, pending);
         out.event(Event::JoinRequest(JoinRequest(Arc::new(Ask {
             peer: from,
+            key: state.key,
             serial,
             name: name.to_owned(),
             ticket: ticket.to_vec(),
@@ -1378,6 +1394,8 @@ impl Part for Rooms {
         match self.role {
             Role::Server => {
                 let state = Peer {
+                    // `identify` follows at once, before anything of the peer is read.
+                    key: [0; 32],
                     too_small: (agreed.message as usize) < self.message
                         || agreed.state_keys < self.state.0
                         || agreed.state_bytes < self.state.1,

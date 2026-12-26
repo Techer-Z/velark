@@ -238,6 +238,7 @@ impl Hub {
         for part in self.parts.all() {
             part.came(now, peer, &agreed, &mut self.out);
         }
+        self.parts.rooms.identify(peer, key);
     }
 
     /// The engine has ended a session. Returns the reason, which the application only hears
