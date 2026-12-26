@@ -1000,3 +1000,95 @@ fn report_joining() {
         }
     });
 }
+
+/// Bulk and 50 small messages a second on one session: the rate in Mbit/s, and by how many
+/// ms the small ones are later than on an empty path, median and 99 %. With `swing` the
+/// rate of the line changes every second.
+fn beside_bulk(link: Link, swing: bool, seed: u64) -> [f64; 3] {
+    let channels = [
+        ChannelConfig::reliable(1).window(2048).queue_bytes(4 << 20),
+        ChannelConfig::reliable(2).priority(0),
+    ];
+    let mut net = Net::new(&channels, link, seed);
+    let (mut i, mut sent) = (0, vec![]);
+    for step in 0..4000 {
+        while net.send(0, 1, &numbered(i, 1100)) {
+            i += 1;
+        }
+        if swing && step % 100 == 0 {
+            let part = [1.0, 0.5, 1.0, 1.5][step / 100 % 4];
+            net.link.rate = link.rate.map(|r| r * part);
+        }
+        if step % 2 == 0 {
+            net.send(0, 2, &numbered(sent.len() as u32, 40));
+            sent.push(net.now);
+        }
+        net.run_for(10 * MS);
+    }
+    let from = net.start + 5000 * MS;
+    let (small, large): (Vec<_>, Vec<_>) = net.inbox[1]
+        .iter()
+        .filter(|m| m.at >= from)
+        .partition(|m| m.channel == 2);
+    let late = |m: &&Got| {
+        let took = m.at.saturating_duration_since(sent[m.number as usize]);
+        took.saturating_sub(link.delay).as_secs_f64() * 1e3
+    };
+    let mut late: Vec<_> = small.iter().map(late).collect();
+    late.sort_by(f64::total_cmp);
+    let bytes: usize = large.iter().map(|m| m.len).sum();
+    let at = |part: usize| late[late.len() * part / 100];
+    [bytes as f64 * 8e-6 / 35.0, at(50), at(99)]
+}
+/// It was 17 and 27 ms.
+#[test]
+fn a_transfer_keeps_its_queue_short_for_more_important_messages() {
+    let link = Link {
+        rate: Some(2.5e6),
+        queue: 300 * MS,
+        ..Link::clean(10 * MS)
+    };
+    let [rate, median, worst] = beside_bulk(link, false, 3);
+    assert!(rate > 19.0, "{rate}");
+    assert!(median < 11.0 && worst < 18.0, "{median} {worst}");
+}
+#[test]
+#[ignore = "benchmark"]
+fn report_beside_bulk() {
+    println!("| Mbit/s | RTT ms | jitter ms | loss % | rate | bulk Mbit/s | median ms | 99 % ms |");
+    println!("|--:|--:|--:|--:|---|--:|--:|--:|");
+    let row = |(rate, rtt): (f64, u32), (jitter, loss, swing): (u32, f64, bool)| {
+        let link = Link {
+            rate: Some(rate / 8.0 * 1e6),
+            queue: 300 * MS,
+            jitter: jitter * MS,
+            loss: Loss::Random(loss),
+            ..Link::clean(rtt * MS / 2)
+        };
+        let runs = [1, 2, 3, 4, 5].map(|seed| beside_bulk(link, swing, seed));
+        let [bulk, median, worst] = [0, 1, 2].map(|i| runs.iter().map(|r| r[i]).sum::<f64>() / 5.0);
+        let kind = if swing { "changes" } else { "steady" };
+        format!(
+            "| {rate} | {rtt} | {jitter} | {loss} | {kind} | {bulk:.1} | {median:.1} | {worst:.1} |"
+        )
+    };
+    std::thread::scope(|s| {
+        let mut threads = vec![];
+        for line in [(5.0, 40), (20.0, 20), (50.0, 40), (100.0, 10), (50.0, 150)] {
+            for trouble in [
+                (0, 0.0, false),
+                (5, 0.0, false),
+                (20, 0.0, false),
+                (0, 2.0, false),
+                (10, 1.0, false),
+                (0, 0.0, true),
+                (10, 0.0, true),
+            ] {
+                threads.push(s.spawn(move || row(line, trouble)));
+            }
+        }
+        for t in threads {
+            println!("{}", t.join().unwrap());
+        }
+    });
+}
