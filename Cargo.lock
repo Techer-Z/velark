@@ -4412,6 +4412,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "velark-report"
+version = "0.1.0"
+dependencies = [
+ "tokio",
+ "velark-native",
+]
+
+[[package]]
 name = "velark-sys"
 version = "0.1.0"
 
