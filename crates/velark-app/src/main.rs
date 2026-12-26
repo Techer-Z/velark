@@ -11,6 +11,7 @@ mod ptt;
 mod recap;
 mod report;
 mod settings;
+mod share;
 mod sound_check;
 
 use app::App;
