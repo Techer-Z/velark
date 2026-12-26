@@ -39,6 +39,7 @@ pub struct ChannelConfig {
     pub id: u8,
     pub mode: Mode,
     /// Lower values leave first when several channels are waiting. Equal ones take turns.
+    /// Messages that overtake others also make those build less of a queue in the network.
     pub priority: u8,
     /// Largest message in bytes, at most 1024 fragments.
     pub max_message: usize,
@@ -812,6 +813,36 @@ fn join(
         whole.clear();
     }
     Ok(())
+}
+
+#[cfg(test)]
+impl Channel {
+    pub fn expects(&self) -> u64 {
+        match self.reliable() {
+            true => self.expected,
+            false => self.inbox.newest(),
+        }
+    }
+    pub fn check(&self) {
+        let cfg = &self.cfg;
+        self.outbox.check(cfg);
+        self.inbox.check(cfg);
+        let held: usize = self.out.iter().map(|s| s.data.len()).sum();
+        assert_eq!(self.queued, held, "queued bytes");
+        assert!(self.queued <= cfg.queue_bytes, "queue limit");
+        let lost = self.out.iter().filter(|s| s.state == State::Lost).count();
+        assert_eq!(self.lost, lost, "lost segments");
+        assert!(self.fresh <= self.out.len(), "fresh");
+        for (i, s) in self.out.iter().enumerate() {
+            assert_eq!(s.state == State::Unsent, i >= self.fresh, "segment {i}");
+            assert!(s.state != State::Lost || self.base + i as u64 >= self.retry_from);
+        }
+        assert!(self.held.is_empty() || self.held.len() == cfg.accepts());
+        assert!(self.held.iter().all(|s| s.data.len() <= MAX_SEGMENT));
+        let present = self.held.iter().filter(|s| s.present).count();
+        assert_eq!(self.waiting, present, "waiting");
+        assert!(self.whole.len() <= cfg.max_message && self.early.len() <= cfg.max_message);
+    }
 }
 
 #[cfg(test)]
