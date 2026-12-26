@@ -78,6 +78,9 @@ crate. 270 MiB/s is over 2 Gbit/s, more than most home connections carry.
 
 ## Not tested
 
+macOS sends no UDP packet over 9216 bytes by default. Larger ones are dropped there and counted
+in `dropped`.
+
 Only loopback. No real network, router or `--map`, no loss or delay beyond what velark-native's
 own tests cover, no real game, no IPv6, no Linux or macOS and no long run. The command line
 program is run by a test as two processes, without `--map` and without its default folder.

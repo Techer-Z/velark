@@ -271,10 +271,18 @@ mod tests {
         };
         let mut plan = load::Schedule::new(log.start(span), span.to);
         let seen = log.clone();
+        let sent = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done = sent.clone();
         let receiver = std::thread::spawn(move || {
             let mut buf = [0; 65536];
-            while let Ok(n) = server.recv(&mut buf) {
-                seen.arrived(&buf[..n]);
+            // Silence only means the end once all has been sent.
+            loop {
+                let over = done.load(Relaxed);
+                match server.recv(&mut buf) {
+                    Ok(n) => seen.arrived(&buf[..n]),
+                    Err(_) if over => return,
+                    Err(_) => {}
+                }
             }
         });
         while let Some(due) = plan.next() {
@@ -286,6 +294,7 @@ mod tests {
                 }
             }
         }
+        sent.store(true, Relaxed);
         receiver.join().unwrap();
         let ages = log.ages(Kind::Position);
         // 300 sent, a fifth of them lost.

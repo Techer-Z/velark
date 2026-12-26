@@ -333,7 +333,7 @@ impl Relay {
             let client = client.clone();
             thread::spawn(move || {
                 for (at, packet) in due {
-                    thread::sleep(at.saturating_duration_since(Instant::now()));
+                    sleep_until(at);
                     // A closed port is the transport's concern, as on a real network.
                     let _ = if up {
                         to.send(&packet)
@@ -345,6 +345,14 @@ impl Relay {
             });
         }
         Ok(relay)
+    }
+}
+/// In short steps, because macOS may end a sleep of 40 ms more than 60 ms late.
+fn sleep_until(at: Instant) {
+    while let Some(left) = at.checked_duration_since(Instant::now())
+        && !left.is_zero()
+    {
+        thread::sleep(left.min(Duration::from_millis(1)));
     }
 }
 impl Drop for Relay {

@@ -199,8 +199,15 @@ async fn datagrams_keep_their_boundaries_and_clients_stay_apart() {
             let socket = UdpSocket::bind(LOCAL).await.unwrap();
             socket.connect(to).await.unwrap();
             let mut buffer = vec![0; 65536];
+            // macOS sends no more than 9216 bytes unless told otherwise.
+            let most = if cfg!(target_os = "macos") {
+                9216
+            } else {
+                65_000
+            };
             for (n, len) in [1, 2, 500, 1200, 1453, 9000, 40_000, 65_000, 0, 7]
                 .into_iter()
+                .map(|len: usize| len.min(most))
                 .enumerate()
             {
                 let data = pattern(client * 16 + n, len);
