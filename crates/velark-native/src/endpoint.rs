@@ -254,8 +254,7 @@ pub struct Endpoint {
     entries: Vec<Option<Entry>>,
     free: Vec<u16>,
     /// What tells the sessions of a slot apart: the last tag of each, and the step to the next.
-    tags: Vec<u16>,
-    stride: u16,
+    tags: Vec<(u16, u16)>,
     attempts: HashMap<Attempt, ConnId>,
     /// Sessions that may have something to transmit.
     active: VecDeque<ConnId>,
@@ -286,8 +285,6 @@ impl Endpoint {
         let (mut key, mut token_key) = ([0; 32], [0; 32]);
         rng.fill(&mut key).map_err(|_| ConfigError::Random)?;
         rng.fill(&mut token_key).map_err(|_| ConfigError::Random)?;
-        let mut stride = [0; 2];
-        rng.fill(&mut stride).map_err(|_| ConfigError::Random)?;
         Ok(Self {
             large: false,
             cookies: CookieJar::new(&key),
@@ -303,7 +300,6 @@ impl Endpoint {
             entries: Vec::new(),
             free: Vec::new(),
             tags: Vec::new(),
-            stride: u16::from_be_bytes(stride) | 1,
             attempts: HashMap::new(),
             active: VecDeque::new(),
             closed: Vec::new(),
@@ -370,7 +366,9 @@ impl Endpoint {
             Some(i) => i,
             None if self.entries.len() < self.config.max_sessions => {
                 let first = u16::from_be_bytes(self.random()?);
-                self.tags.push(first);
+                // An odd step visits every value.
+                let step = u16::from_be_bytes(self.random()?) | 1;
+                self.tags.push((first, step));
                 self.entries.push(None);
                 if self.due.len().is_multiple_of(TIMER_BLOCK) {
                     self.block_due.push(Instant::FAR);
@@ -380,9 +378,8 @@ impl Endpoint {
             }
             None => return None,
         };
-        let tag = &mut self.tags[usize::from(index)];
-        // An odd step visits every value.
-        *tag = tag.wrapping_add(self.stride);
+        let (tag, step) = &mut self.tags[usize::from(index)];
+        *tag = tag.wrapping_add(*step);
         Some(ConnId(u32::from(*tag) << 16 | u32::from(index)))
     }
     fn release(&mut self, id: ConnId) {
@@ -1417,7 +1414,6 @@ mod tests {
         ([127, 0, 0, 1], port).into()
     }
 
-    /// More tokens are used than the server can remember. None of them may work again.
     #[test]
     fn an_identifier_does_not_come_back_soon() {
         let config = Config::new(Identity::generate().unwrap(), vec![]);
@@ -1432,6 +1428,7 @@ mod tests {
         }
     }
 
+    /// More tokens are used than the server can remember. None of them may work again.
     #[test]
     fn a_full_list_of_used_tokens_voids_them_all() {
         let start = time::Instant::now();
