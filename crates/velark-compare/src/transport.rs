@@ -1,6 +1,6 @@
 //! One client and one server per transport, each on a thread of its own.
 mod kcp;
-use crate::load::{Kind, Log, Schedule};
+use crate::load::{KINDS, Kind, Log, Schedule};
 use rusty_enet as enet;
 use std::{
     future::Future,
@@ -117,8 +117,8 @@ pub fn start(
         }
         Transport::EnetUnreliable | Transport::EnetReliable => {
             let reliable = kind == Transport::EnetReliable;
-            spawn_server(enet_server(tell, log));
-            thread::spawn(move || run(enet_client(reliable, job)))
+            spawn_server(enet_server(tell, log.clone()));
+            thread::spawn(move || run(enet_client(reliable, job, log)))
         }
     };
     Ok((address.recv()?, handle))
@@ -344,7 +344,10 @@ async fn enet_server(tell: mpsc::Sender<SocketAddr>, log: Arc<Log>) -> Result<()
         enet_wait(&socket).await?;
     }
 }
-async fn enet_client(reliable: bool, job: Job) -> Result<(), Error> {
+/// After this ENet gives a connection up.
+const ENET_TIMEOUT: Duration = Duration::from_secs(60);
+
+async fn enet_client(reliable: bool, job: Job, log: Arc<Log>) -> Result<(), Error> {
     let (mut host, socket) = enet_host().await?;
     let peer = host
         .connect(job.to.recv()?, 3, 0)
@@ -358,6 +361,14 @@ async fn enet_client(reliable: bool, job: Job) -> Result<(), Error> {
     // row. Interactive applications turn both off.
     host.peer_mut(peer).set_throttle(5000, 32, 0);
     host.peer_mut(peer).set_timeout(1 << 30, 60_000, 60_000);
+    // It waits twice as long after every loss. What it still repairs is late, not lost.
+    let repairing = || {
+        let kinds = KINDS.iter().filter(|k| reliable || **k == Kind::Event);
+        kinds
+            .map(|k| log.ages(*k, job.length).lost())
+            .sum::<usize>()
+            > 0
+    };
     (job.connected)();
     let mut plan = Schedule::new(job.length);
     let mut end = None;
@@ -385,8 +396,13 @@ async fn enet_client(reliable: bool, job: Job) -> Result<(), Error> {
             Some((at, _)) => {
                 let _ = time::timeout_at(at.into(), enet_wait(&socket)).await;
             }
-            None if now >= *end.get_or_insert(now + job.drain) => return Ok(()),
-            None => enet_wait(&socket).await?,
+            None => {
+                let end = *end.get_or_insert(now + job.drain);
+                if now >= end && (!repairing() || now >= end + ENET_TIMEOUT) {
+                    return Ok(());
+                }
+                enet_wait(&socket).await?;
+            }
         }
     }
 }
