@@ -10,4 +10,4 @@ pub mod udp;
 
 pub use erase::{Zeroize, Zeroizing};
 pub use random::random;
-pub use timer::FineTimer;
+pub use timer::{FineTimer, wait_readable};
