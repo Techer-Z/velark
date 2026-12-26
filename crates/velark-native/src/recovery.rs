@@ -50,6 +50,11 @@ const STALL: Duration = Duration::from_millis(250);
 const APART: Duration = Duration::from_millis(8);
 /// Longest wait between tail probes. A blackout ends within this time.
 const MAX_PROBE_WAIT: Duration = Duration::from_millis(200);
+/// The same for the first [`SOON`] of them. Most outages of a radio are over by then, and what
+/// is waiting should not wait much longer than that.
+const SOON_WAIT: Duration = Duration::from_millis(50);
+/// About a second on a short path.
+const SOON: u32 = 20;
 /// Stop growing the window once this much queueing delay has built up.
 const DELAY_TARGET: Duration = Duration::from_millis(25);
 /// The same while more important messages wait behind that queue.
@@ -1356,7 +1361,11 @@ impl Recovery {
     fn timeout(&self, lazy: bool) -> Duration {
         let base = self.base_timeout(lazy);
         // The first probes repair a lost tail. Later ones back off.
-        (base * (1 << self.timeouts.saturating_sub(2).min(6))).min(MAX_PROBE_WAIT.max(base))
+        let most = match self.timeouts < SOON {
+            true => SOON_WAIT,
+            false => MAX_PROBE_WAIT,
+        };
+        (base * (1 << self.timeouts.saturating_sub(2).min(6))).min(most.max(base))
     }
     pub fn deadline(&self) -> Option<Instant> {
         if self.in_flight == 0 {
@@ -1879,6 +1888,32 @@ mod tests {
             let ratio = grown(1) / grown(100);
             assert!((0.95..1.05).contains(&ratio), "{size}, {window}: {ratio}");
         }
+    }
+
+    #[test]
+    fn a_silent_peer_is_asked_often_only_at_first() {
+        let t = Instant::now();
+        let mut r = Recovery::new(t);
+        r.srtt = Some(Duration::from_millis(10));
+        r.rttvar = Duration::ZERO;
+        let (mut now, mut gaps) = (t, vec![]);
+        for pn in 0..60 {
+            send(&mut r, now, pn);
+            let at = r.deadline().unwrap();
+            gaps.push(at - now);
+            now = at;
+            r.on_timeout(now, |_| {});
+        }
+        let first = gaps.iter().take(15).max().unwrap();
+        assert!(*first <= SOON_WAIT, "{gaps:?}");
+        assert_eq!(gaps[59], MAX_PROBE_WAIT, "{gaps:?}");
+        // Quick questions end after about a second.
+        let quick: Duration = gaps
+            .iter()
+            .filter(|g| **g <= SOON_WAIT)
+            .copied()
+            .fold(Duration::ZERO, |sum, gap| sum + gap);
+        assert!(quick < Duration::from_millis(1200), "{quick:?}");
     }
 
     #[test]
