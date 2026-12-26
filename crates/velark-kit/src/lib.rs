@@ -4,6 +4,7 @@
 
 mod bitrate;
 mod calls;
+mod direct;
 mod event;
 mod handle;
 mod hello;
@@ -25,6 +26,7 @@ mod wire;
 mod sim;
 
 pub use calls::{AnswerError, Call, CallError, MAX_CALL_BODY};
+pub use direct::{IntroduceError, Introduction, MeetError};
 pub use event::{Event, Reason};
 pub use handle::Room;
 pub use hello::Limits;

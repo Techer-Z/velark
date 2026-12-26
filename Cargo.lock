@@ -4963,6 +4963,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "velark-direct"
+version = "0.1.0"
+dependencies = [
+ "ring",
+]
+
+[[package]]
 name = "velark-interop"
 version = "0.1.0"
 dependencies = [
@@ -4976,6 +4983,7 @@ name = "velark-kit"
 version = "0.1.0"
 dependencies = [
  "tokio",
+ "velark-direct",
  "velark-native",
 ]
 
