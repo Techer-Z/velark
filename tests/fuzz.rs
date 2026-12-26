@@ -1,6 +1,7 @@
 //! Random and damaged input for everything that reads bytes from the network.
 //!
 //! The seeds are fixed, so a failure repeats. Add input that once failed to `RETAINED`.
+use std::time::{Duration, Instant};
 use velark::{media::*, session::Decoder, wire::*};
 
 /// Input that is close to a limit or once caused trouble.
@@ -88,5 +89,57 @@ fn parsers_take_any_input() {
         read(&chunk, &mut decoder);
         rng.damage(&mut chunk);
         read(&chunk, &mut decoder);
+    }
+}
+
+/// Frames that arrive cut up, shuffled, repeated and among forged pieces.
+#[test]
+fn reassembly_is_exact_ordered_and_gives_its_budget_back() {
+    for depth in 1..=MAX_PENDING {
+        let mut rng = Rng(depth as u64);
+        let total = 4 * ReassemblyBudget::cost(MAX_PARTS).unwrap();
+        let budget = ReassemblyBudget::new(total);
+        let mut now = Instant::now();
+        let mut media = Reassembler::with_budget(Duration::from_millis(100), budget.clone())
+            .with_pending(depth)
+            .unwrap();
+        let content = |frame: u32| Rng(u64::from(frame) + 1).bytes(1 + frame as usize * 37 % 9000);
+        let (mut newest, mut complete) = (None, 0);
+        let mut waiting: Vec<Vec<u8>> = vec![];
+        for frame in 0..3000u32 {
+            let data = content(frame);
+            waiting.extend(
+                chunks(frame, frame, &data, MAX_PAYLOAD)
+                    .unwrap()
+                    .map(|c| c.encode().unwrap()),
+            );
+            while waiting.len() > 12 {
+                let i = rng.below(waiting.len());
+                let mut piece = match rng.below(10) {
+                    0 => waiting[i].clone(),
+                    _ => waiting.swap_remove(i),
+                };
+                // Forge only what cannot pass for a piece of a real frame.
+                if rng.below(20) == 0 {
+                    piece[4] ^= 0x80;
+                }
+                let Some(chunk) = Chunk::parse(&piece) else {
+                    panic!("a valid piece was refused");
+                };
+                if let Some(sample) = media.push(chunk, now) {
+                    assert!(newest.is_none_or(|n| sample.frame > n), "went back");
+                    newest = Some(sample.frame);
+                    if sample.timestamp == sample.frame {
+                        assert!(sample.data == content(sample.frame), "{}", sample.frame);
+                        complete += 1;
+                    }
+                }
+                assert!(budget.available() <= total);
+            }
+            now += Duration::from_millis(rng.below(10) as u64);
+        }
+        assert!(complete > 100, "depth {depth}: only {complete} frames");
+        drop(media);
+        assert_eq!(budget.available(), total);
     }
 }
