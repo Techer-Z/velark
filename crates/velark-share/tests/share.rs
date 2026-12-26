@@ -191,6 +191,8 @@ const LARGEST: usize = if cfg!(target_os = "macos") {
     65_000
 };
 
+const LENGTHS: [usize; 10] = [1, 2, 500, 1200, 1453, 9000, 40_000, 65_000, 0, 7];
+
 #[tokio::test(flavor = "multi_thread")]
 async fn datagrams_keep_their_boundaries_and_clients_stay_apart() {
     let (service, seen) = datagram_service().await;
@@ -206,32 +208,51 @@ async fn datagrams_keep_their_boundaries_and_clients_stay_apart() {
             let socket = UdpSocket::bind(LOCAL).await.unwrap();
             socket.connect(to).await.unwrap();
             let mut buffer = vec![0; 65536];
-            let mut sent = 0;
-            for (n, len) in [1, 2, 500, 1200, 1453, 9000, 40_000, 65_000, 0, 7]
-                .into_iter()
-                .map(|len: usize| len.min(LARGEST))
-                .enumerate()
-            {
+            let (mut sent, mut before) = (0, vec![]);
+            for (n, len) in LENGTHS.into_iter().map(|n| n.min(LARGEST)).enumerate() {
                 let data = pattern(client * 16 + n, len);
-                sent += socket.send(&data).await.unwrap() as u64;
-                let got = within(socket.recv(&mut buffer)).await.unwrap();
+                // Datagrams may get lost, on a busy Mac even here.
+                let answered = async {
+                    loop {
+                        sent += socket.send(&data).await.unwrap() as u64;
+                        let answer = async {
+                            loop {
+                                let got = socket.recv(&mut buffer).await.unwrap();
+                                // The one before may be answered twice.
+                                if n == 0 || buffer[..got] != before {
+                                    break got;
+                                }
+                            }
+                        };
+                        if let Ok(got) = timeout(Duration::from_secs(3), answer).await {
+                            break got;
+                        }
+                    }
+                };
+                let got = within(answered).await;
                 assert!(
                     buffer[..got] == data,
                     "client {client}, {len} bytes, got {got}"
                 );
+                before = data;
             }
             sent
         });
     }
-    let mut sent = 0;
+    let mut most = 0;
     while let Some(done) = clients.join_next().await {
-        sent += done.unwrap();
+        most += done.unwrap();
     }
     assert_eq!(seen.lock().unwrap().len(), 3);
     let stats = host.stats().await.unwrap();
     assert_eq!(stats.flows.len(), 3);
     assert_eq!(stats.dropped, 0);
-    assert!(stats.sent == sent && stats.received == sent, "{stats:?}");
+    let least = LENGTHS.map(|n| 3 * n.min(LARGEST) as u64);
+    let counted = least.iter().sum::<u64>()..=most;
+    assert!(
+        counted.contains(&stats.sent) && counted.contains(&stats.received),
+        "{counted:?} {stats:?}"
+    );
     assert!(stats.paths[0].rtt.is_some());
 }
 

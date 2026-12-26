@@ -2570,14 +2570,26 @@ mod tests {
         sleep(Duration::from_millis(500)).await;
         cut.store(false, Ordering::Relaxed);
         ann.log.wait("back in the room").await;
-        ben.typed.send("there you are".into()).await.unwrap();
-        ann.log.wait("ben: there you are").await;
-        ann.typed.send("here I am".into()).await.unwrap();
-        ben.log.wait("ann: here I am").await;
+        // Each hears the other once their keys are exchanged again, which nothing announces.
+        repeat_until_heard(&ben, "there you are", &ann, "ben: there you are").await;
+        repeat_until_heard(&ann, "here I am", &ben, "ann: here I am").await;
         for person in [&ann, &ben] {
             let log = person.log.0.lock().unwrap();
             let wrong = |l: &&String| l.contains("posing") || l.contains("member ");
             assert_eq!(log.iter().find(wrong), None, "{log:?}");
+        }
+    }
+
+    async fn repeat_until_heard(from: &Person, line: &str, to: &Person, heard: &str) {
+        let typing = async {
+            loop {
+                from.typed.send(line.into()).await.unwrap();
+                sleep(Duration::from_millis(500)).await;
+            }
+        };
+        tokio::select! {
+            () = to.log.wait(heard) => {}
+            () = typing => {}
         }
     }
 
