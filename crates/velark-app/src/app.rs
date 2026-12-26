@@ -12,7 +12,7 @@ use crate::{
     sound_check::SoundCheck,
 };
 use eframe::egui::{
-    self, Align, Button, CentralPanel, Color32, ComboBox, Context, CornerRadius, Frame, Id, Key,
+    self, Align, Button, CentralPanel, Color32, ComboBox, Context, CornerRadius, Frame, Key,
     Layout, Margin, Modal, Modifiers, Panel, RichText, ScrollArea, Sense, Slider, Stroke, TextEdit,
     Ui, UserAttentionType, ViewportCommand, Window, vec2,
 };

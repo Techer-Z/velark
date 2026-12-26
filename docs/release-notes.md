@@ -2,6 +2,7 @@ Ready-made programs. No Rust needed.
 
 * **`velark-app`: talk to each other in a window.** Unpack, start it, type your name, press Start, and send your friends the invite. They paste it and press Join. On a Mac it is `Velark.app`.
 * `velark-voice`: the same in a terminal, also for a room that runs on its own.
+* `velark-share` and `velark-lan`: LAN games with friends, in the terminal.
 * `velark-room`: chat, positions and reconnecting without sound, to try the framework.
 
 If in doubt, wear headphones. The README in the package says more.
