@@ -124,8 +124,8 @@ impl Rig {
                             self.job(async move {
                                 let room = ask.accept().await.unwrap();
                                 let mut server = server.borrow_mut();
-                                if server.rooms.iter().all(|r| r.id() != room.0.id()) {
-                                    server.rooms.push(room.0);
+                                if server.rooms.iter().all(|r| r.id() != room.id()) {
+                                    server.rooms.push(room);
                                 }
                             });
                         }
@@ -188,7 +188,7 @@ impl Rig {
             let (handle, mine) = (rig.handles[i].clone(), rig.rooms.clone());
             rig.job(async move {
                 let name = format!("room {}", (i - 1) / ROOM);
-                let room = rooms::join(handle.clone(), &name, b"ticket").await.unwrap();
+                let room = rooms::join(handle, &name, b"ticket").await.unwrap();
                 mine.borrow_mut()[i] = Some(room);
             });
         }
@@ -360,7 +360,7 @@ fn churned(clients: usize, rounds: usize) -> isize {
             let (handle, mine) = (rig.handles[i].clone(), rig.rooms.clone());
             rig.job(async move {
                 let name = format!("room {}", (i - 1) / ROOM);
-                let room = rooms::join(handle.clone(), &name, b"ticket").await.unwrap();
+                let room = rooms::join(handle, &name, b"ticket").await.unwrap();
                 mine.borrow_mut()[i] = Some(room);
             });
         }

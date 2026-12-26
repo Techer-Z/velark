@@ -107,7 +107,7 @@ async fn application(
             Event::Disconnected { reason, .. } => lock(&host).ended.push(reason),
             Event::JoinRequest(ask) => {
                 if known.contains(&ask.key()) {
-                    if let Ok((room, _)) = ask.accept().await {
+                    if let Ok(room) = ask.accept().await {
                         lock(&host).rooms.insert(ask.room().into(), room);
                     }
                 } else {

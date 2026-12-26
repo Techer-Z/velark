@@ -341,8 +341,9 @@ impl Room {
     pub async fn stream_stats(&self, member: MemberId, stream: StreamId) -> Option<StreamStats> {
         let (room, era) = (self.id, self.handle.era());
         let asked = self.handle.with(move |parts, _, _| {
-            let stale = parts.rooms.stale(room, era);
-            (!stale).then(|| parts.streams.stats((room, member, stream.0)))?
+            // A room of the session before must not answer for the one that took its id.
+            let current = !parts.rooms.stale(room, era);
+            current.then(|| parts.streams.stats((room, member, stream.0)))?
         });
         asked.await.ok().flatten()
     }
@@ -1411,7 +1412,7 @@ impl Streams {
         out: &mut Out,
     ) -> Option<&mut Incoming> {
         if !self.incoming.contains_key(&key) {
-            let &(_, era) = self.rooms.get(&key.0)?;
+            self.rooms.get(&key.0)?;
             if self.closed.contains(&key) {
                 return None;
             }
@@ -1426,6 +1427,7 @@ impl Streams {
                     }
                 }
             }
+            let &(_, era) = self.rooms.get(&key.0)?;
             let room = self.room(key.0, era);
             let new = Incoming {
                 room: room.clone(),
@@ -2654,7 +2656,7 @@ mod tests {
                     break;
                 }
             }
-            server_room = Some(accepted.0);
+            server_room = Some(accepted);
             rooms.push(joined.unwrap());
             clients.push(client);
         }

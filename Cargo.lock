@@ -2416,6 +2416,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "kcp"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9be8f8058681ab8b7e4959a1ee88a4446f43b7c787f174d9d1b32ba493737a59"
+dependencies = [
+ "bytes",
+ "log",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "khronos-egl"
 version = "6.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4934,7 +4945,7 @@ dependencies = [
 
 [[package]]
 name = "velark-app"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "eframe",
  "egui_kittest",
@@ -4950,10 +4961,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "velark-c"
+version = "0.1.0"
+dependencies = [
+ "velark-native",
+]
+
+[[package]]
 name = "velark-compare"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "kcp",
  "quinn",
  "rcgen",
  "rusty_enet",
@@ -4966,7 +4985,7 @@ dependencies = [
 name = "velark-direct"
 version = "0.1.0"
 dependencies = [
- "ring",
+ "velark-sys",
 ]
 
 [[package]]
@@ -5007,7 +5026,6 @@ dependencies = [
  "quinn",
  "rcgen",
  "ring",
- "snow",
  "tokio",
  "velark",
  "velark-sys",
@@ -5063,10 +5081,13 @@ dependencies = [
 [[package]]
 name = "velark-sys"
 version = "0.1.0"
+dependencies = [
+ "ring",
+]
 
 [[package]]
 name = "velark-voice"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "cpal",
  "opus-pure",

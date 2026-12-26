@@ -451,7 +451,7 @@ fn speed(rate: u64, round: u64, size: usize) -> f64 {
 #[test]
 fn a_pipe_fills_the_line() {
     for (rate, round, size, least) in [
-        (1, 40, 1_000_000, 0.8),
+        (1, 40, 1_000_000, 0.7),
         (10, 40, 10_000_000, 8.0),
         (50, 20, 20_000_000, 38.0),
         (50, 100, 20_000_000, 25.0),

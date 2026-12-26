@@ -27,7 +27,6 @@ pub enum Event {
         /// Always false on a server.
         reconnecting: bool,
     },
-    // ---- rooms ----
     /// Server only: someone wants to join a room.
     JoinRequest(JoinRequest),
     /// On a client, `MemberId::SERVER` marks what the server says itself.
@@ -56,7 +55,6 @@ pub enum Event {
     Rejoined { room: Room, was: RoomId },
     /// Client only: the server did not let us back in, so the room is forgotten.
     RejoinFailed { was: RoomId, error: JoinError },
-    // ---- state ----
     /// A value of a room changed. `None` means that the key was removed.
     State {
         room: Room,
@@ -66,17 +64,13 @@ pub enum Event {
     /// Client only, after `Rejoined`: the state of the room is current again. What differs
     /// from before the loss was reported before this.
     Resynced { room: Room },
-    // ---- calls ----
     /// A peer asks for something. See `Call`.
     Call(Call),
-    // ---- pipes ----
     /// A peer wants to send bytes of any number. See `PipeOffer`.
     Pipe(PipeOffer),
-    // ---- introductions ----
     /// Client only: the server suggests a direct connection to another client. See
     /// `Node::meet`.
     Introduced(Introduction),
-    // ---- streams ----
     /// A member started a stream. Always comes before its first frame.
     StreamOpened {
         room: Room,
@@ -107,7 +101,6 @@ pub enum Event {
     /// Client only: somebody who watches our video stream cannot go on without a key
     /// frame. See `Stream::push_video`.
     KeyFrameWanted { room: Room, stream: StreamId },
-    // ---- the connection ----
     /// The grade of the connection to a peer has changed. See `Node::quality`.
     Quality { peer: PeerId, quality: Quality },
 }
@@ -124,17 +117,17 @@ impl Event {
             | Self::StreamOpened { room, .. }
             | Self::Stream { room, .. }
             | Self::StreamClosed { room, .. }
+            | Self::Resynced { room }
             | Self::Bitrate { room, .. }
-            | Self::KeyFrameWanted { room, .. }
-            | Self::Resynced { room } => Some(room.id),
+            | Self::KeyFrameWanted { room, .. } => Some(room.id),
             Self::Connected { .. }
             | Self::Disconnected { .. }
             | Self::JoinRequest(_)
             | Self::Call(_)
             | Self::Pipe(_)
             | Self::Introduced(_)
-            | Self::Quality { .. }
-            | Self::RejoinFailed { .. } => None,
+            | Self::RejoinFailed { .. }
+            | Self::Quality { .. } => None,
         }
     }
     pub(crate) fn only_newest_counts(&self) -> bool {
@@ -179,9 +172,10 @@ impl Event {
         if let Self::Rejoined { room, .. } = self {
             room.handle.take_notice();
         }
-        // ---- rooms ----
         match self {
             Self::JoinRequest(ask) => ask.attach(handle),
+            Self::Call(call) => call.attach(handle),
+            Self::Pipe(pipe) => pipe.attach(handle),
             Self::Introduced(introduction) => introduction.attach(handle),
             Self::Rejoined { room, .. }
             | Self::Message { room, .. }
@@ -196,13 +190,6 @@ impl Event {
             | Self::KeyFrameWanted { room, .. }
             | Self::Resynced { room } => room.handle = handle.at(room.handle.era()),
             _ => {}
-        }
-        // ---- calls ----
-        if let Self::Call(call) = self {
-            call.attach(handle);
-        }
-        if let Self::Pipe(pipe) = self {
-            pipe.attach(handle);
         }
     }
 }

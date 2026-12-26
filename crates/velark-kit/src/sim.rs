@@ -236,10 +236,6 @@ impl World {
                             Err(e) => n.hub.refused(conn, channel, e),
                         }
                     }
-                    Action::Widen(conn) => {
-                        let wide = n.end.set_window(conn, Channel::Messages as u8, MANY);
-                        n.wide += usize::from(wide);
-                    }
                     Action::Close(conn, code) => n.end.close(conn, code),
                     Action::Look(conn, attempt) => {
                         n.hub.looked(conn, attempt, n.end.address(conn));
@@ -250,6 +246,10 @@ impl World {
                         }
                     }
                     Action::Stop(reason) => n.stopped = Some(reason),
+                    Action::Widen(conn) => {
+                        let wide = n.end.set_window(conn, Channel::Messages as u8, MANY);
+                        n.wide += usize::from(wide);
+                    }
                 }
             }
             while let Some((k, to)) = n.end.poll_transmit(now, &mut out) {
@@ -350,6 +350,20 @@ mod tests {
         })
     }
 
+    /// One of before that ends the session over more messages than it knows of.
+    #[test]
+    fn only_who_can_take_it_is_sent_more_at_once() {
+        let mut w = World::new(1, 2, Link::good());
+        w.nodes[1].hub.without_features();
+        w.dial(1);
+        w.dial(2);
+        assert!(w.run(LONG, met));
+        assert_eq!(
+            w.nodes.iter().map(|n| n.wide).collect::<Vec<_>>(),
+            [1, 0, 1]
+        );
+    }
+
     #[test]
     fn everyone_says_hello_on_a_terrible_link() {
         for seed in 1..40 {
@@ -365,20 +379,6 @@ mod tests {
             }
             assert_eq!(w.nodes[0].hub.agreed().len(), 5);
         }
-    }
-
-    /// One of before that ends the session over more messages than it knows of.
-    #[test]
-    fn only_who_can_take_it_is_sent_more_at_once() {
-        let mut w = World::new(1, 2, Link::good());
-        w.nodes[1].hub.without_features();
-        w.dial(1);
-        w.dial(2);
-        assert!(w.run(LONG, met));
-        assert_eq!(
-            w.nodes.iter().map(|n| n.wide).collect::<Vec<_>>(),
-            [1, 0, 1]
-        );
     }
 
     #[test]
