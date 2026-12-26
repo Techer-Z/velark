@@ -4945,7 +4945,7 @@ dependencies = [
 
 [[package]]
 name = "velark-app"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "eframe",
  "egui_kittest",
@@ -4964,6 +4964,8 @@ dependencies = [
 name = "velark-c"
 version = "0.1.0"
 dependencies = [
+ "tokio",
+ "velark-kit",
  "velark-native",
 ]
 
@@ -5087,7 +5089,7 @@ dependencies = [
 
 [[package]]
 name = "velark-voice"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "cpal",
  "opus-pure",

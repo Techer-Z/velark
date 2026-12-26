@@ -31,8 +31,10 @@ namespace Velark
     }
     public enum Error
     {
-        Argument = -1, Address = -2, Config = -3, System = -4, NotConnected = -5,
-        UnknownChannel = -6, TooLarge = -7, Full = -8, Internal = -9
+        None = 0, Argument = -1, Address = -2, Config = -3, System = -4, NotConnected = -5,
+        UnknownChannel = -6, TooLarge = -7, Full = -8, Internal = -9,
+        // Only from Velark.Kit.
+        Gone = -10, Refused = -11, WrongRole = -12, NotRun = -13, Unknown = -14, Unsupported = -15
     }
 
     public sealed class VelarkException : Exception
@@ -252,9 +254,9 @@ namespace Velark
     {
         // On iOS a game cannot load a library, so there it is linked in.
 #if UNITY_IOS && !UNITY_EDITOR
-        const string Library = "__Internal";
+        internal const string Library = "__Internal";
 #else
-        const string Library = "velark_c";
+        internal const string Library = "velark_c";
 #endif
         const CallingConvention C = CallingConvention.Cdecl;
         internal const uint Abi = 1;

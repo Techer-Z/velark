@@ -46,8 +46,15 @@ const LONGEST_RTT: Duration = Duration::from_secs(15);
 /// A timer that runs this late means that the application did not let us listen. What waited
 /// in the socket meanwhile would make the round trip look longer than it is.
 const STALL: Duration = Duration::from_millis(250);
+/// Packets closer together than this share their fate, so repeating one in the other is of no use.
+const APART: Duration = Duration::from_millis(8);
 /// Longest wait between tail probes. A blackout ends within this time.
 const MAX_PROBE_WAIT: Duration = Duration::from_millis(200);
+/// The same for the first [`SOON`] of them. Most outages of a radio are over by then, and what
+/// is waiting should not wait much longer than that.
+const SOON_WAIT: Duration = Duration::from_millis(50);
+/// About a second on a short path.
+const SOON: u32 = 20;
 /// Stop growing the window once this much queueing delay has built up.
 const DELAY_TARGET: Duration = Duration::from_millis(25);
 /// The same while more important messages wait behind that queue.
@@ -1171,8 +1178,9 @@ impl Recovery {
                 // It is ours, whatever it looked like before.
                 self.contended = None;
                 self.cubic = None;
-            } else if queue > d.queue / 2 {
+            } else if queue > (d.queue / 2).max(DELAY_TARGET / 2) {
                 // It is not our queue. Holding back would only starve us.
+                // Less than that may also be what a line that got slower has left of ours.
                 self.contended = Some(now);
                 if self.cubic.is_some() && queue + DELAY_TARGET < d.queue {
                     // But what came on top of it was. Or the path only became longer.
@@ -1185,7 +1193,9 @@ impl Recovery {
                 // Go on once, as anybody would who only looks at losses. The usual growth
                 // takes minutes from there.
                 let recent = |t: Instant| now.saturating_duration_since(t) < CONTENDED;
-                if self.slowed.take().is_some_and(recent) {
+                // Not while messages wait behind it: a line that got slower may look the same.
+                let hurried = self.target(now) < DELAY_TARGET;
+                if self.slowed.take().is_some_and(recent) && !hurried {
                     self.threshold = u64::MAX;
                 }
                 let start = Cubic::new(now, self.window, self.window, queue);
@@ -1351,7 +1361,11 @@ impl Recovery {
     fn timeout(&self, lazy: bool) -> Duration {
         let base = self.base_timeout(lazy);
         // The first probes repair a lost tail. Later ones back off.
-        (base * (1 << self.timeouts.saturating_sub(2).min(6))).min(MAX_PROBE_WAIT.max(base))
+        let most = match self.timeouts < SOON {
+            true => SOON_WAIT,
+            false => MAX_PROBE_WAIT,
+        };
+        (base * (1 << self.timeouts.saturating_sub(2).min(6))).min(most.max(base))
     }
     pub fn deadline(&self) -> Option<Instant> {
         if self.in_flight == 0 {
@@ -1369,6 +1383,20 @@ impl Recovery {
             };
             Some(hasty.map_or(due(oldest), |p| due(p).min(due(oldest))))
         })
+    }
+    /// While nothing is heard, whatever leaves may be the first packet that arrives again. Hand
+    /// over what a few small packets before it held, so that it goes along and need not wait for
+    /// a probe or another round trip.
+    pub fn go_along(&mut self, now: Instant, mut lost: impl FnMut(Segment)) {
+        if self.timeouts == 0 || self.in_flight > MTU {
+            return;
+        }
+        let old = |p: &&mut Packet| {
+            // Not what left in this very moment.
+            p.status == Status::Flying && now.saturating_duration_since(p.at) >= APART
+        };
+        let sent = self.sent.iter_mut().filter(old);
+        sent.for_each(|p| p.repeat(&mut lost));
     }
     /// Run expired timers. `lost` receives frames to retransmit.
     pub fn on_timeout(&mut self, now: Instant, mut lost: impl FnMut(Segment)) {
@@ -1860,6 +1888,32 @@ mod tests {
             let ratio = grown(1) / grown(100);
             assert!((0.95..1.05).contains(&ratio), "{size}, {window}: {ratio}");
         }
+    }
+
+    #[test]
+    fn a_silent_peer_is_asked_often_only_at_first() {
+        let t = Instant::now();
+        let mut r = Recovery::new(t);
+        r.srtt = Some(Duration::from_millis(10));
+        r.rttvar = Duration::ZERO;
+        let (mut now, mut gaps) = (t, vec![]);
+        for pn in 0..60 {
+            send(&mut r, now, pn);
+            let at = r.deadline().unwrap();
+            gaps.push(at - now);
+            now = at;
+            r.on_timeout(now, |_| {});
+        }
+        let first = gaps.iter().take(15).max().unwrap();
+        assert!(*first <= SOON_WAIT, "{gaps:?}");
+        assert_eq!(gaps[59], MAX_PROBE_WAIT, "{gaps:?}");
+        // Quick questions end after about a second.
+        let quick: Duration = gaps
+            .iter()
+            .filter(|g| **g <= SOON_WAIT)
+            .copied()
+            .fold(Duration::ZERO, |sum, gap| sum + gap);
+        assert!(quick < Duration::from_millis(1200), "{quick:?}");
     }
 
     #[test]
