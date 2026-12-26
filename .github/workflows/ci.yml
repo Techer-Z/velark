@@ -65,6 +65,22 @@ jobs:
       - run: cargo +stable build --locked -p velark-kit --example meet
       - run: sudo crates/velark-kit/tests/routers.sh target/debug/examples/meet
 
+  languages:
+    name: Call it from C and C++ on ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal
+      - run: crates/velark-c/tests/languages.sh
+        shell: bash
+
   # Compiled only. Nothing runs on a phone here.
   mobile:
     name: Build for ${{ matrix.target }}
