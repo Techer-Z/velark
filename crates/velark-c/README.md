@@ -9,7 +9,7 @@ tells when it does.
 | Language | What you need |
 | --- | --- |
 | C, C++, Unreal, Godot (GDExtension) | [include/velark.h](include/velark.h) |
-| C#: .NET, .NET Framework, Mono, Unity | [csharp/Velark.cs](csharp/Velark.cs), and [csharp/VelarkKit.cs](csharp/VelarkKit.cs) for rooms |
+| C#: .NET, .NET Framework, Mono, Unity | [csharp/Velark.cs](csharp/Velark.cs) |
 | Python 3 | [python/velark.py](python/velark.py) |
 
 CI runs a program in C, C++, Python and C# on Linux and Windows. Unity, Unreal, Godot and phones
@@ -71,7 +71,8 @@ Missing so far: messages with the handshake.
 cargo build --release -p velark-c --features kit
 ```
 
-[examples/room.c](examples/room.c) is a whole program. What differs from the sockets above:
+[examples/room.c](examples/room.c) is a whole program. For C# take
+[csharp/VelarkKit.cs](csharp/VelarkKit.cs) as well. What differs from the sockets above:
 
 * **It has a thread of its own** for the network. Repairs and acknowledgements do not wait for
   your frames, and a client that lost its server dials again by itself.
