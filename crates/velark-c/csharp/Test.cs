@@ -13,17 +13,17 @@ static class Test
             .Channel(1, Mode.Latest).Set(1, ChannelSetting.Priority, 0)
             .Channel(2, Mode.Reliable).Set(2, ChannelSetting.QueueBytes, 1 << 20);
     }
-    static void Must(bool fine, string what)
+    internal static void Must(bool fine, string what)
     {
         if (!fine) throw new Exception("not so: " + what);
     }
-    static Error Fails(Action action)
+    internal static Error Fails(Action action)
     {
         try { action(); } catch (VelarkException e) { return e.Code; }
         throw new Exception("this should have failed");
     }
 
-    static int Main()
+    static int Main(string[] arguments)
     {
         Keys host = Keys.Generate(), guest = Keys.Generate();
         Must(Keys.FromSecret(host.Secret).Public.SequenceEqual(host.Public), "the same key again");
@@ -75,6 +75,7 @@ static class Test
             Must(Fails(delegate { Socket.Listen(serverConfig, "localhost:1"); }) == Error.Address, "no names");
         }
         Console.WriteLine("C#: all came back");
+        TestKit.Run(arguments[0]);
         return 0;
     }
 }
