@@ -21,6 +21,10 @@ cargo build --release -p velark-probe
 
 If Android kills the build ("signal 9"), use `cargo build --release -j 1 -p velark-probe`.
 
+The packages of the [releases of this fork](https://github.com/Techer-Z/velark/releases) after 0.11.0 hold
+the finished program, so neither device needs Rust. The commands below then start with
+`./velark-probe` in place of `target/release/velark-probe`.
+
 ## Two devices on the same Wi-Fi
 
 1. On the **client**, print its key and send it to the other device:
