@@ -37,8 +37,9 @@ mod system {
 
     pub struct Adapter(File);
 
-    pub fn open(name: &str, address: Ipv4Addr) -> io::Result<Adapter> {
-        let (file, name) = tun::open(name)?;
+    pub fn open(address: Ipv4Addr) -> io::Result<Adapter> {
+        // The system puts in a number that is free.
+        let (file, name) = tun::open("velark%d")?;
         let ip = Path::new("ip");
         let address = format!("{address}/24");
         run(
@@ -82,10 +83,13 @@ mod system {
 
     pub struct Adapter(wintun::Adapter);
 
-    pub fn open(name: &str, address: Ipv4Addr) -> io::Result<Adapter> {
+    pub fn open(address: Ipv4Addr) -> io::Result<Adapter> {
+        // No two networks have the same /24, so no two adapters the same name.
+        let [a, b, c, _] = address.octets();
+        let name = format!("Velark-{a}.{b}.{c}");
         let program = std::env::current_exe()?;
         let library = program.with_file_name("wintun.dll");
-        let adapter = wintun::Adapter::create(&library, name)?;
+        let adapter = wintun::Adapter::create(&library, &name)?;
         let windows = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
         let netsh = PathBuf::from(windows).join("System32\\netsh.exe");
         let address = address.to_string();
@@ -143,7 +147,7 @@ mod system {
 
     pub struct Adapter(std::convert::Infallible);
 
-    pub fn open(_: &str, _: Ipv4Addr) -> io::Result<Adapter> {
+    pub fn open(_: Ipv4Addr) -> io::Result<Adapter> {
         let _ = MTU;
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -162,7 +166,7 @@ mod system {
 
 pub use system::Adapter;
 
-/// Make the adapter `name` and give it `address`.
-pub fn open(name: &str, address: Ipv4Addr) -> io::Result<Adapter> {
-    system::open(name, address)
+/// Make an adapter for one network and give it `address`.
+pub fn open(address: Ipv4Addr) -> io::Result<Adapter> {
+    system::open(address)
 }

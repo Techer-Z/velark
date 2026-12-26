@@ -5,17 +5,19 @@ use std::{
     path::{Path, PathBuf},
     process::ExitCode,
     sync::Arc,
-    time::Duration,
+    time::{Duration, SystemTime},
 };
+use tokio::sync::mpsc;
 use velark_lan::{
-    Event, HostSettings, Network, Options, Protocol, Route, STUN_SERVERS, device, invite::Invite,
-    reach, tun,
+    Event, HostSettings, Network, Options, Protocol, Route, STUN_SERVERS, Subnets, device,
+    invite::Invite, reach, tun,
 };
 
 const USAGE: &str = "velark-lan create [--network NAME] [--password WORD] [--subnet 10.A.B]
                   [--approve] [--hub]
 velark-lan join INVITE [--password WORD]
-velark-lan                       again in the network of before, as it was left
+velark-lan                       again in the networks of before, as they were left
+velark-lan in NAME COMMAND       which network is meant, if there are several
 velark-lan knock CODE | trust NAME
 velark-lan list | ping ADDRESS | invite | leave | stop
 velark-lan kick | ban | unban | approve | deny KEY
@@ -23,7 +25,7 @@ velark-lan password NEW | lock | unlock | allow tcp|udp PORT | guard tcp|udp POR
 
 For create and join:
   --name NAME          how others see you
-  --state DIR          where the key and the network are kept
+  --state DIR          where the keys and the networks are kept
   --bind IP:PORT       default 0.0.0.0:0, or port 7700 for create
   --address IP:PORT    another address others reach you at, such as a forwarded port
   --port N             the UDP port, to forward it in the router by hand
@@ -33,8 +35,8 @@ For create and join:
   --no-adapter         take part without a network adapter, to try it out
   --relay-only         never connect to others directly
 
-The other commands speak to the program that runs with the same --state, and can also be
-typed into it.";
+create and join add a network to those kept, and run them all. The other commands speak to
+the program that runs with the same --state, and can also be typed into it, as can join.";
 
 const HOST_ONLY: [&str; 9] = [
     "kick", "ban", "unban", "approve", "deny", "lock", "unlock", "password", "knock",
@@ -105,6 +107,10 @@ async fn main() -> ExitCode {
         Ok(arguments) => match arguments.words.first().map(String::as_str) {
             Some("create") => run(&arguments, Start::Create).await,
             Some("join") => match arguments.words.get(1) {
+                // A running program takes it in.
+                Some(_) if running(&arguments.state()) => {
+                    tell(&arguments.state(), &arguments.words.join(" "))
+                }
                 Some(invite) => run(&arguments, Start::Join(invite)).await,
                 None => Err("join needs an invite".into()),
             },
@@ -126,14 +132,23 @@ async fn main() -> ExitCode {
     }
 }
 
+/// Whether a program with this state directory wrote its status a moment ago.
+fn running(state: &Path) -> bool {
+    let written = std::fs::metadata(state.join("status")).and_then(|m| m.modified());
+    written.is_ok_and(|at| {
+        SystemTime::now()
+            .duration_since(at)
+            .is_ok_and(|age| age < Duration::from_secs(3))
+    })
+}
+
 /// Hand a command to the running program through a file, which needs no port that others
 /// on this computer could use too.
 fn tell(state: &Path, command: &str) -> Result<(), String> {
-    let status = state.join("status");
     let request = state.join("command");
     let answer = state.join("answer");
     let _ = std::fs::remove_file(&answer);
-    if !status.exists() {
+    if !running(state) {
         return Err(format!("nothing is running with {}", state.display()));
     }
     // In one step, so that half a command is never read.
@@ -162,54 +177,124 @@ enum Start<'a> {
     Resume,
 }
 
-async fn run(arguments: &Arguments, start: Start<'_>) -> Result<(), String> {
-    let state = arguments.state();
-    let said = |e: io::Error| e.to_string();
-    let kept = velark_lan::kept(&state).map_err(said)?;
-    let hosting = match start {
-        Start::Create => true,
-        Start::Join(_) => false,
-        Start::Resume => match &kept {
-            Some(kept) => kept.hosting,
-            None => {
-                println!("{USAGE}");
-                return Ok(());
-            }
-        },
-    };
-    let default = SocketAddr::from(([0; 4], if hosting { 7700 } else { 0 }));
-    let name = arguments.get("name").map(str::to_owned).unwrap_or_else(|| {
-        let host = std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME"));
-        // Resuming keeps the name of before.
-        match start {
-            Start::Resume if !hosting => String::new(),
-            _ => host.unwrap_or_else(|_| "friend".into()),
+/// One network that the program is in.
+struct One {
+    directory: PathBuf,
+    network: Network,
+    /// Held so that a made-up adapter stays.
+    tap: Option<device::Tap>,
+}
+impl One {
+    /// What it is called, to tell it from the others.
+    fn name(&self) -> String {
+        let name = self.network.status().network;
+        if name.is_empty() {
+            self.folder_name()
+        } else {
+            name
         }
-    });
-    let mut bind: SocketAddr = arguments.parse("bind")?.unwrap_or(default);
-    if let Some(port) = arguments.parse("port")? {
-        bind.set_port(port);
     }
-    let (happens, mut events) = tokio::sync::mpsc::channel(256);
-    let options = Options {
-        bind,
-        map_port: arguments
-            .get("map-port")
-            .map(|_| Arc::new(reach::Router) as Arc<dyn reach::Mapper>),
-        door: arguments
-            .get("door")
-            .map(|_| STUN_SERVERS.map(str::to_owned).to_vec()),
-        events: Some(happens),
-        addresses: arguments.parse("address")?.into_iter().collect(),
-        name,
-        state: Some(state.clone()),
-        direct: arguments.get("relay-only").is_none(),
-    };
-    let said = |e: io::Error| e.to_string();
-    let network = async {
-        Ok::<_, String>(match start {
-            Start::Resume => Network::resume(options).await.map_err(said)?,
-            Start::Create => {
+    fn folder_name(&self) -> String {
+        let name = self.directory.file_name().unwrap_or_default();
+        name.to_string_lossy().into_owned()
+    }
+}
+
+/// What all networks of the program share.
+struct Program<'a> {
+    arguments: &'a Arguments,
+    state: PathBuf,
+    subnets: Subnets,
+    events: mpsc::Sender<(String, Event)>,
+}
+impl Program<'_> {
+    /// The options for the network in `directory`.
+    fn options(&self, directory: &Path, hosting: bool, fresh: bool) -> Result<Options, String> {
+        let arguments = self.arguments;
+        // A port that was used before is taken again by itself.
+        let default = if hosting && fresh && free(7700) {
+            7700
+        } else {
+            0
+        };
+        let mut bind = SocketAddr::from(([0; 4], default));
+        if let Some(given) = arguments.parse("bind")? {
+            bind = given;
+        }
+        if let Some(port) = arguments.parse("port")?
+            && fresh
+        {
+            bind.set_port(port);
+        }
+        // Resuming keeps the name of before.
+        let name = arguments.get("name").map(str::to_owned).unwrap_or_else(|| {
+            let host = std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME"));
+            match fresh || hosting {
+                true => host.unwrap_or_else(|_| "friend".into()),
+                false => String::new(),
+            }
+        });
+        let (happens, mut heard) = mpsc::channel(64);
+        let (all, folder) = (self.events.clone(), directory.to_owned());
+        tokio::spawn(async move {
+            let folder = folder.file_name().unwrap_or_default();
+            let folder = folder.to_string_lossy().into_owned();
+            while let Some(event) = heard.recv().await {
+                let _ = all.send((folder.clone(), event)).await;
+            }
+        });
+        Ok(Options {
+            bind,
+            map_port: arguments
+                .get("map-port")
+                .map(|_| Arc::new(reach::Router) as Arc<dyn reach::Mapper>),
+            door: arguments
+                .get("door")
+                .map(|_| STUN_SERVERS.map(str::to_owned).to_vec()),
+            events: Some(happens),
+            addresses: arguments.parse("address")?.into_iter().collect(),
+            name,
+            state: Some(directory.to_owned()),
+            subnets: self.subnets.clone(),
+            direct: arguments.get("relay-only").is_none(),
+        })
+    }
+
+    /// Give a network its adapter and say what there is to say.
+    fn attach(&self, directory: PathBuf, network: Network) -> Result<One, String> {
+        let mut tap = None;
+        if self.arguments.get("no-adapter").is_some() {
+            let (device, other) = device::memory(64);
+            network.attach(device);
+            tap = Some(other);
+        } else {
+            let adapter = tun::open(network.address()).map_err(|e| e.to_string())?;
+            network.attach(adapter);
+        }
+        let one = One {
+            directory,
+            network,
+            tap,
+        };
+        println!("{}: your address is {}", one.name(), one.network.address());
+        let kept = velark_lan::kept(&one.directory).ok().flatten();
+        if kept.is_some_and(|k| !k.online) {
+            println!("{}: you are offline, type online to come back", one.name());
+        }
+        if let Some(invite) = one.network.invite() {
+            println!("invite (holds the password, give it to friends only):\n{invite}");
+        }
+        Ok(one)
+    }
+
+    /// Make or join one more network.
+    async fn add(&self, invite: Option<&str>) -> Result<One, String> {
+        let said = |e: io::Error| e.to_string();
+        let arguments = self.arguments;
+        let directory = velark_lan::new_network(&self.state).map_err(said)?;
+        let options = self.options(&directory, invite.is_none(), true)?;
+        let joined = match invite {
+            None => {
                 let subnet = match arguments.get("subnet") {
                     Some(text) => Some(subnet(text)?),
                     None => None,
@@ -221,55 +306,93 @@ async fn run(arguments: &Arguments, start: Start<'_>) -> Result<(), String> {
                     approve: arguments.get("approve").is_some(),
                     hub: arguments.get("hub").is_some(),
                 };
-                Network::create(options, settings).await.map_err(said)?
+                Network::create(options, settings).await
             }
-            Start::Join(invite) => {
+            Some(invite) => {
                 let invite: Invite = invite.parse().map_err(|e| format!("{e}"))?;
-                let password = arguments.get("password");
                 println!("joining, this waits for the host");
-                Network::join(options, &invite, password)
-                    .await
-                    .map_err(said)?
+                Network::join(options, &invite, arguments.get("password")).await
             }
-        })
-    };
-    // Joining may take a code to be sent first, so say what happens meanwhile.
-    let mut network = std::pin::pin!(network);
-    let network = loop {
-        tokio::select! {
-            joined = &mut network => break joined?,
-            Some(event) = events.recv() => report(&event),
-        }
-    };
-    if kept.is_some_and(|k| k.leaving) && matches!(start, Start::Resume) {
-        println!("telling the host that you left");
-        return match network.leave().await {
-            true => Ok(()),
-            false => Err("the host is not reached. Run this again later".into()),
         };
+        let added = joined
+            .map_err(said)
+            .and_then(|network| self.attach(directory.clone(), network));
+        if added.is_err() && velark_lan::kept(&directory).ok().flatten().is_none() {
+            let _ = std::fs::remove_dir_all(&directory);
+        }
+        added
     }
-    // Held so that the adapter stays. Without one, packets have nowhere to go.
-    let mut tap = None;
-    if arguments.get("no-adapter").is_some() {
-        let (device, other) = device::memory(64);
-        network.attach(device);
-        tap = Some(other);
-    } else {
-        let adapter = tun::open("velark0", network.address()).map_err(said)?;
-        network.attach(adapter);
+
+    /// Be in a kept network again. `None` if all there was to do was to leave it.
+    async fn resume(&self, directory: PathBuf) -> Result<Option<One>, String> {
+        let said = |e: io::Error| e.to_string();
+        let kept = velark_lan::kept(&directory).map_err(said)?;
+        let Some(kept) = kept else { return Ok(None) };
+        let options = self.options(&directory, kept.hosting, false)?;
+        let network = Network::resume(options).await.map_err(said)?;
+        if kept.leaving {
+            println!("{}: telling the host that you left", kept.network);
+            if !network.leave().await {
+                println!("the host is not reached. It is told another time");
+            }
+            return Ok(None);
+        }
+        self.attach(directory, network).map(Some)
     }
-    println!("your address is {}", network.address());
-    if velark_lan::kept(&state)
-        .ok()
-        .flatten()
-        .is_some_and(|k| !k.online)
-    {
-        println!("you are offline, type online to come back");
+}
+
+/// Whether nothing else listens on `port`.
+fn free(port: u16) -> bool {
+    std::net::UdpSocket::bind(("0.0.0.0", port)).is_ok()
+}
+
+async fn run(arguments: &Arguments, start: Start<'_>) -> Result<(), String> {
+    let state = arguments.state();
+    let said = |e: io::Error| e.to_string();
+    if running(&state) {
+        return Err("it is running already. Stop it first, or type join into it".into());
     }
-    if let Some(invite) = network.invite() {
-        println!("invite (holds the password, give it to friends only):\n{invite}");
+    let kept = velark_lan::networks(&state).map_err(said)?;
+    if kept.is_empty() && matches!(start, Start::Resume) {
+        println!("{USAGE}");
+        return Ok(());
     }
-    let (lines, mut typed) = tokio::sync::mpsc::channel::<String>(16);
+    let (events, mut happened) = mpsc::channel(256);
+    let program = Program {
+        arguments,
+        state: state.clone(),
+        subnets: Subnets::default(),
+        events,
+    };
+    let mut all: Vec<One> = Vec::new();
+    for (directory, kept) in kept {
+        match program.resume(directory.clone()).await {
+            Ok(one) => all.extend(one),
+            // One that does not work must not keep the others away.
+            Err(e) => eprintln!("{}: {e}", directory.display()),
+        }
+        drop(kept);
+    }
+    let invite = match start {
+        Start::Join(invite) => Some(Some(invite)),
+        Start::Create => Some(None),
+        Start::Resume => None,
+    };
+    if let Some(invite) = invite {
+        let mut adding = std::pin::pin!(program.add(invite));
+        // Joining may take a code to be sent first, so say what happens meanwhile.
+        let one = loop {
+            tokio::select! {
+                added = &mut adding => break added?,
+                Some((network, event)) = happened.recv() => report(&network, &event),
+            }
+        };
+        all.push(one);
+    }
+    if all.is_empty() {
+        return Ok(());
+    }
+    let (lines, mut typed) = mpsc::channel::<String>(16);
     // Ends with the input, which a service does not have.
     std::thread::spawn(move || {
         for line in io::stdin().lock().lines().map_while(Result::ok) {
@@ -282,45 +405,71 @@ async fn run(arguments: &Arguments, start: Start<'_>) -> Result<(), String> {
     let request = state.join("command");
     let _ = std::fs::remove_file(&request);
     let mut every = tokio::time::interval(Duration::from_millis(250));
-    let leaving = loop {
+    // Joins that were asked for while running.
+    let (asked, mut to_join) = mpsc::channel::<String>(8);
+    while !all.is_empty() {
+        let mut line = None;
+        let mut answer = false;
         tokio::select! {
-            event = events.recv() => match event {
-                Some(Event::Removed { .. }) => break false,
-                Some(event) => report(&event),
-                None => break false,
-            },
-            Some(line) = typed.recv() => {
-                match command(&network, &line) {
-                    Outcome::Say(text) => println!("{text}"),
-                    Outcome::Leave => break true,
-                    Outcome::Stop => break false,
-                }
-            }
-            _ = every.tick() => {
-                let _ = std::fs::write(&status, list(&network));
-                if let Ok(line) = std::fs::read_to_string(&request) {
-                    let _ = std::fs::remove_file(&request);
-                    let (text, end) = match command(&network, &line) {
-                        Outcome::Say(text) => (text, None),
-                        Outcome::Leave => ("left".into(), Some(true)),
-                        Outcome::Stop => ("stopped".into(), Some(false)),
-                    };
-                    let _ = std::fs::write(state.join("answer"), format!("{text}\n"));
-                    if let Some(leave) = end {
-                        break leave;
+            Some((folder, event)) = happened.recv() => {
+                let found = all.iter().position(|o| o.folder_name() == folder);
+                if let Some(i) = found {
+                    report(&all[i].name(), &event);
+                    if matches!(event, Event::Removed { .. } | Event::Refused(_)) {
+                        all.remove(i).network.shutdown().await;
                     }
                 }
             }
-            _ = tokio::signal::ctrl_c() => break false,
+            Some(typed) = typed.recv() => line = Some(typed),
+            Some(invite) = to_join.recv() => match program.add(Some(&invite)).await {
+                Ok(one) => all.push(one),
+                Err(e) => println!("{e}"),
+            },
+            _ = every.tick() => {
+                let _ = std::fs::write(&status, lists(&all));
+                if let Ok(asked) = std::fs::read_to_string(&request) {
+                    let _ = std::fs::remove_file(&request);
+                    line = Some(asked);
+                    answer = true;
+                }
+            }
+            _ = tokio::signal::ctrl_c() => break,
         }
-    };
-    let _ = std::fs::remove_file(&status);
-    if !leaving {
-        network.shutdown().await;
-    } else if !network.leave().await {
-        println!("the host has not heard it yet: run velark-lan once more when it is up");
+        let Some(line) = line else { continue };
+        let mut stop = false;
+        let text = match command(&all, &line) {
+            Outcome::Say(text) => text,
+            Outcome::Stop => {
+                stop = true;
+                "stopped".into()
+            }
+            Outcome::Join(invite) => {
+                let _ = asked.try_send(invite);
+                "joining".into()
+            }
+            Outcome::Leave(i) => {
+                let one = all.remove(i);
+                let name = one.name();
+                drop(one.tap);
+                match one.network.leave().await {
+                    true => format!("left {name}"),
+                    false => format!("the host of {name} has not heard it: it is told next time"),
+                }
+            }
+        };
+        if answer {
+            let _ = std::fs::write(state.join("answer"), format!("{text}\n"));
+        } else {
+            println!("{text}");
+        }
+        if stop {
+            break;
+        }
     }
-    drop(tap);
+    for one in all {
+        one.network.shutdown().await;
+    }
+    let _ = std::fs::remove_file(&status);
     Ok(())
 }
 
@@ -335,7 +484,8 @@ fn subnet(text: &str) -> Result<[u8; 3], String> {
     Ok([a, b, c])
 }
 
-fn report(event: &Event) {
+fn report(network: &str, event: &Event) {
+    print!("{network}: ");
     match event {
         Event::MemberOnline(at) => println!("{at} is here"),
         Event::MemberOffline(at) => println!("{at} is gone"),
@@ -369,7 +519,9 @@ fn report(event: &Event) {
 
 enum Outcome {
     Say(String),
-    Leave,
+    Join(String),
+    /// The network at this place in the list.
+    Leave(usize),
     Stop,
 }
 
@@ -430,8 +582,60 @@ fn list(network: &Network) -> String {
     text
 }
 
-fn command(network: &Network, line: &str) -> Outcome {
-    let words: Vec<&str> = line.split_whitespace().collect();
+fn lists(all: &[One]) -> String {
+    let each: Vec<String> = all.iter().map(|o| list(&o.network)).collect();
+    each.join("\n\n")
+}
+
+/// What a command typed for all, or for one network, does.
+fn command(all: &[One], line: &str) -> Outcome {
+    let mut words: Vec<&str> = line.split_whitespace().collect();
+    let mut meant: Vec<usize> = (0..all.len()).collect();
+    if let ["in", name, ..] = words[..] {
+        meant.retain(|&i| all[i].name() == name || all[i].folder_name() == name);
+        if meant.is_empty() {
+            return Outcome::Say(format!("there is no network {name}"));
+        }
+        words.drain(..2);
+    }
+    let said = |text: &str| Outcome::Say(text.into());
+    match words[..] {
+        [] => said(""),
+        ["stop"] => Outcome::Stop,
+        ["join", invite] => Outcome::Join(invite.into()),
+        ["list"] => {
+            let each: Vec<String> = meant.iter().map(|&i| list(&all[i].network)).collect();
+            Outcome::Say(each.join("\n\n"))
+        }
+        // These mean one network, and must not guess which.
+        ["leave" | "lock" | "unlock" | "password" | "knock", ..] if meant.len() != 1 => {
+            said("say which network: in NAME ...")
+        }
+        ["leave"] => Outcome::Leave(meant[0]),
+        _ => {
+            let host_only = HOST_ONLY.contains(&words[0]);
+            meant.retain(|&i| !host_only || all[i].network.invite().is_some());
+            if meant.is_empty() {
+                return said("only the host can do that");
+            }
+            let several = meant.len() > 1;
+            let mut answers: Vec<String> = meant
+                .iter()
+                .map(|&i| one_command(&all[i].network, &words))
+                .collect();
+            answers.dedup();
+            // What one network does not know, another may.
+            if several && answers.iter().any(|a| a != UNKNOWN_HERE) {
+                answers.retain(|a| a != UNKNOWN_HERE);
+            }
+            Outcome::Say(answers.join("\n"))
+        }
+    }
+}
+
+const UNKNOWN_HERE: &str = "no member has a key that starts so (give at least 4 digits)";
+
+fn one_command(network: &Network, words: &[&str]) -> String {
     let with_key = |start: &str, act: &dyn Fn(velark_lan::PublicKey)| match member(network, start)
         .or_else(|| whole_key(start))
     {
@@ -439,15 +643,10 @@ fn command(network: &Network, line: &str) -> Outcome {
             act(key);
             "done".to_owned()
         }
-        None => "no member has a key that starts so (give at least 4 digits)".to_owned(),
+        None => UNKNOWN_HERE.to_owned(),
     };
     let done = || "done".to_owned();
-    let text = match words[..] {
-        [] => String::new(),
-        [verb, ..] if network.invite().is_none() && HOST_ONLY.contains(&verb) => {
-            "only the host can do that".into()
-        }
-        ["list"] => list(network),
+    match words[..] {
         ["ping", address] => {
             let found = address.parse().ok().and_then(|a| network.member(a));
             match found.and_then(|m| Some((m.round_trip?, m.route))) {
@@ -505,9 +704,6 @@ fn command(network: &Network, line: &str) -> Outcome {
             network.set_password(new);
             done()
         }
-        ["leave"] => return Outcome::Leave,
-        ["stop"] => return Outcome::Stop,
         _ => USAGE.into(),
-    };
-    Outcome::Say(text)
+    }
 }

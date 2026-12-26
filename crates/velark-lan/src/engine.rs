@@ -8,6 +8,7 @@ use crate::{
     reach::{Look, PortNews, Seen},
     registry::{self, Decision, Registry, hex, unhex, write_private},
     saved::Joined,
+    several::{Claim, Subnets},
     switch::{self, MTU, Outbound, Switch},
     wire::{self, Message, Refusal, tidy},
 };
@@ -309,6 +310,9 @@ struct Engine {
     subnet: [u8; 3],
     hub: bool,
     peers: BTreeMap<u8, Peer>,
+    subnets: Subnets,
+    /// Our /24, kept from the other networks of this program.
+    claim: Option<Claim>,
     pins: Pins,
     /// What the host said of members whose keys are not the ones we know.
     distrusted: BTreeMap<u8, wire::Member>,
@@ -372,13 +376,17 @@ pub(crate) async fn create(options: Options, settings: HostSettings) -> io::Resu
                 ));
             }
             let subnet = settings.subnet.unwrap_or_else(|| {
-                let used = if options.bind.ip().is_loopback() {
+                let mut used = if options.bind.ip().is_loopback() {
                     Vec::new()
                 } else {
                     own_addresses()
                 };
+                let taken = options.subnets.taken().into_iter();
+                used.extend(taken.map(|[a, b, c]| Ipv4Addr::new(a, b, c, 1)));
                 choose_subnet(&key, &used)
             });
+            // Before anything is written down.
+            drop(options.subnets.claim(subnet)?);
             let mut registry = Registry::new(&settings.network, password, subnet);
             registry.approve = settings.approve;
             registry.hub = settings.hub;
@@ -421,6 +429,7 @@ pub(crate) async fn create(options: Options, settings: HostSettings) -> io::Resu
     if let Role::Host(host) = &engine.role {
         engine.online = host.registry.online;
     }
+    engine.claim = Some(options.subnets.claim(subnet)?);
     engine.subnet = subnet;
     engine.hub = hub;
     engine.peers = peers;
@@ -522,6 +531,7 @@ pub(crate) async fn resume(mut options: Options) -> io::Result<Network> {
         Engine::new(config, socket, Role::Member(Box::new(member)), &options)?;
     engine.pins = pins(&options, &joined.invite.key)?;
     engine.me = joined.id;
+    engine.claim = Some(options.subnets.claim(joined.subnet)?);
     engine.subnet = joined.subnet;
     engine.network = joined.network;
     engine.online = joined.online;
@@ -566,6 +576,8 @@ impl Engine {
             subnet: [0; 3],
             hub: false,
             peers: BTreeMap::new(),
+            subnets: options.subnets.clone(),
+            claim: None,
             pins: Pins::default(),
             distrusted: BTreeMap::new(),
             conns: HashMap::new(),
@@ -819,6 +831,8 @@ impl Engine {
             // A router that does not answer must not keep the program from ending.
             let _ = tokio::time::timeout(IDLE, task).await;
         }
+        // Free before anybody hears that we are done.
+        self.claim = None;
         if let Some((finished, told)) = self.finished.take() {
             let _ = finished.send(told);
         }
@@ -1451,8 +1465,23 @@ impl Engine {
                         );
                         let _ = joined.send(Err(io::Error::new(ErrorKind::AddrInUse, text)));
                     }
+                    // Not to stay behind in the list of the host.
+                    self.control(conn, &Message::Leave);
                     self.done = true;
                     return;
+                }
+                if !again {
+                    match self.subnets.claim(subnet) {
+                        Ok(claim) => self.claim = Some(claim),
+                        Err(e) => {
+                            if let Some(joined) = self.joined.take() {
+                                let _ = joined.send(Err(e));
+                            }
+                            self.control(conn, &Message::Leave);
+                            self.done = true;
+                            return;
+                        }
+                    }
                 }
                 if again && (self.me != id || self.subnet != subnet) {
                     // The adapter has the old address. Better to stop than to look alive.

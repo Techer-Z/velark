@@ -11,6 +11,7 @@ mod pins;
 pub mod reach;
 mod registry;
 mod saved;
+mod several;
 pub mod switch;
 pub mod tun;
 mod wire;
@@ -27,6 +28,7 @@ use std::{
 use tokio::sync::{mpsc, oneshot};
 
 pub use saved::{Kept, kept};
+pub use several::{Subnets, networks, new_network};
 pub use switch::{MTU, Protocol};
 pub use velark_native::PublicKey;
 pub use velark_portmap::stun::SERVERS as STUN_SERVERS;
@@ -53,6 +55,8 @@ pub struct Options {
     /// outside, such as [`STUN_SERVERS`]. Then a friend who cannot get in sends a code to
     /// the host, who [`Network::knock`]s. `None`, the default, asks nobody.
     pub door: Option<Vec<String>>,
+    /// Shared by all networks of one program, so that no two have the same addresses.
+    pub subnets: Subnets,
     /// Where events go, instead of [`Network::events`]. For what happens while joining.
     pub events: Option<mpsc::Sender<Event>>,
 }
@@ -66,6 +70,7 @@ impl Default for Options {
             direct: true,
             map_port: None,
             door: None,
+            subnets: Subnets::default(),
             events: None,
         }
     }

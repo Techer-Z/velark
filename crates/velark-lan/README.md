@@ -29,6 +29,11 @@ invite and password, readable by their owner only on Unix, and `offline` stays o
 `leave` that the host has not acknowledged is told the next time it runs. Being kicked or
 banned deletes what was kept.
 
+One program can be in several networks: every `create` and `join` adds one, also `join`
+typed into the running program, and `velark-lan` alone is in all of them again. Each has its
+own directory in the state directory, its own key, socket and adapter. Two with the same
+/24 are refused, and `in NAME COMMAND` says which one is meant.
+
 `--no-adapter` takes part without an adapter and without any rights, to try the rest out.
 
 The host has to be reachable. Members connect to each other directly where their routers
@@ -160,5 +165,6 @@ and both have to arrive.
 
 * Gateway mode (a whole physical LAN behind a member).
 * A relay or rendezvous server for when no router helps: then the host cannot be reached.
-* macOS (utun), IPv6 inside the network, several networks at once in one program.
+* macOS (utun), IPv6 inside the network.
 * One /24 per network, and a network is bound to the computer that hosts it.
+* Broadcasts of games go into one network only, if there are several (see Windows below).

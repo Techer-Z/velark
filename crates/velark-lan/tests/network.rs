@@ -393,7 +393,7 @@ fn without_wintun_the_error_says_what_to_do() {
         .unwrap()
         .with_file_name("wintun.dll");
     assert!(!beside.exists());
-    let error = velark_lan::tun::open("velark-test", Ipv4Addr::new(10, 77, 0, 1));
+    let error = velark_lan::tun::open(Ipv4Addr::new(10, 77, 0, 1));
     let error = error.err().unwrap().to_string();
     assert!(error.contains("wintun.net"), "{error}");
 }
@@ -648,4 +648,48 @@ async fn a_member_resumes_with_nothing_typed_and_offline_stays_offline() {
     for dir in [dir, host_dir] {
         let _ = std::fs::remove_dir_all(dir);
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn several_networks_in_one_program_but_no_two_with_the_same_addresses() {
+    let folder = state("several");
+    let subnets = velark_lan::Subnets::default();
+    let other = HostSettings {
+        network: "them".into(),
+        subnet: Some([10, 78, 0]),
+        ..HostSettings::default()
+    };
+    let (first, invite) = host(options("one"), settings()).await;
+    let (second, its_invite) = host(options("two"), other).await;
+    let (third, same_range) = host(options("three"), settings()).await;
+    let here = || Options {
+        state: Some(velark_lan::new_network(&folder).unwrap()),
+        subnets: subnets.clone(),
+        ..options("ann")
+    };
+    let a = join(&invite, here()).await;
+    let b = join(&its_invite, here()).await;
+    reaches(&a, &first, b"in one").await;
+    reaches(&b, &second, b"and in the other").await;
+    let refused = Network::join(here(), &same_range, None).await;
+    let refused = refused.err().unwrap().to_string();
+    assert!(refused.contains("10.77.0.0/24"), "{refused}");
+    until("nothing left behind", || {
+        third.net.status().members.is_empty()
+    })
+    .await;
+
+    let kept = velark_lan::networks(&folder).unwrap();
+    let names: Vec<_> = kept
+        .iter()
+        .map(|(_, k)| k.as_ref().unwrap().network.clone())
+        .collect();
+    assert_eq!(names, ["us", "them"]);
+    // Leaving one frees its addresses for another.
+    assert!(a.net.leave().await);
+    let again = join(&same_range, here()).await;
+    reaches(&again, &third, b"now").await;
+    again.net.shutdown().await;
+    b.net.shutdown().await;
+    let _ = std::fs::remove_dir_all(folder);
 }
