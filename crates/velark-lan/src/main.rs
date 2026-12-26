@@ -28,6 +28,7 @@ For create and join:
 The other commands speak to the program that runs with the same --state, and can also be
 typed into it.";
 
+const HOST_ONLY: [&str; 7] = ["kick", "ban", "unban", "approve", "deny", "lock", "unlock"];
 /// The longest a command waits to be picked up.
 const PATIENCE: Duration = Duration::from_secs(5);
 
@@ -117,7 +118,11 @@ fn tell(state: &Path, command: &str) -> Result<(), String> {
     if !status.exists() {
         return Err(format!("nothing is running with {}", state.display()));
     }
-    std::fs::write(&request, command).map_err(|e| e.to_string())?;
+    // In one step, so that half a command is never read.
+    let new = state.join("command.new");
+    std::fs::write(&new, command)
+        .and_then(|()| std::fs::rename(&new, &request))
+        .map_err(|e| e.to_string())?;
     let started = std::time::Instant::now();
     while started.elapsed() < PATIENCE {
         std::thread::sleep(Duration::from_millis(100));
@@ -342,6 +347,9 @@ fn command(network: &Network, line: &str) -> Outcome {
     let done = || "done".to_owned();
     let text = match words[..] {
         [] => String::new(),
+        [verb, ..] if network.invite().is_none() && HOST_ONLY.contains(&verb) => {
+            "only the host can do that".into()
+        }
         ["list"] => list(network),
         ["ping", address] => {
             let found = address.parse().ok().and_then(|a| network.member(a));

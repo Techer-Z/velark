@@ -396,3 +396,35 @@ fn without_wintun_the_error_says_what_to_do() {
     let error = error.err().unwrap().to_string();
     assert!(error.contains("wintun.net"), "{error}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_host_that_is_not_there_is_given_up_on() {
+    let silent = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let invite = Invite {
+        addresses: vec![silent.local_addr().unwrap()],
+        key: [7; 32],
+        password: "x".into(),
+    };
+    let started = Instant::now();
+    let joined = Network::join(options("ann"), &invite, None).await;
+    assert!(joined.err().unwrap().to_string().contains("no answer"));
+    assert!(started.elapsed() < Duration::from_secs(40));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hub_network_shows_members_only_the_host() {
+    let settings = HostSettings {
+        hub: true,
+        ..settings()
+    };
+    let (h, invite) = host(options("host"), settings).await;
+    let a = join(&invite, options("ann")).await;
+    let b = join(&invite, options("bob")).await;
+    reaches(&h, &a, b"to ann").await;
+    reaches(&b, &h, b"to the host").await;
+    assert_eq!(a.net.status().members.len(), 1);
+    a.send(b.address(), b"psst");
+    a.send(Ipv4Addr::BROADCAST, b"anyone?");
+    assert_eq!(h.read(WAIT).as_deref(), Some(&b"anyone?"[..]));
+    assert_eq!(b.read(SHORT), None);
+}

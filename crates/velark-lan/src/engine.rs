@@ -37,6 +37,8 @@ const SPEAK: Duration = Duration::from_secs(10);
 /// How long a removed member's session stays, so that it hears why.
 const FAREWELL: Duration = Duration::from_millis(500);
 const MOST_PENDING: usize = 16;
+/// How long to try to reach a host before giving up on joining.
+const REACH: Duration = Duration::from_secs(20);
 
 fn config(identity: Identity, host: bool) -> Config {
     let channels = vec![
@@ -263,6 +265,8 @@ struct Engine {
     device: Option<Arc<dyn Device>>,
     delivered: Packets,
     advertised: Vec<SocketAddr>,
+    /// Bound to more than this computer's loopback, as anything but a test is.
+    real: bool,
     direct: bool,
     cut: bool,
     /// Of a hundred datagrams to members, how many to lose, and what decides which.
@@ -436,6 +440,7 @@ impl Engine {
             device: None,
             delivered: Packets::default(),
             advertised: advertised(options, port),
+            real: !options.bind.ip().is_loopback(),
             direct: options.direct,
             cut: false,
             lose: (0, 0x9e37_79b9),
@@ -958,6 +963,10 @@ impl Engine {
                     },
                     (None, None) => return,
                 };
+                // One question to the owner is enough.
+                if host.strangers.get(&conn).is_some_and(|s| s.asked.is_some()) {
+                    return;
+                }
                 let name = tidy(&name);
                 match host.registry.decide(&key, &password, from.ip(), now) {
                     Decision::Admit(_) => self.admit(conn, key, name, candidates),
@@ -1111,7 +1120,26 @@ impl Engine {
                 hub,
                 network,
             } => {
+                // A host must not get to say where addresses of others lead.
+                let ours = id > 0 && usize::from(id) <= registry::MOST_MEMBERS;
+                let [a, b, c] = subnet;
+                let private = Ipv4Addr::new(a, b, c, 0).is_private();
+                let taken = self.real
+                    && own_addresses()
+                        .iter()
+                        .any(|own| own.octets()[..3] == subnet);
                 let again = m.welcomed;
+                if !ours || !private || (taken && !again) {
+                    if let Some(joined) = self.joined.take() {
+                        let text = format!(
+                            "the network uses {a}.{b}.{c}.0, which is not private or which \
+                             this computer already uses"
+                        );
+                        let _ = joined.send(Err(io::Error::new(ErrorKind::AddrInUse, text)));
+                    }
+                    self.done = true;
+                    return;
+                }
                 if again && (self.me != id || self.subnet != subnet) {
                     // The adapter has the old address. Better to stop than to look alive.
                     self.event(Event::Removed { banned: false });
@@ -1266,6 +1294,15 @@ impl Engine {
                 }
             }
             Role::Member(m) => {
+                let unreached = m.conn.is_none() && !m.welcomed;
+                if unreached && now.duration_since(self.started) >= REACH {
+                    let text = "no answer from the host. Is it running, and can its address \
+                                be reached from here?";
+                    if let Some(joined) = self.joined.take() {
+                        let _ = joined.send(Err(io::Error::new(ErrorKind::TimedOut, text)));
+                        self.done = true;
+                    }
+                }
                 if m.conn.is_none() && self.online && m.redial <= now {
                     // Tries take some seconds to give up.
                     m.redial = now + REDIAL;
@@ -1518,7 +1555,10 @@ fn read_device(
     let mut packets = Packets::default();
     while !full.is_closed() {
         if let Err(e) = device.read(&mut packets) {
-            eprintln!("the network adapter stopped: {e}");
+            // A closed memory device says so too.
+            if e.kind() != ErrorKind::BrokenPipe {
+                eprintln!("the network adapter stopped: {e}");
+            }
             return;
         }
         if packets.is_empty() {
