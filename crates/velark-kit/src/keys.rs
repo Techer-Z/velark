@@ -3,6 +3,7 @@ use std::{
     fs::{File, OpenOptions},
     io::{self, Read, Write},
     path::Path,
+    time::Duration,
 };
 use velark_native::{Identity, PublicKey};
 
@@ -35,13 +36,24 @@ pub fn stored_identity(path: &Path) -> io::Result<Identity> {
     }
 }
 
+/// On systems without links another program may be writing the file right now, so one that is
+/// too short gets a moment.
 fn read_identity(path: &Path) -> io::Result<Identity> {
-    let mut bytes = Vec::new();
-    // One more than a key, to tell a longer file from a key.
-    File::open(path)?.take(33).read_to_end(&mut bytes)?;
-    let private = <[u8; 32]>::try_from(bytes)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "a key file has 32 bytes"))?;
-    Ok(Identity::from_private(private))
+    let mut tries = 20;
+    loop {
+        let mut bytes = Vec::new();
+        // One more than a key, to tell a longer file from a key.
+        File::open(path)?.take(33).read_to_end(&mut bytes)?;
+        if let Ok(private) = <[u8; 32]>::try_from(&bytes[..]) {
+            return Ok(Identity::from_private(private));
+        }
+        if bytes.len() > 32 || tries == 0 {
+            let what = "a key file has 32 bytes";
+            return Err(io::Error::new(io::ErrorKind::InvalidData, what));
+        }
+        tries -= 1;
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// The key is written elsewhere first and then given its name in one step. So a crash leaves
@@ -67,9 +79,12 @@ fn new_identity(path: &Path) -> io::Result<Identity> {
     let _ = std::fs::remove_file(draft);
     match named? {
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return read_identity(path),
-        // Simple file systems, as on memory cards, know no links, and every system says so
-        // in another way.
-        Err(_) => store(path)?,
+        // Android forbids links and simple file systems, as on memory cards, know none. Every
+        // system says so in another way. A crash in this moment leaves a file that is refused.
+        Err(_) => match store(path) {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return read_identity(path),
+            stored => stored?,
+        },
         Ok(()) => {}
     }
     Ok(identity)
