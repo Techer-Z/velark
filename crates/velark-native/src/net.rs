@@ -12,7 +12,7 @@ use std::{
     net::{SocketAddr, UdpSocket},
     time,
 };
-use velark_timer::FineTimer;
+use velark_sys::FineTimer;
 
 fn invalid(e: impl std::error::Error + Send + Sync + 'static) -> io::Error {
     io::Error::new(ErrorKind::InvalidInput, e)
@@ -33,7 +33,7 @@ const RECEIVE_BUFFER: usize = 1 << 21;
 fn bind(local: SocketAddr) -> io::Result<UdpSocket> {
     let socket = UdpSocket::bind(local)?;
     // Only throughput depends on it.
-    let _ = socket2::SockRef::from(&socket).set_recv_buffer_size(RECEIVE_BUFFER);
+    let _ = velark_sys::udp::set_receive_buffer(&socket, RECEIVE_BUFFER);
     Ok(socket)
 }
 
