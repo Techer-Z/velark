@@ -151,7 +151,9 @@ jobs:
           name: release
           path: files
       - name: Take the notes from the changelog
-        run: awk -v start="## ${GITHUB_REF_NAME#v}" 'index($0, start) == 1 {on = 1; next} /^## / {on = 0} on' CHANGELOG.md > notes.md
+        run: |
+          awk -v start="## ${GITHUB_REF_NAME#v}" 'index($0, start) == 1 {on = 1; next} /^## / {on = 0} on' CHANGELOG.md |
+            sed -E "s#\]\(([A-Za-z][^):]*)\)#](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/\1)#g" > notes.md
       - run: gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "Velark ${GITHUB_REF_NAME#v}" --notes-file notes.md files/*
         env:
           GH_TOKEN: ${{ github.token }}
