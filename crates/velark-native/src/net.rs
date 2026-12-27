@@ -872,4 +872,37 @@ mod with_tokio {
             .await
         }
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::{ChannelConfig, Identity};
+
+        /// An application that queues, sleeps and queues again, like a game with its ticks. A
+        /// message with the time of the call before the sleep would make the path look slow.
+        #[tokio::test]
+        async fn queued_messages_do_not_leave_with_an_old_time() {
+            let any = "127.0.0.1:0".parse().unwrap();
+            let (c, s) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+            let channels = || vec![ChannelConfig::reliable(1)];
+            let config = Config::new(s.clone(), channels()).allow(c.public());
+            let mut server = AsyncSocket::listen(any, config).await.unwrap();
+            let at = server.local_addr().unwrap();
+            tokio::spawn(async move { while server.recv(|_| {}).await.is_ok() {} });
+            let config = Config::new(c, channels());
+            let connecting = AsyncSocket::connect(any, at, s.public(), config);
+            let (mut client, id) = connecting.await.unwrap();
+            for _ in 0..3 {
+                client.flush().await.unwrap();
+                tokio::time::sleep(time::Duration::from_millis(5)).await;
+                let queued = client.core.clock.now();
+                client.queue(id, 1, b"tick").unwrap();
+                // With this time `recv` sends.
+                assert!(client.core.start() >= queued);
+                while client.endpoint().stats(id).unwrap().queued_bytes > 0 {
+                    client.recv(|_| {}).await.unwrap();
+                }
+            }
+        }
+    }
 }
