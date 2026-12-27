@@ -18,6 +18,7 @@ its list of known gaps, before relying on it for anything.
   parity and sums over small messages, chosen from measured loss and paid for from the
   congestion window.
   `ChannelConfig::repair(false)` turns it off per channel, `max_age` sets the deadline.
+  `prompt(true)` brings small unordered messages back at once, for input and commands.
 * Bulk data fills the datagrams that the path carries, found by padded probes.
   In one round trip a channel sends at most `window` segments of up to 1400 bytes, and at
   most `queue_bytes`. The defaults suit messages. For large transfers over long paths raise
