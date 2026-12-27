@@ -496,7 +496,7 @@ An authenticated peer can make the other side hold state. It is bounded per sess
 
 | State | Bound |
 | --- | --- |
-| Reassembly, per unreliable channel | Four times the largest message, rounded up to whole fragments, and 64 messages. The oldest is evicted |
+| Reassembly, per unreliable channel | Four times the largest message, rounded up to whole fragments, and 64 messages. The oldest is evicted. A new message is ignored while more than twice this has been set aside for others that did not pay for it, at 4 bytes for each that arrived |
 | Duplicate detection, per channel | One fixed window |
 | Reliable receive, per channel | `window` segments of up to 1400 bytes and one message |
 | Sent messages awaiting acknowledgement, per unreliable channel | `queue_bytes` and 4096 messages |
