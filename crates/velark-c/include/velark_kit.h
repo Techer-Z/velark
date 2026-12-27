@@ -43,6 +43,10 @@ extern "C" {
 #define VELARK_STREAM_VIDEO 1 /* up to 256 KiB less 21 bytes. The newest wins */
 #define VELARK_STREAM_DATA 2  /* up to 16 KiB less 21 bytes, handed over at once: positions, input */
 
+#define VELARK_HEAR_OFF 0   /* as at first */
+#define VELARK_HEAR_TOO 1   /* the server as well as the members */
+#define VELARK_HEAR_ALONE 2 /* the server and nobody else: what clients tell one that decides */
+
 #define VELARK_FRAME_KEY 0        /* stands alone */
 #define VELARK_FRAME_DELTA 1      /* builds on the key or delta frame before it */
 #define VELARK_FRAME_DISPOSABLE 2 /* the same, and nothing builds on it */
@@ -194,8 +198,16 @@ int32_t velark_node_refuse(velark_node *node, uint32_t request, uint32_t code);
 
 /* ---- streams ---- */
 
-/* Client, asks: start a stream to the members of a room. `stream` is only for this node. */
+/* Asks: start a stream to the members of a room. `stream` is only for this node. On a server
+ * members hear it as VELARK_SERVER, and it is for voice and data. */
 int32_t velark_room_open_stream(velark_node *node, uint64_t room, uint32_t kind, uint32_t *stream);
+/* Server, asks: the same for one member, and nobody else hears of it. Pushing to it fails with
+ * VELARK_ERROR_GONE once the member has left. Close it then. */
+int32_t velark_room_open_stream_to(velark_node *node, uint64_t room, uint32_t member, uint32_t kind,
+                                   uint32_t *stream);
+/* Server, asks: get what members send in streams of this kind as VELARK_KIT_STREAM. `hear` is a
+ * VELARK_HEAR_*. Off again once the room has ended with its last member. */
+int32_t velark_room_hear(velark_node *node, uint64_t room, uint32_t kind, uint32_t hear);
 /* Send a frame that was captured at `captured_us` of a clock of your own. Never waits. If too
  * much is waiting the frame is dropped, with VELARK_ERROR_FULL. `frame` is a VELARK_FRAME_*, and
  * only counts for video. */
