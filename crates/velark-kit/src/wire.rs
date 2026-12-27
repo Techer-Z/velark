@@ -50,9 +50,10 @@ pub(crate) fn channels() -> Vec<ChannelConfig> {
     vec![
         reliable(Control).max_message(4 * KB).priority(0).window(64),
         reliable(Calls).max_message(MAX_ROOM_MESSAGE).priority(32),
+        // As calls, which take turns with them. Else many calls would hold up every message.
         reliable(Messages)
             .max_message(MAX_ROOM_MESSAGE)
-            .priority(64)
+            .priority(32)
             .queue_bytes(MESSAGES_WAITING)
             .window(USUAL)
             .accept(MANY),
