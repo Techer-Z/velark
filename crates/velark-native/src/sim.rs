@@ -1060,8 +1060,13 @@ fn sums_cannot_smuggle_other_frames() {
 }
 
 /// Every last fragment announces a message of its own, so each makes an older one give way.
+/// The room of a message that gives way serves one of the same size, but not one twice as large.
 #[test]
 fn small_fragments_of_large_messages_are_cheap() {
+    small_fragments(&[1024]);
+    small_fragments(&[1024, 511]);
+}
+fn small_fragments(counts: &[u16]) {
     const LARGEST: usize = 1024 * MAX_FRAGMENT;
     let channel = ChannelConfig::unordered(1)
         .max_message(LARGEST)
@@ -1077,9 +1082,10 @@ fn small_fragments_of_large_messages_are_cheap() {
             end: MAX_DATAGRAM - 25,
         };
         while w.room() > 14 {
+            let count = counts[seq as usize % counts.len()];
             let shard = Shard::Data {
-                index: 1023,
-                count: 1024,
+                index: count - 1,
+                count,
             };
             Data {
                 mode: 1,
@@ -1100,7 +1106,10 @@ fn small_fragments_of_large_messages_are_cheap() {
     }
     // The fastest one: a busy machine delays many, but slow code delays all.
     let fastest = took.iter().min().unwrap();
-    assert!(*fastest < std::time::Duration::from_millis(3), "{took:?}");
+    assert!(
+        *fastest < std::time::Duration::from_millis(3),
+        "{counts:?}: {took:?}"
+    );
 }
 
 /// A change of keys leaves out up to a million packet numbers, while packets and
