@@ -1360,7 +1360,8 @@ mod tests {
     async fn an_application_gets_much_done_in_one_turn_of_a_busy_server() {
         let limits = Limits::default();
         let local = "127.0.0.1:0".parse().unwrap();
-        let config = config(Identity::generate().unwrap(), &limits);
+        let channels = vec![velark_native::ChannelConfig::reliable(0)];
+        let config = Config::new(Identity::generate().unwrap(), channels);
         let socket = AsyncSocket::listen(local, config).await.unwrap();
         let hub = Hub::new(Role::Server, &limits);
         let mut driver = Driver::new(Role::Server, socket, hub);
