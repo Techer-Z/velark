@@ -71,6 +71,8 @@ const TURN: Duration = Duration::from_micros(100);
 /// A wait this long gave everybody a turn, and only a node that then goes on for as long gives
 /// way again. A quiet client used to do so for each packet, for about a tenth more CPU.
 const REST: Duration = Duration::from_millis(1);
+/// How often a server that works without a pause reads once more in a turn.
+const A_FEW: usize = 4;
 
 /// How many datagrams come in.
 struct Load {
@@ -1004,11 +1006,11 @@ impl Driver {
     /// Take what else has arrived, so that what it leads to is sent together. Only for
     /// a server: a client sends little, and its acknowledgements should not wait.
     fn gather(&mut self) -> io::Result<()> {
-        // One that sends without pause as well: it may send so much a turn that it gets to few
-        // reads, and then what arrives waits ever longer in the kernel.
-        let busy = self.load.busy(Instant::now(), 1) || self.restless;
-        if self.role != Role::Server || !busy {
+        if self.role != Role::Server {
             return Ok(());
+        }
+        if !self.load.busy(Instant::now(), 1) {
+            return self.catch_up();
         }
         let Self {
             socket,
@@ -1032,6 +1034,22 @@ impl Driver {
         tests::GATHERED.fetch_add(taken, std::sync::atomic::Ordering::Relaxed);
         self.unflushed |= taken > 0;
         self.load.busy(Instant::now(), taken as u32);
+        Ok(())
+    }
+
+    /// Read a little more on a server that works without a pause but is not busy with reading. It
+    /// may send so much a turn that what arrives waits ever longer in the kernel.
+    fn catch_up(&mut self) -> io::Result<()> {
+        let Some(socket) = self.socket.as_mut().filter(|_| self.restless) else {
+            return Ok(());
+        };
+        let (hub, last_end) = (&mut self.hub, &mut self.last_end);
+        for _ in 0..A_FEW {
+            if !socket.try_recv(|event| hear(hub, last_end, event))? {
+                break;
+            }
+            self.unflushed = true;
+        }
         Ok(())
     }
 
