@@ -27,6 +27,47 @@ We planted a leak, a message handled twice and one that is thrown away, one at a
 
 *In time* is a limit for each class in the program, for example 100 ms for voice in the engine. State and video may be replaced by newer ones, so not all that is missing was lost. Clients and server share one machine, and their CPU time is counted together.
 
+## Almost five hours
+
+Eight runs of 17,100 s each on 2026-12-27, 00:23 to 05:23 UTC, on GitHub's shared runners, with the code from before #292 to #318. *With loss* means `netem` with 10 ± 3 ms and 1 % loss each way on loopback. Times are p50 / p99 / p99.9.
+
+The engine, with 64 clients, or 48 with loss:
+
+| | x86-64 | ARM | x86-64 with loss | ARM with loss |
+|---|--:|--:|--:|--:|
+| Processor | Xeon 8573C | Neoverse-N2 | Xeon 8370C | Neoverse-N2 |
+| Sessions | 25,795 | 25,698 | 19,735 | 19,512 |
+| Data in messages | 790.5 GB | 790.6 GB | 590.0 GB | 590.4 GB |
+| Voice in time | 100.000 % | 100.000 % | 99.995 % | 99.996 % |
+| Voice | 0.09 / 1.25 / 1.63 ms | 0.10 / 1.25 / 1.57 ms | 10 / 20 / 50 ms | 10 / 20 / 50 ms |
+| Events, none lost | 0.09 / 1.25 / 1.63 ms | 0.10 / 1.25 / 1.57 ms | 10 / 16 / 49 ms | 10 / 16 / 49 ms |
+| Video | 0.18 / 1.44 / 2.43 ms | 0.19 / 1.44 / 2.43 ms | 13 / 50 / 74 ms | 13 / 50 / 74 ms |
+| Files, none lost | 0.47 / 2.62 / 5.25 ms | 0.46 / 2.69 / 9.73 ms | 32 / 180 / 319 ms | 32 / 180 / 319 ms |
+| Memory of the process | 138.9 → 139.8 MB | 135.8 → 137.4 MB | 149.8 → 151.4 MB | 149.2 → 149.0 MB |
+| Heap of the server | 34.52 → 34.64 MB | 34.46 → 34.63 MB | 42.15 → 42.22 MB | 42.11 → 42.30 MB |
+| CPU time, all in one process | 42 % of a core | 44 % | 73 % | 75 % |
+
+The kit, with 48 clients. Its video did not yet follow the advised bit rate:
+
+| | x86-64 | ARM | x86-64 with loss | ARM with loss |
+|---|--:|--:|--:|--:|
+| Processor | Xeon 6975P-C | Neoverse-N2 | Xeon 8573C | Neoverse-N2 |
+| Sessions | 22,682 | 22,643 | 22,721 | 22,834 |
+| Data in messages | 320.0 GB | 319.7 GB | 316.3 GB | 315.7 GB |
+| Chat, none lost | 0.11 / 0.85 / 1.22 ms | 0.18 / 1.15 / 1.70 ms | 20 / 54 / 62 ms | 20 / 54 / 62 ms |
+| Voice in time | 100.000 % | 100.000 % | 98.768 % | 98.764 % |
+| Video in time | 100.000 % | 100.000 % | 99.966 % | 99.965 % |
+| Pipes, none lost | 0.61 / 1.57 / 2.11 ms | 0.86 / 2.30 / 3.13 ms | 63 / 467 / 573 ms | 63 / 459 / 590 ms |
+| Memory of the process | 185.6 → 185.7 MB | 165.4 → 166.1 MB | 232.7 → 235.1 MB | 214.8 → 216.5 MB |
+| Heap of the server | 20.94 → 20.94 MB | 20.96 → 20.99 MB | 32.62 → 32.72 MB | 32.49 → 32.81 MB |
+| CPU time, all in one process | 79 % of a core | 107 % | 164 % | 196 % |
+
+Memory is that of the second quarter and of the last. Nothing was changed, doubled or out of order, no dial failed, and no session or file stayed behind.
+
+The two runs of the engine with loss still ended as failed, with 8 reports for 39,247 sessions. All said that a client had left with a goodbye and the server gave `Superseded` as the end. The goodbye had not arrived when the same client dialed again, and then this is the right reason. The program now accepts it.
+
+What an empty server of the engine held rose with loss from 1.49 to 1.63 MB over the ten rounds, and that of the kit from 1.26 to 1.29 MB. That is within the 512 KiB allowed, and we did not look for what it is.
+
 ## Bad links
 
 Measured on 2026-12-27 on GitHub's shared `ubuntu-latest` runners (x86-64), with `netem` on loopback, which acts on both ways. Every row is one run. Nothing was changed, doubled or out of order in any of them, and nothing reliable was missing.
@@ -69,3 +110,7 @@ An empty server of the kit held 1.22 to 1.24 MB after each of three rounds, with
 ## Faults found
 
 * The pipes of the kit took over a number of the peer before they checked it. Fixed in #281, with a test and the seed that found it.
+* A client that lost its session twice in a row could not tell which of its old rooms it was back in, if the server had started again in between and used an id twice. An application then took one room for the other. `Rejoined` now gives the number of the old room, which is not used again.
+* State did not reach a member whose line was too slow for one update. Two of our seeds failed because of it. #295 repairs it.
+
+The other seeds that failed did so because of the tests: a simulated network that did not send what a late timer asked for, a handshake that rightly gave up after five seconds with 20 % loss, calls whose time was not over yet, joins that the server of the fuzzer never answered, and counts that vary with the random keys.
