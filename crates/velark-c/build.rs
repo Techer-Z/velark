@@ -6,10 +6,7 @@ fn main() {
         Ok("macos" | "ios") => &["-Wl,-install_name,@rpath/libvelark_c.dylib"],
         Ok("linux") => &["-Wl,-soname,libvelark_c.so"],
         // Android 15 and later also run with pages of 16 KiB.
-        Ok("android") => &[
-            "-Wl,-soname,libvelark_c.so",
-            "-Wl,-z,max-page-size=16384",
-        ],
+        Ok("android") => &["-Wl,-soname,libvelark_c.so", "-Wl,-z,max-page-size=16384"],
         _ => &[],
     };
     for argument in arguments {
