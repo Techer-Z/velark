@@ -890,7 +890,8 @@ mod with_tokio {
         /// wake it. If it waited, the handshakes would be sent again.
         #[tokio::test]
         async fn what_a_flush_leaves_is_sent_without_a_wait() {
-            const SESSIONS: usize = 100;
+            // They fit into the receive buffer of every system.
+            const SESSIONS: usize = 40;
             const LONG: time::Duration = time::Duration::from_secs(10);
             let keys = || Identity::generate().unwrap();
             let any = SocketAddr::from(([127, 0, 0, 1], 0));
@@ -918,7 +919,8 @@ mod with_tokio {
                 going_on.await.expect("it waits").unwrap();
             }
             while arrived() < SESSIONS {
-                peer.readable().await.unwrap();
+                let more = tokio::time::timeout(LONG, peer.readable());
+                more.await.expect("some are missing").unwrap();
             }
             assert_eq!(arrived(), SESSIONS);
         }
