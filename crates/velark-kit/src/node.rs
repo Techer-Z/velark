@@ -39,6 +39,10 @@ const ENOUGH: usize = MESSAGES_WAITING / 2;
 /// Stream frames that wait for the application. An old frame is worth nothing, so the oldest
 /// goes first and a busy application does not fill the memory.
 const FRAMES_WAITING: usize = 256;
+/// The same on a server, which may hear every member of every room, and for each of them. So
+/// one that floods only loses frames of its own.
+const FRAMES_ON_SERVER: usize = 4096;
+const FRAMES_BY_PEER: usize = 64;
 /// Bytes that may wait for the application in all, and on a server those that one client
 /// made happen. Whoever adds to more than that is disconnected as `Reason::Slow`.
 const MOST_WAITING: usize = 256 << 20;
@@ -152,6 +156,8 @@ struct Waiting {
     by_peer: HashMap<PeerId, usize>,
     most_by_peer: usize,
     frames: usize,
+    /// On a server, how many of them each peer has made happen.
+    frames_by_peer: HashMap<PeerId, usize>,
     /// How many `Disconnected` wait. A client does not dial while there is one, so what
     /// waits cannot grow with every session that comes and goes.
     losses: usize,
@@ -217,6 +223,7 @@ impl Waiting {
                 Role::Client => MOST_WAITING,
             },
             frames: 0,
+            frames_by_peer: HashMap::new(),
             losses: 0,
             deaf_to: None,
             unseen: HashSet::new(),
@@ -250,8 +257,11 @@ impl Waiting {
                 self.retain(|q| q.cause != Some(peer));
                 return None;
             }
-            Event::Stream { .. } if self.frames >= FRAMES_WAITING => {
-                let frame = |q: &Queued| matches!(q.event, Event::Stream { .. });
+            Event::Stream { .. } if self.too_many_frames(cause).is_some() => {
+                let whose = self.too_many_frames(cause).flatten();
+                let frame = |q: &Queued| {
+                    matches!(q.event, Event::Stream { .. }) && (whose.is_none() || q.cause == whose)
+                };
                 let oldest = self.events.iter().position(frame);
                 if let Some(old) = oldest.and_then(|i| self.events.remove(i)) {
                     self.forget(&old);
@@ -264,7 +274,12 @@ impl Waiting {
         if let Some(peer) = cause {
             *self.by_peer.entry(peer).or_default() += bytes;
         }
-        self.frames += usize::from(matches!(event, Event::Stream { .. }));
+        if matches!(event, Event::Stream { .. }) {
+            self.frames += 1;
+            if let (Role::Server, Some(peer)) = (self.role, cause) {
+                *self.frames_by_peer.entry(peer).or_default() += 1;
+            }
+        }
         self.losses += usize::from(matches!(event, Event::Disconnected { .. }));
         self.events.push_back(Queued {
             cause,
@@ -285,6 +300,19 @@ impl Waiting {
         self.deaf_to = Some(peer);
         self.retain(|q| q.cause != Some(peer) || outlives_overrun(&q.event));
         Some(peer)
+    }
+    /// Whether one of the frames that wait has to make way for another, and of which peer if
+    /// not of any.
+    fn too_many_frames(&self, cause: Option<PeerId>) -> Option<Option<PeerId>> {
+        let most = match self.role {
+            Role::Server => FRAMES_ON_SERVER,
+            Role::Client => FRAMES_WAITING,
+        };
+        let own = cause.and_then(|p| self.frames_by_peer.get(&p));
+        if own.is_some_and(|&n| n >= FRAMES_BY_PEER) {
+            return Some(cause);
+        }
+        (self.frames >= most).then_some(None)
     }
     fn over(&self, cause: Option<PeerId>) -> Option<PeerId> {
         if self.bytes > MOST_WAITING {
@@ -323,7 +351,17 @@ impl Waiting {
             Event::Connected { peer, .. } => {
                 self.unseen.remove(&peer);
             }
-            Event::Stream { .. } => self.frames -= 1,
+            Event::Stream { .. } => {
+                self.frames -= 1;
+                if let Some(peer) = queued.cause
+                    && let Some(count) = self.frames_by_peer.get_mut(&peer)
+                {
+                    *count -= 1;
+                    if *count == 0 {
+                        self.frames_by_peer.remove(&peer);
+                    }
+                }
+            }
             Event::Disconnected { .. } => self.losses -= 1,
             _ => {}
         }
@@ -1575,11 +1613,16 @@ mod tests {
         }
         let frame = |q: &&Queued| matches!(q.event, Event::Stream { .. });
         assert_eq!(w.frames, w.events.iter().filter(frame).count());
+        for (&peer, &count) in &w.frames_by_peer {
+            let its = |q: &&Queued| frame(q) && q.cause == Some(peer);
+            assert_eq!(count, w.events.iter().filter(its).count());
+            assert!(count > 0);
+        }
     }
 
     #[test]
     fn old_frames_make_way_for_new_ones() {
-        let mut waiting = waiting();
+        let mut waiting = Waiting::new(Role::Client);
         let room = Room {
             id: RoomId(1),
             handle: Handle::new().0,
@@ -1606,6 +1649,35 @@ mod tests {
         check(&waiting);
         assert_eq!(waiting.events.len(), 1000 + FRAMES_WAITING);
         assert_eq!(waiting.events.back().map(|q| &q.event), Some(&frame(9999)));
+
+        // On a server one that floods takes nothing from the others.
+        let mut waiting = Waiting::new(Role::Server);
+        for i in 0..10_000 {
+            waiting.push(Some(PeerId(1)), frame(i));
+            if i % 1000 == 0 {
+                waiting.push(Some(PeerId(2)), frame(i));
+            }
+        }
+        check(&waiting);
+        let of = |w: &Waiting, p| {
+            w.events
+                .iter()
+                .filter(|q| q.cause == Some(PeerId(p)))
+                .count()
+        };
+        assert_eq!((of(&waiting, 1), of(&waiting, 2)), (FRAMES_BY_PEER, 10));
+        assert_eq!(waiting.events.back().map(|q| &q.event), Some(&frame(9999)));
+        // And all together cannot fill the memory.
+        for peer in 0..1000 {
+            for i in 0..100 {
+                waiting.push(Some(PeerId(peer)), frame(i));
+            }
+        }
+        check(&waiting);
+        assert_eq!(waiting.frames, FRAMES_ON_SERVER);
+        while waiting.pop().is_some() {}
+        check(&waiting);
+        assert!(waiting.frames_by_peer.is_empty());
     }
 
     #[test]

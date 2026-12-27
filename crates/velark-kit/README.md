@@ -49,7 +49,66 @@ guest.close().await;
 | Video, a screen | a stream of `StreamKind::Video` | The newest wins, nothing waits |
 | Files, pictures, recordings, anything large or without a known end | `node.open_pipe` | All of it or an error |
 
+A server hears streams of data and has its own, see [A server that decides](#a-server-that-decides).
+
 `StreamKind::Data` hands over every piece as soon as it arrives, up to 16 KiB less 21 bytes. A piece may be missing or come after a later one; `Frame::number` tells the order. `open_stream` fails with `Unsupported` if the server is older than this, and members with an older version do not hear of the stream.
+
+## A server that decides
+
+In many games and in control systems clients only say what they want, and the server says what happens. Both are of use at once or not at all, so they belong in streams of data:
+
+```rust,no_run
+use std::{collections::HashMap, time::Duration};
+use velark_kit::{Event, Hear, Node, StreamKind};
+
+# fn step(input: &[u8]) -> Vec<u8> { input.to_vec() }
+# async fn example(mut server: Node) -> Result<(), Box<dyn std::error::Error>> {
+let mut players = HashMap::new();
+loop {
+    match server.next().await? {
+        Event::JoinRequest(ask) => {
+            let room = ask.accept().await?;
+            // What members send comes here, and to nobody else.
+            room.hear(StreamKind::Data, Hear::Alone).await?;
+        }
+        Event::MemberJoined { room, member, .. } => {
+            // Only this member hears what is said here. `open_stream` is for the whole room.
+            let view = room.open_stream_to(member, StreamKind::Data).await?;
+            players.insert(member, view);
+        }
+        Event::Stream { from, frame, .. } => {
+            let what_it_sees = step(&frame.data);
+            if let Some(view) = players.get(&from) {
+                // It fails for a member that has just left.
+                let _ = view.push(Duration::ZERO, &what_it_sees);
+            }
+        }
+        Event::MemberLeft { member, .. } => drop(players.remove(&member)),
+        _ => {}
+    }
+}
+# }
+```
+
+* **Clients see `MemberId::SERVER`** as the sender. Those of an earlier version understand it too, if they know the kind of the stream.
+* **To many at once**, use `push_wait`. `push` drops a piece when 256 requests wait for the node.
+* **A server that is slow to call `next`** loses the oldest pieces, of 64 for each client and 4096 in all. A client that sends too much only loses its own.
+* `Hear::Too` passes it on to the other members as well.
+* `hear` works for voice and video as well, to record or check them. They come as they arrive.
+* A server cannot send video.
+
+What a client presses and what comes back for it, 60 times a second each way, simulated with random loss. The same in room messages, where a lost one holds up those after it, and in streams:
+
+| Round trip | Loss | Messages, p99 / p99.9 | Streams, p99 / p99.9 |
+| --: | --: | --: | --: |
+| 20 ms | 0 % | 20 / 20 ms | 20 / 20 ms |
+| 20 ms | 2 % | 21 / 46 ms | 21 / 46 ms |
+| 40 ms | 5 % | 69 / 89 ms | 43 / 89 ms |
+| 60 ms | 2 % | 64 / 126 ms | 64 / 80 ms |
+| 60 ms | 10 % | 96 / 137 ms | 71 / 105 ms |
+| 120 ms | 5 % | 229 / 283 ms | 126 / 149 ms |
+
+`cargo test -p velark-kit --release --lib report_input -- --ignored --nocapture` prints more, also what it costs: with loss about two thirds more packets than without this protection, and none without loss.
 
 ## Video and how good the connection is
 

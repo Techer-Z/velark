@@ -188,6 +188,12 @@ never waits longer than its limit. A stream is voice (kind 0), video (1) or data
 handed over as it comes, and has the message kinds `0x46` from a client and `0x4f` from the
 server, on channel 8. Nothing about such a stream is sent to a peer without feature bit 3.
 
+A server can listen itself (`Room::hear`), and with `Hear::Alone` the members learn nothing of
+such streams. It can also open voice and data streams of its own, for a room or for one member.
+They come from member 0, which no client ever is, with ids below 32768 for the room and from there
+on for one member. The messages are the same as for the stream of a client, so an older client
+understands them.
+
 For video that says what its frames need, and what the server says about it:
 
 | Kind byte | Message | Channel | Layout after the kind byte |

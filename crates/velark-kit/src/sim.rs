@@ -100,6 +100,8 @@ pub struct World {
     wire: BTreeMap<(Instant, u64), (usize, SocketAddr, Vec<u8>)>,
     serial: u64,
     dice: u64,
+    /// Packets and bytes that all nodes have sent.
+    pub sent: (u64, u64),
 }
 impl World {
     pub fn new(seed: u64, clients: usize, link: Link) -> Self {
@@ -141,6 +143,7 @@ impl World {
             key: keys[0],
             wire: BTreeMap::new(),
             serial: 0,
+            sent: (0, 0),
             dice: seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1,
         }
     }
@@ -183,6 +186,7 @@ impl World {
         let Some(i) = self.nodes.iter().position(|n| n.addr == to) else {
             return;
         };
+        self.sent = (self.sent.0 + 1, self.sent.1 + data.len() as u64);
         let sender = self.nodes.iter().position(|n| n.addr == from);
         let mut through = self.now;
         if let Some(s) = sender {
