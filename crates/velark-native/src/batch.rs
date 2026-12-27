@@ -105,14 +105,10 @@ impl Batch {
         all: bool,
     ) {
         let mut row = 0;
-        let mut since = None;
+        let since = time::Instant::now();
         self.more = true;
         loop {
-            // The clock is read only once there is much to send.
-            if !all
-                && row >= SEGMENTS
-                && since.get_or_insert_with(time::Instant::now).elapsed() >= self.share
-            {
+            if !all && row >= SEGMENTS && since.elapsed() >= self.share {
                 self.more = self.carried.is_some() || endpoint.has_due();
                 return;
             }
