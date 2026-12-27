@@ -91,6 +91,10 @@ cable() {
     at "$one" ip addr add "$ip/24" dev "$dev"
     at "$one" ip link set "$dev" up
   done
+  # Known beforehand: the questions for them would pass through the loss as well, and TCP gives up
+  # when they stay without an answer. On a real way they never leave the first cable.
+  at "$1" ip neigh replace "$6" lladdr "$(at "$4" cat "/sys/class/net/$5/address")" dev "$2" nud permanent
+  at "$4" ip neigh replace "$3" lladdr "$(at "$1" cat "/sys/class/net/$2/address")" dev "$5" nud permanent
 }
 # A new network for every run, so that TCP remembers nothing of the last one.
 build() {
