@@ -802,7 +802,9 @@ fn pipes_end_before_their_node_does() {
     assert_eq!(unsafe { velark_node_disconnect(server.node, peer, 5) }, 0);
     let mut seen = vec![];
     while seen.last() != Some(&(VELARK_KIT_ENDED, 0)) {
-        let e = client.next(5000).expect("the end");
+        // `wait` may have put some aside.
+        let e = client.passed.pop_front().or_else(|| client.next(5000));
+        let e = e.expect("the end");
         match e.raw.kind {
             VELARK_KIT_PIPE_DATA => assert_eq!(e.data, b"the first half"),
             VELARK_KIT_PIPE_ENDED => assert_eq!(e.raw.error, VELARK_ERROR_NOT_CONNECTED),
