@@ -394,6 +394,37 @@ pub unsafe extern "C" fn velark_room_set(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn velark_room_set_for(
+    node: *mut Node,
+    room: u64,
+    item: u32,
+    data: *const c_void,
+    len: usize,
+    members: *const u32,
+    count: usize,
+) -> i32 {
+    done(|| {
+        let size = count.checked_mul(4).ok_or(VELARK_ERROR_TOO_LARGE)?;
+        // SAFETY: the caller gives a node that no other call uses, `len` bytes and `count`
+        // numbers.
+        let (node, value, members) = unsafe {
+            (
+                change(node)?,
+                bytes(data, len)?,
+                bytes(members.cast(), size)?,
+            )
+        };
+        let (members, _) = members.as_chunks();
+        node.set_for(
+            room,
+            item,
+            value,
+            members.iter().map(|m| u32::from_ne_bytes(*m)),
+        )
+    })
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn velark_room_remove(node: *mut Node, room: u64, item: u32) -> i32 {
     // SAFETY: the caller gives a node that no other call uses.
     done(|| unsafe { change(node) }?.set(room, item, None))
@@ -459,8 +490,31 @@ pub unsafe extern "C" fn velark_room_open_stream(
             return Err(VELARK_ERROR_ARGUMENT);
         }
         // SAFETY: the caller gives a node that no other call uses, and room for a number.
-        unsafe { write(stream, change(node)?.open_stream(room, kind)?) }
+        unsafe { write(stream, change(node)?.open_stream(room, None, kind)?) }
     })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn velark_room_open_stream_to(
+    node: *mut Node,
+    room: u64,
+    member: u32,
+    kind: u32,
+    stream: *mut u32,
+) -> i32 {
+    done(|| {
+        if stream.is_null() {
+            return Err(VELARK_ERROR_ARGUMENT);
+        }
+        // SAFETY: the caller gives a node that no other call uses, and room for a number.
+        unsafe { write(stream, change(node)?.open_stream(room, Some(member), kind)?) }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn velark_room_hear(node: *mut Node, room: u64, kind: u32, hear: u32) -> i32 {
+    // SAFETY: the caller gives a node that no other call uses.
+    done(|| unsafe { change(node) }?.hear(room, kind, hear))
 }
 
 #[unsafe(no_mangle)]

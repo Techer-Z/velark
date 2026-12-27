@@ -17,8 +17,8 @@ use tokio::{
     time::timeout,
 };
 use velark_kit::{
-    Call, CallError, Error, Event, FrameKind, Grade, Identity, JoinError, JoinRequest, Limits,
-    MemberId, PeerId, PublicKey, Reason, Room, RoomError, StateError, Stream, StreamError,
+    Call, CallError, Error, Event, FrameKind, Grade, Hear, Identity, JoinError, JoinRequest,
+    Limits, MemberId, PeerId, PublicKey, Reason, Room, RoomError, StateError, Stream, StreamError,
     StreamKind,
 };
 
@@ -612,12 +612,21 @@ impl Node {
                 Some(value) => at.set(item, &value).await,
                 None => at.remove(item).await,
             };
-            done.map_err(|e| match e {
-                StateError::NotServer => VELARK_ERROR_WRONG_ROLE,
-                StateError::TooLarge => VELARK_ERROR_TOO_LARGE,
-                StateError::TooManyKeys | StateError::Full => VELARK_ERROR_FULL,
-                _ => VELARK_ERROR_GONE,
-            })
+            done.map_err(state_error)
+        })
+    }
+    pub(super) fn set_for(
+        &self,
+        room: u64,
+        item: u32,
+        value: &[u8],
+        members: impl Iterator<Item = u32>,
+    ) -> Outcome {
+        let (at, value) = (self.room(room)?, value.to_vec());
+        let members: Vec<_> = members.map(MemberId::from).collect();
+        self.queue(room, async move {
+            let done = at.set_for(item, &value, &members).await;
+            done.map_err(state_error)
         })
     }
 
@@ -660,18 +669,31 @@ impl Node {
         Ok(())
     }
 
-    pub(super) fn open_stream(&mut self, room: u64, kind: u32) -> Outcome<u32> {
-        let kind = match kind {
-            VELARK_STREAM_VOICE => StreamKind::Voice,
-            VELARK_STREAM_VIDEO => StreamKind::Video,
-            VELARK_STREAM_DATA => StreamKind::Data,
-            _ => return Err(VELARK_ERROR_ARGUMENT),
-        };
+    /// To one member, or to all.
+    pub(super) fn open_stream(&mut self, room: u64, to: Option<u32>, kind: u32) -> Outcome<u32> {
+        let kind = stream_kind(kind)?;
         let at = self.room(room)?;
-        let stream = self.ask(async move { at.open_stream(kind).await.map_err(stream_error) })?;
+        let stream = self.ask(async move {
+            let stream = match to {
+                Some(member) => at.open_stream_to(member.into(), kind).await,
+                None => at.open_stream(kind).await,
+            };
+            stream.map_err(stream_error)
+        })?;
         let number = self.number();
         self.streams.insert(number, (room, stream));
         Ok(number)
+    }
+    pub(super) fn hear(&mut self, room: u64, kind: u32, hear: u32) -> Outcome {
+        let kind = stream_kind(kind)?;
+        let hear = match hear {
+            VELARK_HEAR_OFF => Hear::Off,
+            VELARK_HEAR_TOO => Hear::Too,
+            VELARK_HEAR_ALONE => Hear::Alone,
+            _ => return Err(VELARK_ERROR_ARGUMENT),
+        };
+        let at = self.room(room)?;
+        self.ask(async move { at.hear(kind, hear).await.map_err(stream_error) })
     }
     pub(super) fn push_frame(
         &self,
@@ -747,6 +769,14 @@ async fn wake(state: &mut State, finished: &mut mpsc::UnboundedReceiver<Done>, h
 fn micros(d: Duration) -> u64 {
     u64::try_from(d.as_micros()).unwrap_or(u64::MAX)
 }
+fn stream_kind(number: u32) -> Outcome<StreamKind> {
+    Ok(match number {
+        VELARK_STREAM_VOICE => StreamKind::Voice,
+        VELARK_STREAM_VIDEO => StreamKind::Video,
+        VELARK_STREAM_DATA => StreamKind::Data,
+        _ => return Err(VELARK_ERROR_ARGUMENT),
+    })
+}
 fn kind_number(kind: StreamKind) -> u32 {
     match kind {
         StreamKind::Voice => VELARK_STREAM_VOICE,
@@ -811,6 +841,14 @@ fn room_error(e: RoomError) -> Failure {
         RoomError::TooLarge => VELARK_ERROR_TOO_LARGE,
         RoomError::Full => VELARK_ERROR_FULL,
         RoomError::WrongRole => VELARK_ERROR_WRONG_ROLE,
+        _ => VELARK_ERROR_GONE,
+    }
+}
+fn state_error(e: StateError) -> Failure {
+    match e {
+        StateError::NotServer => VELARK_ERROR_WRONG_ROLE,
+        StateError::TooLarge => VELARK_ERROR_TOO_LARGE,
+        StateError::TooManyKeys | StateError::Full => VELARK_ERROR_FULL,
         _ => VELARK_ERROR_GONE,
     }
 }
