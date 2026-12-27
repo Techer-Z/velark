@@ -28,6 +28,7 @@ STATE, RESYNCED = 14, 15
 CALL, ANSWER, CALL_FAILED = 16, 17, 18
 STREAM_OPENED, STREAM, STREAM_CLOSED, BITRATE, KEY_WANTED, QUALITY = 19, 20, 21, 22, 23, 24
 VOICE, VIDEO, DATA = 0, 1, 2
+HEAR_OFF, HEAR_TOO, HEAR_ALONE = 0, 1, 2
 KEY, DELTA, DISPOSABLE = 0, 1, 2
 SERVER = 0
 
@@ -68,9 +69,11 @@ def _declare():
         ("room_send_to_others", any_, u64, u32, text, size), ("room_kick", any_, u64, u32, u32),
         ("room_leave", any_, u64), ("room_members", any_, u64, out32, size),
         ("room_set", any_, u64, u32, text, size), ("room_remove", any_, u64, u32),
+        ("room_set_for", any_, u64, u32, text, size, out32, size),
         ("node_call", any_, u64, u32, text, size, u32, out32),
         ("node_answer", any_, u32, text, size), ("node_refuse", any_, u32, u32),
-        ("room_open_stream", any_, u64, u32, out32),
+        ("room_open_stream", any_, u64, u32, out32), ("room_hear", any_, u64, u32, u32),
+        ("room_open_stream_to", any_, u64, u32, u32, out32),
         ("stream_push", any_, u32, u64, u32, text, size), ("stream_close", any_, u32),
     ]:
         f = getattr(_lib, "velark_" + function)
@@ -225,10 +228,15 @@ class Node:
         count = self._do(_lib.velark_room_members, room, found, len(found))
         return found[:count]
 
-    def set(self, room, item, value):
-        """Give an item of the shared state a value, or take it away with None."""
+    def set(self, room, item, value, members=None):
+        """Give an item of the shared state a value, or take it away with None. Only the given
+        members learn of it, or all without any given."""
         if value is None:
             self._do(_lib.velark_room_remove, room, item)
+        elif members is not None:
+            value, members = bytes(value), list(members)
+            numbers = (c.c_uint32 * len(members))(*members)
+            self._do(_lib.velark_room_set_for, room, item, value, len(value), numbers, len(members))
         else:
             value = bytes(value)
             self._do(_lib.velark_room_set, room, item, value, len(value))
@@ -250,10 +258,18 @@ class Node:
 
     # ---- streams ----
 
-    def open_stream(self, room, kind):
+    def open_stream(self, room, kind, to=None):
+        """To the members of a room. A server may give one member that alone hears of it."""
         stream = c.c_uint32()
-        self._do(_lib.velark_room_open_stream, room, kind, stream)
+        if to is None:
+            self._do(_lib.velark_room_open_stream, room, kind, stream)
+        else:
+            self._do(_lib.velark_room_open_stream_to, room, to, kind, stream)
         return stream.value
+
+    def hear(self, room, kind, hear=HEAR_ALONE):
+        """Server: get what members send in streams of this kind, by default alone."""
+        self._do(_lib.velark_room_hear, room, kind, hear)
 
     def push(self, stream, captured, data, frame=KEY):
         """Send a frame that was captured at so many seconds of a clock of your own. False if it

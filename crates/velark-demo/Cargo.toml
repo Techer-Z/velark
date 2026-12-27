@@ -1,0 +1,13 @@
+[package]
+name = "velark-demo"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "A small arena in the terminal that shows what velark-kit is for"
+
+[dependencies]
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
+velark-kit.workspace = true
+velark-sys.workspace = true

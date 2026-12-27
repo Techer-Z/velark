@@ -102,6 +102,14 @@ static class TestKit
         Test.Must(Wait(a, NodeEventKind.State).Value == 1, "removed");
         Test.Must(b.Members(atB).OrderBy(m => m).SequenceEqual(new[] { whoA, whoB }.OrderBy(m => m)), "members");
 
+        // Only B learns of the first, so the second is what A hears of first.
+        server.SetFor(room, 8, Bytes("ace"), new[] { whoB });
+        NodeEvent card = Wait(b, NodeEventKind.State);
+        if (card.Item == 7) card = Wait(b, NodeEventKind.State);
+        Test.Must(card.Item == 8 && Text(card) == "ace", "a card");
+        server.SetFor(room, 9, Bytes("two"), new[] { whoA });
+        Test.Must(Wait(a, NodeEventKind.State).Item == 9, "only its own card");
+
         a.Send(atA, Bytes("\0hi"));
         NodeEvent said = Wait(server, NodeEventKind.Message);
         Test.Must(said.Room == room && said.Member == whoA && Text(said) == "\0hi", "to the server");
@@ -122,6 +130,25 @@ static class TestKit
                   && frame.StreamKind == StreamKind.Data, "the frame");
         a.CloseStream(stream);
         Wait(b, NodeEventKind.StreamClosed);
+
+        // What clients press is for the server alone, and each gets its own answer.
+        server.HearStreams(room, StreamKind.Data, Hear.Alone);
+        uint input = a.OpenStream(atA, StreamKind.Data);
+        Test.Must(a.Push(input, 7, Bytes("left")), "room for an input");
+        NodeEvent press = Wait(server, NodeEventKind.Stream);
+        Test.Must(press.Room == room && press.Member == whoA && press.Value == 7
+                  && Text(press) == "left", "the input");
+        uint view = server.OpenStreamTo(room, whoA, StreamKind.Data);
+        uint world = server.OpenStream(room, StreamKind.Data);
+        Test.Must(server.Push(view, 8, Bytes("you")), "room for a view");
+        NodeEvent seen = Wait(a, NodeEventKind.Stream);
+        Test.Must(seen.Member == Node.Server && Text(seen) == "you", "the view");
+        Test.Must(server.Push(world, 9, Bytes("all")), "room for the world");
+        // Nothing of the input or of the view came to the other one before this.
+        NodeEvent only = Wait(b, NodeEventKind.Stream);
+        Test.Must(only.Member == Node.Server && Text(only) == "all", "the world");
+        Test.Must(Test.Fails(delegate { server.OpenStream(room, StreamKind.Video); })
+                  == Error.Unsupported, "no video of a server");
 
         b.Leave(atB);
         Test.Must(Wait(server, NodeEventKind.MemberLeft).Member == whoB, "b left");
@@ -150,6 +177,7 @@ static class TestKit
         Same<NodeEventKind>(header, "KIT_", 0);
         Same<NodeSetting>(header, "NODE_", 0);
         Same<StreamKind>(header, "STREAM_", 0);
+        Same<Hear>(header, "HEAR_", 0);
         Same<Frame>(header, "FRAME_", 0);
         Same<EndReason>(header, "REASON_", 1);
         // Two pointers and two sizes are shorter where a pointer has 4 bytes.
