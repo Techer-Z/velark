@@ -1360,6 +1360,7 @@ impl Endpoint {
         self.active.is_empty() && self.next_timeout_at() > now
     }
     /// Something may be left to transmit.
+    #[cfg(feature = "tokio")]
     pub(crate) fn has_due(&self) -> bool {
         !self.active.is_empty()
     }
