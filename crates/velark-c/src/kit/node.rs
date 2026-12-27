@@ -17,8 +17,8 @@ use tokio::{
     time::timeout,
 };
 use velark_kit::{
-    Call, CallError, Error, Event, FrameKind, Grade, Identity, JoinError, JoinRequest, Limits,
-    MemberId, PeerId, PublicKey, Reason, Room, RoomError, StateError, Stream, StreamError,
+    Call, CallError, Error, Event, FrameKind, Grade, Hear, Identity, JoinError, JoinRequest,
+    Limits, MemberId, PeerId, PublicKey, Reason, Room, RoomError, StateError, Stream, StreamError,
     StreamKind,
 };
 
@@ -660,18 +660,31 @@ impl Node {
         Ok(())
     }
 
-    pub(super) fn open_stream(&mut self, room: u64, kind: u32) -> Outcome<u32> {
-        let kind = match kind {
-            VELARK_STREAM_VOICE => StreamKind::Voice,
-            VELARK_STREAM_VIDEO => StreamKind::Video,
-            VELARK_STREAM_DATA => StreamKind::Data,
-            _ => return Err(VELARK_ERROR_ARGUMENT),
-        };
+    /// To one member, or to all.
+    pub(super) fn open_stream(&mut self, room: u64, to: Option<u32>, kind: u32) -> Outcome<u32> {
+        let kind = stream_kind(kind)?;
         let at = self.room(room)?;
-        let stream = self.ask(async move { at.open_stream(kind).await.map_err(stream_error) })?;
+        let stream = self.ask(async move {
+            let stream = match to {
+                Some(member) => at.open_stream_to(member.into(), kind).await,
+                None => at.open_stream(kind).await,
+            };
+            stream.map_err(stream_error)
+        })?;
         let number = self.number();
         self.streams.insert(number, (room, stream));
         Ok(number)
+    }
+    pub(super) fn hear(&mut self, room: u64, kind: u32, hear: u32) -> Outcome {
+        let kind = stream_kind(kind)?;
+        let hear = match hear {
+            VELARK_HEAR_OFF => Hear::Off,
+            VELARK_HEAR_TOO => Hear::Too,
+            VELARK_HEAR_ALONE => Hear::Alone,
+            _ => return Err(VELARK_ERROR_ARGUMENT),
+        };
+        let at = self.room(room)?;
+        self.ask(async move { at.hear(kind, hear).await.map_err(stream_error) })
     }
     pub(super) fn push_frame(
         &self,
@@ -746,6 +759,14 @@ async fn wake(state: &mut State, finished: &mut mpsc::UnboundedReceiver<Done>, h
 
 fn micros(d: Duration) -> u64 {
     u64::try_from(d.as_micros()).unwrap_or(u64::MAX)
+}
+fn stream_kind(number: u32) -> Outcome<StreamKind> {
+    Ok(match number {
+        VELARK_STREAM_VOICE => StreamKind::Voice,
+        VELARK_STREAM_VIDEO => StreamKind::Video,
+        VELARK_STREAM_DATA => StreamKind::Data,
+        _ => return Err(VELARK_ERROR_ARGUMENT),
+    })
 }
 fn kind_number(kind: StreamKind) -> u32 {
     match kind {

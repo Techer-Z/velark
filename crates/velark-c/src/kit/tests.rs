@@ -342,6 +342,55 @@ fn streams_reach_the_others() {
 }
 
 #[test]
+fn a_server_hears_input_and_answers_each_alone() {
+    let (mut server, mut clients) = nodes(2);
+    let [a, b] = &mut clients[..] else { panic!() };
+    let (room, at_a, who_a) = in_room(&mut server, a);
+    in_room(&mut server, b);
+    let (data, len) = text("left");
+    let [mut input, mut view, mut world] = [0; 3];
+    // SAFETY: the nodes live.
+    unsafe {
+        let hear = |node, at, kind, how| velark_room_hear(node, at, kind, how);
+        let (kind, alone) = (VELARK_STREAM_DATA, VELARK_HEAR_ALONE);
+        assert_eq!(hear(server.node, room, 9, alone), VELARK_ERROR_ARGUMENT);
+        assert_eq!(hear(server.node, room, kind, 3), VELARK_ERROR_ARGUMENT);
+        assert_eq!(hear(server.node, 99, kind, alone), VELARK_ERROR_GONE);
+        assert_eq!(hear(a.node, at_a, kind, alone), VELARK_ERROR_GONE);
+        assert_eq!(hear(server.node, room, kind, alone), 0);
+        let opened = velark_room_open_stream(a.node, at_a, kind, &mut input);
+        assert_eq!(opened, 0);
+        assert_eq!(velark_stream_push(a.node, input, 7, 0, data, len), 0);
+    }
+    let press = server.wait(VELARK_KIT_STREAM);
+    assert_eq!((press.raw.room, press.raw.member), (room, who_a));
+    assert_eq!((press.raw.value, &press.data[..]), (7, &b"left"[..]));
+    // SAFETY: the nodes live.
+    unsafe {
+        let to =
+            |member, kind, into| velark_room_open_stream_to(server.node, room, member, kind, into);
+        assert_eq!(to(99, VELARK_STREAM_DATA, &mut view), VELARK_ERROR_GONE);
+        let video = to(who_a, VELARK_STREAM_VIDEO, &mut view);
+        assert_eq!(video, VELARK_ERROR_UNSUPPORTED);
+        assert_eq!(
+            to(who_a, VELARK_STREAM_DATA, null_mut()),
+            VELARK_ERROR_ARGUMENT
+        );
+        assert_eq!(to(who_a, VELARK_STREAM_DATA, &mut view), 0);
+        let all = velark_room_open_stream(server.node, room, VELARK_STREAM_DATA, &mut world);
+        assert_eq!(all, 0);
+        assert_eq!(velark_stream_push(server.node, view, 8, 0, data, len), 0);
+    }
+    let seen = a.wait(VELARK_KIT_STREAM).raw;
+    assert_eq!((seen.member, seen.value), (VELARK_SERVER, 8));
+    // SAFETY: the node lives.
+    unsafe { assert_eq!(velark_stream_push(server.node, world, 9, 0, data, len), 0) };
+    // Nothing of the input or of the view came to the other one before this.
+    let only = b.wait(VELARK_KIT_STREAM).raw;
+    assert_eq!((only.member, only.value), (VELARK_SERVER, 9));
+}
+
+#[test]
 fn a_client_comes_back_to_a_server_that_was_restarted() {
     let ((secret, server_key), (mine, key)) = (identity(), identity());
     let mut server = listen(c"127.0.0.1:0".as_ptr(), &secret, &[key]);
