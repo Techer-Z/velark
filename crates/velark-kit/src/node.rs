@@ -1223,7 +1223,7 @@ fn hear(hub: &mut Hub, last_end: &mut Option<Reason>, event: Engine<'_>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{FrameKind, Quality, StreamKind, rooms::RoomError, state::StateError};
+    use crate::{FrameKind, JoinRequest, Quality, StreamKind, rooms::RoomError, state::StateError};
 
     #[track_caller]
     fn soon<T>(f: impl Future<Output = T>) -> impl Future<Output = T> {
@@ -2177,7 +2177,7 @@ mod tests {
         let Event::Rejoined { room: new, was } = rejoined else {
             unreachable!()
         };
-        assert_eq!(was, room.id());
+        assert_eq!(was, room.number());
         until(&mut client, |e| matches!(e, Event::Resynced { .. })).await;
         assert_eq!(new.get(1).await.unwrap().as_deref(), Some(&b"two"[..]));
         // The id is the same here, and still the old handle is of no use.
@@ -2202,6 +2202,63 @@ mod tests {
         .await;
         new.send(b"new").await.unwrap();
         until(&mut server, |e| matches!(e, Event::Message { .. })).await;
+    }
+
+    /// A server that starts again also counts its rooms from the start. So a room that was
+    /// joined again may get the id that another one had, which is still to be joined.
+    #[tokio::test]
+    async fn rooms_that_had_the_same_id_are_told_apart_when_they_are_joined_again() {
+        let (identity, c) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+        let (key, client_key, limits) = (identity.public(), c.public(), Limits::default());
+        let listen = |at| Node::listen(at, identity.clone(), [client_key], limits);
+        // The client dials again once its application knows of the loss.
+        let lost = |e: &Event| matches!(e, Event::Disconnected { .. });
+        /// The requests for "a" and "b", in this order.
+        async fn both(server: &mut Node) -> [JoinRequest; 2] {
+            let mut asked = vec![];
+            while asked.len() < 2 {
+                if let Event::JoinRequest(ask) = soon(server.next()).await.unwrap() {
+                    asked.push(ask);
+                }
+            }
+            asked.sort_by_key(|ask| ask.room().to_owned());
+            asked.try_into().unwrap()
+        }
+        let mut server = soon(listen((Ipv4Addr::LOCALHOST, 0).into())).await.unwrap();
+        let at = server.local_addr();
+        let mut client = soon(Node::connect(at, key, c, limits)).await.unwrap();
+        let join = async { tokio::join!(client.join("a", b""), client.join("b", b"")) };
+        let ((a, b), _) = tokio::join!(soon(join), async {
+            let [a, b] = both(&mut server).await;
+            (a.accept().await.unwrap(), b.accept().await.unwrap())
+        });
+        let (a, b) = (a.unwrap(), b.unwrap());
+
+        // Now "b" is the first, and the server goes before it has answered for "a".
+        soon(server.close()).await;
+        let mut server = soon(listen(at)).await.unwrap();
+        until(&mut client, lost).await;
+        let [_unanswered, ask] = both(&mut server).await;
+        ask.accept().await.unwrap();
+        let rejoined = until(&mut client, |e| matches!(e, Event::Rejoined { .. })).await;
+        let Event::Rejoined { room: second, was } = rejoined else {
+            unreachable!()
+        };
+        assert_eq!(was, b.number());
+        assert_eq!(second.id(), a.id(), "this shows nothing");
+
+        soon(server.close()).await;
+        let mut server = soon(listen(at)).await.unwrap();
+        until(&mut client, lost).await;
+        let asked = both(&mut server).await;
+        for (ask, old) in asked.into_iter().zip([a, second]) {
+            let new = ask.accept().await.unwrap();
+            let rejoined = until(&mut client, |e| matches!(e, Event::Rejoined { .. })).await;
+            let Event::Rejoined { room, was } = rejoined else {
+                unreachable!()
+            };
+            assert_eq!((room.id(), was), (new.id(), old.number()));
+        }
     }
 
     /// It used to hear nothing, took itself for lost after the idle timeout, came back and took
