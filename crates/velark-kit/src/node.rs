@@ -54,8 +54,8 @@ const PRUNE_EVERY: Duration = Duration::from_millis(100);
 /// most. Nothing is ever waited for.
 const AT_ONCE: usize = 32;
 /// The same for one that is behind, which had at least `AT_ONCE` waiting the last time. The
-/// more it reads, the more shares a datagram: with 32, 256 talking clients were too much,
-/// and with 256, 640 were.
+/// more it reads, the more shares a datagram: 256 talking clients were too much with 32, 640
+/// with 256, and 896 with 1024.
 const BEHIND: usize = 4096;
 /// And for no longer than this. Where the kernel joins datagrams, one read can bring many,
 /// and what they lead to is held in memory until it is sent.
