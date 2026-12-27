@@ -68,6 +68,9 @@ const BUSY: u32 = 500;
 /// it can stop. Time that it waits counts as well: leaving that out made calls beside a large pipe
 /// two to three times slower.
 const TURN: Duration = Duration::from_micros(100);
+/// But not if it was longer ago than this. Then the node has mostly waited, and they had their
+/// turn. Without this a quiet client gave way each time it woke, for about a tenth more CPU.
+const RESTED: Duration = Duration::from_millis(1);
 
 /// How many datagrams come in.
 struct Load {
@@ -821,8 +824,11 @@ impl Driver {
                     // read, so the runtime would take this task off its thread only after
                     // many turns. An application that shares the thread waits all that time,
                     // and so does every call.
-                    if self.load.busy || since.elapsed() >= TURN {
+                    let passed = since.elapsed();
+                    if self.load.busy || (TURN..RESTED).contains(&passed) {
                         yield_now().await;
+                    }
+                    if self.load.busy || passed >= TURN {
                         since = Instant::now();
                     }
                 }
