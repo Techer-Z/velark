@@ -103,7 +103,7 @@ async fn server(task: &Task, transport: &str) -> Result<(), Error> {
             "udp" => datagram::udp_server(task, log).await,
             "velark" | "velark-early" => datagram::native_server(task, log).await,
             "enet" | "enet-reliable" => datagram::enet_server(task, log).await,
-            "kcp" => datagram::kcp_server(task, log).await,
+            "kcp" | "kcp-told" => datagram::kcp_server(task, log).await,
             _ => match quic_mode(transport) {
                 Some(mode) => quic::server(task, mode, log).await,
                 None => tcp::server(task, log).await,
@@ -147,7 +147,7 @@ async fn client(task: &Task, transport: &str) -> Result<(), Error> {
         "tcp-each" | "tcp-each-bbr" => tcp::client(task, false).await,
         "enet" => datagram::enet_client(task, false).await,
         "enet-reliable" => datagram::enet_client(task, true).await,
-        "kcp" => datagram::kcp_client(task).await,
+        "kcp" | "kcp-told" => datagram::kcp_client(task, transport.ends_with("told")).await,
         _ => match quic_mode(transport) {
             Some(mode) => quic::client(task, mode).await,
             None => Err(format!("no transport {transport}").into()),

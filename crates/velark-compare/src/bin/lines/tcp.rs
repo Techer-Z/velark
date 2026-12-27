@@ -3,7 +3,7 @@
 //! takes are settings of the network namespace, see `tests/lines.sh`.
 use crate::{
     Error, Task,
-    load::{CHUNK, Frames, Kind, Log, Schedule, Sender, Start, TIMED},
+    load::{CHUNK, Frames, Kind, Log, Schedule, Sender, Start, TIMED, file_part},
 };
 use quinn::rustls::{
     ClientConfig, ClientConnection, RootCertStore, ServerConfig, ServerConnection,
@@ -196,13 +196,12 @@ impl Line {
         file: bool,
     ) -> Result<Schedule, Error> {
         let mut plan = Schedule::new(start, kinds);
-        let part = [Kind::File as u8; CHUNK];
-        // Encrypted data cannot be overtaken, so beside a game no more than one part of the file
-        // waits here. A file alone goes in larger calls, which cost less.
-        let burst = if task.program.timed().is_empty() {
-            16
+        // Encrypted data cannot be overtaken, so beside a game only one small part of the file waits
+        // here. A file alone goes in larger calls, which cost less.
+        let (part, burst) = if task.program.timed().is_empty() {
+            (file_part(CHUNK), 16)
         } else {
-            1
+            (file_part(4096), 1)
         };
         loop {
             while let Some((_, m)) = plan.take() {

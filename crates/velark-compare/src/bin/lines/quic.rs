@@ -3,7 +3,7 @@
 //! they are too old.
 use crate::{
     Error, Task,
-    load::{CHUNK, Frames, Kind, Log, Schedule, Sender, Start},
+    load::{CHUNK, Frames, Kind, Log, Schedule, Sender, Start, file_part},
     tcp::{client_config, server_config},
 };
 use quinn::{
@@ -33,8 +33,9 @@ pub const RECEIVE_BUFFER: usize = 1 << 21;
 fn transport(mode: Mode) -> Arc<quinn::TransportConfig> {
     let mut t = quinn::TransportConfig::default();
     t.stream_receive_window(WINDOW.into())
-        .receive_window(WINDOW.into())
-        .send_window(WINDOW.into())
+        // Shared by all streams. The file alone can fill its own window, but must not fill this, nor the
+        // receive window of the connection, which has no limit by default.
+        .send_window(2 * u64::from(WINDOW))
         .max_concurrent_uni_streams(VarInt::from_u32(1024));
     if mode.bbr {
         t.congestion_controller_factory(Arc::new(BbrConfig::default()));
@@ -111,7 +112,7 @@ pub async fn client(task: &Task, mode: Mode) -> Result<(), Error> {
         tokio::spawn(async move {
             let mut file = conn.open_uni().await?;
             file.set_priority(0)?;
-            let part = [Kind::File as u8; CHUNK];
+            let part = file_part(CHUNK);
             while Instant::now() < start.end {
                 file.write_all(&part).await?;
             }

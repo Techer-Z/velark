@@ -23,11 +23,15 @@ struct Run {
     finished: bool,
     /// Ages of all messages of each kind, in ascending order.
     ages: [Vec<u64>; 3],
+    /// Age of the newest position that the server has, looked at every millisecond.
+    newest: Vec<u64>,
     /// Mbit/s of the file.
     file: f64,
     /// Seconds of processor time for a gigabyte: both programs, and the whole machine.
     cpu: f64,
     machine: f64,
+    /// Megabytes of the file that arrived in all.
+    moved: f64,
     late: u64,
     drift: i64,
 }
@@ -81,6 +85,9 @@ fn read(dir: &Path) -> Result<Run, Error> {
             }
         }
     }
+    if program.timed().contains(&Kind::Position) {
+        run.newest = newest(&server, length);
+    }
     run.ages.iter_mut().for_each(|a| a.sort_unstable());
     // Whole tenths of a second inside the run.
     let start = field(&client, "start", 1).unwrap_or(0) as u64 / 100_000_000;
@@ -97,6 +104,7 @@ fn read(dir: &Path) -> Result<Run, Error> {
     }
     let tenths = (counted.end - counted.start) as f64;
     run.file = inside as f64 * 8e-6 / (tenths / 10.0);
+    run.moved = all as f64 / 1e6;
     if all > 0 {
         // Ticks of 10 ms.
         let own = field(&client, "cpu", 1).unwrap_or(0) + field(&server, "cpu", 1).unwrap_or(0);
@@ -104,6 +112,29 @@ fn read(dir: &Path) -> Result<Run, Error> {
         run.machine = field(&client, "machine", 1).unwrap_or(0) as f64 / 100.0 / (all as f64 / 1e9);
     }
     Ok(run)
+}
+
+/// Of positions only the newest matters. This is how old it is at every millisecond of the run.
+fn newest(server: &str, length: Duration) -> Vec<u64> {
+    let every = Kind::Position.every().as_nanos() as u64 / 1000;
+    let mut arrivals: Vec<(u64, u64)> = server
+        .lines()
+        .filter_map(|l| l.strip_prefix("m 1 ")?.split_once(' '))
+        .filter_map(|(n, age)| Some((n.parse::<u64>().ok()? * every, age.parse::<u64>().ok()?)))
+        .map(|(due, age)| (due + age, due))
+        .collect();
+    arrivals.sort_unstable();
+    let mut arrivals = arrivals.into_iter().peekable();
+    let mut held = None;
+    let mut ages = Vec::new();
+    for ms in WARM_UP.as_millis() as u64..length.as_millis() as u64 {
+        while let Some((_, due)) = arrivals.next_if(|a| a.0 <= ms * 1000) {
+            held = held.max(Some(due));
+        }
+        ages.push(held.map_or(LOST, |due| ms * 1000 - due));
+    }
+    ages.sort_unstable();
+    ages
 }
 
 /// Whether the machine held up the sender or its clock ran away. Never judged by the result.
@@ -149,16 +180,20 @@ fn range((middle, low, high): (f64, f64, f64), show: impl Fn(f64) -> String) -> 
 }
 /// The middle of the runs for the 50th and 99th percentile, and the 99.9th of all runs
 /// together, since one run has too few messages for it.
-fn ages(runs: &[&Run], kind: Kind) -> String {
-    let i = kind as usize - 1;
-    let of = |p| ms(spread(runs, |r| percentile(&r.ages[i], p) as f64).0);
-    let mut all: Vec<u64> = runs
-        .iter()
-        .flat_map(|r| r.ages[i].iter().copied())
-        .collect();
+fn ages(runs: &[&Run], of: impl Fn(&Run) -> &[u64]) -> String {
+    let middle = |p| ms(spread(runs, |r| percentile(of(r), p) as f64).0);
+    let mut all: Vec<u64> = runs.iter().flat_map(|r| of(r).iter().copied()).collect();
     all.sort_unstable();
     let last = ms(percentile(&all, 0.999) as f64);
-    format!("{} / {} / {last}", of(0.5), of(0.99))
+    format!("{} / {} / {last}", middle(0.5), middle(0.99))
+}
+/// Processor time comes in ticks of 10 ms, and a machine does other things too. Too few megabytes
+/// would show only that.
+fn cost(runs: &[&Run], megabytes: f64, figure: impl Fn(&Run) -> f64) -> String {
+    if runs.iter().any(|r| r.moved < megabytes) {
+        return "–".into();
+    }
+    range(spread(runs, figure), digits(2))
 }
 fn digits(n: usize) -> impl Fn(f64) -> String {
     move |v| format!("{v:.n$}")
@@ -181,6 +216,9 @@ pub fn print(root: &Path) -> Result<(), Error> {
             }
         }
     }
+    if let Some(r) = runs.iter().find(|r| !ORDER.contains(&&r.transport[..])) {
+        return Err(format!("no column for {}", r.transport).into());
+    }
     let name = |k: Kind| match k {
         Kind::Position => "Positions",
         Kind::Voice => "Voice",
@@ -199,7 +237,8 @@ pub fn print(root: &Path) -> Result<(), Error> {
     };
     let age = |k: Kind| -> Cell {
         let title = format!("{}: age in ms, p50 / p99 / p99.9", name(k));
-        (title, Box::new(move |runs: &[&Run]| ages(runs, k)))
+        let cell = move |runs: &[&Run]| ages(runs, |r| &r.ages[k as usize - 1]);
+        (title, Box::new(cell))
     };
     let mbit = || -> Cell {
         let cell = |runs: &[&Run]| range(spread(runs, |r| r.file), digits(1));
@@ -226,16 +265,19 @@ pub fn print(root: &Path) -> Result<(), Error> {
                 mbit(),
                 (
                     "Processor seconds per gigabyte, client and server".into(),
-                    Box::new(|runs| range(spread(runs, |r| r.cpu), digits(2))),
+                    Box::new(|runs| cost(runs, 100.0, |r| r.cpu)),
                 ),
                 (
                     "Processor seconds per gigabyte, whole machine".into(),
-                    Box::new(|runs| range(spread(runs, |r| r.machine), digits(2))),
+                    Box::new(|runs| cost(runs, 1000.0, |r| r.machine)),
                 ),
             ],
             "setup" => vec![age(Kind::Event)],
             _ => {
                 let mut cells: Vec<Cell> = TIMED.iter().flat_map(|&k| [late(k), age(k)]).collect();
+                let held = |runs: &[&Run]| ages(runs, |r| &r.newest);
+                let title = "Newest position there: age in ms, p50 / p99 / p99.9";
+                cells.insert(2, (title.into(), Box::new(held)));
                 if program == "both" {
                     cells.push(mbit());
                 }
@@ -278,7 +320,7 @@ pub fn print(root: &Path) -> Result<(), Error> {
     );
     Ok(())
 }
-const ORDER: [&str; 16] = [
+const ORDER: [&str; 19] = [
     "velark",
     "velark-early",
     "tcp-one",
@@ -293,7 +335,10 @@ const ORDER: [&str; 16] = [
     "enet",
     "enet-reliable",
     "kcp",
+    "kcp-told",
     "gns",
+    "gns-told",
+    "gns-reliable",
     "udp",
 ];
 
@@ -329,6 +374,7 @@ mod tests {
         assert_eq!(percentile(presses, 0.5), 30_000);
         assert_eq!(missed(presses, Kind::Event.deadline()), 30.0);
         assert_eq!(missed(&run.ages[0], Kind::Position.deadline()), 100.0);
+        assert_eq!(run.newest[0], LOST);
         assert!((run.file - 10.0).abs() < 1e-9);
         assert!((run.cpu - 2.0 / 0.015).abs() < 1e-6);
         assert!((run.machine - 4.0 / 0.015).abs() < 1e-6);

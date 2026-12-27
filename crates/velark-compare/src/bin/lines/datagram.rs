@@ -1,7 +1,7 @@
 //! The transports with a UDP socket of their own: velark-native, ENet, KCP and bare UDP.
 use crate::{
     ANY, Error, Task,
-    load::{CHUNK, Kind, Log, SETUP_EVERY, Schedule, Sender, Start},
+    load::{CHUNK, Kind, Log, SETUP_EVERY, Schedule, Sender, Start, file_part},
     quic::RECEIVE_BUFFER,
 };
 use kcp::Kcp;
@@ -109,7 +109,7 @@ pub async fn native_client(task: &Task) -> Result<(), Error> {
     let start = Start::now(task.length);
     let mut sender = Sender::new(&task.dir, start)?;
     let mut plan = Schedule::new(start, task.program.timed());
-    let part = [Kind::File as u8; CHUNK];
+    let part = file_part(CHUNK);
     let mut closed = None;
     loop {
         while let Some((kind, m)) = plan.take() {
@@ -253,6 +253,8 @@ pub async fn enet_server(task: &Task, log: Arc<Mutex<Log>>) -> Result<(), Error>
 }
 async fn enet_connect(task: &Task) -> Result<(EnetHost, Arc<UdpSocket>, enet::PeerID), Error> {
     let (mut host, socket) = enet_host(ANY, 1)?;
+    // Tokio calls a new socket full until it has looked, and ENet would wait 500 ms to try again.
+    socket.writable().await?;
     let peer = host
         .connect(task.address, 5, 0)
         .map_err(|e| format!("ENet connect: {e:?}"))?
@@ -272,7 +274,7 @@ pub async fn enet_client(task: &Task, reliable: bool) -> Result<(), Error> {
     let start = Start::now(task.length);
     let mut sender = Sender::new(&task.dir, start)?;
     let mut plan = Schedule::new(start, task.program.timed());
-    let part = [Kind::File as u8; CHUNK];
+    let part = file_part(CHUNK);
     let (mut sent, mut arrived) = (0, 0);
     let end = start.end + task.drain;
     while Instant::now() < end {
@@ -361,7 +363,7 @@ impl Write for Output {
         Ok(())
     }
 }
-/// As velark-native: segments of 1376 bytes here, 1400 there.
+/// Segments of 1376 bytes. As many as velark-native has at most.
 const KCP_WINDOW: u16 = 2048;
 const KCP_INTERVAL: i32 = 10;
 
@@ -380,14 +382,17 @@ struct Talks {
     start: Instant,
 }
 impl Talks {
-    fn new() -> Self {
+    /// `told` is a window for the file, which then has no congestion control. Without it KCP's own
+    /// congestion window decides.
+    fn new(told: Option<u16>) -> Self {
         let (out, packets) = mpsc::channel();
         let talks = [Kind::Position, Kind::Voice, Kind::Event, Kind::File].map(|kind| {
             let mut kcp = Kcp::new(kind as u32, Output(out.clone()));
-            // Its fast settings. Only the file obeys its congestion window.
-            kcp.set_nodelay(true, KCP_INTERVAL, 2, kind != Kind::File);
+            // Its fast settings.
+            let free = kind != Kind::File || told.is_some();
+            kcp.set_nodelay(true, KCP_INTERVAL, 2, free);
             if kind == Kind::File {
-                kcp.set_wndsize(KCP_WINDOW, KCP_WINDOW);
+                kcp.set_wndsize(told.unwrap_or(KCP_WINDOW), KCP_WINDOW);
             }
             kcp
         });
@@ -431,7 +436,7 @@ impl Talks {
 pub async fn kcp_server(task: &Task, log: Arc<Mutex<Log>>) -> Result<(), Error> {
     let socket = socket(task.address)?;
     task.ready(&[])?;
-    let mut talks = Talks::new();
+    let mut talks = Talks::new(None);
     let mut packet = [0; 2048];
     let mut message = vec![0; CHUNK];
     let mut connected = false;
@@ -469,16 +474,20 @@ pub async fn kcp_server(task: &Task, log: Arc<Mutex<Log>>) -> Result<(), Error> 
         }
     }
 }
-pub async fn kcp_client(task: &Task) -> Result<(), Error> {
+pub async fn kcp_client(task: &Task, told: bool) -> Result<(), Error> {
+    let told = match told {
+        true => Some(std::env::var("LINES_WINDOW")?.parse()?),
+        false => None,
+    };
     task.wait_ready().await?;
     let socket = socket(ANY)?;
     socket.connect(task.address).await?;
-    let mut talks = Talks::new();
+    let mut talks = Talks::new(told);
     talks.tick()?;
     let start = Start::now(task.length);
     let mut sender = Sender::new(&task.dir, start)?;
     let mut plan = Schedule::new(start, task.program.timed());
-    let part = [Kind::File as u8; CHUNK];
+    let part = file_part(CHUNK);
     let mut packet = [0; 2048];
     let mut timer = interval(Duration::from_millis(KCP_INTERVAL as u64));
     timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -519,7 +528,7 @@ mod tests {
 
     #[test]
     fn every_kind_has_its_own_channel_and_conversation() {
-        let mut talks = Talks::new();
+        let mut talks = Talks::new(None);
         for kind in TIMED.into_iter().chain([Kind::File]) {
             assert_eq!(talks.of(kind).conv(), kind as u32);
             assert!(channels().iter().any(|c| c.id == kind as u8));

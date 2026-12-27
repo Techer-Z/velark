@@ -85,7 +85,7 @@ EResult send(HSteamNetConnection to, const Bytes &m, int flags) {
   out->m_nFlags = flags;
   out->m_idxLane = uint16_t(m[0] - 1);
   int64 result = 0;
-  net()->SendMessages(1, &out, &result);
+  net()->SendMessages(1, &out, &result, true);
   return result < 0 ? EResult(-result) : k_EResultOK;
 }
 // Positions first, then voice and button presses, then the file.

@@ -95,6 +95,14 @@ pub fn message(kind: Kind, number: u32, due: u64) -> Vec<u8> {
     m
 }
 
+/// A part of the file. It says its own length, so that a stream may have parts of any size.
+pub fn file_part(len: usize) -> Vec<u8> {
+    let mut m = vec![Kind::File as u8; len];
+    m[1..FILE_HEADER].copy_from_slice(&(len as u32).to_be_bytes());
+    m
+}
+const FILE_HEADER: usize = 5;
+
 /// When the client began to send, on both clocks, and when it stops.
 #[derive(Clone, Copy)]
 pub struct Start {
@@ -262,9 +270,6 @@ pub struct Frames {
 impl Frames {
     pub fn push(&mut self, mut data: &[u8], log: &mut Log) -> Result<(), Error> {
         while let Some(&first) = data.first() {
-            if self.part.is_empty() && self.file == 0 && first == Kind::File as u8 {
-                self.file = CHUNK;
-            }
             if self.file > 0 {
                 let n = self.file.min(data.len());
                 log.file(n);
@@ -273,11 +278,22 @@ impl Frames {
                 continue;
             }
             let kind = Kind::of(*self.part.first().unwrap_or(&first)).ok_or("unknown kind")?;
-            let n = (kind.len() - self.part.len()).min(data.len());
+            let len = if kind == Kind::File {
+                FILE_HEADER
+            } else {
+                kind.len()
+            };
+            let n = (len - self.part.len()).min(data.len());
             self.part.extend_from_slice(&data[..n]);
             data = &data[n..];
-            if self.part.len() == kind.len() {
-                log.arrived(&self.part);
+            if self.part.len() == len {
+                if kind == Kind::File {
+                    let whole = u32::from_be_bytes(self.part[1..].try_into()?) as usize;
+                    self.file = whole.checked_sub(len).ok_or("a broken part")?;
+                    log.file(len);
+                } else {
+                    log.arrived(&self.part);
+                }
                 self.part.clear();
             }
         }
@@ -294,7 +310,10 @@ mod tests {
         let mut stream = Vec::new();
         for n in 0..3 {
             for kind in [Kind::Event, Kind::File, Kind::Position, Kind::Voice] {
-                stream.extend(message(kind, n, 0));
+                match kind {
+                    Kind::File => stream.extend(file_part(CHUNK >> n)),
+                    _ => stream.extend(message(kind, n, 0)),
+                }
             }
         }
         for size in [1, 7, 63, 4096, stream.len()] {
@@ -305,7 +324,7 @@ mod tests {
             log.end_slot();
             let bytes = |l: &str| l.rsplit(' ').next().unwrap().parse::<usize>().unwrap();
             let file = log.text.lines().filter(|l| l.starts_with('f')).map(bytes);
-            assert_eq!(file.sum::<usize>(), 3 * CHUNK);
+            assert_eq!(file.sum::<usize>(), CHUNK + CHUNK / 2 + CHUNK / 4);
             let kinds: Vec<_> = log
                 .text
                 .lines()

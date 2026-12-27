@@ -57,9 +57,9 @@ case $program in
   game) table=$game_lines seconds=22
     all="udp velark tcp-one tcp-one-bbr tcp-each tcp-each-bbr quinn quinn-bbr quinn-datagrams enet enet-reliable kcp gns gns-reliable" ;;
   both) table=$game_lines seconds=22
-    all="velark tcp-one tcp-one-bbr tcp-each tcp-each-bbr quinn quinn-bbr enet kcp gns gns-told" ;;
+    all="velark tcp-one tcp-one-bbr tcp-each tcp-each-bbr quinn quinn-bbr enet kcp kcp-told gns gns-told" ;;
   bulk) table=$bulk_lines seconds=12
-    all="velark tcp-one tcp-one-bbr quinn quinn-bbr enet kcp gns gns-told" ;;
+    all="velark tcp-one tcp-one-bbr quinn quinn-bbr enet kcp kcp-told gns gns-told" ;;
   setup) table=$setup_lines seconds=5
     all="velark velark-early tcp-one tcp-early quinn quinn-early enet gns" ;;
   *) echo "no program $program" >&2; exit 2 ;;
@@ -147,10 +147,15 @@ one_run() {
     for one in client server; do
       at $one sysctl -qw net.ipv4.tcp_congestion_control=$control
       # Beside a file, small messages must not queue behind megabytes in the kernel.
-      [ "$program" != both ] || at $one sysctl -qw net.ipv4.tcp_notsent_lowat=16384
+      [ "$program" != both ] || at $one sysctl -qw net.ipv4.tcp_notsent_lowat=8192
     done
-    # For the one transport that wants to be told: 95 % of the lowest rate of the line.
-    export LINES_RATE=$(((${rate##*,} ? ${rate##*,} : 800) * 118750))
+    # For those that want to be told: 95 % of the lowest rate of the line, and the segments under way
+    # at that rate with its queue half full.
+    local lowest=${rate##*,}
+    [ "$lowest" != 0 ] || lowest=800
+    local window=$((lowest * 125 * (rtt + queue_ms / 2) / 1400))
+    [ "$rate" != 0 ] || window=2048
+    export LINES_RATE=$((lowest * 118750)) LINES_WINDOW=$((window < 32 ? 32 : window))
     at server "$exe" server "$transport" "$program" "$seconds" "$dir" 2>"$dir/server.err" & server=$!
     changer=
     if [[ $rate == *,* ]]; then change & changer=$!; fi
