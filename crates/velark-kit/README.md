@@ -53,6 +53,11 @@ A server hears streams of data and has its own, see [A server that decides](#a-s
 
 `StreamKind::Data` hands over every piece as soon as it arrives, up to 16 KiB less 21 bytes. A piece may be missing or come after a later one; `Frame::number` tells the order. `open_stream` fails with `Unsupported` if the server is older than this, and members with an older version do not hear of the stream.
 
+Two things that are easy to miss:
+
+* **A room ends when the last member leaves, and its state with it.** The next one to join makes a new room without any values. A server that keeps them for longer sets them again when `Room::number` has changed.
+* **The application of the server does not see the frames of streams** unless it asks for them with `Room::hear`. And a frame may be missing, so what has to arrive goes with `room.send` or `node.call`.
+
 ## A server that decides
 
 In many games and in control systems clients only say what they want, and the server says what happens. Both are of use at once or not at all, so they belong in streams of data:
