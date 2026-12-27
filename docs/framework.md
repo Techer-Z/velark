@@ -82,7 +82,7 @@ declares these for every session. Applications do not use the engine's channels 
 | ---: | --- | ---: | --- |
 | 0 | reliable | 0 | Hello, join, leave, errors, introductions |
 | 1 | reliable | 32 | Answers about pipes. Calls and answers with a peer that lacks feature bit 7 |
-| 2 | reliable | 64 | Room messages |
+| 2 | reliable | 32 | Room messages |
 | 3 | unordered, 150 ms | 16 | Voice frames |
 | 4 | unordered, 200 ms | 48 | State updates and their acknowledgements |
 | 5 | unordered, 250 ms | 96 | Video frames |
@@ -93,6 +93,8 @@ declares these for every session. Applications do not use the engine's channels 
 
 * **State does not use a `latest` channel.** Such a channel keeps one message, so a
   newer value of one key would throw away the value of another. State has versions of its own.
+* **Calls and room messages take turns,** since they have the same priority. A client that keeps
+  many calls going would otherwise get no message, and lose its session once too many wait.
 * **Calls do not wait for each other.** They have a channel without order, so a lost one holds up
   no other. Two calls that are made at once may arrive in either order, and answers too. Who needs
   an order waits for the first answer.
