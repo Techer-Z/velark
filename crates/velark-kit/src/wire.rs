@@ -77,6 +77,7 @@ pub(crate) fn channels() -> Vec<ChannelConfig> {
         unordered(Data, 150)
             .max_message(16 * KB)
             .priority(40)
+            .prompt(true)
             .queue_bytes(64 * KB),
     ]
 }
