@@ -110,11 +110,11 @@ pub struct World {
     key: PublicKey,
     /// What each node was made from, to start one anew.
     configs: Vec<Config>,
+    /// The node whose messages are changed, and how.
+    pub tamper: Option<(usize, Tamper)>,
     wire: BTreeMap<(Instant, u64), (usize, SocketAddr, Vec<u8>)>,
     serial: u64,
     dice: u64,
-    /// The node whose messages are changed, and how.
-    pub tamper: Option<(usize, Tamper)>,
 }
 impl World {
     pub fn new(seed: u64, clients: usize, link: Link) -> Self {
