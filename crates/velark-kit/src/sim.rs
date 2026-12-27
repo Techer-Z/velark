@@ -107,11 +107,11 @@ pub struct World {
     pub now: Instant,
     pub nodes: Vec<SimNode>,
     pub link: Link,
-    /// The node whose messages are changed, and how.
-    pub tamper: Option<(usize, Tamper)>,
     key: PublicKey,
     /// What each node was made from, to start one anew.
     configs: Vec<Config>,
+    /// The node whose messages are changed, and how.
+    pub tamper: Option<(usize, Tamper)>,
     wire: BTreeMap<(Instant, u64), (usize, SocketAddr, Vec<u8>)>,
     serial: u64,
     dice: u64,
@@ -153,11 +153,11 @@ impl World {
             nodes: nodes.collect(),
             configs,
             link,
-            tamper: None,
             key: keys[0],
             wire: BTreeMap::new(),
             serial: 0,
             dice: seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1,
+            tamper: None,
         }
     }
     /// The sessions of a node end at once, as if its network had been gone for long. The
