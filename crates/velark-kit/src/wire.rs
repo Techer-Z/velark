@@ -250,15 +250,3 @@ mod tests {
         }
     }
 }
-#[test]
-fn show() {
-    for r in [Role::Server, Role::Client] {
-        let i = velark_native::Identity::generate().unwrap();
-        println!(
-            "SHOW {r:?} waits {:.2} MiB holds {:.2} MiB",
-            session_waiting(r) as f64 / 1048576.0,
-            velark_native::Config::new(i, channels(r)).receive_memory_per_session() as f64
-                / 1048576.0
-        );
-    }
-}
