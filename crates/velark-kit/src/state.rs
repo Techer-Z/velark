@@ -178,6 +178,10 @@ struct Table {
     members: BTreeMap<PeerId, Member>,
     /// The numbers of those.
     ids: BTreeSet<u32>,
+    /// A member waits for something. Only to be believed while `settled`.
+    waits: bool,
+    /// Nothing has changed since `settle`. A busy server asks thousands of times a second.
+    settled: bool,
 }
 
 #[derive(Default)]
@@ -304,13 +308,24 @@ impl Table {
             self.floor = version;
         }
     }
-    /// Note who has all that it may see, so that what it may not is never looked at again.
+    /// Note who has all that it may see, so that what it may not is never looked at again,
+    /// and whether anybody waits.
     fn settle(&mut self) {
+        if self.settled {
+            debug_assert_eq!(self.waits, self.anybody_waits());
+            return;
+        }
         for member in self.members.values_mut() {
             if member.acked != 0 && member.acked >= self.common.max(member.own) {
                 member.quiet = self.head;
             }
         }
+        self.waits = self.anybody_waits();
+        self.settled = true;
+    }
+    fn anybody_waits(&self) -> bool {
+        let mut members = self.members.values();
+        members.any(|m| m.waiting(self.common, self.floor))
     }
 }
 
@@ -470,6 +485,7 @@ impl Server {
         }
         // Made by the first member. One made here could outlive the room for good.
         let table = self.rooms.get_mut(&room).ok_or(StateError::Gone)?;
+        table.settled = false;
         // Only those who are here, so that no list is longer than the room.
         let audience = members.map(|members| {
             let mut ids: Vec<u32> = members.iter().map(|m| m.0).collect();
@@ -508,6 +524,7 @@ impl Server {
         let Some(table) = self.rooms.get_mut(&room) else {
             return;
         };
+        table.settled = false;
         if let Some(slot) = table.slots.get(&key)
             && slot.value.is_some()
         {
@@ -524,6 +541,7 @@ impl Server {
         if let Some(table) = self.rooms.get_mut(&room)
             && let Some(member) = table.members.remove(&peer)
         {
+            table.settled = false;
             table.ids.remove(&member.id);
             if table.members.is_empty() {
                 self.rooms.remove(&room);
@@ -545,6 +563,7 @@ impl Server {
             ..Member::default()
         };
         let table = self.rooms.entry(m.room).or_default();
+        table.settled = false;
         table.ids.insert(member.id);
         if let Some(old) = table.members.insert(m.peer, member)
             && old.id != m.member.0
@@ -568,6 +587,7 @@ impl Server {
         let Some(table) = self.rooms.get_mut(&room) else {
             return Ok(());
         };
+        table.settled = false;
         let Some(member) = table.members.get_mut(&from) else {
             return Ok(());
         };
@@ -602,8 +622,7 @@ impl Server {
     fn tick(&mut self, now: Instant, out: &mut Out) -> Option<Instant> {
         // First, since removals that are forgotten by now may not have been of their concern.
         self.rooms.values_mut().for_each(Table::settle);
-        let waiting = |t: &Table| t.members.values().any(|m| m.waiting(t.common, t.floor));
-        if !self.rooms.values().any(waiting) {
+        if !self.rooms.values().any(|t| t.waits) {
             return None;
         }
         if let Some(at) = self.next_tick
@@ -612,7 +631,8 @@ impl Server {
             return Some(at);
         }
         let version = self.version;
-        for (&room, table) in &mut self.rooms {
+        for (&room, table) in self.rooms.iter_mut().filter(|(_, t)| t.waits) {
+            table.settled = false;
             // Taken out so that the table can be read while its members change.
             let mut members = std::mem::take(&mut table.members);
             for (&peer, member) in &mut members {
