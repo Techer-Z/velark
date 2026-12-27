@@ -2,7 +2,7 @@
 use super::{RawKitEvent, constants::*};
 use crate::{Failure, Outcome, constants::*};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     future::Future,
     net::SocketAddr,
     pin::{Pin, pin},
@@ -105,10 +105,10 @@ pub struct Node {
     turn: u32,
     /// Why the node ended. Said after the end of every pipe, which may still hold data.
     ended: Option<Arc<Error>>,
-    /// The rooms of a client, by the id that `Rejoined` names them with.
+    /// The rooms of a client, by the id that they have in this session.
     rooms: HashMap<u16, u64>,
     /// Those of a session that was lost.
-    parked: HashMap<u16, u64>,
+    parked: HashSet<u64>,
     /// Joins without an answer.
     joins: usize,
     /// What the caller must not see before the answer to a join.
@@ -165,7 +165,7 @@ impl Node {
             turn: 0,
             ended: None,
             rooms: HashMap::new(),
-            parked: HashMap::new(),
+            parked: HashSet::new(),
             joins: 0,
             held: None,
             last_number: 0,
@@ -446,7 +446,7 @@ impl Node {
                 self.calls.retain(|_, c| c.peer() != peer);
                 let gone = |p: &Pipe| matches!(p, Pipe::Offered(o) if o.peer() == peer);
                 self.pipes.retain(|_, (_, p)| !gone(p));
-                self.parked.extend(self.rooms.drain());
+                self.parked.extend(self.rooms.drain().map(|(_, room)| room));
                 self.streams.clear();
                 let (reason, code) = reason_code(reason);
                 RawKitEvent {
@@ -499,7 +499,7 @@ impl Node {
                 }
             }
             Event::Rejoined { room, was } => {
-                let old = self.parked.remove(&was.get()).unwrap_or(0);
+                let old = self.parked.take(&was).unwrap_or(0);
                 self.rooms.insert(room.id().get(), room.number());
                 RawKitEvent {
                     room: room.number(),
@@ -510,7 +510,7 @@ impl Node {
             Event::RejoinFailed { was, error } => {
                 let (error, code) = join_error(error);
                 RawKitEvent {
-                    value: self.parked.remove(&was.get()).unwrap_or(0),
+                    value: self.parked.take(&was).unwrap_or(0),
                     error,
                     code,
                     ..new(VELARK_KIT_REJOIN_FAILED)
@@ -622,7 +622,7 @@ impl Node {
     }
     fn forget(&mut self, room: u64) {
         self.rooms.retain(|_, r| *r != room);
-        self.parked.retain(|_, r| *r != room);
+        self.parked.remove(&room);
         self.streams.retain(|_, (r, _)| *r != room);
     }
 
@@ -719,12 +719,21 @@ impl Node {
                 Some(value) => at.set(item, &value).await,
                 None => at.remove(item).await,
             };
-            done.map_err(|e| match e {
-                StateError::NotServer => VELARK_ERROR_WRONG_ROLE,
-                StateError::TooLarge => VELARK_ERROR_TOO_LARGE,
-                StateError::TooManyKeys | StateError::Full => VELARK_ERROR_FULL,
-                _ => VELARK_ERROR_GONE,
-            })
+            done.map_err(state_error)
+        })
+    }
+    pub(super) fn set_for(
+        &self,
+        room: u64,
+        item: u32,
+        value: &[u8],
+        members: impl Iterator<Item = u32>,
+    ) -> Outcome {
+        let (at, value) = (self.room(room)?, value.to_vec());
+        let members: Vec<_> = members.map(MemberId::from).collect();
+        self.queue(room, async move {
+            let done = at.set_for(item, &value, &members).await;
+            done.map_err(state_error)
         })
     }
 
@@ -1077,6 +1086,14 @@ fn room_error(e: RoomError) -> Failure {
         RoomError::TooLarge => VELARK_ERROR_TOO_LARGE,
         RoomError::Full => VELARK_ERROR_FULL,
         RoomError::WrongRole => VELARK_ERROR_WRONG_ROLE,
+        _ => VELARK_ERROR_GONE,
+    }
+}
+fn state_error(e: StateError) -> Failure {
+    match e {
+        StateError::NotServer => VELARK_ERROR_WRONG_ROLE,
+        StateError::TooLarge => VELARK_ERROR_TOO_LARGE,
+        StateError::TooManyKeys | StateError::Full => VELARK_ERROR_FULL,
         _ => VELARK_ERROR_GONE,
     }
 }
