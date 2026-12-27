@@ -155,19 +155,11 @@ impl From<u16> for StreamId {
     }
 }
 
-/// Who hears a member. Nobody hears themselves, whatever the route says.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub enum Route {
-    #[default]
-    Everyone,
-    /// Only these members. An empty list means nobody.
-    Only(Vec<MemberId>),
-}
-
 /// Whether the application of a server gets what members send in streams of one kind.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Hear {
+    /// It does not, as at first.
     #[default]
     Off,
     /// As well as the members that `route` allows.
@@ -175,6 +167,15 @@ pub enum Hear {
     /// The server and nobody else, whatever `route` says. Members do not even learn of streams
     /// that others open from now on. For what clients tell a server that decides.
     Alone,
+}
+
+/// Who hears a member. Nobody hears themselves, whatever the route says.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Route {
+    #[default]
+    Everyone,
+    /// Only these members. An empty list means nobody.
+    Only(Vec<MemberId>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
