@@ -64,7 +64,9 @@ const WINDOW: Duration = Duration::from_millis(100);
 /// From this many in a window it is. A look that finds nothing waiting costs a quiet
 /// server more than it saves, and on Windows delayed some voice frames by 50 ms.
 const BUSY: u32 = 500;
-/// How long a node works before others on its thread get their turn, as far as it can stop.
+/// How long after others on the thread of a node had their turn they get the next one, as far as
+/// it can stop. Time that it waits counts as well: leaving that out made calls beside a large pipe
+/// two to three times slower.
 const TURN: Duration = Duration::from_micros(100);
 
 /// How many datagrams come in.
@@ -1602,8 +1604,14 @@ mod tests {
         // It is over, so the same one leads nowhere.
         let met = soon(a.meet(again, limits)).await;
         assert!(matches!(met, Err(MeetError::Declined)));
-        // The sessions with the server are as before.
-        assert_eq!(server.handle.ask(|hub| hub.sessions()).await.unwrap(), 2);
+        // The sessions with the server are as before, once it has heard that the one for the
+        // attempt is over.
+        let as_before = async {
+            while server.handle.ask(|hub| hub.sessions()).await.unwrap() != 2 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        soon(as_before).await;
     }
 
     #[tokio::test]
