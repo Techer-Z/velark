@@ -65,12 +65,12 @@ const WINDOW: Duration = Duration::from_millis(100);
 /// server more than it saves, and on Windows delayed some voice frames by 50 ms.
 const BUSY: u32 = 500;
 /// How long after others on the thread of a node had their turn they get the next one, as far as
-/// it can stop. Time that it waits counts as well: leaving that out made calls beside a large pipe
-/// two to three times slower.
+/// it can stop. Short waits count as well: leaving them out made calls beside a large pipe two to
+/// three times slower.
 const TURN: Duration = Duration::from_micros(100);
-/// But not if it was longer ago than this. Then the node has mostly waited, and they had their
-/// turn. Without this a quiet client gave way each time it woke, for about a tenth more CPU.
-const RESTED: Duration = Duration::from_millis(1);
+/// A wait this long gave everybody a turn, and only a node that then goes on for as long gives
+/// way again. A quiet client used to do so for each packet, for about a tenth more CPU.
+const REST: Duration = Duration::from_millis(1);
 
 /// How many datagrams come in.
 struct Load {
@@ -815,7 +815,8 @@ impl Driver {
     }
 
     async fn run(mut self, mut outside: Outside, inbox: Arc<Inbox>) {
-        let mut since = Instant::now();
+        let mut last = Instant::now();
+        let mut next = last + REST;
         loop {
             match self.turn(Some(&mut outside)).await {
                 Ok(true) => {
@@ -824,12 +825,14 @@ impl Driver {
                     // read, so the runtime would take this task off its thread only after
                     // many turns. An application that shares the thread waits all that time,
                     // and so does every call.
-                    let passed = since.elapsed();
-                    if self.load.busy || (TURN..RESTED).contains(&passed) {
-                        yield_now().await;
+                    let now = Instant::now();
+                    if now - last >= REST {
+                        next = now + REST;
                     }
-                    if self.load.busy || passed >= TURN {
-                        since = Instant::now();
+                    last = now;
+                    if self.load.busy || now >= next {
+                        yield_now().await;
+                        next = Instant::now() + TURN;
                     }
                 }
                 Ok(false) => break,
