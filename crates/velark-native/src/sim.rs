@@ -641,6 +641,31 @@ fn equal_channels_share_a_full_link() {
     assert_eq!(bytes(4), 0, "a lower priority still waits");
 }
 
+/// At this speed 40 ms are more packets than one acknowledgement can report.
+#[test]
+fn packets_that_come_very_late_are_not_taken_for_lost() {
+    let link = Link {
+        rate: Some(10e6),
+        queue: 100 * MS,
+        jitter: 40 * MS,
+        ..Link::clean(10 * MS)
+    };
+    let channel = ChannelConfig::reliable(1).window(2048).queue_bytes(4 << 20);
+    let mut net = Net::new(&[channel], link, 1);
+    let mut i = 0;
+    for _ in 0..500 {
+        while net.send(0, 1, &numbered(i, 1100)) {
+            i += 1;
+        }
+        net.run_for(10 * MS);
+    }
+    let stats = net.conn(0).stats();
+    let lost = stats.packets_lost as f64 / stats.packets_tracked as f64;
+    assert!(lost < 0.02, "{lost} called lost, and nothing was");
+    let got: usize = net.inbox[1].iter().map(|m| m.len).sum();
+    assert!(got > 38_000_000, "{got} of 50 MB");
+}
+
 #[test]
 fn a_channel_with_patience_gets_its_share_of_a_line_that_is_too_slow() {
     // What channels 1 to 4 get out of a line that voice alone could fill, in bytes.

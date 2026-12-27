@@ -10,7 +10,7 @@ use crate::{
     part::{PeerId, Role, RoomId},
     pipes::{self, PipeError, PipeWriter},
     rooms::JoinError,
-    wire::{Channel, MANY, MESSAGES_WAITING, Reader, SESSION_WAITING, channels},
+    wire::{Channel, MESSAGES_WAITING, Reader, channels, session_waiting},
 };
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -36,9 +36,16 @@ const FLUSH: Duration = Duration::from_secs(3);
 /// A client that has this much on the way waits before it sends more room messages. Calls
 /// and streams go on.
 const ENOUGH: usize = MESSAGES_WAITING / 2;
+/// The same if the engine takes fewer than this many more, of some 4200. Of tiny messages that
+/// many are on the way long before they are much.
+const FEW_LEFT: usize = 2048;
 /// Stream frames that wait for the application. An old frame is worth nothing, so the oldest
 /// goes first and a busy application does not fill the memory.
 const FRAMES_WAITING: usize = 256;
+/// The same on a server, which may hear every member of every room, and for each of them. So
+/// one that floods only loses frames of its own.
+const FRAMES_ON_SERVER: usize = 4096;
+const FRAMES_BY_PEER: usize = 64;
 /// Bytes that may wait for the application in all, and on a server those that one client
 /// made happen. Whoever adds to more than that is disconnected as `Reason::Slow`.
 const MOST_WAITING: usize = 256 << 20;
@@ -153,6 +160,8 @@ struct Waiting {
     by_peer: HashMap<PeerId, usize>,
     most_by_peer: usize,
     frames: usize,
+    /// On a server, how many of them each peer has made happen.
+    frames_by_peer: HashMap<PeerId, usize>,
     /// How many `Disconnected` wait. A client does not dial while there is one, so what
     /// waits cannot grow with every session that comes and goes.
     losses: usize,
@@ -218,6 +227,7 @@ impl Waiting {
                 Role::Client => MOST_WAITING,
             },
             frames: 0,
+            frames_by_peer: HashMap::new(),
             losses: 0,
             deaf_to: None,
             unseen: HashSet::new(),
@@ -251,8 +261,11 @@ impl Waiting {
                 self.retain(|q| q.cause != Some(peer));
                 return None;
             }
-            Event::Stream { .. } if self.frames >= FRAMES_WAITING => {
-                let frame = |q: &Queued| matches!(q.event, Event::Stream { .. });
+            Event::Stream { .. } if self.too_many_frames(cause).is_some() => {
+                let whose = self.too_many_frames(cause).flatten();
+                let frame = |q: &Queued| {
+                    matches!(q.event, Event::Stream { .. }) && (whose.is_none() || q.cause == whose)
+                };
                 let oldest = self.events.iter().position(frame);
                 if let Some(old) = oldest.and_then(|i| self.events.remove(i)) {
                     self.forget(&old);
@@ -265,7 +278,12 @@ impl Waiting {
         if let Some(peer) = cause {
             *self.by_peer.entry(peer).or_default() += bytes;
         }
-        self.frames += usize::from(matches!(event, Event::Stream { .. }));
+        if matches!(event, Event::Stream { .. }) {
+            self.frames += 1;
+            if let (Role::Server, Some(peer)) = (self.role, cause) {
+                *self.frames_by_peer.entry(peer).or_default() += 1;
+            }
+        }
         self.losses += usize::from(matches!(event, Event::Disconnected { .. }));
         self.events.push_back(Queued {
             cause,
@@ -286,6 +304,19 @@ impl Waiting {
         self.deaf_to = Some(peer);
         self.retain(|q| q.cause != Some(peer) || outlives_overrun(&q.event));
         Some(peer)
+    }
+    /// Whether one of the frames that wait has to make way for another, and of which peer if
+    /// not of any.
+    fn too_many_frames(&self, cause: Option<PeerId>) -> Option<Option<PeerId>> {
+        let most = match self.role {
+            Role::Server => FRAMES_ON_SERVER,
+            Role::Client => FRAMES_WAITING,
+        };
+        let own = cause.and_then(|p| self.frames_by_peer.get(&p));
+        if own.is_some_and(|&n| n >= FRAMES_BY_PEER) {
+            return Some(cause);
+        }
+        (self.frames >= most).then_some(None)
     }
     fn over(&self, cause: Option<PeerId>) -> Option<PeerId> {
         if self.bytes > MOST_WAITING {
@@ -324,7 +355,17 @@ impl Waiting {
             Event::Connected { peer, .. } => {
                 self.unseen.remove(&peer);
             }
-            Event::Stream { .. } => self.frames -= 1,
+            Event::Stream { .. } => {
+                self.frames -= 1;
+                if let Some(peer) = queued.cause
+                    && let Some(count) = self.frames_by_peer.get_mut(&peer)
+                {
+                    *count -= 1;
+                    if *count == 0 {
+                        self.frames_by_peer.remove(&peer);
+                    }
+                }
+            }
             Event::Disconnected { .. } => self.losses -= 1,
             _ => {}
         }
@@ -356,7 +397,7 @@ impl Node {
         allowed: impl IntoIterator<Item = PublicKey>,
         limits: Limits,
     ) -> Result<Self, Error> {
-        let mut config = config(identity, &limits);
+        let mut config = config(Role::Server, identity, &limits);
         config.allowed_peers.extend(allowed);
         let socket = AsyncSocket::listen(local, config).await?;
         let driver = Driver::new(Role::Server, socket, Hub::new(Role::Server, &limits));
@@ -394,7 +435,7 @@ impl Node {
             },
             server,
             key,
-            config: config(identity, limits),
+            config: config(Role::Client, identity, limits),
         };
         let (socket, conn) = target.dial().await?;
         hub.connected(Instant::now(), conn, key);
@@ -653,21 +694,21 @@ impl Node {
             reconnect: Duration::ZERO,
             ..limits
         };
-        let mut config = config(target.config.identity.clone(), &limits);
+        let role = match introduction.hosts() {
+            true => Role::Server,
+            false => Role::Client,
+        };
+        let mut config = config(role, target.config.identity.clone(), &limits);
         config.allowed_peers = [introduction.key()].into();
         let mut socket = AsyncSocket::from_std(socket, config)?;
-        let role = match introduction.hosts() {
-            // The other may have found a way even if we have not.
-            true => Role::Server,
-            false => {
-                let to = found.ok_or(MeetError::NoWay)?;
-                let dialed = socket
-                    .endpoint()
-                    .connect(Instant::now(), to, introduction.key());
-                dialed.ok_or(MeetError::NoWay)?;
-                Role::Client
-            }
-        };
+        // The other may have found a way to the host even if that has not.
+        if role == Role::Client {
+            let to = found.ok_or(MeetError::NoWay)?;
+            let dialed = socket
+                .endpoint()
+                .connect(Instant::now(), to, introduction.key());
+            dialed.ok_or(MeetError::NoWay)?;
+        }
         let driver = Driver::new(role, socket, Hub::new(role, &limits));
         match timeout(OPENING, Self::begin(driver)).await {
             Ok(Ok(node)) => Ok(node),
@@ -730,11 +771,12 @@ async fn look(target: &Target, attempt: u32) -> Result<(UdpSocket, Place), MeetE
     Ok((socket.into_std()?, Place { local, public }))
 }
 
-fn config(identity: Identity, limits: &Limits) -> Config {
-    let mut config = Config::new(identity, channels());
-    config.session_queue_bytes = SESSION_WAITING;
+fn config(role: Role, identity: Identity, limits: &Limits) -> Config {
+    let mut config = Config::new(identity, channels(role));
+    config.session_queue_bytes = session_waiting(role);
     config.max_sessions = limits.sessions;
-    config.max_sessions_per_peer = limits.sessions_per_key;
+    // The hub keeps to the limit, and tells whom it ends. This is for a crowd that comes at once.
+    config.max_sessions_per_peer = limits.sessions_per_key.max(1).saturating_mul(2);
     config.max_strangers = limits.strangers;
     config.max_strangers_per_host = limits.strangers_per_address;
     // Outside this the engine refuses to start, or sessions would end between two probes.
@@ -1023,6 +1065,16 @@ impl Driver {
         self.hub.conns().map(queued).max().unwrap_or(0)
     }
 
+    /// Whether so many room messages are on the way that few more fit.
+    fn few_left(&mut self) -> bool {
+        let Some(socket) = &mut self.socket else {
+            return false;
+        };
+        let endpoint = socket.endpoint();
+        let left = |conn| endpoint.messages_left(conn, Channel::Messages as u8);
+        self.hub.conns().filter_map(left).any(|n| n < FEW_LEFT)
+    }
+
     async fn act(&mut self) -> io::Result<()> {
         while let Some(action) = self.hub.action() {
             match action {
@@ -1039,10 +1091,10 @@ impl Driver {
                     let alone = !self.unflushed && !self.hub.has_actions();
                     self.send(conn, channel, &message, alone).await?;
                 }
-                Action::Widen(conn) => {
+                Action::Widen(conn, channel, segments) => {
                     if let Some(socket) = &mut self.socket {
-                        let messages = Channel::Messages as u8;
-                        socket.endpoint().set_window(conn, messages, MANY);
+                        let endpoint = socket.endpoint();
+                        endpoint.set_window(conn, channel as u8, segments);
                     }
                 }
                 Action::Close(conn, code) => {
@@ -1071,6 +1123,7 @@ impl Driver {
         if self.role == Role::Client {
             // Pipes have a bound of their own, and must not hold up what people say.
             let much = self.queued().saturating_sub(self.hub.in_pipes()) > ENOUGH;
+            let much = much || self.few_left();
             self.hub.congested(much);
         }
         Ok(())
@@ -1160,6 +1213,57 @@ mod tests {
     pub(super) static GATHERED: std::sync::atomic::AtomicUsize =
         std::sync::atomic::AtomicUsize::new(0);
 
+    #[tokio::test]
+    async fn a_client_waits_with_tiny_messages_while_the_server_stands_still() {
+        const ALL: u32 = 20_000;
+        let (host, guest) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+        let (server_key, client_key) = (host.public(), guest.public());
+        let (tell, told) = tokio::sync::oneshot::channel();
+        // On a thread of its own, which can be held up.
+        let serve = async move {
+            let local = "127.0.0.1:0".parse().unwrap();
+            let limits = Limits::default();
+            let mut server = Node::listen(local, host, [client_key], limits)
+                .await
+                .unwrap();
+            tell.send(server.local_addr()).unwrap();
+            let_in(&mut server).await;
+            let mut next = 0;
+            while next < ALL {
+                match server.next().await.unwrap() {
+                    Event::Message { body, .. } => {
+                        if next == 0 {
+                            std::thread::sleep(Duration::from_millis(300));
+                        }
+                        assert_eq!(body[..], next.to_be_bytes());
+                        next += 1;
+                    }
+                    Event::Disconnected { reason, .. } => panic!("{reason:?} after {next}"),
+                    _ => {}
+                }
+            }
+        };
+        let server = std::thread::spawn(move || {
+            let mut runtime = tokio::runtime::Builder::new_current_thread();
+            runtime.enable_all().build().unwrap().block_on(soon(serve));
+        });
+        let addr = told.await.unwrap();
+        let client = Node::connect(addr, server_key, guest, Limits::default());
+        let client = soon(client).await.unwrap();
+        let room = soon(client.join("a", b"")).await.unwrap();
+        soon(async {
+            for n in 0..ALL {
+                room.send(&n.to_be_bytes()).await.unwrap();
+            }
+        })
+        .await;
+        // The last ones are still on the way.
+        while !server.is_finished() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        server.join().unwrap();
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_flooded_server_loses_nothing_and_keeps_the_order() {
         const CLIENTS: usize = 6;
@@ -1171,7 +1275,7 @@ mod tests {
         let (host, limits) = (Identity::generate().unwrap(), Limits::default());
         let key = host.public();
         let local = "127.0.0.1:0".parse().unwrap();
-        let mut config = config(host, &limits);
+        let mut config = config(Role::Server, host, &limits);
         config.allowed_peers.extend(keys);
         let socket = AsyncSocket::listen(local, config).await.unwrap();
         let mut driver = Driver::new(Role::Server, socket, Hub::new(Role::Server, &limits));
@@ -1223,7 +1327,7 @@ mod tests {
     async fn a_server_runs_what_waits_until_there_is_much_to_send() {
         let limits = Limits::default();
         let local = "127.0.0.1:0".parse().unwrap();
-        let config = config(Identity::generate().unwrap(), &limits);
+        let config = config(Role::Server, Identity::generate().unwrap(), &limits);
         let socket = AsyncSocket::listen(local, config).await.unwrap();
         let hub = Hub::new(Role::Server, &limits);
         let mut driver = Driver::new(Role::Server, socket, hub);
@@ -1576,11 +1680,16 @@ mod tests {
         }
         let frame = |q: &&Queued| matches!(q.event, Event::Stream { .. });
         assert_eq!(w.frames, w.events.iter().filter(frame).count());
+        for (&peer, &count) in &w.frames_by_peer {
+            let its = |q: &&Queued| frame(q) && q.cause == Some(peer);
+            assert_eq!(count, w.events.iter().filter(its).count());
+            assert!(count > 0);
+        }
     }
 
     #[test]
     fn old_frames_make_way_for_new_ones() {
-        let mut waiting = waiting();
+        let mut waiting = Waiting::new(Role::Client);
         let room = Room {
             id: RoomId(1),
             handle: Handle::new().0,
@@ -1607,6 +1716,35 @@ mod tests {
         check(&waiting);
         assert_eq!(waiting.events.len(), 1000 + FRAMES_WAITING);
         assert_eq!(waiting.events.back().map(|q| &q.event), Some(&frame(9999)));
+
+        // On a server one that floods takes nothing from the others.
+        let mut waiting = Waiting::new(Role::Server);
+        for i in 0..10_000 {
+            waiting.push(Some(PeerId(1)), frame(i));
+            if i % 1000 == 0 {
+                waiting.push(Some(PeerId(2)), frame(i));
+            }
+        }
+        check(&waiting);
+        let of = |w: &Waiting, p| {
+            w.events
+                .iter()
+                .filter(|q| q.cause == Some(PeerId(p)))
+                .count()
+        };
+        assert_eq!((of(&waiting, 1), of(&waiting, 2)), (FRAMES_BY_PEER, 10));
+        assert_eq!(waiting.events.back().map(|q| &q.event), Some(&frame(9999)));
+        // And all together cannot fill the memory.
+        for peer in 0..1000 {
+            for i in 0..100 {
+                waiting.push(Some(PeerId(peer)), frame(i));
+            }
+        }
+        check(&waiting);
+        assert_eq!(waiting.frames, FRAMES_ON_SERVER);
+        while waiting.pop().is_some() {}
+        check(&waiting);
+        assert!(waiting.frames_by_peer.is_empty());
     }
 
     #[test]
@@ -1773,7 +1911,7 @@ mod tests {
                 idle_timeout: idle,
                 ..Limits::default()
             };
-            let config = config(Identity::generate().unwrap(), &limits);
+            let config = config(Role::Server, Identity::generate().unwrap(), &limits);
             (config.idle_timeout, config.keepalive.unwrap())
         };
         let s = Duration::from_secs;
@@ -1998,6 +2136,61 @@ mod tests {
         .await;
         new.send(b"new").await.unwrap();
         until(&mut server, |e| matches!(e, Event::Message { .. })).await;
+    }
+
+    /// It used to hear nothing, took itself for lost after the idle timeout, came back and took
+    /// the place of the next one, for ever.
+    #[tokio::test]
+    async fn a_client_that_was_replaced_hears_so_and_stays_away() {
+        let limits = Limits {
+            sessions_per_key: 2,
+            ..Limits::default()
+        };
+        let (s, secret) = (Identity::generate().unwrap(), [9; 32]);
+        let (key, client) = (s.public(), || Identity::from_private(secret));
+        let local = (Ipv4Addr::LOCALHOST, 0).into();
+        let server = Node::listen(local, s, [client().public()], limits);
+        let mut server = soon(server).await.unwrap();
+        let at = server.local_addr();
+        let ended = |e: &Event| match e {
+            Event::Disconnected { peer, reason, .. } => Some((*peer, *reason)),
+            _ => None,
+        };
+        let (mut devices, mut gone) = (vec![], vec![]);
+        for _ in 0..3 {
+            let device = Node::connect(at, key, client(), limits);
+            let mut device = soon(device).await.unwrap();
+            until(&mut device, |e| matches!(e, Event::Connected { .. })).await;
+            loop {
+                match soon(server.next()).await.unwrap() {
+                    Event::Connected { .. } => break,
+                    e => gone.extend(ended(&e)),
+                }
+            }
+            devices.push(device);
+        }
+        let told = until(&mut devices[0], |e| matches!(e, Event::Disconnected { .. })).await;
+        let Event::Disconnected {
+            reason,
+            reconnecting,
+            ..
+        } = told
+        else {
+            unreachable!()
+        };
+        assert_eq!((reason, reconnecting), (Reason::Replaced, false));
+        let end = soon(devices[0].next()).await;
+        assert!(
+            matches!(end, Err(Error::Ended(Reason::Replaced))),
+            "{end:?}"
+        );
+        while gone.is_empty() {
+            gone.extend(ended(&soon(server.next()).await.unwrap()));
+        }
+        assert_eq!(gone, [(PeerId(1), Reason::Replaced)]);
+        // The others stay.
+        let sessions = server.handle.ask(|hub| hub.sessions()).await.unwrap();
+        assert_eq!(sessions, 2);
     }
 
     #[tokio::test]
