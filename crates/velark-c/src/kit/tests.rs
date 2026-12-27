@@ -658,6 +658,69 @@ fn a_client_comes_back_to_a_server_that_was_restarted() {
 }
 
 #[test]
+fn sessions_live_on_while_the_caller_is_away() {
+    let [(secret, key), (mine, my_key)] = [identity(), identity()];
+    // SAFETY: locals of the right type, and the nodes live.
+    let (mut server, mut client) = unsafe {
+        let config = |secret| {
+            let config = velark_node_config_new(secret);
+            let set = velark_node_config_set(config, VELARK_NODE_IDLE_TIMEOUT_MS, 1000);
+            assert_eq!(set, 0);
+            config
+        };
+        let (mut node, mut at) = (null_mut(), [0; 64]);
+        let c = config(&secret);
+        assert_eq!(velark_node_config_allow(c, &my_key), 0);
+        assert_eq!(velark_node_listen(c, c"127.0.0.1:0".as_ptr(), &mut node), 0);
+        velark_node_config_free(c);
+        let passed = VecDeque::new();
+        let server = Owned { node, passed };
+        assert_eq!(velark_node_local_address(node, at.as_mut_ptr(), 64), 0);
+        let c = config(&mine);
+        assert_eq!(velark_node_connect(c, at.as_ptr(), &key, &mut node), 0);
+        velark_node_config_free(c);
+        let passed = VecDeque::new();
+        (server, Owned { node, passed })
+    };
+    client.wait(VELARK_KIT_CONNECTED);
+    let (room, there, _) = in_room(&mut server, &mut client);
+    std::thread::sleep(Duration::from_millis(2500));
+    client.send(there, "still here");
+    assert_eq!(server.wait(VELARK_KIT_MESSAGE).data, b"still here");
+    server.send(room, "so am I");
+    assert_eq!(client.wait(VELARK_KIT_MESSAGE).data, b"so am I");
+    for node in [&server, &client] {
+        let lost = |e: &Seen| e.raw.kind == VELARK_KIT_DISCONNECTED;
+        assert!(!node.passed.iter().any(lost));
+    }
+}
+
+#[test]
+fn what_is_sent_keeps_its_order() {
+    const MANY: u32 = 3000;
+    let (mut server, mut clients) = nodes(1);
+    let client = &mut clients[0];
+    let (_, room, _) = in_room(&mut server, client);
+    let mut heard = 0;
+    for i in 0..MANY {
+        // Of all lengths, so that some leave at once and some wait.
+        let mut data = vec![0; if i % 50 == 0 { 20_000 } else { 4 }];
+        data[..4].copy_from_slice(&i.to_be_bytes());
+        // SAFETY: the node lives.
+        let sent = unsafe { velark_room_send(client.node, room, data.as_ptr().cast(), data.len()) };
+        assert_eq!(sent, 0);
+        if i % 100 == 99 {
+            while heard <= i {
+                let next = server.wait(VELARK_KIT_MESSAGE).data;
+                assert_eq!(next[..4], heard.to_be_bytes());
+                heard += 1;
+            }
+        }
+    }
+    assert!(client.next(0).is_none());
+}
+
+#[test]
 fn wrong_arguments_give_errors() {
     const BAD: i32 = VELARK_ERROR_ARGUMENT;
     let (secret, key) = identity();
