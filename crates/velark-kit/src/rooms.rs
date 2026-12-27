@@ -17,7 +17,7 @@
 //! * `SAID` room (2), sender (4), body
 use crate::{
     event::Event,
-    handle::{Back, Handle, Room},
+    handle::{Back, Handle, Room, number},
     hello::{Agreed, Limits, wire},
     part::{MemberId, Membership, Out, Part, PeerId, Role, RoomId, Violation},
     wire::{Channel, Reader},
@@ -347,7 +347,7 @@ impl Room {
     /// From a client to the application of the server. From the server to every member.
     ///
     /// A client waits here while much of what it sent is still on the way. A server never
-    /// waits for its members: one that falls 1 MiB behind is disconnected.
+    /// waits for its members: one that falls 1 MiB or some 4000 messages behind is disconnected.
     pub async fn send(&self, body: &[u8]) -> Result<(), RoomError> {
         loop {
             let body = body.to_vec();
@@ -1011,6 +1011,24 @@ impl Rooms {
         Ok(())
     }
 
+    /// To one member, however many there are.
+    fn tell(
+        &self,
+        id: RoomId,
+        from: MemberId,
+        to: MemberId,
+        body: &[u8],
+        out: &mut Out,
+    ) -> Result<(), RoomError> {
+        let room = self.server.rooms.get(&id).ok_or(RoomError::Gone)?;
+        let &peer = room.members.get(&to).ok_or(RoomError::NoSuchMember)?;
+        if body.len() > self.message {
+            return Err(RoomError::TooLarge);
+        }
+        send(out, peer, said(id, from, body));
+        Ok(())
+    }
+
     fn send(&mut self, id: RoomId, body: &[u8], out: &mut Out) -> Result<(), RoomError> {
         if self.role == Role::Server {
             return self.relay(id, MemberId::SERVER, body, |_| true, out);
@@ -1036,11 +1054,7 @@ impl Rooms {
         out: &mut Out,
     ) -> Result<(), RoomError> {
         self.only(Role::Server)?;
-        let room = self.server.rooms.get(&id).ok_or(RoomError::Gone)?;
-        if !room.members.contains_key(&member) {
-            return Err(RoomError::NoSuchMember);
-        }
-        self.relay(id, MemberId::SERVER, body, |m| m == member, out)
+        self.tell(id, MemberId::SERVER, member, body, out)
     }
 
     fn pass_on(
@@ -1054,10 +1068,10 @@ impl Rooms {
         self.only(Role::Server)?;
         let room = self.server.rooms.get(&id).ok_or(RoomError::Gone)?;
         let never = from == MemberId::SERVER || from.0 >= room.next_member;
-        if never || from == to || !room.members.contains_key(&to) {
+        if never || from == to {
             return Err(RoomError::NoSuchMember);
         }
-        self.relay(id, from, body, |m| m == to, out)
+        self.tell(id, from, to, body, out)
     }
 
     fn send_to_others(
@@ -1284,7 +1298,8 @@ impl Rooms {
                     Waiter::Rejoin(key) => {
                         if let Some(r) = self.client.rejoin.remove(&key) {
                             self.client.carried.push(Carry::Forget { key });
-                            out.event(Event::RejoinFailed { was: r.was, error });
+                            let was = number(r.was, r.era);
+                            out.event(Event::RejoinFailed { was, error });
                         }
                     }
                 }
@@ -1442,6 +1457,7 @@ impl Rooms {
                 now: generation,
                 taken,
             });
+            let was = number(was, era);
             out.event(Event::Rejoined { room, was });
         }
         for &member in &others {
