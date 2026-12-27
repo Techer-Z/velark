@@ -81,7 +81,9 @@ pub enum Event {
         stream: StreamId,
         kind: StreamKind,
     },
-    /// A frame to play or show now. Clients only.
+    /// A frame to play or show now. On a server only of the kinds that `Room::hear` asked for,
+    /// as they come: voice did not pass a jitter buffer there. `MemberId::SERVER` marks a stream
+    /// of the server.
     Stream {
         room: Room,
         from: MemberId,
