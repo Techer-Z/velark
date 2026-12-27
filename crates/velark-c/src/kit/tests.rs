@@ -703,6 +703,52 @@ fn a_pipe_ends_once_and_says_why() {
     assert!(!left(client) && !left(&mut server), "one ended twice");
 }
 
+/// Each offer that was taken back used to stay until the session ended.
+#[test]
+fn a_program_that_ignores_offers_does_not_fill_up() {
+    let (mut server, clients) = nodes(1);
+    let client = &mut { clients }[0];
+    let label = "x".repeat(1000);
+    // SAFETY: the node lives, and no other call uses it meanwhile.
+    let held = |server: &Owned| unsafe { &*server.node }.pipes();
+
+    // It looks each time, but does not answer.
+    for _ in 0..300 {
+        let ours = client.open(0, &label);
+        let theirs = server.wait(VELARK_KIT_PIPE_OFFERED).raw.request;
+        assert_eq!(client.stop(ours, 0), 0);
+        assert_eq!(server.ended(), (theirs, VELARK_ERROR_GONE, 0));
+        assert_eq!(server.accept(theirs), VELARK_ERROR_GONE);
+        assert_eq!(held(&server), 0);
+    }
+
+    // It does not look for a while. What came meanwhile is all there at once.
+    for _ in 0..300 {
+        let ours = client.open(0, &label);
+        assert_eq!(client.stop(ours, 0), 0);
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    let (mut offered, mut ended, mut most) = (vec![], vec![], 0);
+    while let Some(e) = server.next(300) {
+        match e.raw.kind {
+            VELARK_KIT_PIPE_OFFERED => offered.push(e.raw.request),
+            VELARK_KIT_PIPE_ENDED => ended.push(e.raw.request),
+            _ => {}
+        }
+        most = most.max(held(&server));
+    }
+    assert!(offered.len() >= 16 && most <= 16, "{most} of {offered:?}");
+    assert_eq!((held(&server), &offered), (0, &ended));
+
+    // Those that are left open count as well, and the next one gets through after them.
+    let ours = client.open(0, "good");
+    let theirs = server.wait(VELARK_KIT_PIPE_OFFERED).raw.request;
+    assert_eq!(server.accept(theirs), 0);
+    assert_eq!(client.finish(ours), 0);
+    assert_eq!(server.ended(), (theirs, 0, 0));
+    assert_eq!(client.ended(), (ours, 0, 0));
+}
+
 #[test]
 fn a_writer_is_only_done_once_the_last_byte_was_taken() {
     let (mut server, clients) = nodes(1);

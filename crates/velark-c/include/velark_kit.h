@@ -235,7 +235,9 @@ int32_t velark_stream_close(velark_node *node, uint32_t stream);
 int32_t velark_node_open_pipe(velark_node *node, uint64_t peer, const void *label, size_t len,
                               uint32_t *pipe);
 /* Take what a VELARK_KIT_PIPE_OFFERED offers. VELARK_KIT_PIPE_DATA follows. The writer is held up
- * while you do not call velark_node_next, so nothing piles up. */
+ * while you do not call velark_node_next, so nothing piles up. If the writer takes back an offer
+ * before you answer, you get VELARK_KIT_PIPE_ENDED with VELARK_ERROR_GONE. Of one peer 16 offers may
+ * wait for your answer, and further ones are refused with code 0. */
 int32_t velark_pipe_accept(velark_node *node, uint32_t pipe);
 /* Send the next bytes, as many as there is room for, which `taken` says. Never waits. If it is
  * less than `len`, go on with the rest at the next VELARK_KIT_PIPE_WRITABLE. */

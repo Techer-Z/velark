@@ -261,6 +261,16 @@ fn each_side_hears_how_the_other_let_go() {
     let read = rig.start(reader.read_to_end(1 << 20));
     assert!(rig.run(LONG, |_| got(&read).is_some()));
     assert_eq!(got(&read), Some(Err(PipeError::Cut)));
+    // Nor does an offer stay that nobody has answered. Every clone hears of it.
+    let opening = rig.open(1, b"");
+    let writer = rig.start(async move { opening.await.unwrap() });
+    let offer = rig.offer(0);
+    let wait = |offer: PipeOffer| async move { offer.withdrawn().await };
+    let heard = [offer.clone(), offer].map(|o| rig.start(wait(o)));
+    assert!(!rig.run(Duration::from_secs(2), |_| got(&heard[0]).is_some()));
+    drop(writer);
+    assert!(rig.run(LONG, |_| heard.iter().all(|h| got(h).is_some())));
+    assert_eq!(heard.map(|h| got(&h)), [Some(PipeError::Cut); 2]);
     // Nothing of all that is left, and the next one works.
     let sent = rig.send(1, b"", vec![1]);
     let reader = rig.offer(0).accept().unwrap();

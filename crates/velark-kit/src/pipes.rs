@@ -119,6 +119,8 @@ impl std::error::Error for PipeError {}
 struct Shared<T> {
     state: Mutex<T>,
     changed: Notify,
+    /// The part let go of it. Wakes all who wait, as an offer may have clones.
+    over: Notify,
 }
 impl<T> Shared<T> {
     fn lock(&self) -> MutexGuard<'_, T> {
@@ -333,6 +335,19 @@ impl PipeOffer {
         drop(s);
         if let Some(handle) = &self.back.0 {
             nudge(handle, self.inner.peer);
+        }
+    }
+    /// Waits until the writer took this back or the session ended, and says which. Accepting it
+    /// then gives no bytes any more. For a program that keeps offers while it decides: the peer may make
+    /// and take back any number of them. Cancelling it loses nothing.
+    pub async fn withdrawn(&self) -> PipeError {
+        loop {
+            // Made before the look, so that it hears of what happens after that.
+            let over = self.inner.shared.over.notified();
+            if let Some(error) = self.inner.shared.lock().failed {
+                return error;
+            }
+            over.await;
         }
     }
     pub(crate) fn attach(&mut self, handle: &Handle) {
@@ -570,6 +585,7 @@ impl Drop for Incoming {
         s.failed.get_or_insert(PipeError::Lost);
         drop(s);
         self.shared.changed.notify_one();
+        self.shared.over.notify_waiters();
     }
 }
 

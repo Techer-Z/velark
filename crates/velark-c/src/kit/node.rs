@@ -45,6 +45,10 @@ enum Done {
     Failed(u64, Failure),
 }
 
+/// Offers of one peer that wait for an answer. Further ones are refused, or a peer could fill the
+/// memory of a program that does not answer. The kit holds four at once, and the others are
+/// those that were taken back and of which the program has not heard.
+const UNANSWERED: usize = 16;
 /// What the caller knows as a pipe.
 enum Pipe {
     Offered(PipeOffer),
@@ -65,7 +69,7 @@ impl Pipe {
     /// Losing this future loses nothing.
     async fn news(&mut self) -> News {
         match self {
-            Self::Offered(_) => std::future::pending().await,
+            Self::Offered(offer) => News::Ended(Err(offer.withdrawn().await)),
             Self::Reading(reader) => match reader.read().await {
                 Ok(Some(data)) => News::Data(data),
                 Ok(None) => News::Ended(Ok(())),
@@ -600,7 +604,14 @@ impl Node {
                 ..new(VELARK_KIT_QUALITY)
             },
             Event::Pipe(offer) => {
-                let (request, peer) = (self.number(), offer.peer().get());
+                let peer = offer.peer().get();
+                let open =
+                    |(p, pipe): &&(u64, Pipe)| *p == peer && matches!(pipe, Pipe::Offered(_));
+                if self.pipes.values().filter(open).count() >= UNANSWERED {
+                    offer.refuse(0);
+                    return None;
+                }
+                let request = self.number();
                 let label = offer.label().to_vec();
                 self.pipes.insert(request, (peer, Pipe::Offered(offer)));
                 RawKitEvent {
@@ -842,6 +853,10 @@ impl Node {
         let pipe = Pipe::Writing { writer, short };
         self.pipes.insert(number, (peer, pipe));
         Ok(number)
+    }
+    #[cfg(test)]
+    pub(super) fn pipes(&self) -> usize {
+        self.pipes.len()
     }
     pub(super) fn accept_pipe(&mut self, number: u32) -> Outcome {
         let Some((_, pipe @ Pipe::Offered(_))) = self.pipes.get_mut(&number) else {
