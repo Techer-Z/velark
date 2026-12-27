@@ -1,6 +1,7 @@
 //! Experimental framework for rooms, shared state, calls and streams.
 #![doc = include_str!("../README.md")]
 #![forbid(unsafe_code)]
+#![warn(missing_docs)]
 
 mod bitrate;
 mod calls;
@@ -42,7 +43,7 @@ pub use pipes::{MAX_PIPE_LABEL, PipeError, PipeOffer, PipeReader, PipeWriter};
 pub use quality::{Grade, Quality};
 pub use rooms::{JoinError, JoinRequest, RoomError};
 pub use state::StateError;
-pub use streams::{Route, Stream, StreamError, StreamId, StreamKind, StreamStats};
+pub use streams::{Hear, Route, Stream, StreamError, StreamId, StreamKind, StreamStats};
 pub use velark_native::{Identity, PublicKey, Stats};
 pub use video::FrameKind;
 

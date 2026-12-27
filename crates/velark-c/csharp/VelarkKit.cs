@@ -64,6 +64,8 @@ namespace Velark.Kit
         Quality = 24
     }
     public enum StreamKind : uint { Voice = 0, Video = 1, Data = 2 }
+    /// <summary>Who gets what members send: only members, the server too, or it alone.</summary>
+    public enum Hear : uint { Off = 0, Too = 1, Alone = 2 }
     public enum Frame : uint { Key = 0, Delta = 1, Disposable = 2 }
     public enum EndReason : uint
     {
@@ -318,12 +320,24 @@ namespace Velark.Kit
 
         // ---- streams ----
 
-        /// <summary>Client: start a stream to the members of a room.</summary>
+        /// <summary>Start a stream to the members of a room. That of a server is for voice and data.</summary>
         public uint OpenStream(ulong room, StreamKind kind)
         {
             uint stream;
             Check(NativeKit.velark_room_open_stream(Open(), room, (uint)kind, out stream));
             return stream;
+        }
+        /// <summary>Server: the same for one member, and nobody else hears of it.</summary>
+        public uint OpenStreamTo(ulong room, uint member, StreamKind kind)
+        {
+            uint stream;
+            Check(NativeKit.velark_room_open_stream_to(Open(), room, member, (uint)kind, out stream));
+            return stream;
+        }
+        /// <summary>Server: get what members send in streams of this kind.</summary>
+        public void HearStreams(ulong room, StreamKind kind, Hear hear)
+        {
+            Check(NativeKit.velark_room_hear(Open(), room, (uint)kind, (uint)hear));
         }
         /// <summary>Send a frame that was captured at this time of a clock of your own. Never waits.
         /// False if it was dropped because too much is waiting.</summary>
@@ -383,6 +397,8 @@ namespace Velark.Kit
         [DllImport(Library, CallingConvention = C)] internal static extern int velark_node_answer(IntPtr node, uint request, byte[] data, UIntPtr length);
         [DllImport(Library, CallingConvention = C)] internal static extern int velark_node_refuse(IntPtr node, uint request, uint code);
         [DllImport(Library, CallingConvention = C)] internal static extern int velark_room_open_stream(IntPtr node, ulong room, uint kind, out uint stream);
+        [DllImport(Library, CallingConvention = C)] internal static extern int velark_room_open_stream_to(IntPtr node, ulong room, uint member, uint kind, out uint stream);
+        [DllImport(Library, CallingConvention = C)] internal static extern int velark_room_hear(IntPtr node, ulong room, uint kind, uint hear);
         [DllImport(Library, CallingConvention = C)] internal static extern int velark_stream_push(IntPtr node, uint stream, ulong capturedUs, uint frame, byte[] data, UIntPtr length);
         [DllImport(Library, CallingConvention = C)] internal static extern int velark_stream_close(IntPtr node, uint stream);
     }

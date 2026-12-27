@@ -12,8 +12,10 @@ use crate::{
 };
 use velark_native::{CloseReason, PublicKey};
 
+/// Something that happened, from `Node::next`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
+#[allow(missing_docs)] // The fields say what they are, and the variants the rest.
 pub enum Event {
     /// A peer proved that it owns `key` and speaks a version that we understand.
     Connected { peer: PeerId, key: PublicKey },
@@ -42,6 +44,7 @@ pub enum Event {
         member: MemberId,
         peer: Option<PeerId>,
     },
+    /// A member left, lost its session or was put out. `peer` is only known on the server.
     MemberLeft {
         room: Room,
         member: MemberId,
@@ -78,7 +81,9 @@ pub enum Event {
         stream: StreamId,
         kind: StreamKind,
     },
-    /// A frame to play or show now. Clients only.
+    /// A frame to play or show now. On a server only of the kinds that `Room::hear` asked for,
+    /// as they come: voice did not pass a jitter buffer there. `MemberId::SERVER` marks a stream
+    /// of the server.
     Stream {
         room: Room,
         from: MemberId,
@@ -86,6 +91,7 @@ pub enum Event {
         kind: StreamKind,
         frame: Frame,
     },
+    /// The last event about this stream.
     StreamClosed {
         room: Room,
         from: MemberId,
@@ -243,6 +249,8 @@ impl Reason {
             CloseReason::Idle | CloseReason::HandshakeTimeout => Self::Lost,
             CloseReason::Protocol => Self::Violation,
             CloseReason::Superseded => Self::Replaced,
+            // A reason that came after this was written.
+            _ => Self::Lost,
         }
     }
 }

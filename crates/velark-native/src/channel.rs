@@ -23,6 +23,7 @@ const RETRY: Duration = Duration::from_millis(20);
 /// How a channel delivers messages.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
+#[non_exhaustive]
 pub enum Mode {
     /// Each message arrives at most once, in any order.
     Unordered = 1,
@@ -35,8 +36,11 @@ pub enum Mode {
 
 /// Both peers must configure the same channels. Undeclared channels are refused.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct ChannelConfig {
+    /// Its number, 0 to 255, which `send` and [`crate::Event::Message`] use.
     pub id: u8,
+    /// How it delivers.
     pub mode: Mode,
     /// Lower values leave first when several channels are waiting. Equal ones take turns.
     /// Messages that overtake others also make those build less of a queue in the network.
@@ -68,6 +72,9 @@ pub struct ChannelConfig {
     /// Protect messages against loss: retransmit unreliable ones while they are
     /// useful and add parity or sums when the path needs it.
     pub repair: bool,
+    /// Repair a lost unordered message at once and not only in time for `max_age`. See
+    /// [`ChannelConfig::prompt`]. Off by default.
+    pub prompt: bool,
 }
 impl ChannelConfig {
     fn new(id: u8, mode: Mode) -> Self {
@@ -83,37 +90,47 @@ impl ChannelConfig {
             ordered: true,
             early: false,
             repair: true,
+            prompt: false,
         }
     }
+    /// A channel with [`Mode::Unordered`] and the default settings.
     pub fn unordered(id: u8) -> Self {
         Self::new(id, Mode::Unordered)
     }
+    /// A channel with [`Mode::Latest`] and the default settings.
     pub fn latest(id: u8) -> Self {
         Self::new(id, Mode::Latest)
     }
+    /// A channel with [`Mode::Reliable`] and the default settings.
     pub fn reliable(id: u8) -> Self {
         Self::new(id, Mode::Reliable)
     }
+    /// Set [`ChannelConfig::priority`](#structfield.priority), 128 by default. Lower leaves first.
     pub fn priority(mut self, priority: u8) -> Self {
         self.priority = priority;
         self
     }
+    /// Set [`ChannelConfig::max_message`](#structfield.max_message), 64 KiB by default.
     pub fn max_message(mut self, bytes: usize) -> Self {
         self.max_message = bytes;
         self
     }
+    /// Set [`ChannelConfig::queue_bytes`](#structfield.queue_bytes), 256 KiB by default.
     pub fn queue_bytes(mut self, bytes: usize) -> Self {
         self.queue_bytes = bytes;
         self
     }
+    /// Set [`ChannelConfig::max_age`](#structfield.max_age). Without it messages do not expire.
     pub fn max_age(mut self, age: std::time::Duration) -> Self {
         self.max_age = Some(age);
         self
     }
+    /// Set [`ChannelConfig::window`](#structfield.window), 128 by default.
     pub fn window(mut self, segments: usize) -> Self {
         self.window = segments;
         self
     }
+    /// Set [`ChannelConfig::accept`](#structfield.accept), by default no more than `window`.
     pub fn accept(mut self, segments: usize) -> Self {
         self.accept = segments;
         self
@@ -135,6 +152,17 @@ impl ChannelConfig {
     /// Turn protection against loss off or on. It is on by default.
     pub fn repair(mut self, on: bool) -> Self {
         self.repair = on;
+        self
+    }
+
+    /// For an unordered channel whose messages are worth more the sooner they arrive, such as
+    /// input and commands. Without this a lost one is only brought back in time for
+    /// `max_age`, which is all that voice in a buffer needs. With it small messages are
+    /// protected as those of a reliable channel are: once the path loses packets, a little
+    /// more is sent right after each, so that most losses cost milliseconds and not a round
+    /// trip. Only affects the sender. No effect on other channels.
+    pub fn prompt(mut self, on: bool) -> Self {
+        self.prompt = on;
         self
     }
 
@@ -388,9 +416,10 @@ impl Channel {
         if few && rate > 0.0 {
             rate = rate.max(1.0);
         }
+        let prompt = self.cfg.prompt && self.cfg.mode == Mode::Unordered;
         self.cover = Cover {
-            // Too few packets leave in time to carry a sum.
-            prompts: match rate > 0.0 && useful < interval * 2 {
+            // Or if too few packets leave in time to carry a sum.
+            prompts: match (rate > 0.0 && useful < interval * 2) || prompt {
                 true => path.prompts(),
                 false => 0,
             },

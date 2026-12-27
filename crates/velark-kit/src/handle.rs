@@ -79,6 +79,14 @@ impl Handle {
         let sent = self.sender.try_send(command);
         sent.map_err(|e| matches!(e, mpsc::error::TrySendError::Closed(_)))
     }
+    /// Like `try_with`, but waits until there is room for it. False if the node has stopped.
+    pub async fn queue(
+        &self,
+        f: impl FnOnce(&mut Parts, Instant, &mut Out) + Send + 'static,
+    ) -> bool {
+        let command: Command = Box::new(|hub| hub.with(Instant::now(), f));
+        self.sender.send(command).await.is_ok()
+    }
     pub async fn ask<T: Send + 'static>(
         &self,
         f: impl FnOnce(&mut Hub) -> T + Send + 'static,
@@ -118,6 +126,7 @@ pub struct Room {
     pub(crate) handle: Handle,
 }
 impl Room {
+    /// The id that the server gave this room. Another one may get it later, see `number`.
     pub fn id(&self) -> RoomId {
         self.id
     }
