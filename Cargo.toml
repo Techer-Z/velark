@@ -30,7 +30,7 @@ name = "replay"
 test = true
 
 [workspace]
-members = ["crates/velark-c", "crates/velark-portmap", "crates/velark-compare", "crates/velark-direct", "crates/velark-interop", "crates/velark-kit", "crates/velark-native", "crates/velark-probe"]
+members = ["crates/velark-c", "crates/velark-portmap", "crates/velark-compare", "crates/velark-demo", "crates/velark-direct", "crates/velark-interop", "crates/velark-kit", "crates/velark-native", "crates/velark-probe"]
 
 # Everything here has one version. The crates without `publish = false` go to crates.io, see
 # docs/releasing.md. The versions under workspace.dependencies have to follow this one.

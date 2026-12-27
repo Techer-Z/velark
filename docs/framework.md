@@ -82,7 +82,7 @@ declares these for every session. Applications do not use the engine's channels 
 | ---: | --- | ---: | --- |
 | 0 | reliable | 0 | Hello, join, leave, errors, introductions |
 | 1 | reliable | 32 | Calls and answers |
-| 2 | reliable | 64 | Room messages |
+| 2 | reliable | 32 | Room messages |
 | 3 | unordered, 150 ms | 16 | Voice frames |
 | 4 | unordered, 200 ms | 48 | State updates and their acknowledgements |
 | 5 | unordered, 250 ms | 96 | Video frames |
@@ -92,6 +92,8 @@ declares these for every session. Applications do not use the engine's channels 
 
 * **State does not use a `latest` channel.** Such a channel keeps one message, so a
   newer value of one key would throw away the value of another. State has versions of its own.
+* **Calls and room messages take turns,** since they have the same priority. A client that keeps
+  many calls going would otherwise get no message, and lose its session once too many wait.
 * **A slow call delays later calls to the same peer only while its bytes are in transit.**
   Answers may return in any order.
 
@@ -132,6 +134,12 @@ and all keys changed or removed since. A client applies it only if it has that b
 acknowledges the tick. The server always builds on the newest tick the client acknowledged,
 so a lost update needs no repair: the next one contains it. A new member, or one that fell
 behind the oldest remembered removal, gets a full snapshot on channel 6.
+
+A key can be for some members only. The others get neither the key nor a message because of it,
+and one that may see it no more gets a removal. The server remembers for each member which keys
+turned to it or away and at which version, as many as it remembers removals. Clients do not know
+of any of this. The versions count the changes of all rooms, so the number itself still tells how
+many there were.
 
 **Calls.** A request holds an id (4), a method (2), the time the caller will still wait in
 milliseconds (4), and up to 60,000 bytes. An answer holds the id, a status and a body. The
@@ -191,6 +199,12 @@ microseconds (8) and one encoded unit. Receivers play voice through a jitter buf
 never waits longer than its limit. A stream is voice (kind 0), video (1) or data (2). Data is
 handed over as it comes, and has the message kinds `0x46` from a client and `0x4f` from the
 server, on channel 8. Nothing about such a stream is sent to a peer without feature bit 3.
+
+A server can listen itself (`Room::hear`), and with `Hear::Alone` the members learn nothing of
+such streams. It can also open voice and data streams of its own, for a room or for one member.
+They come from member 0, which no client ever is, with ids below 32768 for the room and from there
+on for one member. The messages are the same as for the stream of a client, so an older client
+understands them.
 
 For video that says what its frames need, and what the server says about it:
 

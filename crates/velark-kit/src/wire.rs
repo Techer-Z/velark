@@ -83,7 +83,8 @@ pub(crate) fn channels(role: Role) -> Vec<ChannelConfig> {
             .window(USUAL),
         reliable(Messages)
             .max_message(MAX_ROOM_MESSAGE)
-            .priority(64)
+            // As calls, to take turns with them. Else many calls would hold up every message.
+            .priority(32)
             .queue_bytes(MESSAGES_WAITING)
             .window(USUAL)
             .accept(MANY),
