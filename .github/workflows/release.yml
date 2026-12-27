@@ -116,7 +116,7 @@ jobs:
           for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath`) do call "%%i\VC\Auxiliary\Build\vcvars64.bat"
           "%ProgramFiles%\Git\bin\bash.exe" -c "crates/velark-c/tests/package.sh dist/*"
 
-  # No ARM Mac of GitHub was free while this was set up, so nothing waits for this one.
+  # An ARM Mac of GitHub is not always free, so nothing waits for this one.
   try-arm-mac:
     name: Use the package on an ARM Mac
     needs: build
