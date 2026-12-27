@@ -40,6 +40,10 @@ pub(crate) const SESSION_WAITING: usize = 2 << 20;
 const USUAL: usize = 128;
 pub(crate) const MANY: usize = 512;
 
+/// Packets that calls and messages let pass, so that they get through even where voices alone
+/// are more than the line can carry.
+const PATIENCE: u8 = 8;
+
 /// Both sides must use the same.
 pub(crate) fn channels() -> Vec<ChannelConfig> {
     use Channel::*;
@@ -49,11 +53,15 @@ pub(crate) fn channels() -> Vec<ChannelConfig> {
     let unordered = |c: Channel, age| ChannelConfig::unordered(c as u8).max_age(ms(age));
     vec![
         reliable(Control).max_message(4 * KB).priority(0).window(64),
-        reliable(Calls).max_message(MAX_ROOM_MESSAGE).priority(32),
+        reliable(Calls)
+            .max_message(MAX_ROOM_MESSAGE)
+            .priority(32)
+            .patience(PATIENCE),
         reliable(Messages)
             .max_message(MAX_ROOM_MESSAGE)
             .priority(64)
             .queue_bytes(MESSAGES_WAITING)
+            .patience(PATIENCE)
             .window(USUAL)
             .accept(MANY),
         unordered(Voice, 150)
