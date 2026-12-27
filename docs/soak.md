@@ -110,7 +110,7 @@ An empty server of the kit held 1.22 to 1.24 MB after each of three rounds, with
 ## Faults found
 
 * The pipes of the kit took over a number of the peer before they checked it. Fixed in #281, with a test and the seed that found it.
-* A client that lost its session twice in a row could not tell which of its old rooms it was back in, if the server had started again in between and used an id twice. An application then took one room for the other. `Rejoined` now gives the number of the old room, which is not used again.
+* A client that lost its session twice in a row could not tell which of its old rooms it was back in, if the server had started again in between and used an id twice. An application then took one room for the other. With #321 `Rejoined` gives the number of the old room, which is not used again.
 * State did not reach a member whose line was too slow for one update. Two of our seeds failed because of it. #295 repairs it.
 
 The other seeds that failed did so because of the tests: a simulated network that did not send what a late timer asked for, a handshake that rightly gave up after five seconds with 20 % loss, calls whose time was not over yet, joins that the server of the fuzzer never answered, and counts that vary with the random keys.
