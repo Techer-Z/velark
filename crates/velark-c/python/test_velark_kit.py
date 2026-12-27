@@ -81,6 +81,21 @@ class Together(unittest.TestCase):
         a.close_stream(stream)
         self.wait(b, kit.STREAM_CLOSED)
 
+        # What clients press is for the server alone, and each gets its own answer.
+        self.server.hear(room, kit.DATA)
+        self.assertTrue(a.push(a.open_stream(at_a, kit.DATA), 0, b"left"))
+        press = self.wait(self.server, kit.STREAM)
+        self.assertEqual((press.room, press.member, press.data), (room, who_a, b"left"))
+        view = self.server.open_stream(room, kit.DATA, to=who_a)
+        world = self.server.open_stream(room, kit.DATA)
+        self.assertTrue(self.server.push(view, 0, b"you"))
+        seen = self.wait(a, kit.STREAM)
+        self.assertEqual((seen.member, seen.data), (kit.SERVER, b"you"))
+        self.assertTrue(self.server.push(world, 0, b"all"))
+        # Nothing of the input or of the view came to the other one before this.
+        only = self.wait(b, kit.STREAM)
+        self.assertEqual((only.member, only.data), (kit.SERVER, b"all"))
+
         b.leave(at_b)
         self.assertEqual(self.wait(self.server, kit.MEMBER_LEFT).member, who_b)
         self.server.kick(room, who_a, 9)
@@ -126,6 +141,7 @@ class Header(unittest.TestCase):
         for name in kinds:
             self.assertEqual(getattr(kit, name[4:]), numbers[name], name)
         for prefix, names in (("STREAM_", ("VOICE", "VIDEO", "DATA")),
+                              ("", ("HEAR_OFF", "HEAR_TOO", "HEAR_ALONE")),
                               ("FRAME_", ("KEY", "DELTA", "DISPOSABLE")), ("", ("SERVER",))):
             for name in names:
                 self.assertEqual(getattr(kit, name), numbers[prefix + name], name)

@@ -490,8 +490,31 @@ pub unsafe extern "C" fn velark_room_open_stream(
             return Err(VELARK_ERROR_ARGUMENT);
         }
         // SAFETY: the caller gives a node that no other call uses, and room for a number.
-        unsafe { write(stream, change(node)?.open_stream(room, kind)?) }
+        unsafe { write(stream, change(node)?.open_stream(room, None, kind)?) }
     })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn velark_room_open_stream_to(
+    node: *mut Node,
+    room: u64,
+    member: u32,
+    kind: u32,
+    stream: *mut u32,
+) -> i32 {
+    done(|| {
+        if stream.is_null() {
+            return Err(VELARK_ERROR_ARGUMENT);
+        }
+        // SAFETY: the caller gives a node that no other call uses, and room for a number.
+        unsafe { write(stream, change(node)?.open_stream(room, Some(member), kind)?) }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn velark_room_hear(node: *mut Node, room: u64, kind: u32, hear: u32) -> i32 {
+    // SAFETY: the caller gives a node that no other call uses.
+    done(|| unsafe { change(node) }?.hear(room, kind, hear))
 }
 
 #[unsafe(no_mangle)]

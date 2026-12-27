@@ -82,7 +82,7 @@ declares these for every session. Applications do not use the engine's channels 
 | ---: | --- | ---: | --- |
 | 0 | reliable | 0 | Hello, join, leave, errors, introductions |
 | 1 | reliable | 32 | Calls and answers |
-| 2 | reliable | 64 | Room messages |
+| 2 | reliable | 32 | Room messages |
 | 3 | unordered, 150 ms | 16 | Voice frames |
 | 4 | unordered, 200 ms | 48 | State updates and their acknowledgements |
 | 5 | unordered, 250 ms | 96 | Video frames |
@@ -92,6 +92,8 @@ declares these for every session. Applications do not use the engine's channels 
 
 * **State does not use a `latest` channel.** Such a channel keeps one message, so a
   newer value of one key would throw away the value of another. State has versions of its own.
+* **Calls and room messages take turns,** since they have the same priority. A client that keeps
+  many calls going would otherwise get no message, and lose its session once too many wait.
 * **A slow call delays later calls to the same peer only while its bytes are in transit.**
   Answers may return in any order.
 
@@ -200,6 +202,12 @@ never waits longer than its limit. A stream is voice (kind 0), video (1) or data
 handed over as it comes, and has the message kinds `0x46` from a client and `0x4f` from the
 server, on channel 8. Nothing about such a stream is sent to a peer without feature bit 3.
 
+A server can listen itself (`Room::hear`), and with `Hear::Alone` the members learn nothing of
+such streams. It can also open voice and data streams of its own, for a room or for one member.
+They come from member 0, which no client ever is, with ids below 32768 for the room and from there
+on for one member. The messages are the same as for the stream of a client, so an older client
+understands them.
+
 For video that says what its frames need, and what the server says about it:
 
 | Kind byte | Message | Channel | Layout after the kind byte |
@@ -304,7 +312,7 @@ disconnected, and never slows down others.
 | Rooms joined | 8 |
 | Calls in flight | 64 |
 | Open streams | 8 |
-| Waiting to be sent | 1 MiB |
+| Waiting to be sent | 3.8 MiB, of these 1 MiB of room messages |
 
 | Per room | Default |
 | --- | ---: |
@@ -324,9 +332,11 @@ chooses who hears whom, for example the nearest speakers, with `room.route(membe
   members, and the documentation must say so wherever it talks about voice.
 * Early messages stay off. Anything that has an effect must not travel with a handshake.
 
-The kit sets `Config::session_queue_bytes` to 1 MiB. The limit includes payloads
+The kit sets `Config::session_queue_bytes` to 3.8 MiB. The limit includes payloads
 retained for repair across all channels. If the queue cannot admit a reliable
-message, the session closes. A refused media frame is dropped and an unacknowledged
+message, the session closes. Calls, snapshots and pipes never cause that. Each keeps to a
+window of its own, and the queue holds that window and one of the engine, since after a loss
+the peer can report what arrived before the engine hears of it. A refused media frame is dropped and an unacknowledged
 state change is offered again.
 
 ## What the engine lacks
