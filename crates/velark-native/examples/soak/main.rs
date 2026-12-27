@@ -391,9 +391,11 @@ fn server_event(
 fn settle(shared: &Shared, talk: &Talk, reason: CloseReason) {
     let ledger = &talk.ledger;
     let end = ledger.end.load(SeqCst);
+    // A goodbye may get lost too, and then the next session of the client may come before the end.
+    let gone = matches!(reason, CloseReason::Idle | CloseReason::Superseded);
     let fits = match end {
-        LEAVES => matches!(reason, CloseReason::Peer(LEFT) | CloseReason::Idle),
-        VANISHES => matches!(reason, CloseReason::Idle | CloseReason::Superseded),
+        LEAVES => gone || reason == CloseReason::Peer(LEFT),
+        VANISHES => gone,
         KICK => reason == CloseReason::Local,
         _ => false,
     };
