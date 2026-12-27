@@ -96,11 +96,11 @@ declares these for every session. Applications do not use the engine's channels 
   channels wait.
 * **State does not use a `latest` channel.** Such a channel keeps one message, so a
   newer value of one key would throw away the value of another. State has versions of its own.
-* **Calls and room messages take turns,** since they have the same priority. A client that keeps
-  many calls going would otherwise get no message, and lose its session once too many wait.
 * **Calls do not wait for each other.** They have a channel without order, so a lost one holds up
   no other. Two calls that are made at once may arrive in either order, and answers too. Who needs
   an order waits for the first answer.
+* **Calls and room messages take turns,** since they have the same priority. A client that keeps
+  many calls going would otherwise get no message, and lose its session once too many wait.
 
 ## Wire format
 
@@ -305,9 +305,9 @@ The engine already survives a change of network and short outages. If a session 
    fails with `Error::Ended` once it dials no more. A refused key looks like a server that does
    not answer, so it ends by giving up.
 4. It joins its rooms again with the same tickets, as a new member, and the application on
-   the server decides again. `Rejoined` names the new `Room` and the old id, before anything
-   else about that room. `RejoinFailed` says that the server refused, and the room is
-   forgotten. Until then `join` for that name gives `AlreadyJoined`, and `leave` on the old
+   the server decides again. `Rejoined` names the new `Room` and the number of the old one,
+   before anything else about that room. `RejoinFailed` says that the server refused, and the
+   room is forgotten. Until then `join` for that name gives `AlreadyJoined`, and `leave` on the old
    `Room` stops it from being joined again. Everything else on an old `Room` gives `Gone`,
    streams `Closed`.
 5. The client keeps the old values until the new snapshot, reports only what differs, then
