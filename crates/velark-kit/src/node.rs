@@ -795,6 +795,8 @@ struct Driver {
     /// Queued in the engine, or received, and not yet flushed.
     unflushed: bool,
     load: Load,
+    /// Whether the last turns followed each other without a pause.
+    restless: bool,
     /// How often to read the next time, `AT_ONCE` or `BEHIND`.
     reads: usize,
 }
@@ -810,6 +812,7 @@ impl Driver {
             last_end: None,
             unflushed: false,
             load: Load::new(Instant::now()),
+            restless: false,
             reads: AT_ONCE,
         }
     }
@@ -830,7 +833,8 @@ impl Driver {
                         next = now + REST;
                     }
                     last = now;
-                    if self.load.busy || now >= next {
+                    self.restless = now >= next;
+                    if self.load.busy || self.restless {
                         yield_now().await;
                         next = Instant::now() + TURN;
                     }
@@ -1000,7 +1004,10 @@ impl Driver {
     /// Take what else has arrived, so that what it leads to is sent together. Only for
     /// a server: a client sends little, and its acknowledgements should not wait.
     fn gather(&mut self) -> io::Result<()> {
-        if self.role != Role::Server || !self.load.busy(Instant::now(), 1) {
+        // One that sends without pause as well: it may send so much a turn that it gets to few
+        // reads, and then what arrives waits ever longer in the kernel.
+        let busy = self.load.busy(Instant::now(), 1) || self.restless;
+        if self.role != Role::Server || !busy {
             return Ok(());
         }
         let Self {
