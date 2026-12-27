@@ -195,9 +195,9 @@ impl World {
         let Some(i) = self.nodes.iter().position(|n| n.addr == to) else {
             return;
         };
-        self.posted += data.len() as u64;
         let sender = self.nodes.iter().position(|n| n.addr == from);
         let mut through = self.now;
+        self.posted += data.len() as u64;
         if let Some(s) = sender {
             if let Some(pipe) = &mut self.nodes[s].up {
                 let Some(done) = pipe.pass(through, data.len()) else {
