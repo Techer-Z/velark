@@ -250,6 +250,17 @@ after the sender began to follow a slower line at once while small messages wait
   36 / 61 → 32 / 65 and 35 / 53 → 35 / 55 %. The last one is less even at 50 Mbit/s and 100 ms
   RTT: with a queue of 100 ms ours got 9.5 instead of 16.9 Mbit/s of a steady line. Next to CUBIC
   and Reno on swinging lines the geometric mean of the p99 rose, from 200 to 223 and 138 to 165 ms.
+* **Two sessions that both have small messages next to a transfer share about evenly**, over the
+  same 15 cases: 47 / 50 % of a steady line and 45 / 45 % of a swinging one, and 46 / 51 and 46 /
+  44 % if the second one starts 3 s later. The one that gets less in a run has 41 to 44 % of
+  what both get, before it was 43 to 45 %. The geometric mean of the p99 fell from 28 to 15 ms on
+  steady lines and from 88 to 58 ms on swinging ones. With a queue of only 30 ms it rose on
+  swinging lines with 80 and 100 ms RTT, from 44 to 69 and from 70 to 106 ms.
+* **A transfer alone costs as much CPU time as before**, measured without system calls on two x86
+  and two ARM processors. With small messages next to it, one message of either kind costs 3 to 5 %
+  more at 5 Mbit/s and 50 small ones a second, and 7 to 10 % more at 50 Mbit/s and 1000 small ones
+  a second. They no longer wait for a packet that has room next to bulk, so more packets leave: in
+  the last case 1.00 for each message instead of 0.89.
 
 ### Does it still back off?
 
