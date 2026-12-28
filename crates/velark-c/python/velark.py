@@ -34,7 +34,8 @@ _SOCKET = {"max_sessions": 1, "max_sessions_per_peer": 2, "max_strangers": 3,
            "keepalive_ms": 7, "padding": 8}
 _STATS = {"rtt_us": 1, "min_rtt_us": 2, "rtt_variation_us": 3, "loss_ppm": 4, "send_rate": 5,
           "queued_bytes": 6, "packets_sent": 7, "packets_received": 8, "packets_lost": 9,
-          "messages_dropped": 10}
+          "messages_dropped": 10, "packets_tracked": 11, "packets_resent": 12,
+          "packets_rebuilt": 13, "messages_rebuilt": 14}
 
 
 class _Event(c.Structure):

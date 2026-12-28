@@ -152,6 +152,14 @@ fn messages_go_both_ways_and_a_close_says_why() {
         assert!(value > 0);
         assert_eq!(stat(VELARK_STAT_PACKETS_SENT, &mut value), 0);
         assert!(value > 30);
+        let sent = value;
+        assert_eq!(stat(VELARK_STAT_PACKETS_TRACKED, &mut value), 0);
+        assert!((1..=sent).contains(&value));
+        let tracked = value;
+        assert_eq!(stat(VELARK_STAT_PACKETS_RESENT, &mut value), 0);
+        assert!(value <= tracked);
+        assert_eq!(stat(VELARK_STAT_PACKETS_REBUILT, &mut value), 0);
+        assert_eq!(stat(VELARK_STAT_MESSAGES_REBUILT, &mut value), 0);
         assert_eq!(
             velark_peer_address(pair.server, there, text.as_mut_ptr(), 64),
             0

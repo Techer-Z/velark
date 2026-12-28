@@ -223,6 +223,32 @@ fn a_round_trip_much_longer_than_expected_is_learned() {
 }
 
 #[test]
+fn packets_resent_counts_datagrams_with_repeated_data() {
+    for channel in [ChannelConfig::reliable(1), ChannelConfig::unordered(1)] {
+        let mut net = Net::new(&[channel], Link::clean(10 * MS), 5);
+        net.send(0, 1, &numbered(0, 400));
+        net.run_for(100 * MS);
+        assert_eq!(net.conn(0).stats().packets_resent, 0);
+        // Two losses, then enough later packets to reveal both at once.
+        net.link.loss = Loss::Random(100.0);
+        for i in 1..=2 {
+            assert!(net.send(0, 1, &numbered(i, 400)));
+        }
+        assert_eq!(net.conn(0).stats().packets_resent, 0);
+        net.link.loss = Loss::Random(0.0);
+        for i in 3..=6 {
+            assert!(net.send(0, 1, &numbered(i, 400)));
+        }
+        net.run_for(500 * MS);
+        assert_eq!(net.inbox[1].len(), 7);
+        let stats = net.conn(0).stats();
+        assert_eq!(stats.packets_resent, 1, "{stats:?}");
+        assert!(stats.packets_resent <= stats.packets_tracked);
+        assert_eq!(net.conn(1).stats().packets_resent, 0);
+    }
+}
+
+#[test]
 fn a_gap_on_one_channel_does_not_delay_another() {
     let channels = [ChannelConfig::reliable(1), ChannelConfig::reliable(2)];
     let mut net = Net::new(&channels, Link::clean(10 * MS), 5);
