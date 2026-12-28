@@ -180,7 +180,7 @@ async fn play(
     let mut goal = at;
     loop {
         tokio::select! {
-            event = player.event() => match player.take(event?).await {
+            event = player.event() => match event? {
                 Some(News::Said(Some(who), text)) => {
                     // People may be there as well, whose lines have no number.
                     let number = text.strip_prefix('#').and_then(|t| t.split(' ').next());

@@ -31,7 +31,8 @@ namespace Velark
     public enum Stat : uint
     {
         RttUs = 1, MinRttUs = 2, RttVariationUs = 3, LossPpm = 4, SendRate = 5, QueuedBytes = 6,
-        PacketsSent = 7, PacketsReceived = 8, PacketsLost = 9, MessagesDropped = 10
+        PacketsSent = 7, PacketsReceived = 8, PacketsLost = 9, MessagesDropped = 10,
+        PacketsTracked = 11, PacketsResent = 12, PacketsRebuilt = 13, MessagesRebuilt = 14
     }
     public enum Error
     {

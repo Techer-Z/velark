@@ -87,7 +87,12 @@ int main(void) {
             TRY(velark_send(client, session, POSITION, position, sizeof position));
         }
         if (positions >= 100 && talked && !closed) {
+            uint64_t tracked, resent, sent;
             TRY(velark_stat(client, session, VELARK_STAT_RTT_US, &rtt));
+            TRY(velark_stat(client, session, VELARK_STAT_PACKETS_TRACKED, &tracked));
+            TRY(velark_stat(client, session, VELARK_STAT_PACKETS_RESENT, &resent));
+            TRY(velark_stat(client, session, VELARK_STAT_PACKETS_SENT, &sent));
+            if (!tracked || tracked > sent || resent > tracked) return 1;
             TRY(velark_close(client, session, 0));
         }
     }

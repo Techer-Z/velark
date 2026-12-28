@@ -383,6 +383,7 @@ impl Outbox {
                     number: self.base.wrapping_add(i as u32),
                     unit: unit as u16,
                     redundant: false,
+                    resent: true,
                 }));
             }
             self.lossy = false;
@@ -413,6 +414,7 @@ impl Outbox {
             number,
             unit: unit as u16,
             redundant,
+            resent: false,
         }))
     }
 
@@ -1061,6 +1063,7 @@ mod tests {
                     number: 0,
                     unit: 0,
                     redundant: false,
+                    resent: false,
                 },
             );
             let _ = deliver(&mut i, Mode::Unordered, &frame);

@@ -85,8 +85,6 @@ pub async fn play(
     let mut second = interval(Duration::from_secs(1));
     let mut last = Instant::now();
     let ended = loop {
-        // Only what comes after the arrows may be more than waiting. The rest of a branch
-        // that has begun always runs to its end.
         tokio::select! {
             key = keys.recv() => {
                 if !game.press(key.unwrap_or(Key::Quit)).await {
@@ -94,11 +92,8 @@ pub async fn play(
                 }
             }
             event = game.player.event() => match event {
-                Ok(event) => {
-                    if let Some(news) = game.player.take(event).await {
-                        game.hear(news);
-                    }
-                }
+                Ok(Some(news)) => game.hear(news),
+                Ok(None) => {}
                 Err(error) => break Err(error),
             },
             Some(call) = answers.recv() => game.call = Some(call),
@@ -236,7 +231,7 @@ impl Game {
                 }
             );
             let rebuilt = stats.packets_rebuilt + stats.messages_rebuilt;
-            self.repair = format!("{rebuilt} losses undone without asking");
+            self.repair = format!("{rebuilt} rebuilt, {} resent", stats.packets_resent);
         }
         let mut delays = std::mem::take(&mut self.player.delays);
         delays.sort_unstable();
@@ -250,12 +245,12 @@ impl Game {
         self.feel = format!("moves +{typical} ms (worst +{worst}), {call}");
     }
 
-    fn view(&mut self) -> View {
+    fn view(&self) -> View {
         let now = self.player.now();
         let mut players = vec![];
         for (&id, (name, score)) in &self.player.facts.players {
             if id != self.player.me {
-                let track = self.player.tracks.get_mut(&id);
+                let track = self.player.tracks.get(&id);
                 let at = track.and_then(|t| t.at(now));
                 players.push((player_color(id.get()), name.clone(), *score, at));
             }

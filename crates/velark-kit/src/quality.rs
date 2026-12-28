@@ -36,6 +36,10 @@ pub struct Quality {
     /// acknowledge, how many in a thousand were lost. A side that sends little learns little
     /// from this.
     pub loss: u16,
+    /// Packets sent expecting acknowledgement in the same five seconds.
+    pub packets_tracked: u64,
+    /// Of those, how many carried retransmitted data. A packet can carry several repairs.
+    pub packets_resent: u64,
     /// Messages that this side gave up in the last five seconds, because the way did not
     /// take them in time.
     pub dropped: u32,
@@ -76,9 +80,8 @@ fn judge(q: &Quality, percent: u64) -> Grade {
 
 #[derive(Default)]
 pub(crate) struct Meter {
-    /// Packets that can be found lost, those that were, and messages dropped, at each of the
-    /// last samples.
-    history: VecDeque<(u64, u64, u64)>,
+    /// Tracked, lost, resent and dropped at each sample.
+    history: VecDeque<(u64, u64, u64, u64)>,
     now: Quality,
     /// Samples in a row that disagree with the grade, and the least bad of them.
     against: u32,
@@ -102,14 +105,17 @@ impl Meter {
         self.history.push_back((
             stats.packets_tracked,
             stats.packets_lost,
+            stats.packets_resent,
             stats.messages_dropped,
         ));
         if self.history.len() > WINDOW + 1 {
             self.history.pop_front();
         }
-        let &(sent, lost, dropped) = self.history.front()?;
+        let &(sent, lost, resent, dropped) = self.history.front()?;
         let sent = stats.packets_tracked.saturating_sub(sent);
         let lost = stats.packets_lost.saturating_sub(lost);
+        self.now.packets_tracked = sent;
+        self.now.packets_resent = stats.packets_resent.saturating_sub(resent);
         self.now.loss = match sent {
             ENOUGH.. => (lost.saturating_mul(1000) / sent).min(1000) as u16,
             _ => 0,
@@ -288,6 +294,18 @@ mod tests {
             said.extend(link.run(3, if i % 2 == 0 { 190 } else { 210 }, 0));
         }
         assert_eq!(said, [Grade::Fair]);
+    }
+
+    #[test]
+    fn packets_resent_only_counts_the_current_window() {
+        let mut link = Link::new();
+        link.run(1, 50, 0);
+        link.stats.packets_resent = 4;
+        link.run(20, 50, 0);
+        let q = link.meter.quality();
+        assert_eq!((q.packets_tracked, q.packets_resent), (2000, 4));
+        link.run(1, 50, 0);
+        assert_eq!(link.meter.quality().packets_resent, 0);
     }
 
     #[test]

@@ -25,6 +25,7 @@ fn every_mode_keeps_its_promise_on_a_terrible_link() {
             mtu: MAX_DATAGRAM,
             delay: 20 * MS,
             jitter: 30 * MS,
+            bunches: None,
             loss: Loss::Random(20.0),
             duplicate: 10.0,
             rate: None,
@@ -223,6 +224,32 @@ fn a_round_trip_much_longer_than_expected_is_learned() {
 }
 
 #[test]
+fn packets_resent_counts_datagrams_with_repeated_data() {
+    for channel in [ChannelConfig::reliable(1), ChannelConfig::unordered(1)] {
+        let mut net = Net::new(&[channel], Link::clean(10 * MS), 5);
+        net.send(0, 1, &numbered(0, 400));
+        net.run_for(100 * MS);
+        assert_eq!(net.conn(0).stats().packets_resent, 0);
+        // Two losses, then enough later packets to reveal both at once.
+        net.link.loss = Loss::Random(100.0);
+        for i in 1..=2 {
+            assert!(net.send(0, 1, &numbered(i, 400)));
+        }
+        assert_eq!(net.conn(0).stats().packets_resent, 0);
+        net.link.loss = Loss::Random(0.0);
+        for i in 3..=6 {
+            assert!(net.send(0, 1, &numbered(i, 400)));
+        }
+        net.run_for(500 * MS);
+        assert_eq!(net.inbox[1].len(), 7);
+        let stats = net.conn(0).stats();
+        assert_eq!(stats.packets_resent, 1, "{stats:?}");
+        assert!(stats.packets_resent <= stats.packets_tracked);
+        assert_eq!(net.conn(1).stats().packets_resent, 0);
+    }
+}
+
+#[test]
 fn a_gap_on_one_channel_does_not_delay_another() {
     let channels = [ChannelConfig::reliable(1), ChannelConfig::reliable(2)];
     let mut net = Net::new(&channels, Link::clean(10 * MS), 5);
@@ -377,6 +404,28 @@ fn a_large_window_fills_a_long_path() {
     }
     let lossy = over_a_long_path(MS * 50, 1.0, 2048);
     println!("50 ms and 1 % loss: {lossy:.0} Mbit/s");
+}
+
+/// It needs nearly as many packets of the ordinary size on the way as one session keeps track of.
+#[test]
+fn one_session_fills_a_gigabit_over_20_ms() {
+    let link = Link {
+        rate: Some(125e6),
+        queue: 20 * MS,
+        ..Link::clean(10 * MS)
+    };
+    let channel = ChannelConfig::reliable(1).window(2048).queue_bytes(8 << 20);
+    let mut net = Net::new(&[channel], link, 4);
+    net.conn(0).allow_large();
+    let mut got = 0;
+    for step in 0..3000 {
+        while net.send(0, 1, &numbered(0, 16_384)) {}
+        net.run_for(MS);
+        let new: usize = net.inbox[1].drain(..).map(|m| m.len).sum();
+        got += if step < 2000 { 0 } else { new };
+    }
+    let rate = got as f64 * 8.0 / 1e6;
+    assert!(rate > 950.0, "{rate} Mbit/s");
 }
 
 /// Both begin as an old version would, and the messages of this session can show that both
@@ -795,7 +844,7 @@ fn stats_describe_the_path() {
     let bulk = [ChannelConfig::reliable(1)];
     let describe = |link, seed| {
         let mut net = Net::new(&bulk, link, seed);
-        let (mut rates, mut losses) = (vec![], vec![]);
+        let (mut rates, mut losses, mut varied) = (vec![], vec![], vec![]);
         for i in 0..2000 {
             while net.send(0, 1, &numbered(i, 4000)) {}
             net.run_for(10 * MS);
@@ -803,10 +852,12 @@ fn stats_describe_the_path() {
             if i >= 500 {
                 rates.push(stats.send_rate as f64);
                 losses.push(f64::from(stats.loss_ppm));
+                varied.push(stats.rtt_variation.as_secs_f64());
             }
         }
         let mean = |v: Vec<f64>| v.iter().sum::<f64>() / v.len() as f64;
-        (mean(rates), mean(losses), net.conn(0).stats())
+        let stats = net.conn(0).stats();
+        (mean(rates), mean(losses), mean(varied), stats)
     };
     let link = Link {
         rate: Some(250e3),
@@ -814,11 +865,12 @@ fn stats_describe_the_path() {
         ..Link::clean(30 * MS)
     };
     let near = |x: f64, y: f64| (0.75..1.1).contains(&(x / y));
-    let (rate, loss, stats) = describe(link, 1);
+    let (rate, loss, steady, stats) = describe(link, 1);
     assert!(near(rate, 250e3) && loss < 2000.0, "{rate} {loss}");
     let (least, usual) = (stats.min_rtt.unwrap(), stats.smoothed_rtt.unwrap());
+    // A full packet takes 5 ms to pass, and an acknowledgement may wait for a second one.
     assert!(
-        (60..70).contains(&least.as_millis()) && least <= usual,
+        (60..75).contains(&least.as_millis()) && least <= usual,
         "{stats:?}"
     );
 
@@ -826,15 +878,15 @@ fn stats_describe_the_path() {
         loss: Loss::Random(5.0),
         ..link
     };
-    let (rate, loss, _) = describe(lossy, 2);
+    let (rate, loss, ..) = describe(lossy, 2);
     assert!(near(rate, 250e3) && near(loss, 5e4), "{rate} {loss}");
 
     let shaky = Link {
         jitter: 40 * MS,
         ..link
     };
-    let varied = describe(shaky, 2).2.rtt_variation;
-    assert!(varied > stats.rtt_variation * 2, "{varied:?} {stats:?}");
+    let varied = describe(shaky, 2).2;
+    assert!(varied > steady * 2.0, "{varied} {steady}");
 }
 
 #[test]

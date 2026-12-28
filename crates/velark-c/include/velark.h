@@ -95,6 +95,10 @@ extern "C" {
 #define VELARK_STAT_PACKETS_RECEIVED 8
 #define VELARK_STAT_PACKETS_LOST 9
 #define VELARK_STAT_MESSAGES_DROPPED 10 /* unreliable ones given up before sending */
+#define VELARK_STAT_PACKETS_TRACKED 11  /* sent expecting an acknowledgement */
+#define VELARK_STAT_PACKETS_RESENT 12   /* sent with at least one retransmitted frame */
+#define VELARK_STAT_PACKETS_REBUILT 13  /* incoming, recovered from sums */
+#define VELARK_STAT_MESSAGES_REBUILT 14 /* incoming, recovered from parity */
 
 typedef struct velark_config velark_config;
 typedef struct velark_socket velark_socket;

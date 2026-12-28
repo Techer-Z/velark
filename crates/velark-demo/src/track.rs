@@ -1,24 +1,17 @@
 //! Smooth movement out of positions that arrive unevenly, or not at all.
 use crate::arena::Spot;
-use std::{collections::VecDeque, time::Duration};
+use std::time::Duration;
+use velark_kit::Timeline;
 
 /// Others are shown as they were this long ago. Then the next position is usually here
 /// already, even if one was lost, and there is something to move towards.
 pub const BEHIND: Duration = Duration::from_millis(100);
-/// How long the fastest position counts, once or twice this.
-const WHILE: Duration = Duration::from_secs(2);
-/// About a second of positions, in case nobody looks.
-const MOST: usize = 32;
 
 /// The way of one other player. All times are of one clock of ours, from any start.
 #[derive(Clone, Debug, Default)]
 pub struct Track {
-    /// By the clock of the sender, in microseconds, oldest first.
-    spots: VecDeque<(i64, Spot)>,
+    spots: Timeline<Spot>,
     newest: Option<u32>,
-    /// Our clock minus theirs, plus the time that the fastest position took: of all since
-    /// the moment in the middle, and of those in the `WHILE` before it.
-    offset: Option<(i64, i64, i64)>,
     pub arrived: u64,
     /// Positions that never came, or not yet.
     pub missing: u64,
@@ -26,54 +19,28 @@ pub struct Track {
 impl Track {
     /// Returns how much longer this one took than the fastest.
     pub fn add(&mut self, now: Duration, number: u32, sent: Duration, spot: Spot) -> Duration {
-        let (now, sent) = (micros(now), micros(sent));
-        // Lines change and two clocks never run alike, so the fastest is forgotten after a while.
-        let took = now - sent;
-        let (recent, since, before) = match self.offset {
-            Some((recent, since, _)) if now - since > micros(WHILE) => (took, now, recent),
-            Some((recent, since, before)) => (recent.min(took), since, before),
-            None => (took, now, took),
-        };
-        self.offset = Some((recent, since, before));
         self.arrived += 1;
         let ahead = self.newest.map_or(1, |n| number.wrapping_sub(n) as i32);
         if ahead > 0 {
             self.newest = Some(number);
             self.missing += ahead as u64 - 1;
-            self.spots.push_back((sent, spot));
-            if self.spots.len() > MOST {
-                self.spots.pop_front();
-            }
         } else {
             // A newer one is here already, so this one is of no use.
             self.missing = self.missing.saturating_sub(1);
         }
-        Duration::from_micros((took - recent.min(before)).max(0) as u64)
+        self.spots.add(now, number, sent, spot)
     }
     /// Where to show the player.
-    pub fn at(&mut self, now: Duration) -> Option<Spot> {
-        let (recent, _, before) = self.offset?;
-        let then = micros(now) - recent.min(before) - micros(BEHIND);
-        while self.spots.get(1).is_some_and(|next| next.0 <= then) {
-            self.spots.pop_front();
-        }
-        let &(from, a) = self.spots.front()?;
-        let Some(&(to, b)) = self.spots.get(1) else {
-            return Some(a);
-        };
-        let part = ((then - from) as f32 / (to - from).max(1) as f32).clamp(0.0, 1.0);
-        Some(Spot {
+    pub fn at(&self, now: Duration) -> Option<Spot> {
+        self.spots.at(now, BEHIND, |a, b, part| Spot {
             x: a.x + (b.x - a.x) * part,
             y: a.y + (b.y - a.y) * part,
         })
     }
     /// The newest position that is known.
     pub fn last(&self) -> Option<Spot> {
-        self.spots.back().map(|s| s.1)
+        self.spots.last().copied()
     }
-}
-fn micros(time: Duration) -> i64 {
-    time.as_micros().try_into().unwrap_or(i64::MAX)
 }
 
 #[cfg(test)]
