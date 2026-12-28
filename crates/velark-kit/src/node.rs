@@ -848,6 +848,9 @@ struct Driver {
     /// Queued in the engine, or received, and not yet flushed.
     unflushed: bool,
     load: Load,
+    /// It stopped reading although more was waiting, and has not sent since. It then sends all that
+    /// is due. Else a flood, for which nobody needs a key, would leave it next to no time for that.
+    behind: bool,
     /// Whether the last turns followed each other without a pause.
     restless: bool,
     /// How often to read the next time, `AT_ONCE` or `BEHIND`.
@@ -867,6 +870,7 @@ impl Driver {
             last_end: None,
             unflushed: false,
             load: Load::new(Instant::now()),
+            behind: false,
             restless: false,
             reads: AT_ONCE,
             read_at: Instant::now(),
@@ -1091,6 +1095,7 @@ impl Driver {
             last_end,
             reads,
             read_at,
+            behind,
             ..
         } = self;
         let Some(socket) = socket else {
@@ -1098,10 +1103,12 @@ impl Driver {
         };
         let (mut taken, since) = (0, Instant::now());
         let most = (since.saturating_duration_since(*read_at) * AS_LONG).clamp(AT_MOST, LONGEST);
-        while taken < *reads
-            && since.elapsed() < most
-            && socket.try_recv(|event| hear(hub, last_end, event))?
-        {
+        *behind = true;
+        while taken < *reads && since.elapsed() < most {
+            if !socket.try_recv(|event| hear(hub, last_end, event))? {
+                *behind = false;
+                break;
+            }
             taken += 1;
         }
         *reads = if taken >= AT_ONCE { BEHIND } else { AT_ONCE };
@@ -1239,7 +1246,10 @@ impl Driver {
         if std::mem::take(&mut self.unflushed)
             && let Some(socket) = &mut self.socket
         {
-            socket.flush().await?;
+            match std::mem::take(&mut self.behind) {
+                true => socket.flush_all().await?,
+                false => socket.flush().await?,
+            }
         }
         Ok(())
     }
@@ -1407,6 +1417,36 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
         server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_server_that_cannot_read_all_sends_all() {
+        let limits = Limits::default();
+        let local = "127.0.0.1:0".parse().unwrap();
+        let config = config(Role::Server, Identity::generate().unwrap(), &limits);
+        let socket = AsyncSocket::listen(local, config).await.unwrap();
+        let at = socket.local_addr().unwrap();
+        let mut driver = Driver::new(Role::Server, socket, Hub::new(Role::Server, &limits));
+        driver.load.always = true;
+        let stranger = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        // Garbage.
+        for _ in 0..4 {
+            stranger.send_to(&[7; 100], at).unwrap();
+        }
+        soon(async {
+            while !driver.unflushed {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                driver.reads = 1;
+                driver.gather().unwrap();
+            }
+        })
+        .await;
+        assert!(driver.behind);
+        driver.flush().await.unwrap();
+        assert!(!driver.behind);
+        // Nor does it do so once nothing is left.
+        driver.gather().unwrap();
+        assert!(!driver.behind);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

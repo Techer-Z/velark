@@ -755,9 +755,18 @@ mod with_tokio {
         /// to [`AsyncSocket::recv`] goes on.
         /// Cancelling this future may lose messages on unreliable channels.
         pub async fn flush(&mut self) -> io::Result<()> {
+            self.flush_as(false).await
+        }
+        /// As [`AsyncSocket::flush`], but without stopping early. For a caller of
+        /// [`AsyncSocket::try_recv`] that has stopped although more was waiting. If it sent only
+        /// a little after that, a flood would leave it next to no time for sending.
+        pub async fn flush_all(&mut self) -> io::Result<()> {
+            self.flush_as(true).await
+        }
+        async fn flush_as(&mut self, all: bool) -> io::Result<()> {
             let now = self.core.clock.now();
             self.core.recent = Some(now);
-            self.send_due(now).await;
+            self.send_out(now, all).await;
             Ok(())
         }
 
@@ -886,13 +895,12 @@ mod with_tokio {
         use super::*;
         use crate::{ChannelConfig, Identity};
 
-        /// A flush of much stops, and `recv` goes on with it, though nothing arrives that would
-        /// wake it. If it waited, the handshakes would be sent again.
-        #[tokio::test]
-        async fn what_a_flush_leaves_is_sent_without_a_wait() {
-            // They fit into the receive buffer of every system.
-            const SESSIONS: usize = 40;
-            const LONG: time::Duration = time::Duration::from_secs(10);
+        // Their handshakes fit into the receive buffer of every system.
+        const SESSIONS: usize = 40;
+        const LONG: time::Duration = time::Duration::from_secs(10);
+
+        /// A socket that has much to send to the other one, and stops as early as it can.
+        async fn with_much_to_send() -> (AsyncSocket, tokio::net::UdpSocket) {
             let keys = || Identity::generate().unwrap();
             let any = SocketAddr::from(([127, 0, 0, 1], 0));
             let peer = tokio::net::UdpSocket::bind(any).await.unwrap();
@@ -904,6 +912,21 @@ mod with_tokio {
                 let dialed = socket.endpoint().connect(now, to, keys().public());
                 assert!(dialed.is_some());
             }
+            (socket, peer)
+        }
+
+        #[tokio::test]
+        async fn all_is_sent_if_that_is_wanted() {
+            let (mut socket, _peer) = with_much_to_send().await;
+            socket.flush_all().await.unwrap();
+            assert!(!socket.batch.more);
+        }
+
+        /// A flush of much stops, and `recv` goes on with it, though nothing arrives that would
+        /// wake it. If it waited, the handshakes would be sent again.
+        #[tokio::test]
+        async fn what_a_flush_leaves_is_sent_without_a_wait() {
+            let (mut socket, peer) = with_much_to_send().await;
             let (mut buffer, mut count) = ([0; 2048], 0);
             let mut arrived = || {
                 while peer.try_recv_from(&mut buffer).is_ok() {
