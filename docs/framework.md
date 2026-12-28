@@ -58,8 +58,9 @@ what. Clients address each other through it. A server can also introduce two cli
 other. Each then has a second node, with the other as its only peer and the same API.
 
 One task owns the socket. Handles such as `Room` send to it through bounded queues, so a
-slow part of the application gets an error and cannot stall the network. Every part of the
-kit is a plain state machine without I/O, clock or task:
+slow part of the application gets an error and cannot stall the network. `Polled` runs this task
+in the loop of the application, without any thread. Every part of the kit is a plain state machine
+without I/O, clock or task:
 
 ```rust,ignore
 trait Part {
