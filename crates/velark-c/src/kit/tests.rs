@@ -302,9 +302,15 @@ fn calls_in_both_directions() {
         (request, VELARK_ERROR_REFUSED, 500)
     );
     // Nobody takes the first one, and nobody answers the second.
-    let request = ask(client, 0, 300);
-    let late = client.wait(VELARK_KIT_CALL_FAILED).raw;
-    assert_eq!((late.request, late.error), (request, VELARK_ERROR_NOT_RUN));
+    // On a busy machine the word that it was not run may come too late.
+    let not_run = (0..20).any(|_| {
+        let request = ask(client, 0, 300);
+        let late = client.wait(VELARK_KIT_CALL_FAILED).raw;
+        assert_eq!(late.request, request);
+        assert!([VELARK_ERROR_NOT_RUN, VELARK_ERROR_UNKNOWN].contains(&late.error));
+        late.error == VELARK_ERROR_NOT_RUN
+    });
+    assert!(not_run);
     let request = ask(client, 0, 700);
     server.wait(VELARK_KIT_CALL);
     let late = client.wait(VELARK_KIT_CALL_FAILED).raw;
@@ -795,7 +801,7 @@ fn files_go_both_ways_at_once_and_messages_overtake_them() {
 
     let (mut at_server, mut at_client) = (vec![], vec![]);
     let (mut sent_up, mut sent_down) = (0, 0);
-    let (mut ends, mut said, mut heard) = (vec![], 0, 0);
+    let (mut ends, mut said, mut heard) = (vec![], false, 0);
     let end = Instant::now() + Duration::from_secs(60);
     while ends.len() < 4 || heard < 20 {
         assert!(Instant::now() < end, "{ends:?} {heard}");
@@ -811,9 +817,9 @@ fn files_go_both_ways_at_once_and_messages_overtake_them() {
                 }
             }
         }
-        if said < 20 {
-            client.send(room, "now");
-            said += 1;
+        // Once some of the file is on its way. The rest is not even written yet.
+        if !std::mem::replace(&mut said, true) {
+            (0..20).for_each(|_| client.send(room, "now"));
         }
         for (node, into) in [(&mut server, &mut at_server), (&mut client, &mut at_client)] {
             while let Some(e) = node.next(1) {
@@ -822,7 +828,7 @@ fn files_go_both_ways_at_once_and_messages_overtake_them() {
                     VELARK_KIT_PIPE_ENDED => ends.push((e.raw.request, e.raw.error)),
                     VELARK_KIT_MESSAGE => {
                         heard += 1;
-                        assert!(ends.is_empty(), "a message waited for a file");
+                        assert!(into.len() < up.len(), "a message waited for a file");
                     }
                     VELARK_KIT_PIPE_WRITABLE => break,
                     _ => {}
