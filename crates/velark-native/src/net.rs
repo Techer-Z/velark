@@ -303,9 +303,11 @@ impl Socket {
         this.flush(this.core.clock.now());
         Ok((this, id))
     }
+    /// The address that the socket is bound to.
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         self.socket.local_addr()
     }
+    /// The protocol behind the socket, for its settings, keys and counters.
     pub fn endpoint(&mut self) -> &mut Endpoint {
         &mut self.core.endpoint
     }
@@ -640,9 +642,11 @@ mod with_tokio {
             outcome.unwrap_or_else(|| Err(ErrorKind::TimedOut.into()))?;
             Ok((this, id))
         }
+        /// The address that the socket is bound to.
         pub fn local_addr(&self) -> io::Result<SocketAddr> {
             self.socket.local_addr()
         }
+        /// The protocol behind the socket, for its settings, keys and counters.
         pub fn endpoint(&mut self) -> &mut Endpoint {
             &mut self.core.endpoint
         }
@@ -693,6 +697,9 @@ mod with_tokio {
             batch::transmit(&self.socket, &self.core.tx[..n], to, connected).await;
         }
         async fn send_due(&mut self, now: Instant) {
+            self.send_out(now, false).await;
+        }
+        async fn send_out(&mut self, now: Instant, all: bool) {
             let Self {
                 core,
                 socket,
@@ -701,7 +708,7 @@ mod with_tokio {
             } = self;
             let connected = core.remote.is_some();
             batch
-                .flush(now, &mut core.endpoint, socket, connected)
+                .flush(now, &mut core.endpoint, socket, connected, all)
                 .await;
         }
 
@@ -743,21 +750,32 @@ mod with_tokio {
                 .map(drop)
                 .map_err(send_error)
         }
-        /// Send what is queued, as far as congestion control allows.
+        /// Send what is queued, as far as congestion control allows. With much of it, this
+        /// stops after about 0.1 ms, so that what arrives does not wait. The next call to this or
+        /// to [`AsyncSocket::recv`] goes on.
         /// Cancelling this future may lose messages on unreliable channels.
         pub async fn flush(&mut self) -> io::Result<()> {
+            self.flush_as(false).await
+        }
+        /// As [`AsyncSocket::flush`], but without stopping early. For a caller of
+        /// [`AsyncSocket::try_recv`] that has stopped although more was waiting. If it sent only
+        /// a little after that, a flood would leave it next to no time for sending.
+        pub async fn flush_all(&mut self) -> io::Result<()> {
+            self.flush_as(true).await
+        }
+        async fn flush_as(&mut self, all: bool) -> io::Result<()> {
             let now = self.core.clock.now();
             self.core.recent = Some(now);
-            self.send_due(now).await;
+            self.send_out(now, all).await;
             Ok(())
         }
 
         /// End a session and tell the peer. What was queued is sent first, as far as
         /// congestion control allows.
         pub async fn close(&mut self, id: ConnId, code: u16) -> io::Result<()> {
-            self.send_due(self.core.clock.now()).await;
+            self.send_out(self.core.clock.now(), true).await;
             self.core.endpoint.close(id, code);
-            self.send_due(self.core.clock.now()).await;
+            self.send_out(self.core.clock.now(), true).await;
             Ok(())
         }
 
@@ -769,7 +787,7 @@ mod with_tokio {
         pub async fn recv(&mut self, mut sink: impl FnMut(Event<'_>)) -> io::Result<()> {
             let now = self.core.start();
             let mut told = false;
-            if !self.core.at_rest(now) {
+            if self.batch.more || !self.core.at_rest(now) {
                 let sink = |e: Event<'_>| {
                     told = true;
                     sink(e);
@@ -780,7 +798,10 @@ mod with_tokio {
                 // The caller may be waiting for just this, and nothing else may ever come.
                 return Ok(());
             }
-            let at = self.core.deadline();
+            let at = match self.batch.more {
+                true => now,
+                false => self.core.deadline(),
+            };
             let mut now = None;
             let result = loop {
                 if !self.ready(at).await? {
@@ -866,6 +887,92 @@ mod with_tokio {
                 sleep.as_mut().poll(cx).map(|()| Ok(false))
             })
             .await
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::{ChannelConfig, Identity};
+
+        /// An application that queues, sleeps and queues again, like a game with its ticks. A
+        /// message with the time of the call before the sleep would make the path look slow.
+        #[tokio::test]
+        async fn queued_messages_do_not_leave_with_an_old_time() {
+            let any = "127.0.0.1:0".parse().unwrap();
+            let (c, s) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+            let channels = || vec![ChannelConfig::reliable(1)];
+            let config = Config::new(s.clone(), channels()).allow(c.public());
+            let mut server = AsyncSocket::listen(any, config).await.unwrap();
+            let at = server.local_addr().unwrap();
+            tokio::spawn(async move { while server.recv(|_| {}).await.is_ok() {} });
+            let config = Config::new(c, channels());
+            let connecting = AsyncSocket::connect(any, at, s.public(), config);
+            let (mut client, id) = connecting.await.unwrap();
+            for _ in 0..3 {
+                client.flush().await.unwrap();
+                tokio::time::sleep(time::Duration::from_millis(5)).await;
+                let queued = client.core.clock.now();
+                client.queue(id, 1, b"tick").unwrap();
+                // With this time `recv` sends.
+                assert!(client.core.start() >= queued);
+                while client.endpoint().stats(id).unwrap().queued_bytes > 0 {
+                    client.recv(|_| {}).await.unwrap();
+                }
+            }
+        }
+
+        // Their handshakes fit into the receive buffer of every system.
+        const SESSIONS: usize = 40;
+        const LONG: time::Duration = time::Duration::from_secs(10);
+
+        /// A socket that has much to send to the other one, and stops as early as it can.
+        async fn with_much_to_send() -> (AsyncSocket, tokio::net::UdpSocket) {
+            let keys = || Identity::generate().unwrap();
+            let any = SocketAddr::from(([127, 0, 0, 1], 0));
+            let peer = tokio::net::UdpSocket::bind(any).await.unwrap();
+            let config = Config::new(keys(), vec![ChannelConfig::latest(1)]);
+            let mut socket = AsyncSocket::listen(any, config).await.unwrap();
+            socket.batch.share = time::Duration::ZERO;
+            for _ in 0..SESSIONS {
+                let (now, to) = (time::Instant::now(), peer.local_addr().unwrap());
+                let dialed = socket.endpoint().connect(now, to, keys().public());
+                assert!(dialed.is_some());
+            }
+            (socket, peer)
+        }
+
+        #[tokio::test]
+        async fn all_is_sent_if_that_is_wanted() {
+            let (mut socket, _peer) = with_much_to_send().await;
+            socket.flush_all().await.unwrap();
+            assert!(!socket.batch.more);
+        }
+
+        /// A flush of much stops, and `recv` goes on with it, though nothing arrives that would
+        /// wake it. If it waited, the handshakes would be sent again.
+        #[tokio::test]
+        async fn what_a_flush_leaves_is_sent_without_a_wait() {
+            let (mut socket, peer) = with_much_to_send().await;
+            let (mut buffer, mut count) = ([0; 2048], 0);
+            let mut arrived = || {
+                while peer.try_recv_from(&mut buffer).is_ok() {
+                    count += 1;
+                }
+                count
+            };
+            socket.flush().await.unwrap();
+            assert!(socket.batch.more);
+            while socket.batch.more {
+                assert!(arrived() < SESSIONS);
+                let going_on = tokio::time::timeout(LONG, socket.recv(|_| {}));
+                going_on.await.expect("it waits").unwrap();
+            }
+            while arrived() < SESSIONS {
+                let more = tokio::time::timeout(LONG, peer.readable());
+                more.await.expect("some are missing").unwrap();
+            }
+            assert_eq!(arrived(), SESSIONS);
         }
     }
 }

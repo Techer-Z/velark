@@ -32,6 +32,7 @@ pub(crate) const MAX_CHANNELS: usize = 255;
 
 /// Why a session ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum CloseReason {
     /// Closed by the local application.
     Local,
@@ -62,11 +63,15 @@ pub enum Sent {
     Queued,
 }
 
+/// Why a message was not accepted for sending.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SendError {
     /// No such session, or its handshake is unfinished.
     NotConnected,
+    /// No channel of this number is configured.
     UnknownChannel,
+    /// The message is longer than [`crate::ChannelConfig::max_message`].
     TooLarge,
     /// The channel or session queue is full. Retry after space becomes available.
     Full,
@@ -87,7 +92,9 @@ impl std::error::Error for SendError {}
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Stats {
+    /// Datagrams sent.
     pub packets_sent: u64,
+    /// Datagrams that were authentic and not replayed.
     pub packets_received: u64,
     /// Packets that failed authentication.
     pub forged: u64,
@@ -96,6 +103,7 @@ pub struct Stats {
     /// Packets sent that the peer has to acknowledge, unlike those that only acknowledge.
     /// Of the others nobody learns whether they arrived, so losses are among these.
     pub packets_tracked: u64,
+    /// Datagrams that the peer did not acknowledge in time.
     pub packets_lost: u64,
     /// Bytes of parity and sums sent to survive loss. Never more than the
     /// other bytes sent plus 256 per data packet.
@@ -106,6 +114,7 @@ pub struct Stats {
     pub packets_rebuilt: u64,
     /// Unreliable messages dropped locally by replacement, age or queue limits.
     pub messages_dropped: u64,
+    /// Average round trip of late. `None` until the first one is measured.
     pub smoothed_rtt: Option<std::time::Duration>,
     /// Round trip of the path itself, without waiting in queues. How far `smoothed_rtt` is
     /// above it tells how full they are.
@@ -119,7 +128,9 @@ pub struct Stats {
     /// and repairs as well. An encoder should stay below. It is a guess at first, and only
     /// grows while the session sends about that much.
     pub send_rate: u64,
+    /// Bytes that congestion control lets be on the way at once.
     pub congestion_window: u64,
+    /// Bytes on the way that are neither acknowledged nor given up.
     pub bytes_in_flight: u64,
     /// Payload bytes still held for transmission or repair across all channels.
     pub queued_bytes: usize,
@@ -326,6 +337,9 @@ struct Turns {
     equals: Vec<(u8, u8)>,
     /// The slot to begin with, kept where its priority begins.
     begin: Vec<u8>,
+    /// The slots with a `patience`, and for each slot how many more packets it lets pass.
+    limited: Backlog,
+    patience: Vec<(u8, u8)>,
 }
 
 impl Turns {
@@ -338,7 +352,36 @@ impl Turns {
             equals.resize(start + run.len(), (start as u8, (start + run.len()) as u8));
         }
         let begin = equals.iter().map(|(start, _)| *start).collect();
-        Self { equals, begin }
+        let patience: Vec<_> = channels.iter().map(|c| c.cfg.patience).collect();
+        let mut limited = Backlog::default();
+        let with = |i: &usize| patience[*i] > 0;
+        (0..channels.len())
+            .filter(with)
+            .for_each(|i| limited.mark(i));
+        Self {
+            equals,
+            begin,
+            limited,
+            patience: patience.into_iter().map(|p| (p, p)).collect(),
+        }
+    }
+
+    /// The first slot of those `waiting` that has let enough packets pass. Counts this packet
+    /// for the others, and `served` starts anew.
+    #[inline]
+    fn overdue(&mut self, waiting: &Backlog) -> Option<usize> {
+        let mut limited = self.limited;
+        let mut overdue = None;
+        while let Some(i) = limited.first() {
+            limited.clear(i);
+            let (full, left) = &mut self.patience[i];
+            match (waiting.has(i), *left) {
+                (false, _) => *left = *full,
+                (true, 0) => overdue = overdue.or(Some(i)),
+                (true, _) => *left -= 1,
+            }
+        }
+        overdue
     }
 
     /// Take the slot that comes next out of those `left` for this packet.
@@ -353,12 +396,18 @@ impl Turns {
         Some(i)
     }
 
+    /// The first slot that is less important than slot `i`.
+    fn after(&self, i: usize) -> usize {
+        self.equals[i].1.into()
+    }
+
     /// Slot `i` had its turn.
     #[inline]
     fn served(&mut self, i: usize) {
         let (start, end) = self.equals[i];
         let next = i as u8 + 1;
         self.begin[start as usize] = if next == end { start } else { next };
+        self.patience[i].1 = self.patience[i].0;
     }
 }
 
@@ -369,6 +418,9 @@ pub(crate) struct Connection {
     window: Window,
     /// Acknowledgement owed for what arrived before a jump of numbers, and since when.
     overtaken: Option<(Ack, Instant)>,
+    /// The oldest and the newest packet that came after later ones, since the last
+    /// acknowledgement.
+    late: Option<(u64, u64)>,
     pub recovery: Recovery,
     pub tuning: Tuning,
 
@@ -443,6 +495,7 @@ impl Connection {
             opener: Opener::new(&keys.recv, &keys.transcript),
             window: Window::default(),
             overtaken: None,
+            late: None,
             recovery: Recovery::new(now),
             tuning,
             channels,
@@ -499,6 +552,10 @@ impl Connection {
             queued_bytes: self.channels.iter().map(Channel::retained).sum(),
             ..self.stats
         }
+    }
+    pub fn packets_left(&self, channel: u8) -> Option<usize> {
+        let c = self.channels.get(self.lookup[channel as usize] as usize)?;
+        (c.cfg.mode == Mode::Reliable).then(|| c.packets_left())
     }
     /// Queue a message that has not been sent yet. Its channel must exist.
     pub fn queue(&mut self, now: Instant, channel: u8, payload: &[u8]) {
@@ -583,8 +640,8 @@ impl Connection {
         if payload.len() > c.cfg.max_message {
             return Err(SendError::TooLarge);
         }
-        // After a jump of numbers there are two acknowledgements to carry.
-        let taken = if self.overtaken.is_some() { MAX_ACK } else { 0 };
+        // There may be two acknowledgements to carry.
+        let taken = if self.two_acks() { MAX_ACK } else { 0 };
         let direct = !later
             && !self.backlog.any()
             && payload.len() + taken <= MAX_FRAGMENT
@@ -615,8 +672,8 @@ impl Connection {
             if !c.enqueue(now, payload) {
                 return Err(SendError::Full);
             }
-            let (_, less_important) = self.turns.equals[i as usize];
-            if self.backlog.any_from(less_important.into()) {
+            let less_important = self.turns.after(i as usize);
+            if self.backlog.any_from(less_important) {
                 self.recovery.hurry(now);
             }
             self.backlog.mark(i as usize);
@@ -731,6 +788,48 @@ impl Connection {
         wrote
     }
 
+    /// Whether the usual acknowledgement cannot report everything, so that another one goes
+    /// with it.
+    fn two_acks(&self) -> bool {
+        self.overtaken.is_some() || self.beyond().is_some()
+    }
+    /// The packets in `late` that are too old for the usual acknowledgement.
+    fn beyond(&self) -> Option<(u64, u64)> {
+        let reach = 64 * ACK_WORDS as u64;
+        self.late
+            .filter(|(old, _)| old + reach < self.window.next())
+    }
+    /// One acknowledgement for what is in `beyond`. Leaves there what it does not reach.
+    #[cold]
+    fn write_late(&mut self, (mut old, new): (u64, u64), w: &mut Writer<'_>) {
+        // Begin above it, with one that is probably known to the peer. It would take the
+        // round trip of a late packet for that of the path.
+        const AHEAD: u64 = 64 * (ACK_WORDS as u64 - 1);
+        self.late = None;
+        // A peer may have left out any number of packets before it, and searching takes time.
+        old = old.max(self.window.oldest());
+        let top = loop {
+            match self.window.highest(old + AHEAD) {
+                Some(top) if top >= old => break top,
+                _ if old + AHEAD >= new => return,
+                // Nothing arrived there. Go on, or the same report would leave for ever.
+                _ => old += AHEAD + 1,
+            }
+        };
+        if top < new {
+            self.late = Some((top + 1, new));
+        }
+        let (words, len) = self.window.ack_below(top + 1, ACK_WORDS);
+        let ack = Ack {
+            largest: top as u32,
+            short: false,
+            delay_us: 0,
+            words,
+            len,
+        };
+        ack.write(64, w);
+    }
+
     #[inline(always)]
     fn write_ack(&mut self, now: Instant, w: &mut Writer<'_>) {
         if self.ack_by == Instant::FAR {
@@ -740,6 +839,8 @@ impl Connection {
             let delay = now.saturating_duration_since(since).as_micros();
             ack.delay_us = u32::try_from(delay).unwrap_or(u32::MAX);
             ack.write(64, w);
+        } else if let Some(late) = self.beyond() {
+            self.write_late(late, w);
         }
         let next = self.window.next();
         let span = self.reported.span(self.sealer.upcoming(now), next);
@@ -762,7 +863,12 @@ impl Connection {
             w.put(&newest.to_be_bytes());
             w.put(&mask.to_be_bytes());
         }
-        self.ack_by = Instant::FAR;
+        // Another packet follows if this one could not report all.
+        self.late = self.beyond();
+        self.ack_by = match self.late {
+            None => Instant::FAR,
+            Some(_) => now,
+        };
         self.unacked = 0;
     }
 
@@ -820,6 +926,16 @@ impl Connection {
             | (self.shield.active() && self.shield.due() <= now)
     }
 
+    /// A small message waits, less important data as well, and the first one need not wait for
+    /// the window.
+    fn overtakes(&self, now: Instant) -> bool {
+        self.backlog.first().is_some_and(|i| {
+            self.backlog.any_from(self.turns.after(i))
+                && self.recovery.can_overtake(now)
+                && self.channels[i].small_next()
+        })
+    }
+
     /// Produce the next due datagram, or `None` when nothing may leave now.
     pub fn poll_transmit(&mut self, now: Instant, out: &mut [u8; MAX_DATAGRAM]) -> Option<usize> {
         let ack_due = self.ack_by <= now;
@@ -840,7 +956,9 @@ impl Connection {
         let mut segments = Segments::default();
         let (mut eliciting, mut lazy) = (false, false);
         let (mut covered, mut any_small) = (false, false);
-        if self.backlog.any() && (probe || self.recovery.can_send(now)) {
+        let free = probe || self.recovery.can_send(now);
+        let ahead = !free && self.overtakes(now);
+        if self.backlog.any() && (free || ahead) {
             let channels = &mut self.channels;
             self.recovery.go_along(now, |s| {
                 if channels[s.channel as usize].lost(s.number, s.unit) {
@@ -855,7 +973,8 @@ impl Connection {
             }
             let mut large = PLAIN_END;
             let size = self.mtu.size();
-            if !cautious
+            if free
+                && !cautious
                 && (size > BASE_DATAGRAM || self.recovery.window() >= LARGE_AFTER * ORDINARY as u64)
             {
                 let share = (self.recovery.window() / LARGE_AFTER) as usize;
@@ -869,8 +988,22 @@ impl Connection {
             let capacity = self.recovery.capacity();
             self.shield.begin();
             lazy = true;
+            // Ahead of a full window, only the most important ones.
+            let end = match self.backlog.first() {
+                Some(i) if ahead => self.turns.after(i),
+                _ => usize::MAX,
+            };
             let mut left = self.backlog;
-            'fill: while let Some(i) = self.turns.next(&mut left) {
+            // One that is less important has to wait for the window all the same.
+            let mut overdue = match ahead {
+                true => None,
+                false => self.turns.overdue(&left),
+            };
+            overdue.iter().for_each(|i| left.clear(*i));
+            'fill: while let Some(i) = overdue.take().or_else(|| self.turns.next(&mut left)) {
+                if i >= end {
+                    break;
+                }
                 let c = &mut self.channels[i];
                 // A reliable segment loses nothing by sharing its fate with others.
                 w.end = match c.cfg.mode {
@@ -892,7 +1025,9 @@ impl Connection {
                     };
                     let result = c.next_frame(now, &capacity, allow_parity, |d| {
                         let len = d.header_len(true) + d.payload.len();
-                        let fits = len <= w.room() && (!d.small() || len <= sum_room);
+                        let fits = len <= w.room()
+                            && (!d.small() || len <= sum_room)
+                            && (free || d.small());
                         if fits {
                             d.write(&mut w, true);
                             small = d.small();
@@ -951,7 +1086,7 @@ impl Connection {
             self.write_ack(now, &mut w);
         }
         if !eliciting && self.shield.due() <= now {
-            let acks = MAX_ACK * (1 + usize::from(self.overtaken.is_some()));
+            let acks = MAX_ACK * (1 + usize::from(self.two_acks()));
             if self.recovery.can_send(now) && self.write_sums(now, &mut w, acks + 6, true) > 0 {
                 self.write_ack(now, &mut w);
                 w.put(&[F_LAZY]);
@@ -1135,6 +1270,9 @@ impl Connection {
         self.stats.packets_received += 1;
         if pn >= next {
             self.newest_at = now;
+        } else {
+            let (old, new) = self.late.unwrap_or((pn, pn));
+            self.late = Some((old.min(pn), new.max(pn)));
         }
         // Report gaps and reordering at once so the sender can repair quickly.
         self.hurry = pn != next;
@@ -1455,6 +1593,101 @@ impl Connection {
 mod change_of_keys {
     use super::*;
     use crate::sim::net::*;
+
+    #[test]
+    fn a_session_goes_on_after_a_change_of_keys_that_was_refused() {
+        let mut net = Net::new(&[ChannelConfig::reliable(1)], Link::clean(20 * MS), 1);
+        net.run_for(Duration::from_secs(1));
+        let mut sent = 0;
+        let mut send = |net: &mut Net, change: bool| {
+            if change {
+                net.conn(0).sealer.wear_out();
+            }
+            assert!(net.send(0, 1, &numbered(sent, 4)));
+            sent += 1;
+        };
+        // One more at once than is allowed, which no honest peer does.
+        for _ in 0..65 {
+            send(&mut net, true);
+        }
+        // It sends more under the last keys, the first of it too early as well.
+        for _ in 0..10 {
+            send(&mut net, false);
+            net.run_for(5 * MS);
+        }
+        net.run_for(Duration::from_secs(2));
+        assert!(net.conn(1).stats().forged > 0, "nothing was refused");
+        let numbers: Vec<_> = net.inbox[1].iter().map(|m| m.number).collect();
+        assert_eq!(numbers, (0..75).collect::<Vec<_>>());
+        // And back.
+        assert!(net.send(1, 1, &numbered(0, 4)));
+        net.run_for(Duration::from_secs(1));
+        assert_eq!(net.inbox[0].len(), 1);
+    }
+
+    #[test]
+    fn a_report_does_not_search_what_the_window_has_forgotten() {
+        let mut net = Net::new(&[ChannelConfig::reliable(1)], Link::clean(20 * MS), 1);
+        net.run_for(Duration::from_secs(1));
+        let now = net.now;
+        let c = net.conn(0);
+        let last = 1 << 50;
+        for pn in [last, last - 500, last - 570] {
+            c.window.commit(pn);
+        }
+        // To search all of it would take days.
+        c.late = Some((0, last - 500));
+        c.ack_by = now;
+        let mut buf = [0; MAX_DATAGRAM];
+        let mut w = Writer {
+            buf: &mut buf,
+            at: 0,
+            end: MAX_DATAGRAM,
+        };
+        c.write_ack(now, &mut w);
+        let len = w.at;
+        let mut r = Reader(&buf[..len]);
+        let Some(Frame::Ack(ack)) = read_frame(&mut r) else {
+            panic!()
+        };
+        assert!(ack.covers(last - 500) && ack.covers(last - 570));
+        assert!(c.late.is_none());
+    }
+
+    #[test]
+    fn late_packets_with_a_wide_gap_between_them_are_reported_once() {
+        let mut net = Net::new(&[ChannelConfig::reliable(1)], Link::clean(20 * MS), 1);
+        net.run_for(Duration::from_secs(1));
+        let now = net.now;
+        let c = net.conn(0);
+        let first = c.window.next();
+        // Of 900 packets these arrived, the first two of them last.
+        for pn in [first + 900, first + 10, first + 500] {
+            c.window.commit(pn);
+        }
+        c.late = Some((first + 10, first + 500));
+        c.ack_by = now;
+        let (mut packets, mut reported) = (0, Vec::new());
+        while c.ack_by != Instant::FAR {
+            packets += 1;
+            assert!(packets < 5, "acknowledgements without end");
+            let mut buf = [0; MAX_DATAGRAM];
+            let mut w = Writer {
+                buf: &mut buf,
+                at: 0,
+                end: MAX_DATAGRAM,
+            };
+            c.write_ack(now, &mut w);
+            let len = w.at;
+            let mut r = Reader(&buf[..len]);
+            while let Some(Frame::Ack(ack)) = read_frame(&mut r) {
+                reported.extend((first..=first + 900).filter(|pn| ack.covers(*pn)));
+            }
+        }
+        for pn in [first + 10, first + 500, first + 900] {
+            assert!(reported.contains(&pn), "{} is missing", pn - first);
+        }
+    }
 
     #[test]
     fn overtaken_reports_count_again_soon_after_a_change_of_keys() {

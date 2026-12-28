@@ -102,10 +102,11 @@ Not in it: codecs, capturing sound or pictures, accounts, and finding servers. B
 
 | | |
 | --- | --- |
+| [`velark-demo`](crates/velark-demo/README.md) | A small arena in the terminal that shows the kit in a minute, and a program to start from: `cargo run --release -p velark-demo -- try` |
 | [`velark-direct`](crates/velark-direct/README.md) | Finds a direct path between two clients behind home routers, for `velark-kit`. Tried behind Linux routers in CI, not yet in real homes |
 | [`velark-portmap`](crates/velark-portmap/README.md) | Asks the home router to forward a port. Not used by the kit, and not yet tried on a real router |
 | [`velark-compare`](crates/velark-compare/README.md), [`velark-probe`](crates/velark-probe/README.md) | Measure Velark against other transports, and the connection between two real devices |
 | `velark-sys` | System calls and cryptography, with all unsafe code except the pointers of `velark-c`. Depends on nothing |
 | [`velark`](docs/quic.md) | The first library, on QUIC through Quinn, with certificates. It has its own API and cannot talk to the others |
 
-[Framework design](docs/framework.md) · [Protocol](crates/velark-native/docs/protocol.md) · [Security](SECURITY.md) · [Changes](CHANGELOG.md) · [MIT license](LICENSE)
+[Framework design](docs/framework.md) · [Hours under load](docs/soak.md) · [Protocol](crates/velark-native/docs/protocol.md) · [Security](SECURITY.md) · [Changes](CHANGELOG.md) · [MIT license](LICENSE)

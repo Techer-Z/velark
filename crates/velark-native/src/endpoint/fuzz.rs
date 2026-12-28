@@ -25,10 +25,11 @@ use std::{
 /// Seeds that found a fault once. They run with every test. A seed stops meaning the same when
 /// the fuzzer changes, so each of these faults has a test of its own too.
 const REGRESSIONS: &[u64] = &[
-    500_349,    // cookie taken for a dial past its time
-    440,        // early message sent again after a revocation
-    3199,       // old acknowledgement read as new after a change of keys
-    20_000_936, // endpoint slept past a sum
+    500_349,     // cookie taken for a dial past its time
+    440,         // early message sent again after a revocation
+    3199,        // old acknowledgement read as new after a change of keys
+    20_000_936,  // endpoint slept past a sum
+    800_044_265, // timer not moved when a client confirmed
 ];
 
 const NODES: usize = 4;
@@ -183,6 +184,7 @@ fn channel(d: &mut Dice, id: u8) -> ChannelConfig {
         .max_message(max)
         .queue_bytes(max.max(d.of(&[1, 3000, 100_000, 1_000_000])))
         .early(d.chance(40))
+        .patience(d.of(&[0, 0, 1, 8]))
         .repair(d.chance(75));
     if c.mode == Mode::Reliable {
         c = c

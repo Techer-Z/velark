@@ -21,7 +21,7 @@ use std::{
 use velark_sys::{Zeroizing, random};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
-const HANDSHAKE_RETRY: Duration = Duration::from_millis(250);
+const HANDSHAKE_RETRY: Duration = Duration::from_millis(150);
 /// The longest pause between two tries. If it kept doubling, five would be all.
 const HANDSHAKE_SLOWEST: Duration = Duration::from_millis(500);
 /// Seconds after a dial's message arrived in which another INIT of it may be valid: the
@@ -58,10 +58,13 @@ impl From<u32> for ConnId {
 
 /// Endpoint settings. Defaults accept nobody and define no channels.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Config {
+    /// The key pair of this endpoint.
     pub identity: Identity,
     /// Client keys that may connect. [`Endpoint::allow`] adds more later.
     pub allowed_peers: HashSet<PublicKey>,
+    /// The channels of every session. The peer needs the same.
     pub channels: Vec<ChannelConfig>,
     /// Outgoing payload bytes retained across all channels of one session, including
     /// repair copies. Defaults to `usize::MAX` (only channel limits apply).
@@ -73,6 +76,7 @@ pub struct Config {
     pub max_sessions: usize,
     /// Inbound sessions whose client has not yet proved possession of the keys.
     pub max_half_open: usize,
+    /// Inbound sessions at the same time with one key.
     pub max_sessions_per_peer: usize,
     /// Inbound sessions with keys that are not in `allowed_peers`, including unfinished
     /// ones. They connect like others, except that their early messages are ignored, and the
@@ -84,6 +88,9 @@ pub struct Config {
     /// Unfinished ones that have not proved their address do not count.
     pub max_strangers_per_host: usize,
     /// Inbound handshakes that may reach public-key cryptography each second.
+    /// They are handed out evenly, and what nobody used in the last second is kept, so a single
+    /// second after a quiet one can hold twice as many. One address gets a quarter of it. Raise
+    /// this if many clients share one, for example players behind the router of a school.
     pub handshakes_per_second: u32,
     /// How many of these may skip the proof that the client receives at its address, which
     /// saves it a round trip. Further ones first have to return a cookie, and so do all
@@ -105,6 +112,7 @@ pub struct Config {
     pub max_datagram: usize,
 }
 impl Config {
+    /// The defaults, which let nobody connect. Change the fields, or use [`Config::allow`].
     pub fn new(identity: Identity, channels: Vec<ChannelConfig>) -> Self {
         Self {
             identity,
@@ -124,6 +132,7 @@ impl Config {
             max_datagram: 1452,
         }
     }
+    /// Let the holder of this key connect.
     pub fn allow(mut self, peer: PublicKey) -> Self {
         self.allowed_peers.insert(peer);
         self
@@ -157,7 +166,9 @@ impl Config {
     }
 }
 
+/// Why an endpoint could not be made from a [`Config`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ConfigError {
     /// Duplicate ids, too many channels, or inconsistent limits.
     Channels,
@@ -182,18 +193,71 @@ impl std::error::Error for ConfigError {}
 pub enum Event<'a> {
     /// The peer proved possession of this static key and the session keys.
     Connected {
+        /// The session.
         conn: ConnId,
+        /// The key of the peer.
         peer: PublicKey,
     },
+    /// A message arrived on a channel.
     Message {
+        /// The session.
         conn: ConnId,
+        /// The channel that it was sent on.
         channel: u8,
+        /// What the peer sent, only until the callback returns.
         payload: &'a [u8],
     },
+    /// The last event of a session, also of one that never got as far as `Connected`.
     Closed {
+        /// The session.
         conn: ConnId,
+        /// Why it ended.
         reason: CloseReason,
     },
+}
+
+/// So many per second, with as many at once after a quiet second. What was used comes back
+/// bit by bit. If all of it came back at once, whoever is there at that moment would take
+/// it, and those who wait between two tries might never get any.
+#[derive(Clone, Copy)]
+struct Allowance(
+    /// When all of it is there again.
+    Instant,
+);
+impl Allowance {
+    fn left(self, now: Instant, per_second: u32) -> bool {
+        const SECOND: Duration = Duration::from_secs(1);
+        per_second > 0 && self.0.saturating_duration_since(now) + SECOND / per_second <= SECOND
+    }
+    fn take(&mut self, now: Instant, per_second: u32) -> bool {
+        let left = self.left(now, per_second);
+        if left {
+            self.0 = self.0.max(now) + Duration::from_secs(1) / per_second;
+        }
+        left
+    }
+}
+
+/// When something left, if it did so only once.
+#[derive(Clone, Copy)]
+enum Once {
+    Never,
+    At(Instant),
+    Repeated,
+}
+impl Once {
+    fn again(&mut self, now: Instant) {
+        *self = match self {
+            Self::Never => Self::At(now),
+            _ => Self::Repeated,
+        };
+    }
+    fn since(self, now: Instant) -> Option<Duration> {
+        match self {
+            Self::At(at) => Some(now.saturating_duration_since(at)),
+            _ => None,
+        }
+    }
 }
 
 struct Dialing {
@@ -204,6 +268,9 @@ struct Dialing {
     retry: Duration,
     cookies: u8,
     due: bool,
+    /// When the packet left, as long as it did so once. Of several nobody knows which one was
+    /// answered.
+    sent: Once,
 }
 struct Session {
     conn: Connection,
@@ -229,6 +296,8 @@ struct HalfOpen {
     quick: bool,
     /// The application knows of the session because an early message came with it.
     announced: bool,
+    /// When the response left.
+    sent: Once,
 }
 impl Session {
     /// Ready for the application, even if the client has yet to confirm the keys.
@@ -282,17 +351,19 @@ pub struct Endpoint {
     /// Like `wake`, each minimum may be early but never late. Moving or
     /// cancelling a timer need not scan its block to update the minimum.
     block_due: Vec<Instant>,
-    handshake_credit: u32,
-    quick_credit: u32,
-    credit_at: Instant,
-    /// Handshakes of this second by host, so that none uses up the credit of all.
-    by_host: HashMap<u64, u32>,
+    handshakes: Allowance,
+    quick_handshakes: Allowance,
+    /// By host, so that none uses up what is there for all.
+    by_host: HashMap<u64, Allowance>,
+    /// When hosts that have been quiet were last forgotten.
+    swept: Instant,
     /// Makes ids and seeds repeatable in the fuzzer.
     #[cfg(test)]
     dice: std::cell::Cell<Option<u64>>,
 }
 
 impl Endpoint {
+    /// An endpoint without sessions. `now` is the current time.
     pub fn new(now: time::Instant, config: Config) -> Result<Self, ConfigError> {
         let clock = Clock::new(now);
         let now = clock.read(now);
@@ -321,10 +392,10 @@ impl Endpoint {
             wake: Instant::FAR,
             due: Vec::new(),
             block_due: Vec::new(),
-            handshake_credit: config.handshakes_per_second,
-            quick_credit: config.quick_handshakes_per_second,
-            credit_at: now,
+            handshakes: Allowance(now),
+            quick_handshakes: Allowance(now),
             by_host: HashMap::new(),
+            swept: now,
             config,
             #[cfg(test)]
             dice: Default::default(),
@@ -342,15 +413,28 @@ impl Endpoint {
             }
         }
     }
+    /// The key that peers have to know.
     pub fn public_key(&self) -> PublicKey {
         self.config.identity.public()
     }
+    /// How many sessions there are, with unfinished handshakes.
     pub fn sessions(&self) -> usize {
         self.entries.len() - self.free.len()
     }
+    /// Counters of a session. `None` while it is being dialed and after its end.
     pub fn stats(&self, id: ConnId) -> Option<Stats> {
         match &self.entry(id)?.kind {
             Kind::Open(s) => Some(s.conn.stats()),
+            Kind::Dialing(_) => None,
+        }
+    }
+    /// How many more messages a reliable channel takes before [`SendError::Full`], if they are
+    /// small. A large one counts once for each packet it needs, and
+    /// [`ChannelConfig::queue_bytes`] is a limit of its own. With tiny messages this one is
+    /// reached first. `None` without an open session or for another kind of channel.
+    pub fn messages_left(&self, id: ConnId, channel: u8) -> Option<usize> {
+        match &self.entry(id)?.kind {
+            Kind::Open(s) => s.conn.packets_left(channel),
             Kind::Dialing(_) => None,
         }
     }
@@ -541,6 +625,7 @@ impl Endpoint {
                 retry: HANDSHAKE_RETRY,
                 cookies: 0,
                 due: true,
+                sent: Once::Never,
             })),
         });
         self.touch(id);
@@ -606,6 +691,7 @@ impl Endpoint {
         Ok((sent, addr))
     }
 
+    /// Where the peer is now. It changes when the peer changes networks.
     pub fn address(&self, id: ConnId) -> Option<SocketAddr> {
         self.entry(id).map(|e| e.addr)
     }
@@ -767,6 +853,11 @@ impl Endpoint {
         let s = self.session_mut(id)?;
         let h = s.half_open.take()?;
         s.opened = now;
+        if let Some(took) = h.sent.since(now) {
+            s.conn.recovery.expect(took);
+            // What is on its way is now due sooner.
+            s.conn.refresh_due();
+        }
         let peer = s.peer;
         self.attempts.remove(&h.attempt);
         if !h.announced {
@@ -809,6 +900,10 @@ impl Endpoint {
         {
             d.cookies += 1;
             d.due = true;
+            // The packet with the cookie is another one.
+            if let Once::At(_) = d.sent {
+                d.sent = Once::Never;
+            }
             self.touch(id);
         } else if kind == PKT_RESPONSE && d.initiator.response(datagram) {
             let peer = d.peer;
@@ -910,9 +1005,9 @@ impl Endpoint {
         let Some(entry) = self.entries[id.index()].take() else {
             return;
         };
-        let keys = match entry.kind {
-            Kind::Dialing(d) => d.initiator.finish(),
-            Kind::Open(_) => None,
+        let (took, keys) = match entry.kind {
+            Kind::Dialing(d) => (d.sent.since(now), d.initiator.finish()),
+            Kind::Open(_) => (None, None),
         };
         let (Some((keys, granted)), Some(seed)) = (keys, seed) else {
             self.release(id);
@@ -928,6 +1023,9 @@ impl Endpoint {
         );
         if self.large {
             conn.allow_large();
+        }
+        if let Some(took) = took {
+            conn.recovery.expect(took);
         }
         conn.ping();
         if let Some((channel, data)) = &granted.refused {
@@ -988,6 +1086,7 @@ impl Endpoint {
                 && let Some(h) = &mut s.half_open
             {
                 h.quick &= !proven;
+                h.sent.again(now);
                 return Some(h.response.copy_to(out));
             }
             return None;
@@ -1076,6 +1175,7 @@ impl Endpoint {
                     response,
                     quick,
                     announced: taken.is_some(),
+                    sent: Once::At(now),
                 }),
                 inbound: true,
                 probe: None,
@@ -1121,17 +1221,20 @@ impl Endpoint {
     /// Whether to answer a client that has not proved its address. Such requests may be
     /// forged, so they get only a part of everything they use up.
     fn quick(&mut self, now: Instant, init: &Init<'_>) -> bool {
-        self.refill(now);
         let (sessions, half_open) = (self.config.max_sessions, self.config.max_half_open);
-        if self.quick_credit == 0
-            || self.handshake_credit == 0
+        let config = &self.config;
+        if !self
+            .quick_handshakes
+            .left(now, config.quick_handshakes_per_second)
+            || !self.handshakes.left(now, config.handshakes_per_second)
             || self.attempts.len() >= half_open
             || self.sessions() >= sessions - sessions / 4
         {
             return false;
         }
         // Looking has a price, so it is limited as well.
-        self.quick_credit -= 1;
+        self.quick_handshakes
+            .take(now, config.quick_handshakes_per_second);
         let waiting = self.attempts.values().filter(|id| {
             matches!(self.entry(**id).map(|e| &e.kind), Some(Kind::Open(s))
                 if s.half_open.as_ref().is_some_and(|h| h.quick))
@@ -1140,30 +1243,28 @@ impl Endpoint {
         let repeated = (self.attempts.keys()).any(|a| (a.1, a.2) == (init.cid, init.nonce));
         !repeated && waiting.count() < half_open.min(sessions) / 4
     }
-    fn refill(&mut self, now: Instant) {
-        if now.saturating_duration_since(self.credit_at) >= Duration::from_secs(1) {
-            self.credit_at = now;
-            self.by_host.clear();
-            self.handshake_credit = self.config.handshakes_per_second;
-            self.quick_credit = self.config.quick_handshakes_per_second;
+    /// Those that have all of their allowance again.
+    fn forget_hosts(&mut self, now: Instant) {
+        if now.saturating_duration_since(self.swept) >= Duration::from_secs(1) {
+            self.swept = now;
+            self.by_host.retain(|_, a| a.0 > now);
         }
     }
     /// `proven` is the address of the client if it receives there. A forged request must not
     /// count against the address it names.
     fn handshake_allowed(&mut self, now: Instant, proven: Option<IpAddr>) -> bool {
-        self.refill(now);
-        if self.handshake_credit == 0 {
+        let most = self.config.handshakes_per_second;
+        if !self.handshakes.left(now, most) {
             return false;
         }
         if let Some(ip) = proven {
-            let used = self.by_host.entry(host(ip)).or_default();
-            if *used >= self.config.handshakes_per_second.div_ceil(4) {
+            self.forget_hosts(now);
+            let its = self.by_host.entry(host(ip)).or_insert(Allowance(now));
+            if !its.take(now, most.div_ceil(4)) {
                 return false;
             }
-            *used += 1;
         }
-        self.handshake_credit -= 1;
-        true
+        self.handshakes.take(now, most)
     }
 
     /// A newly confirmed session replaces the oldest ones above the per-peer cap.
@@ -1229,6 +1330,7 @@ impl Endpoint {
             let sent = match &mut e.kind {
                 Kind::Dialing(d) if d.due => {
                     d.due = false;
+                    d.sent.again(now);
                     out[..BASE_DATAGRAM].copy_from_slice(&d.initiator.packet[..]);
                     Some(BASE_DATAGRAM)
                 }
@@ -1285,6 +1387,11 @@ impl Endpoint {
     #[inline]
     pub(crate) fn at_rest(&self, now: Instant) -> bool {
         self.active.is_empty() && self.next_timeout_at() > now
+    }
+    /// Something may be left to transmit.
+    #[cfg(feature = "tokio")]
+    pub(crate) fn has_due(&self) -> bool {
+        !self.active.is_empty()
     }
     pub(crate) fn clock(&self) -> Clock {
         self.clock
@@ -1391,6 +1498,139 @@ mod fuzz;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// All of it used to come back once a second, so whoever just missed it waited that long.
+    #[test]
+    fn handshakes_come_back_bit_by_bit() {
+        let start = time::Instant::now();
+        let identity = Identity::generate().unwrap();
+        let mut e = Endpoint::new(start, Config::new(identity, vec![])).unwrap();
+        let ip = |last| Some(IpAddr::from([192, 0, 2, last]));
+        let begin = e.clock.read(start);
+        let mut taken = |ms, last| {
+            let now = begin + Duration::from_millis(ms);
+            (0..1000)
+                .filter(|_| e.handshake_allowed(now, ip(last)))
+                .count()
+        };
+        // A quarter of the 200 for one address, and what is left for the others.
+        assert_eq!(
+            [1, 2, 3, 4, 5].map(|last| taken(0, last)),
+            [50, 50, 50, 50, 0]
+        );
+        assert_eq!(taken(4, 5), 0);
+        assert_eq!(taken(100, 5), 20);
+        assert_eq!(taken(200, 1), 10);
+        assert_eq!(taken(5000, 1), 50);
+        assert_eq!(e.by_host.len(), 1, "quiet hosts are forgotten");
+
+        let now = begin + Duration::from_secs(9);
+        assert!(!Allowance(begin).take(now, 0));
+        let mut endless = Allowance(begin);
+        assert!((0..100_000).all(|_| endless.take(now, u32::MAX)));
+    }
+
+    /// How long client and server wait before they send their first message again if it is lost,
+    /// on a path of 10 ms. With `again` the handshake needed a second try.
+    fn first_repairs(again: bool) -> [time::Duration; 2] {
+        let ms = time::Duration::from_millis;
+        let channels = || vec![crate::ChannelConfig::reliable(1)];
+        let (c, s) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+        let (client, key) = (c.public(), s.public());
+        let mut now = time::Instant::now();
+        let mut server = Endpoint::new(now, Config::new(s, channels()).allow(client)).unwrap();
+        let mut client = Endpoint::new(now, Config::new(c, channels())).unwrap();
+        let mut out = [0; MAX_DATAGRAM];
+        let id = client.connect(now, addr(1), key).unwrap();
+        let (mut n, _) = client.poll_transmit(now, &mut out).unwrap();
+        if again {
+            assert!(client.poll_transmit(now, &mut [0; MAX_DATAGRAM]).is_none());
+            now = client.next_timeout().unwrap();
+            client.on_timeout(now, |_| panic!());
+            (n, _) = client.poll_transmit(now, &mut out).unwrap();
+        }
+        now += ms(5);
+        let mut init = out;
+        let n = server.receive(now, addr(2), &mut init[..n], &mut out, |_| {});
+        now += ms(5);
+        let mut response = out;
+        client.receive(now, addr(1), &mut response[..n.unwrap()], &mut out, |_| {});
+        // This tells the server that the client has the keys.
+        let (n, _) = client.poll_transmit(now, &mut out).unwrap();
+        let (mut confirm, mut met) = (out, None);
+        let arrival = now + ms(5);
+        server.receive(arrival, addr(2), &mut confirm[..n], &mut out, |e| {
+            if let Event::Connected { conn, .. } = e {
+                met = Some(conn);
+            }
+        });
+        let ends = [(&mut client, id, now), (&mut server, met.unwrap(), arrival)];
+        ends.map(|(end, id, now)| {
+            // All that leaves now is lost.
+            end.send(now, id, 1, b"first", &mut out).unwrap();
+            while end.poll_transmit(now, &mut out).is_some() {}
+            let mut at = now;
+            loop {
+                at = end.next_timeout().unwrap().max(at);
+                end.on_timeout(at, |_| panic!());
+                if end.poll_transmit(at, &mut out).is_some() {
+                    return at - now;
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn a_loss_right_after_the_handshake_does_not_wait_as_on_a_long_path() {
+        let quick = first_repairs(false);
+        assert!(quick.iter().all(|t| t.as_millis() < 90), "{quick:?}");
+        // Nobody knows which of two tries was answered, so the client expects a long path.
+        let careful = first_repairs(true)[0];
+        assert!(careful.as_millis() >= 300, "{careful:?}");
+    }
+
+    /// The server answers an early message before it has heard that the client has the keys.
+    /// That tells how long the way is, so the answer has to be repeated sooner.
+    #[test]
+    fn the_timer_moves_when_the_client_confirms() {
+        let ms = time::Duration::from_millis;
+        let channels = || vec![crate::ChannelConfig::reliable(1).early(true)];
+        let (c, s) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+        let (client, key) = (c.public(), s.public());
+        let mut now = time::Instant::now();
+        let mut server = Endpoint::new(now, Config::new(s, channels()).allow(client)).unwrap();
+        let mut client = Endpoint::new(now, Config::new(c, channels())).unwrap();
+        let mut out = [0; MAX_DATAGRAM];
+        let ask = Some((1, &b"ask"[..]));
+        client.connect_early(now, addr(1), key, None, ask).unwrap();
+        // The server first wants to know that the client gets what it sends.
+        let id = loop {
+            let mut init = [0; MAX_DATAGRAM];
+            let (n, _) = client.poll_transmit(now, &mut init).unwrap();
+            now += ms(5);
+            let mut met = None;
+            let n = server.receive(now, addr(2), &mut init[..n], &mut out, |e| {
+                if let Event::Connected { conn, .. } = e {
+                    met = Some(conn);
+                }
+            });
+            let (mut reply, n) = (out, n.unwrap());
+            if let Some(id) = met {
+                break id;
+            }
+            now += ms(5);
+            client.receive(now, addr(1), &mut reply[..n], &mut out, |_| {});
+        };
+        server.send(now, id, 1, b"answer", &mut out).unwrap();
+        while server.poll_transmit(now, &mut out).is_some() {}
+        now += ms(10);
+        // The first packet of the client also asks for an answer, and that is due so soon that a
+        // late timer does not show. It may get lost, and the next one may not ask.
+        server.confirm(server.clock.read(now), id, &mut |_| {});
+        let conn = &server.session_mut(id).unwrap().conn;
+        assert!(conn.recovery.in_flight() > 0, "nothing to repair");
+        assert!(conn.due() <= conn.next_timeout(), "the timer is late");
+    }
 
     #[test]
     fn sparse_retries_cross_blocks_and_survive_slot_reuse() {

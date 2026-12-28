@@ -62,8 +62,8 @@ this holds, and otherwise asks:
 
 * The INIT is an ordinary one. One with room for an early message always needs a cookie
   or a token.
-* It is one of the first `quick_handshakes_per_second` requests of this second, 50 by
-  default. They also count towards `handshakes_per_second`, so the total work has the
+* It is within `quick_handshakes_per_second`, 50 by default: so many at once after a quiet
+  second, and then one for every 20 ms. They also count towards `handshakes_per_second`, so the total work has the
   same bound as before. 0 turns this off.
 * Fewer than a quarter of `max_half_open` sessions, and of `max_sessions`, wait for
   clients that were answered this way.
@@ -187,6 +187,13 @@ negotiation is involved. A receiver tries the next epoch's key when a packet
 number calls for it, and moves on only if that packet authenticates. It keeps the
 previous key for 3 seconds for reordered packets.
 
+Every change costs a receiver several times what a packet does, so it takes only 64 in a
+row, and one more for each 10 ms that has passed. It drops a packet that would change
+keys sooner, before it derives anything. As after a loss, a later packet under the same keys
+does it, unless the peer has gone on to yet other keys meanwhile. Senders that keep to the
+rules above stay far below that: 64 changes by time are more than two hours of packets that
+all waited for the receiver, and nobody sends 2^20 packets in 10 ms.
+
 A jump leaves the replay window behind, so packets that it overtakes are dropped
 whatever their key. Repairs replace what is reliable or repaired. The acknowledgement
 of what arrived before the jump goes out as a frame of its own.
@@ -307,8 +314,8 @@ reconstructed. A sender can always use 32 bits.
   the first missing number. A message that starts within another one is a violation, at the
   latest when its turn comes.
 
-Both peers need identical channel settings, agreed out of band. `repair`, `max_age`,
-`priority` and `queue_bytes` only affect the sender. Nothing compares the settings when a session
+Both peers need identical channel settings, agreed out of band. `repair`, `prompt`,
+`max_age`, `priority` and `queue_bytes` only affect the sender. Nothing compares the settings when a session
 begins. A difference shows with the first message that it concerns, which is not delivered.
 A `window` larger than that of the peer may go unnoticed until something is lost.
 
@@ -434,6 +441,9 @@ Sums ride in packets that leave anyway if there is room. The sender chooses thei
   follow each such message, enough that less than 0.8 % need a retransmission. The first
   comes after a sixteenth of the round trip, 1 to 6 ms, the next after twice that. If no
   other packet leaves by then, the sum gets one of its own.
+* **For small unordered messages** of a channel with `ChannelConfig::prompt` the same as for
+  small reliable ones, for what is worth more the sooner it comes. Without it a lost message
+  whose retransmission is in time for `max_age` takes a round trip longer.
 
 ## Loss detection, congestion and pacing
 
@@ -456,23 +466,36 @@ initial window. It departs from it for interactive traffic on lossy links.
   70 %, with the growth rate matched to that of a sender that halves.
 * **Delay.** The window stops growing at 25 ms of queueing over the 10-second minimum RTT
   and drains a standing queue. For ten seconds after a message overtook less important
-  data that was waiting, the limit is 10 ms, because the message cannot overtake what is
+  data that was waiting, the limit is 6 ms, because the message cannot overtake what is
   in the network already. If more than half of the queue stays, and 12.5 ms at least,
   somebody else is filling it, and the sender stops yielding for ten seconds. Meanwhile it
   grows as CUBIC does (RFC 9438). If it was their queue that ended slow start less than ten
   seconds ago and the limit is 25 ms, slow start goes on once, until a loss. If the queue
   becomes 50 ms longer than what the others kept, it drains again, and gives that growth
   up if the addition was its own.
+* **Small messages next to bulk.** While that limit of 6 ms holds, a queue that stays after
+  one drain is not yet called somebody else's, because a line that gets slower meanwhile
+  looks the same. A second drain decides. A message of up to 300 bytes that overtakes less
+  important data may also leave up to three packets beyond a full window. This, the second
+  drain and the quicker rules in the next two points do not apply for 30 seconds after
+  somebody else's queue was found. Yielding more quickly would only make room for them, and
+  what is sent on top of a full queue gets lost.
 * **Room.** Where a queue of 10 ms or more was seen before, the next one will be noticed
   before anything is lost. There, after two round trips that filled the window and no
   queue, the window grows by one packet per round trip, then two, four and so on, up to an
   eighth. For 25 round trips after congestion it does so only up to what the path held
-  then.
+  then. While small messages overtake bulk, it begins after one round trip and with a 32nd
+  of the window.
 * **A slower line.** If for 50 ms less than 0.4 of the rate of the last two rounds
   arrives, behind a queue of more than 50 ms, the window becomes what arrives in the
   shortest round trip and 10 ms, provided that this halves it at least. It does not wait
   for the end of the round, which lasts as long as the queue. If the queue stays all the
-  same, it was somebody else's, and the window goes back to what it was.
+  same, it was somebody else's, and the window goes back to what it was. While small
+  messages overtake bulk, it looks every 20 ms, or every eight packets on a slow line. A
+  queue of more than 12 ms that grew by a fifth of the time since the last look is enough
+  then. The window becomes what arrives in the shortest round trip and 5 ms, provided that
+  this is a sixth less at least. The growth of the queue is what counts there, not how much
+  arrives: less also arrives when the sender itself holds back next to somebody else.
 * **Pacing** lets bursts of ten packets or 2 ms of data through. It does not apply
   while fewer than ten packets are in flight, so request and response traffic never
   waits for it. If bursts themselves cause loss, it tightens to two packets or 2 ms of data.
@@ -496,7 +519,7 @@ An authenticated peer can make the other side hold state. It is bounded per sess
 
 | State | Bound |
 | --- | --- |
-| Reassembly, per unreliable channel | Four times the largest message, rounded up to whole fragments, and 64 messages. The oldest is evicted |
+| Reassembly, per unreliable channel | Four times the largest message, rounded up to whole fragments, and 64 messages. The oldest is evicted. A new message is ignored while more than twice this has been set aside for others that did not pay for it, at 4 bytes for each that arrived |
 | Duplicate detection, per channel | One fixed window |
 | Reliable receive, per channel | `window` segments of up to 1400 bytes and one message |
 | Sent messages awaiting acknowledgement, per unreliable channel | `queue_bytes` and 4096 messages |
@@ -532,6 +555,7 @@ packet. Long-term private keys, the OS random source and both hosts are trusted.
 | Memory exhaustion | Caps on sessions, half-open sessions, channels, windows, queues and reassembly, listed above |
 | Misuse of repair | Parity rows, counts and lengths are checked before use. A finished message ignores further frames. Sums are limited in number, span and size, and only messages come out of them. Forged loss reports only make a sender spend its own bounded redundancy |
 | CPU exhaustion by handshake | A global rate limit, of which requests without a cookie get a part |
+| CPU exhaustion by changes of keys | A limit on how often a peer may change them |
 | Optimistic ACKs | Random skipped packet numbers |
 | Redirecting a session with copied packets | A new address must return a token before it receives anything else |
 | ICMP forgeries | Ignored; only the idle timeout ends a silent session |

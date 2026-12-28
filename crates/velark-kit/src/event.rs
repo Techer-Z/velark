@@ -12,8 +12,10 @@ use crate::{
 };
 use velark_native::{CloseReason, PublicKey};
 
+/// Something that happened, from `Node::next`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
+#[allow(missing_docs)] // The fields say what they are, and the variants the rest.
 pub enum Event {
     /// A peer proved that it owns `key` and speaks a version that we understand.
     Connected { peer: PeerId, key: PublicKey },
@@ -42,6 +44,7 @@ pub enum Event {
         member: MemberId,
         peer: Option<PeerId>,
     },
+    /// A member left, lost its session or was put out. `peer` is only known on the server.
     MemberLeft {
         room: Room,
         member: MemberId,
@@ -51,10 +54,11 @@ pub enum Event {
     /// reported like this, `Disconnected` says it.
     Removed { room: Room, code: u8 },
     /// Client only: we are in a room again that we were in when the session was lost, as
-    /// a new member. `was` is the id it had then. The old `Room` fails with `Gone`.
-    Rejoined { room: Room, was: RoomId },
-    /// Client only: the server did not let us back in, so the room is forgotten.
-    RejoinFailed { was: RoomId, error: JoinError },
+    /// a new member. `was` is the `Room::number` of the old one, which fails with `Gone`.
+    /// Ids are no help here: after two losses in a row two old rooms may have the same.
+    Rejoined { room: Room, was: u64 },
+    /// Client only: the server did not let us back in, so the room of this number is forgotten.
+    RejoinFailed { was: u64, error: JoinError },
     /// A value of a room changed. `None` means that the key was removed.
     State {
         room: Room,
@@ -78,7 +82,9 @@ pub enum Event {
         stream: StreamId,
         kind: StreamKind,
     },
-    /// A frame to play or show now. Clients only.
+    /// A frame to play or show now. On a server only of the kinds that `Room::hear` asked for,
+    /// as they come: voice did not pass a jitter buffer there. `MemberId::SERVER` marks a stream
+    /// of the server.
     Stream {
         room: Room,
         from: MemberId,
@@ -86,6 +92,7 @@ pub enum Event {
         kind: StreamKind,
         frame: Frame,
     },
+    /// The last event about this stream.
     StreamClosed {
         room: Room,
         from: MemberId,
@@ -210,7 +217,8 @@ pub enum Reason {
     Violation,
     /// More had to be sent than the peer took.
     Slow,
-    /// A newer session of the same key took its place.
+    /// A newer session of the same key took its place, see `Limits::sessions_per_key`. A client
+    /// that hears this does not connect again, or it would take the place of the next one.
     Replaced,
     /// The server stopped.
     Shutdown,
@@ -220,6 +228,7 @@ const VERSION: u16 = 0xff01;
 const VIOLATION: u16 = 0xff02;
 const SLOW: u16 = 0xff03;
 pub(crate) const SHUTDOWN: u16 = 0xff04;
+const REPLACED: u16 = 0xff05;
 
 impl Reason {
     /// What to tell the peer.
@@ -229,8 +238,9 @@ impl Reason {
             Self::Violation => VIOLATION,
             Self::Slow => SLOW,
             Self::Shutdown => SHUTDOWN,
+            Self::Replaced => REPLACED,
             Self::Remote(code) => code.into(),
-            Self::Local | Self::Lost | Self::Replaced => 0,
+            Self::Local | Self::Lost => 0,
         }
     }
     pub(crate) fn from_engine(reason: CloseReason) -> Self {
@@ -239,10 +249,12 @@ impl Reason {
             CloseReason::Peer(VERSION) => Self::Version,
             CloseReason::Peer(SLOW) => Self::Slow,
             CloseReason::Peer(SHUTDOWN) => Self::Shutdown,
+            CloseReason::Superseded | CloseReason::Peer(REPLACED) => Self::Replaced,
             CloseReason::Peer(code) => u8::try_from(code).map_or(Self::Violation, Self::Remote),
             CloseReason::Idle | CloseReason::HandshakeTimeout => Self::Lost,
             CloseReason::Protocol => Self::Violation,
-            CloseReason::Superseded => Self::Replaced,
+            // A reason that came after this was written.
+            _ => Self::Lost,
         }
     }
 }

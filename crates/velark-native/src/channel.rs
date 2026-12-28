@@ -5,8 +5,8 @@ use crate::{
     time::{Duration, Instant},
     unreliable::{Inbox, Outbox},
     wire::{
-        BASE_DATAGRAM, Data, HEADER, LOOSE_REST, LOOSE_START, MAX_FRAGMENT, MAX_SEGMENT, MIN_ACK,
-        Shard, TAG,
+        BASE_DATAGRAM, Data, HEADER, LOOSE_REST, LOOSE_START, MAX_FRAGMENT, MAX_SEGMENT, MAX_SMALL,
+        MIN_ACK, Shard, TAG,
     },
 };
 use std::collections::VecDeque;
@@ -23,6 +23,7 @@ const RETRY: Duration = Duration::from_millis(20);
 /// How a channel delivers messages.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
+#[non_exhaustive]
 pub enum Mode {
     /// Each message arrives at most once, in any order.
     Unordered = 1,
@@ -35,8 +36,11 @@ pub enum Mode {
 
 /// Both peers must configure the same channels. Undeclared channels are refused.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct ChannelConfig {
+    /// Its number, 0 to 255, which `send` and [`crate::Event::Message`] use.
     pub id: u8,
+    /// How it delivers.
     pub mode: Mode,
     /// Lower values leave first when several channels are waiting. Equal ones take turns.
     /// Messages that overtake others also make those build less of a queue in the network.
@@ -68,6 +72,12 @@ pub struct ChannelConfig {
     /// Protect messages against loss: retransmit unreliable ones while they are
     /// useful and add parity or sums when the path needs it.
     pub repair: bool,
+    /// Repair a lost unordered message at once and not only in time for `max_age`. See
+    /// [`ChannelConfig::prompt`]. Off by default.
+    pub prompt: bool,
+    /// How many packets in a row may leave without this channel while it waits, or 0 for any
+    /// number. See [`ChannelConfig::patience`]. 0 by default.
+    pub patience: u8,
 }
 impl ChannelConfig {
     fn new(id: u8, mode: Mode) -> Self {
@@ -83,37 +93,48 @@ impl ChannelConfig {
             ordered: true,
             early: false,
             repair: true,
+            prompt: false,
+            patience: 0,
         }
     }
+    /// A channel with [`Mode::Unordered`] and the default settings.
     pub fn unordered(id: u8) -> Self {
         Self::new(id, Mode::Unordered)
     }
+    /// A channel with [`Mode::Latest`] and the default settings.
     pub fn latest(id: u8) -> Self {
         Self::new(id, Mode::Latest)
     }
+    /// A channel with [`Mode::Reliable`] and the default settings.
     pub fn reliable(id: u8) -> Self {
         Self::new(id, Mode::Reliable)
     }
+    /// Set [`ChannelConfig::priority`](#structfield.priority), 128 by default. Lower leaves first.
     pub fn priority(mut self, priority: u8) -> Self {
         self.priority = priority;
         self
     }
+    /// Set [`ChannelConfig::max_message`](#structfield.max_message), 64 KiB by default.
     pub fn max_message(mut self, bytes: usize) -> Self {
         self.max_message = bytes;
         self
     }
+    /// Set [`ChannelConfig::queue_bytes`](#structfield.queue_bytes), 256 KiB by default.
     pub fn queue_bytes(mut self, bytes: usize) -> Self {
         self.queue_bytes = bytes;
         self
     }
+    /// Set [`ChannelConfig::max_age`](#structfield.max_age). Without it messages do not expire.
     pub fn max_age(mut self, age: std::time::Duration) -> Self {
         self.max_age = Some(age);
         self
     }
+    /// Set [`ChannelConfig::window`](#structfield.window), 128 by default.
     pub fn window(mut self, segments: usize) -> Self {
         self.window = segments;
         self
     }
+    /// Set [`ChannelConfig::accept`](#structfield.accept), by default no more than `window`.
     pub fn accept(mut self, segments: usize) -> Self {
         self.accept = segments;
         self
@@ -135,6 +156,28 @@ impl ChannelConfig {
     /// Turn protection against loss off or on. It is on by default.
     pub fn repair(mut self, on: bool) -> Self {
         self.repair = on;
+        self
+    }
+
+    /// For an unordered channel whose messages are worth more the sooner they arrive, such as
+    /// input and commands. Without this a lost one is only brought back in time for
+    /// `max_age`, which is all that voice in a buffer needs. With it small messages are
+    /// protected as those of a reliable channel are: once the path loses packets, a little
+    /// more is sent right after each, so that most losses cost milliseconds and not a round
+    /// trip. Only affects the sender. No effect on other channels.
+    pub fn prompt(mut self, on: bool) -> Self {
+        self.prompt = on;
+        self
+    }
+
+    /// Without this, channels of a lower [`priority`](#structfield.priority) value that always
+    /// have something to send keep this one waiting for as long as they do. With it, once
+    /// `packets` packets in a row had nothing of this channel although it was waiting, it goes
+    /// first in the next one. So it always gets at least about one packet in `packets + 1`,
+    /// and nothing changes for the others while the line has room for all. For what has to
+    /// arrive even if voice or video is more than the line can carry. Only affects the sender.
+    pub fn patience(mut self, packets: u8) -> Self {
+        self.patience = packets;
         self
     }
 
@@ -379,18 +422,20 @@ impl Channel {
             return;
         }
         let lifetime = Path::lifetime(self.cfg.max_age.map(Into::into));
-        let (useful, mut rate) = (path.horizon(lifetime), thinned.rate(lifetime, interval));
+        let useful = path.horizon(lifetime);
         let latest = (self.cfg.mode == Mode::Latest).then_some(self.cfg.id);
-        if latest.is_some() && rate > 0.0 {
+        let mut rate = match latest {
+            None => thinned.rate(lifetime, interval),
             // Only the packets until the next message can help.
-            rate = 1.0;
-        }
+            Some(_) => f32::from(u8::from(thinned.needs_sums(lifetime))),
+        };
         if few && rate > 0.0 {
             rate = rate.max(1.0);
         }
+        let prompt = self.cfg.prompt && self.cfg.mode == Mode::Unordered;
         self.cover = Cover {
-            // Too few packets leave in time to carry a sum.
-            prompts: match rate > 0.0 && useful < interval * 2 {
+            // Or if too few packets leave in time to carry a sum.
+            prompts: match (rate > 0.0 && useful < interval * 2) || prompt {
                 true => path.prompts(),
                 false => 0,
             },
@@ -445,6 +490,11 @@ impl Channel {
         fits.then_some((self.base + self.out.len() as u64) as u32)
     }
 
+    /// How many more packets full of a message a reliable queue takes, if its bytes allow.
+    pub fn packets_left(&self) -> usize {
+        (self.window + MAX_WAITING).saturating_sub(self.out.len())
+    }
+
     /// Returns false if a reliable queue has no room.
     pub fn enqueue(&mut self, now: Instant, payload: &[u8]) -> bool {
         if !self.reliable() {
@@ -482,6 +532,19 @@ impl Channel {
         };
     }
 
+    /// Whether the next message is small enough to leave although the window is full.
+    pub fn small_next(&self) -> bool {
+        if !self.reliable() {
+            return self.outbox.small_next();
+        }
+        let next = match self.lost {
+            0 => self.fresh,
+            _ => self.retry_from.saturating_sub(self.base) as usize,
+        };
+        self.out
+            .get(next)
+            .is_some_and(|s| s.data.len() <= MAX_SMALL)
+    }
     /// Offer the next frame to `write`, which returns false if it does not fit.
     /// `None` means nothing can be sent, `Some(None)` that the frame did not fit.
     pub fn next_frame(
@@ -849,6 +912,20 @@ impl Channel {
 mod tests {
     use super::*;
     use crate::sim::net::Rng;
+
+    #[test]
+    fn a_full_queue_is_foretold() {
+        let now = Instant::now();
+        let mut c = Channel::new(ChannelConfig::reliable(1).window(16));
+        assert!(c.enqueue(now, &vec![0; 5 * c.segment]));
+        let left = c.packets_left();
+        assert_eq!(left, 16 + MAX_WAITING - 5);
+        for n in (0..left).rev() {
+            assert!(c.enqueue(now, &[]));
+            assert_eq!(c.packets_left(), n);
+        }
+        assert!(!c.enqueue(now, &[]));
+    }
 
     /// Frames of a segment that was cut for a larger datagram, lost and acknowledged in
     /// every order, also while only its first half has been written.

@@ -23,6 +23,22 @@ echo "== C"
 ./echo.exe
 "${CC:-cc}" -std=c99 "${strict[@]}" "$crate/examples/room.c" "$library" -o room.exe
 ./room.exe
+"${CC:-cc}" -std=c99 "${strict[@]}" "$crate/examples/file.c" "$library" -o file.exe
+./file.exe
+"${CC:-cc}" -std=c99 "${strict[@]}" "$crate/examples/meet.c" "$library" -o meet.exe
+./meet.exe server 127.0.0.1:0 > server.txt & server=$!
+trap 'kill $server 2> /dev/null || true; wait; rm -rf "$work"' EXIT
+for _ in $(seq 100); do
+    grep -q '^key ' server.txt && break
+    sleep 0.1
+done
+at=$(sed -n 's/^at //p' server.txt | tr -d '\r') key=$(sed -n 's/^key //p' server.txt | tr -d '\r')
+./meet.exe client "$at" "$key" > first.txt & first=$!
+./meet.exe client "$at" "$key"
+wait $first
+kill $server
+cat first.txt
+grep -q '^DIRECT' first.txt
 
 echo "== C++"
 cat > header.cpp <<'CPP'

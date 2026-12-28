@@ -20,8 +20,13 @@ pub(crate) const PIPES: u32 = 4;
 pub(crate) const DATA: u32 = 8;
 /// It can be introduced to another client.
 pub(crate) const DIRECT: u32 = 32;
+/// Pipes from a server to its client may have `FAR` segments on the way, and grants to match.
+pub(crate) const FAR_PIPES: u32 = 64;
+/// It knows the channel for calls in any order.
+pub(crate) const LOOSE_CALLS: u32 = 128;
 /// Optional abilities, one bit each.
-const FEATURES: u32 = VIDEO_FEEDBACK | LONG_WAYS | PIPES | DATA | REJOINS | DIRECT;
+const FEATURES: u32 =
+    VIDEO_FEEDBACK | LONG_WAYS | PIPES | DATA | REJOINS | DIRECT | FAR_PIPES | LOOSE_CALLS;
 /// How long a session may last without agreement.
 pub(crate) const PATIENCE: Duration = Duration::from_secs(10);
 
@@ -42,7 +47,8 @@ pub struct Limits {
     pub sessions: usize,
     /// How long a session lasts without a word from the peer, held to 1 to 60 seconds.
     pub idle_timeout: Duration,
-    /// Sessions at the same time with one key.
+    /// Sessions at the same time with one key. One more ends the oldest, with
+    /// `Reason::Replaced`.
     pub sessions_per_key: usize,
     /// How many of the sessions may have keys that the server does not know. The
     /// application tells them from others by the key in `Event::Connected`. 0 admits none.
@@ -78,6 +84,7 @@ pub struct Limits {
     /// The lowest and the highest bit rate that is advised for a video stream, in bits a
     /// second.
     pub video_floor: u64,
+    /// See `video_floor`.
     pub video_ceiling: u64,
 }
 impl Default for Limits {
@@ -101,6 +108,21 @@ impl Default for Limits {
             reconnect: Duration::from_secs(300),
             video_floor: 100_000,
             video_ceiling: 8_000_000,
+        }
+    }
+}
+impl Limits {
+    /// The default for a server that anybody may connect to, up to `sessions` at the same time.
+    /// At most 8 of these come from one address: for more clients behind one router, or on one
+    /// computer, raise `strangers_per_address` too.
+    ///
+    /// Everybody has a key also then. Who may enter a room is decided for each
+    /// [`JoinRequest`](crate::JoinRequest).
+    pub fn anyone(sessions: usize) -> Self {
+        Self {
+            sessions,
+            strangers: sessions,
+            ..Self::default()
         }
     }
 }

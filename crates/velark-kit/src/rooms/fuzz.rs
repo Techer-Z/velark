@@ -5,7 +5,7 @@
 //! `FUZZ_COUNT` search further, as in `velark-native`.
 use super::*;
 use crate::{
-    Reason,
+    Hear, Reason, StreamKind,
     hub::Parts,
     sim::{Link, World},
     wire::Area,
@@ -101,11 +101,21 @@ fn run(seed: u64) -> [u64; 3] {
     });
     w.run(Duration::from_secs(2), |_| false);
     let mut asked: Vec<JoinRequest> = vec![];
-    let mut answers = vec![];
+    let (mut answers, mut own) = (vec![], vec![]);
     let [mut joined, mut cut, mut said] = [0; 3];
+    // Rooms that the application keeps, by name, and which one of its id each is.
+    let mut kept: BTreeMap<&str, (RoomId, u32)> = BTreeMap::new();
     let steps = 100 + d.below(500);
     for step in 0..steps {
         STEP.set(step);
+        // Each stays for 60 steps, with whoever comes. No dice here either, and not in all seeds.
+        if seed % 3 != 2 && step % 20 == 5 {
+            let name = NAMES[step / 20 % 3];
+            with(&mut w, 0, |p, out| match kept.remove(name) {
+                Some((id, _)) => p.close_room(id, 1, out).unwrap(),
+                None => drop(kept.insert(name, p.open_room(name).unwrap())),
+            });
+        }
         let client = 1 + d.below(3);
         // Mostly a room that there is. Their numbers are not used again.
         let open: Vec<RoomId> = with(&mut w, 0, |p, _| {
@@ -137,12 +147,42 @@ fn run(seed: u64) -> [u64; 3] {
                 let (peer, serial) = (ask.0.peer, ask.0.serial);
                 let ok = with(&mut w, 0, |p, out| p.rooms.accept(peer, serial, out));
                 joined += u64::from(ok.is_ok());
+                // Every other time the server listens and speaks as well. No dice, so that a
+                // seed that found something still does the same.
+                if let (&Ok(room), 0) = (&ok, seed % 2) {
+                    let now = w.now;
+                    with(&mut w, 0, |p, out| {
+                        let _ = p.streams.hear(
+                            room,
+                            StreamKind::Data,
+                            [Hear::Alone, Hear::Too][step % 2],
+                        );
+                        let _ = p.streams.hear(
+                            room,
+                            StreamKind::Voice,
+                            [Hear::Off, Hear::Alone][step % 2],
+                        );
+                        let _ = p.streams.hear(room, StreamKind::Video, Hear::Too);
+                        let to = (step % 2 == 0).then_some(member);
+                        for kind in [StreamKind::Data, StreamKind::Voice] {
+                            own.extend(p.streams.start(now, room, to, kind, out));
+                        }
+                    });
+                }
             }
             5 => {
                 let _ = with(&mut w, client, |p, out| p.rooms.send(room, &value, out));
             }
             6 => {
                 let _ = with(&mut w, 0, |p, out| p.rooms.send(room, &value, out));
+                let now = w.now;
+                for (slot, _, over, _) in &own {
+                    let meta = (step as u32, 0, None);
+                    let data = &value[..value.len().min(1000)];
+                    with(&mut w, 0, |p, out| {
+                        p.streams.push(now, *slot, over, meta, data, out)
+                    });
+                }
             }
             7 => {
                 let _ = with(&mut w, client, |p, out| p.rooms.leave(room, None, out));
@@ -151,7 +191,10 @@ fn run(seed: u64) -> [u64; 3] {
                 let _ = with(&mut w, 0, |p, out| p.rooms.kick(room, member, 1, out));
             }
             9 => {
-                let _ = with(&mut w, 0, |p, _| p.state.set(room, key, &value));
+                let _ = with(&mut w, 0, |p, _| match step % 2 {
+                    0 => p.state.set(room, key, &value),
+                    _ => p.state.set_for(room, key, &value, &[member]),
+                });
             }
             10 => {
                 let _ = with(&mut w, 0, |p, _| p.state.remove(room, key));
@@ -190,6 +233,20 @@ fn run(seed: u64) -> [u64; 3] {
             }
         }
         w.serve(0);
+        with(&mut w, 0, |p, _| {
+            for (name, &(id, era)) in &kept {
+                assert_eq!(p.rooms.server.names.get(*name), Some(&id));
+                assert_eq!(p.rooms.era(id), era);
+            }
+            // Nothing that a client does keeps any other.
+            for (id, room) in &p.rooms.server.rooms {
+                let ours = kept.values().any(|(kept, _)| kept == id);
+                assert_eq!(room.kept, ours);
+                assert!(ours || !room.members.is_empty());
+            }
+            let all: Vec<RoomId> = p.rooms.server.rooms.keys().copied().collect();
+            assert_eq!(p.state.rooms(), all);
+        });
         for event in std::mem::take(&mut w.nodes[0].events) {
             match event {
                 Event::JoinRequest(ask) => asked.push(ask),
@@ -210,6 +267,17 @@ fn run(seed: u64) -> [u64; 3] {
         w.nodes[3].events.clear();
     }
     // And it can still do what it came for.
+    // Joins without an answer count for the client, so the server has to answer them all.
+    w.run(Duration::from_secs(5), |_| false);
+    for event in std::mem::take(&mut w.nodes[0].events) {
+        if let Event::JoinRequest(ask) = event {
+            asked.push(ask);
+        }
+    }
+    for ask in asked {
+        let (peer, serial) = (ask.0.peer, ask.0.serial);
+        with(&mut w, 0, |p, out| p.rooms.drop_request(peer, serial, out));
+    }
     let joined_before: Vec<RoomId> = with(&mut w, 2, |p, _| {
         p.rooms.client.rooms.keys().copied().collect()
     });
