@@ -1597,22 +1597,31 @@ mod tests {
         let mut now = time::Instant::now();
         let mut server = Endpoint::new(now, Config::new(s, channels()).allow(client)).unwrap();
         let mut client = Endpoint::new(now, Config::new(c, channels())).unwrap();
-        let (mut init, mut out) = ([0; MAX_DATAGRAM], [0; MAX_DATAGRAM]);
+        let mut out = [0; MAX_DATAGRAM];
         let ask = Some((1, &b"ask"[..]));
         client.connect_early(now, addr(1), key, None, ask).unwrap();
-        let (n, _) = client.poll_transmit(now, &mut init).unwrap();
-        now += ms(5);
-        let mut met = None;
-        let n = server.receive(now, addr(2), &mut init[..n], &mut out, |e| {
-            if let Event::Connected { conn, .. } = e {
-                met = Some(conn);
+        // The server first wants to know that the client gets what it sends.
+        let (id, mut response, n) = loop {
+            let mut init = [0; MAX_DATAGRAM];
+            let (n, _) = client.poll_transmit(now, &mut init).unwrap();
+            now += ms(5);
+            let mut met = None;
+            let n = server.receive(now, addr(2), &mut init[..n], &mut out, |e| {
+                if let Event::Connected { conn, .. } = e {
+                    met = Some(conn);
+                }
+            });
+            let (mut reply, n) = (out, n.unwrap());
+            if let Some(id) = met {
+                break (id, reply, n);
             }
-        });
-        let (id, mut response) = (met.unwrap(), out);
+            now += ms(5);
+            client.receive(now, addr(1), &mut reply[..n], &mut out, |_| {});
+        };
         server.send(now, id, 1, b"answer", &mut out).unwrap();
         while server.poll_transmit(now, &mut out).is_some() {}
         now += ms(5);
-        client.receive(now, addr(1), &mut response[..n.unwrap()], &mut out, |_| {});
+        client.receive(now, addr(1), &mut response[..n], &mut out, |_| {});
         let mut confirm = [0; MAX_DATAGRAM];
         let (n, _) = client.poll_transmit(now, &mut confirm).unwrap();
         now += ms(5);
