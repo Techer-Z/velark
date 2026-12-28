@@ -1689,6 +1689,8 @@ mod tests {
             for _ in 0..=waiting {
                 stranger.send_to(&[7; 100], at).unwrap();
             }
+            // A Mac delivers them a moment later, even to itself.
+            tokio::time::sleep(Duration::from_millis(50)).await;
             let socket = driver.socket.as_mut().unwrap();
             soon(socket.recv(|_| {})).await.unwrap();
             driver.restless = false;
