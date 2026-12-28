@@ -2739,19 +2739,22 @@ mod tests {
         let me = room.me().await.unwrap();
         assert_ne!(old, me);
 
-        // Put the event at the front. On this thread the task cannot answer even the
-        // first request until select has cancelled the wait.
+        // Put the event at the front. While the driver is taken, not even the first request
+        // can be answered until select has cancelled the wait.
         let event = Event::Rejoined {
             room: room.clone(),
             was,
         };
         client.inbox.lock().retain(|_| false);
         client.inbox.push(vec![(None, event.clone())]);
+        let shared = client.handle.shared.upgrade().unwrap();
+        let taken = shared.driver.try_lock().unwrap();
         tokio::select! {
             biased;
             _ = group.next(&mut client) => panic!("opened without the node"),
             () = std::future::ready(()) => {}
         }
+        drop(taken);
         assert_eq!(soon(group.next(&mut client)).await.unwrap(), event);
         assert_eq!(group.room(), &room);
         let (member, streams) = group.current().unwrap();
