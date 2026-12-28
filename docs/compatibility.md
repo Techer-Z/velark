@@ -64,7 +64,7 @@ and links.
 | Linux x86_64, glibc | Tested | Tested and tried. glibc 2.28 or later |
 | Windows x86_64 | Tested | Tested and tried. Windows 10 or later |
 | macOS x86_64 | Tested | Tried. macOS 11 or later |
-| macOS arm64 | Built | Built. macOS 11 or later. The release tries it only if GitHub has such a Mac free |
+| macOS arm64 | Built | Tried once, on macOS 15. macOS 11 or later. A release tries it again only if GitHub has such a Mac free |
 | Linux arm64, glibc | Built | Tried. glibc 2.28 or later |
 | Android arm64 | Built | Built. Android 5.0 (API level 21) or later |
 | Android x86_64 | Built | Built. The same |

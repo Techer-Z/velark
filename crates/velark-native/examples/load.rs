@@ -596,7 +596,8 @@ fn tick(peers: usize, rounds: usize) -> Result<[f64; 2], Error> {
             for id in &ids {
                 s.queue(*id, 1, &[7; SMALL])?;
             }
-            s.flush().await?;
+            // `flush` may stop early to read, and nobody reads here.
+            s.flush_all().await?;
             let ours = begin.elapsed();
             for c in &mut clients {
                 let mut got = false;
