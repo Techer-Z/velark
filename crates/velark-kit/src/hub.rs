@@ -28,7 +28,7 @@ use velark_native::{CloseReason, ConnId, PublicKey, SendError, Stats};
 const MANY_ACTIONS: usize = 64;
 const MUCH_TO_SEND: usize = 64 << 10;
 /// One small batch can go on the caller's thread.
-const FEW_ACTIONS: usize = 16;
+const FEW_ACTIONS: usize = 4;
 const LITTLE_TO_SEND: usize = 16 << 10;
 
 /// Whether messages of these sizes are many, or large.
@@ -698,9 +698,10 @@ mod tests {
             }
             hub.little_to_send()
         };
-        assert!(fits(10u32, 64));
+        assert!(fits(4u32, 64));
+        assert!(!fits(10, 64));
         assert!(!fits(100, 64));
-        assert!(!fits(10, 4096));
+        assert!(!fits(3, 8192));
     }
 
     #[test]
