@@ -1133,6 +1133,8 @@ enum Other {
     Reno,
     /// A transfer on another session like ours.
     Ours,
+    /// The same with small messages of its own. It starts so many seconds later.
+    Twin(u32),
 }
 /// Bulk and 50 small messages a second on one session: the rate in Mbit/s, by how many
 /// ms the small ones are later than on an empty path, median and 99 %, and the rate of the
@@ -1146,14 +1148,17 @@ fn beside_bulk(link: Link, rate: Rate, other: Other, seed: u64) -> [f64; 4] {
     let sink = match other {
         Other::Cubic => Some(net.add_rival(true)),
         Other::Reno => Some(net.add_rival(false)),
-        Other::Ours => {
+        Other::Ours | Other::Twin(0) => {
             net.add_pair(&channels, seed + 100);
             None
         }
-        Other::Nobody => None,
+        Other::Nobody | Other::Twin(_) => None,
     };
     let theirs = |net: &Net| match (other, sink) {
-        (Other::Ours, _) => net.inbox[3].iter().map(|m| m.len).sum::<usize>() as f64,
+        (Other::Ours | Other::Twin(_), _) => {
+            let inbox = net.inbox.get(3).into_iter().flatten();
+            inbox.map(|m| m.len).sum::<usize>() as f64
+        }
         (_, sink) => sink.map_or(0.0, |s| net.sunk(s) as f64),
     };
     let mut walk = Rng(seed.wrapping_mul(0x2545_f491_4f6c_dd1d) | 1);
@@ -1164,7 +1169,17 @@ fn beside_bulk(link: Link, rate: Rate, other: Other, seed: u64) -> [f64; 4] {
         while net.send(0, 1, &numbered(i, 1100)) {
             i += 1;
         }
-        while matches!(other, Other::Ours) && net.send(2, 1, &numbered(j, 1100)) {
+        let theirs_runs = match other {
+            Other::Ours => true,
+            Other::Twin(late) => {
+                if late > 0 && step == late * 100 {
+                    net.add_pair(&channels, seed + 100);
+                }
+                step >= late * 100
+            }
+            _ => false,
+        };
+        while theirs_runs && net.send(2, 1, &numbered(j, 1100)) {
             j += 1;
         }
         match rate {
@@ -1182,6 +1197,9 @@ fn beside_bulk(link: Link, rate: Rate, other: Other, seed: u64) -> [f64; 4] {
         }
         if step % 2 == 0 {
             net.send(0, 2, &numbered(sent.len() as u32, 40));
+            if theirs_runs && matches!(other, Other::Twin(_)) {
+                net.send(2, 2, &numbered(sent.len() as u32, 40));
+            }
             sent.push(net.now);
         }
         net.run_for(10 * MS);
@@ -1204,11 +1222,11 @@ fn beside_bulk(link: Link, rate: Rate, other: Other, seed: u64) -> [f64; 4] {
     [mbit(bytes as f64), at(50), at(99), mbit(theirs)]
 }
 /// The mean over `SIM_SEEDS` seeds, 5 if it is not set. `skew` also makes the lines a little
-/// different.
-fn mean_beside_bulk(link: Link, rate: Rate, other: Other, skew: bool) -> [f64; 4] {
+/// different. Last comes what the one of the two got that got less, in each run.
+fn mean_beside_bulk(link: Link, rate: Rate, other: Other, skew: bool) -> [f64; 5] {
     let seeds = std::env::var("SIM_SEEDS").ok().and_then(|s| s.parse().ok());
     let seeds: u64 = seeds.unwrap_or(5);
-    let mut sums = [0.0; 4];
+    let mut sums = [0.0; 5];
     for seed in 1..=seeds {
         let scale = match skew {
             true => 0.95 + 0.0125 * (seed % 8) as f64,
@@ -1219,7 +1237,8 @@ fn mean_beside_bulk(link: Link, rate: Rate, other: Other, skew: bool) -> [f64; 4
             rate: rate_of_line,
             ..link
         };
-        let run = beside_bulk(link, rate, other, seed);
+        let [bulk, median, worst, theirs] = beside_bulk(link, rate, other, seed);
+        let run = [bulk, median, worst, theirs, bulk.min(theirs)];
         sums.iter_mut().zip(run).for_each(|(sum, x)| *sum += x);
     }
     sums.map(|sum| sum / seeds as f64)
@@ -1340,7 +1359,7 @@ fn report_beside_bulk() {
         }
     }
     print_rows(&rows, |name, &(link, rate)| {
-        let [bulk, median, worst, _] = mean_beside_bulk(link, rate, Other::Nobody, false);
+        let [bulk, median, worst, ..] = mean_beside_bulk(link, rate, Other::Nobody, false);
         format!("{name} {bulk:.1} | {median:.1} | {worst:.1} |")
     });
 }
@@ -1349,14 +1368,20 @@ fn report_beside_bulk() {
 #[ignore = "benchmark"]
 fn report_beside_bulk_and_others() {
     println!(
-        "| Mbit/s | RTT ms | queue ms | rate | other | bulk Mbit/s | it gets | median ms | 99 % ms |"
+        "| Mbit/s | RTT ms | queue ms | rate | other | bulk Mbit/s | it gets | median ms | 99 % ms | the lesser |"
     );
-    println!("|--:|--:|--:|---|---|--:|--:|--:|--:|");
+    println!("|--:|--:|--:|---|---|--:|--:|--:|--:|--:|");
     let mut rows = vec![];
     for (mbit, rtt) in [(50.0, 40), (20.0, 20), (20.0, 80), (50.0, 100), (10.0, 40)] {
         for queue in [30, 100, 300] {
             for rate in [Rate::Steady, Rate::Swing(1000)] {
-                for other in [Other::Cubic, Other::Reno, Other::Ours] {
+                for other in [
+                    Other::Cubic,
+                    Other::Reno,
+                    Other::Ours,
+                    Other::Twin(0),
+                    Other::Twin(3),
+                ] {
                     let link = Link {
                         rate: Some(mbit / 8.0 * 1e6),
                         queue: queue * MS,
@@ -1369,8 +1394,8 @@ fn report_beside_bulk_and_others() {
         }
     }
     print_rows(&rows, |name, &(link, rate, other)| {
-        let [bulk, median, worst, theirs] = mean_beside_bulk(link, rate, other, true);
-        format!("{name} {bulk:.1} | {theirs:.1} | {median:.1} | {worst:.1} |")
+        let [bulk, median, worst, theirs, less] = mean_beside_bulk(link, rate, other, true);
+        format!("{name} {bulk:.1} | {theirs:.1} | {median:.1} | {worst:.1} | {less:.1} |")
     });
 }
 
