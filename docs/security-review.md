@@ -28,6 +28,8 @@ The review of December 2026 covered `velark-native`, `velark-sys`, `velark-kit`,
 | Lies in the local network about the router | Read | They can prevent a forward or give a wrong address. The address is only where to try, and the keys decide who is there |
 | The wrappers of `velark-c` for C# and Python | Read | No fault found. They check the length of keys and tokens, and copy what the library lends them |
 
+Much of the code that a stranger or a member can reach was then read a second time, with the results above at hand. In `velark-native` that was the handshake, X25519, ChaCha20-Poly1305, packet keys, the replay window, cookies and tokens, address changes, frames, reassembly and repairs. In `velark-kit` it was what arrives for calls, pipes, introductions and rooms, and what a server accepts for state. In `velark-sys` it was AES but for the widest path on x86, random numbers, erasing and the network calls, both for Linux only. That found the cost of repairs below and nothing else. Not part of it were BLAKE2s, SHA-256, recovery and congestion control, reliable channels, streams, how a client takes in state, `velark-c`, `velark-portmap` and the code for other systems.
+
 ## What was found and fixed
 
 All of them took an established session, so a key that the other side admits, or a server that lets strangers in. Nothing had been released with any of them.
@@ -69,4 +71,12 @@ These vectors found no fault. A comment that claimed the self test of RFC 7693 f
 
 ## Before a real audit
 
-The [protocol](../crates/velark-native/docs/protocol.md) has the threat model and the limits. An auditor should begin with `noise.rs` and `handshake.rs`, then `crypto.rs`, `endpoint.rs` and the unsafe code in `velark-sys`.
+The [protocol](../crates/velark-native/docs/protocol.md) has the threat model and the limits. An auditor should begin with these files of `velark-native`, in this order:
+
+1. `noise.rs` and the folder `noise`: the handshake and its ciphers.
+2. `handshake.rs`: its packets, cookies, tokens and early messages.
+3. `crypto.rs` and `replay.rs`: packet keys, their changes, and numbers.
+4. `endpoint.rs`, from `receive_at` to `on_init`: what happens before a packet is known to be real.
+5. `wire.rs`, `shield.rs` and `unreliable.rs`: what a peer with a key can send.
+
+Then the unsafe code in `velark-sys`.
