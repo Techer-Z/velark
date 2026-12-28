@@ -191,7 +191,8 @@ async fn main() -> Result<(), Error> {
     }
 }
 
-#[cfg(test)]
+// It reads the processor time from /proc.
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
 
