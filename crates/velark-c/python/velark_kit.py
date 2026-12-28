@@ -67,6 +67,7 @@ def _declare():
         ("node_local_address", any_, any_, size), ("node_allow", any_, text),
         ("node_revoke", any_, text, u32), ("node_disconnect", any_, u64, u32),
         ("node_join", any_, text, size, text, size, out32),
+        ("node_open_room", any_, text, size, out64), ("room_close", any_, u64, u32),
         ("node_admit", any_, u32, out64, out32), ("node_turn_away", any_, u32, u32),
         ("room_send", any_, u64, text, size), ("room_send_to", any_, u64, u32, u32, text, size),
         ("room_send_to_others", any_, u64, u32, text, size), ("room_kick", any_, u64, u32, u32),
@@ -218,6 +219,17 @@ class Node:
         self._do(_lib.velark_node_decline, request)
 
     # ---- rooms ----
+
+    def open_room(self, name):
+        """Server: the room of this name, which is made if there is none. It stays when its last
+        member leaves, with its state, until `close_room`. Clients still ask to join it."""
+        name, room = name.encode(), c.c_uint64()
+        self._do(_lib.velark_node_open_room, name, len(name), room)
+        return room.value
+
+    def close_room(self, room, code=0):
+        """Server: put everybody out, and end the room with its state."""
+        self._do(_lib.velark_room_close, room, code)
 
     def join(self, name, ticket=b""):
         """Returns the `request` that JOINED or JOIN_FAILED will have."""

@@ -187,11 +187,16 @@ int32_t velark_node_decline(velark_node *node, uint32_t request);
 
 /* ---- rooms ---- */
 
+/* Server, asks: the room of this name, which is made if there is none. From now on it stays when its
+ * last member leaves, with its state and your streams, until velark_room_close. So its values can be
+ * set once, before anybody is there. Clients still ask to join it. */
+int32_t velark_node_open_room(velark_node *node, const void *name, size_t name_len, uint64_t *room);
 /* Client: ask to join a room by name, of up to 64 bytes, with a ticket of up to 1024 for the
  * server to judge. VELARK_KIT_JOINED or VELARK_KIT_JOIN_FAILED follows with this `request`. */
 int32_t velark_node_join(velark_node *node, const void *name, size_t name_len, const void *ticket,
                          size_t ticket_len, uint32_t *request);
-/* Server, asks: answer a VELARK_KIT_JOIN_REQUEST. The first one in makes the room. */
+/* Server, asks: answer a VELARK_KIT_JOIN_REQUEST. Makes the room if there is none of this name, and
+ * such a room ends when its last member leaves. See velark_node_open_room for one that stays. */
 int32_t velark_node_admit(velark_node *node, uint32_t request, uint64_t *room, uint32_t *member);
 /* Server, queued: keep it out and tell it `code`, 0 to 255. */
 int32_t velark_node_turn_away(velark_node *node, uint32_t request, uint32_t code);
@@ -208,6 +213,9 @@ int32_t velark_room_send_to_others(velark_node *node, uint64_t room, uint32_t fr
                                    const void *data, size_t len);
 /* Server, queued: put a member out and tell it `code`, 0 to 255. */
 int32_t velark_room_kick(velark_node *node, uint64_t room, uint32_t member, uint32_t code);
+/* Server, asks: put everybody out, tell them `code`, 0 to 255, and end the room with its state and
+ * your streams to it. For any room, also one that nobody made to stay. */
+int32_t velark_room_close(velark_node *node, uint64_t room, uint32_t code);
 /* Client, asks. No event of the room comes after this. */
 int32_t velark_room_leave(velark_node *node, uint64_t room);
 /* Asks: who is in the room, ourselves included. Writes up to `capacity` numbers and returns how
@@ -246,7 +254,7 @@ int32_t velark_room_open_stream(velark_node *node, uint64_t room, uint32_t kind,
 int32_t velark_room_open_stream_to(velark_node *node, uint64_t room, uint32_t member, uint32_t kind,
                                    uint32_t *stream);
 /* Server, asks: get what members send in streams of this kind as VELARK_KIT_STREAM. `hear` is a
- * VELARK_HEAR_*. Off again once the room has ended with its last member. */
+ * VELARK_HEAR_*. Off again once the room has ended. */
 int32_t velark_room_hear(velark_node *node, uint64_t room, uint32_t kind, uint32_t hear);
 /* Server, queued: choose who hears all streams of a member, also those it opens later, for example
  * the players near it. `route` is a VELARK_ROUTE_*, and only one of them looks at the `count`

@@ -74,6 +74,7 @@ static class TestKit
         using (Node a = Client(server, host), b = Client(server, host))
         {
             Rooms(server, a, b);
+            RoomThatStays(server, a);
             Calls(server, a);
             Pipes(server, a);
             Meeting(server, a, b);
@@ -170,6 +171,31 @@ static class TestKit
         Test.Must(Wait(server, NodeEventKind.MemberLeft).Member == whoB, "b left");
         server.Kick(room, whoA, 9);
         Test.Must(Wait(a, NodeEventKind.Removed).Code == 9, "a was put out");
+    }
+
+    static void RoomThatStays(Node server, Node client)
+    {
+        ulong room = server.OpenRoom("hall \u00e9"), there;
+        uint member;
+        Test.Must(server.OpenRoom("hall \u00e9") == room, "the same room");
+        foreach (string value in new[] { "red", "blue" })
+        {
+            server.Set(room, 70, Bytes(value)); // while nobody is there
+            Test.Must(server.Members(room).Length == 0, "nobody is there");
+            Test.Must(Enter(server, client, out there, out member) == room, "it stayed");
+            NodeEvent state = Wait(client, NodeEventKind.State);
+            while (state.Item != 70) state = Wait(client, NodeEventKind.State);
+            Test.Must(Text(state) == value, "its state stayed: " + value);
+            client.Leave(there);
+            while (Wait(server, NodeEventKind.MemberLeft).Room != room) { }
+        }
+        Enter(server, client, out there, out member);
+        server.CloseRoom(room, 9);
+        NodeEvent removed = Wait(client, NodeEventKind.Removed);
+        Test.Must(removed.Room == there && removed.Code == 9, "put out");
+        Test.Must(Test.Fails(delegate { server.CloseRoom(room); }) == Error.Gone, "closed before");
+        Test.Must(Test.Fails(delegate { client.OpenRoom("hall"); }) == Error.WrongRole, "not for clients");
+        Test.Must(server.OpenRoom("hall \u00e9") != room, "another room");
     }
 
     static void Calls(Node server, Node client)

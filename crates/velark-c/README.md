@@ -88,6 +88,9 @@ cargo build --release -p velark-c --features kit
 * The way through that thread costs little: a call and its answer take 74 µs (median, 163 µs p99)
   between two nodes on one Windows PC over loopback, and `velark_node_next` without an event 0.2 µs.
 
+A room ends when its last member leaves. One that `velark_node_open_room` made stays with its state
+until `velark_room_close`.
+
 A server that decides what happens calls `velark_room_hear` to get what clients send in streams,
 and `velark_room_open_stream_to` to tell each of them something else. Both are explained in
 [the kit](../velark-kit/README.md#a-server-that-decides).
