@@ -4,7 +4,7 @@ Velark is an encrypted real-time network library for Rust, C, C++, C# and Python
 
 Each kind of data gets the delivery it needs. A player position only matters while it is the newest. Voice is useful in time or not at all. A button press must arrive, in order. None of them waits for another.
 
-> **Experimental.** Nobody independent has audited it, and all cryptography in it is our own code. It has never been tested on a real network, only on loopback, in simulation and between Linux network namespaces. Do not use it for anything sensitive yet. [What stays the same](docs/compatibility.md) between versions, and where it runs.
+> **Experimental.** Nobody independent has audited it, and all cryptography in it is our own code. It has hardly been tested on a real network: [two short runs](crates/velark-probe/README.md#first-results) between one phone and one server. Everything else ran on loopback, in simulation or between Linux network namespaces. Do not use it for anything sensitive yet. [What stays the same](docs/compatibility.md) between versions, and where it runs.
 
 ## Which part you need
 

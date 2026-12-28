@@ -5,8 +5,9 @@ What changes for people who use Velark. What stays the same between versions is 
 
 ## 0.1.0 (not released yet)
 
-The first release. It is **experimental**: nobody independent has audited it, and it has never been
-tested on a real network, only on loopback, in simulation and between Linux network namespaces.
+The first release. It is **experimental**: nobody independent has audited it, and on a real network
+there were only [two short runs](crates/velark-probe/README.md#first-results) between one phone and
+one server. Everything else ran on loopback, in simulation or between Linux network namespaces.
 
 ### Rooms, state, calls and streams: `velark-kit`
 

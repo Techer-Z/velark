@@ -349,7 +349,7 @@ A program that has nothing to draw waits in `poll` with a time limit and is woke
 
 ## What to expect
 
-It has the limits of the engine: experimental, unaudited, and never tested on a real network.
+It has the limits of the engine: experimental, unaudited, and hardly tested on a real network. The rooms, calls and streams here never were.
 
 One server uses one thread. This is what it carried over loopback, with everybody talking in rooms of 8, a call a second from each client, and 20 changing values per room. "Before" is the same code without collecting what a busy server has for one client into shared datagrams ([#213](https://github.com/YVL113/velark/pull/213)). Medians of five runs each:
 
