@@ -62,8 +62,8 @@ this holds, and otherwise asks:
 
 * The INIT is an ordinary one. One with room for an early message always needs a cookie
   or a token.
-* It is one of the first `quick_handshakes_per_second` requests of this second, 50 by
-  default. They also count towards `handshakes_per_second`, so the total work has the
+* It is within `quick_handshakes_per_second`, 50 by default: so many at once after a quiet
+  second, and then one for every 20 ms. They also count towards `handshakes_per_second`, so the total work has the
   same bound as before. 0 turns this off.
 * Fewer than a quarter of `max_half_open` sessions, and of `max_sessions`, wait for
   clients that were answered this way.
