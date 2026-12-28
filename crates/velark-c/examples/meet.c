@@ -45,6 +45,7 @@ static int serve(const char *local) {
     velark_kit_event event;
     uint64_t waiting = 0;
     char address[64];
+    int32_t result;
     int i, somebody = 0;
 
     check(velark_key_generate(secret, key));
@@ -62,10 +63,17 @@ static int serve(const char *local) {
             continue;
         switch (event.kind) {
         case VELARK_KIT_CONNECTED:
-            if (somebody)
-                check(velark_node_introduce(node, waiting, event.peer));
+            if (somebody) {
+                result = velark_node_introduce(node, waiting, event.peer);
+                if (result >= 0) {
+                    somebody = 0;
+                    break;
+                }
+                /* Such as when the first one has just left. Then this one waits. */
+                say(velark_error_text(result));
+            }
             waiting = event.peer;
-            somebody = !somebody;
+            somebody = 1;
             break;
         case VELARK_KIT_DISCONNECTED:
             if (event.peer == waiting)
