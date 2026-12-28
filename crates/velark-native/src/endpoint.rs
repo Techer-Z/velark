@@ -1601,7 +1601,7 @@ mod tests {
         let ask = Some((1, &b"ask"[..]));
         client.connect_early(now, addr(1), key, None, ask).unwrap();
         // The server first wants to know that the client gets what it sends.
-        let (id, mut response, n) = loop {
+        let id = loop {
             let mut init = [0; MAX_DATAGRAM];
             let (n, _) = client.poll_transmit(now, &mut init).unwrap();
             now += ms(5);
@@ -1613,27 +1613,20 @@ mod tests {
             });
             let (mut reply, n) = (out, n.unwrap());
             if let Some(id) = met {
-                break (id, reply, n);
+                break id;
             }
             now += ms(5);
             client.receive(now, addr(1), &mut reply[..n], &mut out, |_| {});
         };
         server.send(now, id, 1, b"answer", &mut out).unwrap();
         while server.poll_transmit(now, &mut out).is_some() {}
-        now += ms(5);
-        client.receive(now, addr(1), &mut response[..n], &mut out, |_| {});
-        let mut confirm = [0; MAX_DATAGRAM];
-        let (n, _) = client.poll_transmit(now, &mut confirm).unwrap();
-        now += ms(5);
-        server.receive(now, addr(2), &mut confirm[..n], &mut out, |_| {});
-        let s = server.session_mut(id).unwrap();
-        assert!(s.half_open.is_none(), "not confirmed");
-        let repair = s
-            .conn
-            .recovery
-            .deadline()
-            .expect("the answer is on its way");
-        assert!(server.due[id.index()] <= repair, "the timer is late");
+        now += ms(10);
+        // The first packet of the client also asks for an answer, and that is due so soon that a
+        // late timer does not show. It may get lost, and the next one may not ask.
+        server.confirm(server.clock.read(now), id, &mut |_| {});
+        let conn = &server.session_mut(id).unwrap().conn;
+        assert!(conn.recovery.in_flight() > 0, "nothing to repair");
+        assert!(conn.due() <= conn.next_timeout(), "the timer is late");
     }
 
     #[test]
