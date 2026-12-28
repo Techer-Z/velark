@@ -308,6 +308,40 @@ let guest = Node::connect(invite.addr, invite.key, me, Limits::default()).await?
 # }
 ```
 
+## Threads, and the lowest latency
+
+To wake a sleeping thread often takes longer than all the work on a message. So it matters who has to be woken:
+
+| | There and back wakes |
+|---|---|
+| `Polled`, or a node in a Tokio runtime of the kind `current_thread` | the thread of each end, once |
+| A node in a runtime with workers, used from a thread outside of them | also a worker at each end, for what is sent and for what arrives |
+
+`Polled` is for programs with a loop of their own, such as games. It needs no async runtime, and nothing runs between two calls of `poll`:
+
+```rust,no_run
+use std::time::Duration;
+use velark_kit::{Event, Identity, Limits, Node, Polled, PublicKey};
+
+# fn draw() {}
+# fn example(me: Identity, server: PublicKey) -> Result<(), Box<dyn std::error::Error>> {
+let at = "192.0.2.1:7000".parse()?;
+let mut game = Polled::new(Node::connect(at, server, me, Limits::default()))?;
+let joining = game.join("lobby", b"");
+let lobby = game.run(joining)?;
+loop {
+    while let Some(event) = game.poll(Duration::ZERO)? {
+        if let Event::Message { body, .. } = event {
+            game.run(lobby.send(&body))?;
+        }
+    }
+    draw();
+}
+# }
+```
+
+A program that has nothing to draw waits in `poll` with a time limit and is woken by the network. `cargo run --release -p velark-kit --example latency` compares the ways on your machine.
+
 ## What to expect
 
 It has the limits of the engine: experimental, unaudited, and never tested on a real network.
@@ -338,6 +372,7 @@ So 384 clients were fine and 512 are too many. The machine was a desktop PC with
 | `hub.rs` | Sessions, the hello, and handing messages to the parts. No I/O and no clock |
 | `handle.rs` | `Handle`, which runs code in the task of the node, and `Room`, to which every part adds its own methods |
 | `node.rs` | Runs the hub over a socket in one Tokio task |
+| `polled.rs` | `Polled`, a node that the loop of the application runs |
 | `sim.rs` | Runs several hubs over a simulated network that loses and reorders. For tests |
 | `rooms.rs` | Joining, leaving, and messages to everyone in a room |
 | `calls.rs` | Requests with an answer, which run at most once |
