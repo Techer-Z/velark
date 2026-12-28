@@ -9,7 +9,7 @@
 //! segment of at most [`MAX_SMALL`] bytes, in order, up to [`MAX_COVERED`] bytes together.
 //! This is not cryptography. Both the sums and the packets were authenticated.
 use crate::{
-    fec::{INVERSE, mul},
+    fec::{INVERSE, Sum, mul, xor},
     time::{Duration, Instant},
     wire::{Ack, F_REPAIR, MAX_COVERED, MAX_SUM, Repair, Writer},
 };
@@ -37,33 +37,35 @@ const SPARE: usize = 16;
 fn factor(row: u8, pn: u64) -> u8 {
     INVERSE[usize::from((0x80 | row) ^ (pn as u8 & 0x7f))]
 }
-/// Products of every factor with the low and the high half of a byte.
-static PRODUCTS: [[u8; 32]; 256] = {
-    let mut table = [[0; 32]; 256];
-    let mut i = 0;
-    while i < 256 * 16 {
-        let (factor, half) = (i / 16, i % 16);
-        table[factor][half] = mul(factor as u8, half as u8);
-        table[factor][16 + half] = mul(factor as u8, (half as u8) << 4);
-        i += 1;
+/// `x` times the factor whose bits are given as masks. Every byte takes the same steps, so the
+/// compiler can do many at once, which a table does not allow.
+#[inline(always)]
+fn times(mut x: u8, bits: &[u8; 8]) -> u8 {
+    let mut product = 0;
+    for bit in bits {
+        product ^= x & bit;
+        x = (x << 1) ^ ((x >> 7).wrapping_neg() & 0x1d);
     }
-    table
-};
-fn add_times(out: &mut [u8], factor: u8, input: &[u8]) {
-    let (low, high) = PRODUCTS[usize::from(factor)].split_at(16);
+    product
+}
+fn masks(factor: u8) -> [u8; 8] {
+    std::array::from_fn(|i| (factor >> i & 1).wrapping_neg())
+}
+fn add_times(out: &mut [u8], bits: &[u8; 8], input: &[u8]) {
     for (o, i) in out.iter_mut().zip(input) {
-        *o ^= low[usize::from(i & 15)] ^ high[usize::from(i >> 4)];
+        *o ^= times(*i, bits);
     }
 }
-/// Add `input` times `factor` to `out`, which grows to hold it.
-fn add_scaled(out: &mut Vec<u8>, factor: u8, input: &[u8]) {
+fn scale(data: &mut [u8], factor: u8) {
+    let bits = masks(factor);
+    data.iter_mut().for_each(|b| *b = times(*b, &bits));
+}
+/// Add `input` times a factor, given as masks, to `out`, which grows to hold it.
+fn add_scaled(out: &mut Vec<u8>, bits: &[u8; 8], input: &[u8]) {
     if out.len() < input.len() {
         out.resize(input.len(), 0);
     }
-    add_times(out, factor, input);
-}
-fn scale(data: &mut [u8], factor: u8) {
-    data.iter_mut().for_each(|b| *b = mul(factor, *b));
+    add_times(out, bits, input);
 }
 
 /// What a channel wants for its small messages on the present path.
@@ -332,26 +334,63 @@ impl Shield {
         self.row = (self.row + 1) & 0x7f;
         Repair::write_head(self.row, back, mask, len, w);
         let start = w.at;
-        w.buf[start..start + len].fill(0);
+        let mut sum = Frames::new();
         for s in self.kept.iter().filter(within) {
-            let factor = factor(self.row, s.pn);
-            let out = &mut w.buf[start..start + len];
-            add_source(out, factor, &s.data);
+            sum.add(factor(self.row, s.pn), &s.data);
         }
+        sum.write(&mut w.buf[start..start + len]);
         w.at += len;
         Some(newest)
     }
 }
+#[cfg(test)]
 /// Add the frames of one packet, preceded by their length.
 fn add_source(out: &mut [u8], factor: u8, data: &[u8]) {
     let [a, b] = (data.len() as u16).to_be_bytes();
     out[0] ^= mul(factor, a);
     out[1] ^= mul(factor, b);
-    add_times(&mut out[2..], factor, data);
+    add_times(&mut out[2..], &masks(factor), data);
 }
 
-/// A sum with what is known taken out: factors of the packets still missing, the first of
-/// which is 1, and the rest of the sum.
+/// Frames of several packets times their factors, each preceded by its length. Costs little
+/// more for many packets than for one.
+struct Frames {
+    len: [u8; 2],
+    data: Sum<MAX_COVERED>,
+    longest: usize,
+}
+impl Frames {
+    fn new() -> Self {
+        Self {
+            len: [0; 2],
+            data: Sum::new(),
+            longest: 0,
+        }
+    }
+    fn add(&mut self, factor: u8, data: &[u8]) {
+        let len = (data.len() as u16).to_be_bytes();
+        add_times(&mut self.len, &masks(factor), &len);
+        self.data.add(factor, data);
+        self.longest = self.longest.max(data.len());
+    }
+    /// Add all of it to `out`, which grows to hold it.
+    fn add_to(&self, out: &mut Vec<u8>) {
+        let mut all = [0; MAX_SUM];
+        let all = &mut all[..2 + self.longest];
+        self.write(all);
+        out.resize(out.len().max(all.len()), 0);
+        xor(out, all);
+    }
+    /// Write to `out`, which has room for the longest.
+    fn write(&self, out: &mut [u8]) {
+        let (len, data) = out.split_at_mut(2);
+        len.copy_from_slice(&self.len);
+        self.data.finish(data);
+    }
+}
+
+/// A sum with what is known taken out: factors of the packets still missing, newest first, of
+/// which the first is 1, and the rest of the sum.
 struct Row {
     terms: Vec<(u64, u8)>,
     data: Vec<u8>,
@@ -361,21 +400,37 @@ impl Row {
         let term = self.terms.iter().find(|t| t.0 == pn);
         term.map_or(0, |t| t.1)
     }
-    /// Subtract `other` as often as it takes to remove packet `pn`.
-    fn eliminate(&mut self, pn: u64, other: &Row) {
-        let times = mul(self.factor(pn), INVERSE[usize::from(other.factor(pn))]);
-        if times == 0 {
+    /// Subtract `other` as often as it takes to remove packet `pn`. Both are in order, so one
+    /// pass does it. `spare` is any vector, whose room the next call can use again.
+    fn eliminate(&mut self, pn: u64, other: &Row, spare: &mut Vec<(u64, u8)>) {
+        let factor = self.factor(pn);
+        if factor == 0 {
             return;
         }
-        for (pn, factor) in &other.terms {
-            let add = mul(times, *factor);
-            match self.terms.iter_mut().find(|t| t.0 == *pn) {
-                Some(t) => t.1 ^= add,
-                None => self.terms.push((*pn, add)),
+        let bits = masks(mul(factor, INVERSE[usize::from(other.factor(pn))]));
+        spare.clear();
+        let mut mine = &self.terms[..];
+        for &(pn, factor) in &other.terms {
+            while let [t, rest @ ..] = mine
+                && t.0 > pn
+            {
+                spare.push(*t);
+                mine = rest;
+            }
+            let mut sum = times(factor, &bits);
+            if let [t, rest @ ..] = mine
+                && t.0 == pn
+            {
+                sum ^= t.1;
+                mine = rest;
+            }
+            if sum != 0 {
+                spare.push((pn, sum));
             }
         }
-        self.terms.retain(|t| t.1 != 0);
-        add_scaled(&mut self.data, times, &other.data);
+        spare.extend_from_slice(mine);
+        std::mem::swap(&mut self.terms, spare);
+        add_scaled(&mut self.data, &bits, &other.data);
     }
 }
 
@@ -485,20 +540,25 @@ impl Rebuild {
     }
     /// Take what is known out of a row and add it, unless it says nothing new.
     fn add(&mut self, mut row: Row) {
+        let mut spare = Vec::with_capacity(MAX_TERMS);
         let mut terms = std::mem::take(&mut row.terms);
+        let mut known = Frames::new();
         terms.retain(|(pn, factor)| match self.find(*pn) {
             None => true,
             Some(data) => {
-                let len = row.data.len().max(2 + data.len());
-                row.data.resize(len, 0);
-                add_source(&mut row.data, *factor, data);
+                known.add(*factor, data);
                 false
             }
         });
+        if known.longest > 0 || known.len != [0; 2] {
+            known.add_to(&mut row.data);
+        }
         row.terms = terms;
         for other in &self.rows {
-            row.eliminate(other.terms[0].0, other);
+            row.eliminate(other.terms[0].0, other, &mut spare);
         }
+        // The newest one leads, so what a row gains from another is never ahead of its first.
+        debug_assert!(row.terms.is_sorted_by(|a, b| a.0 > b.0));
         let Some(&(pivot, first)) = row.terms.first() else {
             return;
         };
@@ -507,11 +567,12 @@ impl Rebuild {
         }
         let inverse = INVERSE[usize::from(first)];
         scale(&mut row.data, inverse);
+        let bits = masks(inverse);
         for t in &mut row.terms {
-            t.1 = mul(t.1, inverse);
+            t.1 = times(t.1, &bits);
         }
         for other in &mut self.rows {
-            other.eliminate(pivot, &row);
+            other.eliminate(pivot, &row, &mut spare);
         }
         self.rows.retain(|r| r.terms.len() <= MAX_TERMS);
         if self.rows.len() == MAX_ROWS {
@@ -709,6 +770,62 @@ pub(crate) mod tests {
                 (real / 1.6..real * 1.6 + 2e-4).contains(&planned),
                 "{loss} {again} {rate_} {packets}: {real} against {planned}"
             );
+        }
+    }
+
+    #[test]
+    fn many_bytes_at_once_are_multiplied_as_one() {
+        let all: Vec<u8> = (0..=255).collect();
+        for factor in 0..=255 {
+            let right: Vec<u8> = all.iter().map(|b| mul(factor, *b)).collect();
+            let mut out = all.clone();
+            scale(&mut out, factor);
+            assert_eq!(out, right);
+            let mut out = vec![0x5a; 256];
+            add_times(&mut out, &masks(factor), &all);
+            assert!(out.iter().zip(&right).all(|(o, r)| *o == 0x5a ^ r));
+        }
+    }
+
+    /// Sums of any shape, as a peer may choose them, that share what they miss.
+    #[test]
+    fn rows_stay_in_order_and_reduced() {
+        let mut dice = Dice(77);
+        for _ in 0..200 {
+            let packets: Vec<Vec<u8>> = (0..40)
+                .map(|_| (0..dice.next() % 20).map(|_| dice.next() as u8).collect())
+                .collect();
+            let mut r = Rebuild::default();
+            let mut got = vec![];
+            for n in 0..60u8 {
+                let mask = (dice.next() & dice.next() & 0xff_ffff) | 1;
+                let mut data = vec![0; 22];
+                for pn in (0..40).filter(|pn| 39 - pn < 64 && mask >> (39 - pn) & 1 == 1) {
+                    add_source(&mut data, factor(n, pn), &packets[pn as usize]);
+                }
+                let sum = Repair {
+                    row: n,
+                    back: 1,
+                    mask,
+                    sum: &data,
+                };
+                if mask.count_ones() as usize <= COVERED {
+                    assert!(r.sum(40, &sum, |_| true, |m| got.push(m.to_vec())));
+                }
+                if n % 8 == 7 {
+                    let pn = 39 - dice.next() % 24;
+                    r.arrived(pn, &packets[pn as usize], |m| got.push(m.to_vec()));
+                }
+                for (i, row) in r.rows.iter().enumerate() {
+                    assert!(row.terms.is_sorted_by(|a, b| a.0 > b.0));
+                    let (pivot, first) = row.terms[0];
+                    assert_eq!(first, 1);
+                    let others = r.rows.iter().enumerate().filter(|(j, _)| *j != i);
+                    assert!(others.into_iter().all(|(_, o)| o.factor(pivot) == 0));
+                }
+            }
+            assert!(got.len() > 10, "{}", got.len());
+            assert!(got.iter().all(|m| packets.contains(m)));
         }
     }
 

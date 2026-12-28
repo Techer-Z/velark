@@ -48,7 +48,7 @@ fn coefficient(row: usize, col: usize) -> u8 {
     mul(INVERSE[(row ^ col) as usize], 255 ^ col)
 }
 
-fn xor(out: &mut [u8], input: &[u8]) {
+pub(crate) fn xor(out: &mut [u8], input: &[u8]) {
     for (o, i) in out.iter_mut().zip(input) {
         *o ^= i;
     }
@@ -56,19 +56,19 @@ fn xor(out: &mut [u8], input: &[u8]) {
 
 /// A sum of scaled shards. Sorting terms by the bits of their factors leaves plain
 /// XORs per shard and one round of doubling at the end.
-struct Sum([[u8; MAX_FRAGMENT]; 8]);
-impl Sum {
-    fn new() -> Self {
-        Self([[0; MAX_FRAGMENT]; 8])
+pub(crate) struct Sum<const N: usize = MAX_FRAGMENT>([[u8; N]; 8]);
+impl<const N: usize> Sum<N> {
+    pub fn new() -> Self {
+        Self([[0; N]; 8])
     }
-    fn add(&mut self, factor: u8, shard: &[u8]) {
+    pub fn add(&mut self, factor: u8, shard: &[u8]) {
         for (bit, part) in self.0.iter_mut().enumerate() {
             if factor >> bit & 1 == 1 {
                 xor(part, shard);
             }
         }
     }
-    fn finish(&self, out: &mut [u8]) {
+    pub fn finish(&self, out: &mut [u8]) {
         out.copy_from_slice(&self.0[7][..out.len()]);
         for part in self.0[..7].iter().rev() {
             for (o, p) in out.iter_mut().zip(part) {
@@ -86,7 +86,7 @@ pub(crate) fn encode(data: &[u8], row: usize, out: &mut [u8]) {
         data.chunks(out.len()).for_each(|shard| xor(out, shard));
         return;
     }
-    let mut sum = Sum::new();
+    let mut sum = <Sum>::new();
     for (col, shard) in data.chunks(out.len()).enumerate() {
         sum.add(coefficient(row, col), shard);
     }
@@ -115,7 +115,7 @@ pub(crate) fn decode(
         if shard.len() != size {
             return false;
         }
-        let mut sum = Sum::new();
+        let mut sum = <Sum>::new();
         sum.add(1, shard);
         for (col, known) in data.chunks_exact(size).enumerate() {
             if !missing.contains(&col) {
@@ -125,7 +125,7 @@ pub(crate) fn decode(
         sum.finish(out);
     }
     for (col, factors) in missing.iter().zip(&inverse) {
-        let mut sum = Sum::new();
+        let mut sum = <Sum>::new();
         for (factor, shard) in factors.iter().zip(left.chunks_exact(size)) {
             sum.add(*factor, shard);
         }
@@ -176,7 +176,7 @@ mod tests {
                 assert_eq!(mul(a, b), mul(b, a));
                 assert_eq!(mul(a, b ^ 5), mul(a, b) ^ mul(a, 5));
                 let mut out = [0; 19];
-                let mut sum = Sum::new();
+                let mut sum = <Sum>::new();
                 sum.add(a, &[b; 19]);
                 sum.add(1, &[7; 12]);
                 sum.finish(&mut out);
