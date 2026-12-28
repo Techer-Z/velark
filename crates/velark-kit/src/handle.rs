@@ -1,12 +1,12 @@
-//! How the application reaches the parts, which live in the task of the node.
+//! How the application reaches the parts, directly when idle or through the task's queue.
 use crate::{
     hub::{Hub, Parts},
-    node::Error,
+    node::{Error, Shared},
     part::{Out, RoomId},
 };
 use std::{
     sync::{
-        Arc,
+        Arc, Weak,
         atomic::{AtomicBool, Ordering},
     },
     time::Instant,
@@ -18,10 +18,11 @@ pub(crate) const COMMANDS: usize = 256;
 
 pub(crate) type Command = Box<dyn FnOnce(&mut Hub) + Send>;
 
-/// Runs code in the task of the node. Cheap to clone.
+/// Runs code with the hub of the node. Cheap to clone.
 #[derive(Clone, Debug)]
 pub(crate) struct Handle {
     sender: mpsc::Sender<Command>,
+    pub(crate) shared: Weak<Shared>,
     /// Which membership of a client, or which room of a server, a `Room` with this handle
     /// belongs to.
     era: u32,
@@ -35,6 +36,7 @@ impl Handle {
         (
             Self {
                 sender,
+                shared: Weak::new(),
                 era: 0,
                 taken,
             },
@@ -46,6 +48,7 @@ impl Handle {
     }
     pub fn at(&self, era: u32) -> Self {
         Self {
+            shared: self.shared.clone(),
             sender: self.sender.clone(),
             era,
             taken: None,
@@ -62,6 +65,18 @@ impl Handle {
             taken.store(true, Ordering::Relaxed);
         }
     }
+    fn here<T, F: FnOnce(&mut Hub) -> T>(&self, f: F) -> Result<T, F> {
+        match self.shared.upgrade() {
+            Some(shared) => shared.here(&self.sender, f),
+            None => Err(f),
+        }
+    }
+    fn signal(&self) {
+        if let Some(shared) = self.shared.upgrade() {
+            shared.work.notify_one();
+        }
+    }
+
     /// Run `f` with the parts and return what it returns. It must not block.
     pub async fn with<T: Send + 'static>(
         &self,
@@ -75,29 +90,43 @@ impl Handle {
         &self,
         f: impl FnOnce(&mut Parts, Instant, &mut Out) + Send + 'static,
     ) -> Result<(), bool> {
-        let command: Command = Box::new(|hub| hub.with(Instant::now(), f));
-        let sent = self.sender.try_send(command);
-        sent.map_err(|e| matches!(e, mpsc::error::TrySendError::Closed(_)))
+        let Err(f) = self.here(|hub: &mut Hub| hub.with(Instant::now(), f)) else {
+            return Ok(());
+        };
+        let sent = self.sender.try_send(Box::new(f));
+        sent.map_err(|e| matches!(e, mpsc::error::TrySendError::Closed(_)))?;
+        self.signal();
+        Ok(())
     }
     /// Like `try_with`, but waits until there is room for it. False if the node has stopped.
     pub async fn queue(
         &self,
         f: impl FnOnce(&mut Parts, Instant, &mut Out) + Send + 'static,
     ) -> bool {
-        let command: Command = Box::new(|hub| hub.with(Instant::now(), f));
-        self.sender.send(command).await.is_ok()
+        match self.here(|hub: &mut Hub| hub.with(Instant::now(), f)) {
+            Ok(()) => true,
+            Err(f) => self.leave(Box::new(f)).await.is_ok(),
+        }
+    }
+    async fn leave(&self, command: Command) -> Result<(), Error> {
+        self.sender.send(command).await.map_err(|_| Error::Closed)?;
+        self.signal();
+        Ok(())
     }
     pub async fn ask<T: Send + 'static>(
         &self,
         f: impl FnOnce(&mut Hub) -> T + Send + 'static,
     ) -> Result<T, Error> {
+        let f = match self.here(f) {
+            Ok(done) => return Ok(done),
+            Err(f) => f,
+        };
         let (reply, mut answer) = oneshot::channel();
         let command: Command = Box::new(|hub| {
             // Nobody waits for the answer if the caller was cancelled.
             let _ = reply.send(f(hub));
         });
-        let sent = self.sender.send(command).await;
-        sent.map_err(|_| Error::Closed)?;
+        self.leave(command).await?;
         let answer = tokio::select! {
             biased;
             answer = &mut answer => answer.ok(),

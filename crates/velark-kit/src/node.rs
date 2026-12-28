@@ -1,5 +1,5 @@
-//! Runs the hub over a socket. One task owns both, and handles talk to it through a bounded
-//! queue, so a slow application cannot stall the network.
+//! Runs the hub over a socket. While the task waits, a caller may send on its own
+//! thread. At all other times it asks the task through a bounded queue.
 use crate::{
     calls::{self, CallError},
     direct::{self, IntroduceError, Introduction, MeetError, Place},
@@ -26,7 +26,8 @@ use tokio::{
     time::{sleep_until, timeout},
 };
 use velark_native::{
-    Config, ConnId, Event as Engine, Identity, PublicKey, SendError, net::AsyncSocket,
+    Config, ConnId, Event as Engine, Identity, PublicKey, SendError,
+    net::{AsyncSocket, Wait},
 };
 
 /// How long to try to say goodbye.
@@ -89,6 +90,10 @@ const TURN: Duration = Duration::from_micros(100);
 const REST: Duration = Duration::from_millis(1);
 /// How often a server that works without a pause reads once more in a turn.
 const A_FEW: usize = 4;
+/// Requests before the task must look at the network again.
+const HERE: usize = 16;
+/// Beyond this a sender must go at the pace of acknowledgements.
+const A_LITTLE: usize = 32 << 10;
 
 /// How many datagrams come in.
 struct Load {
@@ -486,7 +491,7 @@ impl Node {
             None => return Err(io::ErrorKind::NotConnected.into()),
         };
         let target = driver.target.clone();
-        let (handle, requests) = Handle::new();
+        let (mut handle, requests) = Handle::new();
         let (alive, gone) = oneshot::channel();
         let outside = Outside {
             commands: requests,
@@ -494,7 +499,8 @@ impl Node {
             inbox: Arc::new(inbox),
         };
         let inbox = outside.inbox.clone();
-        let task = tokio::spawn(driver.run(outside, inbox.clone()));
+        let shared = Shared::new(driver, &inbox, &mut handle);
+        let task = tokio::spawn(shared.run(outside));
         Ok(Self {
             handle,
             alive,
@@ -518,31 +524,36 @@ impl Node {
     /// is of no use any more.
     pub async fn next(&mut self) -> Result<Event, Error> {
         loop {
-            {
-                let mut waiting = self.inbox.lock();
-                if let Some(mut event) = waiting.pop() {
-                    // A call whose time ran out is never handed over.
-                    if matches!(&event, Event::Call(call) if !call.take(Instant::now())) {
-                        continue;
-                    }
-                    event.attach(&self.handle);
-                    if matches!(event, Event::Disconnected { .. }) {
-                        self.inbox.caught_up.notify_one();
-                    }
-                    return Ok(event);
-                }
-                if let Some(error) = waiting.ended.take() {
-                    return Err(error);
-                }
-            }
-            if self.task.is_finished() {
-                return Err(Error::Closed);
+            if let Some(event) = self.try_next()? {
+                return Ok(event);
             }
             tokio::select! {
                 () = self.inbox.changed.notified() => {}
                 // It has ended, which the next round notices.
                 _ = &mut self.task => {}
             }
+        }
+    }
+    /// The next event if one waits.
+    pub(crate) fn try_next(&mut self) -> Result<Option<Event>, Error> {
+        let mut waiting = self.inbox.lock();
+        while let Some(mut event) = waiting.pop() {
+            // A call whose time ran out is never handed over.
+            if matches!(&event, Event::Call(call) if !call.take(Instant::now())) {
+                continue;
+            }
+            event.attach(&self.handle);
+            if matches!(event, Event::Disconnected { .. }) {
+                self.inbox.caught_up.notify_one();
+            }
+            return Ok(Some(event));
+        }
+        if let Some(error) = waiting.ended.take() {
+            return Err(error);
+        }
+        match self.task.is_finished() {
+            true => Err(Error::Closed),
+            false => Ok(None),
         }
     }
 
@@ -845,7 +856,155 @@ impl Target {
 }
 type Dialing = Pin<Box<dyn Future<Output = io::Result<(AsyncSocket, ConnId)>> + Send>>;
 
+/// Only the task keeps the driver alive. It lends it out while waiting for input.
+pub(crate) struct Shared {
+    driver: tokio::sync::Mutex<Driver>,
+    inbox: Arc<Inbox>,
+    pub work: Notify,
+}
+
+impl Shared {
+    fn new(driver: Driver, inbox: &Arc<Inbox>, handle: &mut Handle) -> Arc<Self> {
+        let shared = Arc::new(Self {
+            driver: tokio::sync::Mutex::new(driver),
+            inbox: inbox.clone(),
+            work: Notify::new(),
+        });
+        handle.shared = Arc::downgrade(&shared);
+        shared
+    }
+
+    pub fn here<T, F: FnOnce(&mut Hub) -> T>(
+        &self,
+        sender: &mpsc::Sender<Command>,
+        f: F,
+    ) -> Result<T, F> {
+        let Ok(mut driver) = self.driver.try_lock() else {
+            return Err(f);
+        };
+        // Never overtake an earlier request, or keep the network waiting indefinitely.
+        if sender.capacity() != COMMANDS || sender.is_closed() || driver.left == 0 {
+            return Err(f);
+        }
+        driver.left -= 1;
+        let result = f(&mut driver.hub);
+        let wake = driver.hub.tick(Instant::now());
+        let done = driver.send_here();
+        driver.deliver(&self.inbox);
+        let earlier = wake.is_some_and(|at| at < driver.armed);
+        if !done
+            || driver.full.is_some()
+            || driver.hub.has_actions()
+            || earlier
+            || driver.hub.has_pipes()
+        {
+            driver.left = 0;
+            drop(driver);
+            self.work.notify_one();
+        }
+        Ok(result)
+    }
+
+    async fn run(self: Arc<Self>, mut outside: Outside) {
+        let result = self.drive(&mut outside).await;
+        drop(outside);
+        self.inbox.end(result.unwrap_or_else(Error::Io));
+    }
+
+    /// Wait without holding the driver. Only take from the queue after locking
+    /// again, so a caller can tell whether somebody else asked first.
+    async fn wait<'a>(
+        &'a self,
+        socket: &Wait,
+        until: Instant,
+        gone: &mut oneshot::Receiver<()>,
+    ) -> io::Result<Option<tokio::sync::MutexGuard<'a, Driver>>> {
+        // Readiness stays set until a read finds nothing. That empty read
+        // must not cost another turn, or another tick of every part.
+        let receive = async {
+            loop {
+                socket.readable().await?;
+                let mut held = self.driver.lock().await;
+                let left = std::mem::take(&mut held.left);
+                if held.receive_now().await? {
+                    return Ok::<_, io::Error>(held);
+                }
+                held.left = left;
+            }
+        };
+        let mut driver = tokio::select! {
+            result = receive => result?,
+            () = sleep_until(until.into()) => {
+                let mut held = self.driver.lock().await;
+                held.receive_now().await?;
+                held
+            }
+            () = self.inbox.caught_up.notified() => self.driver.lock().await,
+            () = self.work.notified() => self.driver.lock().await,
+            _ = gone => return Ok(None),
+        };
+        driver.left = 0;
+        Ok(Some(driver))
+    }
+
+    async fn drive(&self, outside: &mut Outside) -> io::Result<Error> {
+        let mut driver = self.driver.lock().await;
+        let mut last = Instant::now();
+        let mut next = last + REST;
+        loop {
+            let wake = driver.prepare(Some(outside)).await?;
+            if let Some(reason) = driver.stopped {
+                return Ok(Error::Ended(reason));
+            }
+            // A pipe's writer and reader take turns with the network. Keep the same
+            // select, read and flush as for a busy server, including across yields.
+            let wait = driver.lend(wake).filter(|_| outside.commands.is_empty());
+            if let Some((socket, until)) = wait {
+                driver.armed = until;
+                driver.left = HERE;
+                drop(driver);
+                let Some(held) = self.wait(&socket, until, &mut outside.gone).await? else {
+                    driver = self.driver.lock().await;
+                    driver.left = 0;
+                    driver.act().await?;
+                    break;
+                };
+                driver = held;
+                if let Ok(command) = outside.commands.try_recv() {
+                    command(&mut driver.hub);
+                }
+                driver.finish(Some(outside)).await?;
+            } else if !driver.wait_for_one(Some(outside), wake).await? {
+                break;
+            }
+            driver.deliver(&self.inbox);
+            if let Some(reason) = driver.stopped {
+                return Ok(Error::Ended(reason));
+            }
+            // A busy server and a client with a large pipe always find something to
+            // read. Give the application time to answer calls on this thread.
+            let now = Instant::now();
+            if now - last >= REST {
+                next = now + REST;
+            }
+            last = now;
+            driver.restless = now >= next;
+            if driver.load.busy || driver.restless {
+                yield_now().await;
+                next = Instant::now() + TURN;
+            }
+        }
+        driver.wind_up().await;
+        Ok(Error::Closed)
+    }
+}
+
 struct Driver {
+    /// When the task will wake and how many requests callers may still run.
+    armed: Instant,
+    left: usize,
+    /// A caller filled this peer's queue faster than the task could read.
+    full: Option<ConnId>,
     role: Role,
     /// `None` between two sessions of a client.
     socket: Option<AsyncSocket>,
@@ -874,6 +1033,9 @@ impl Driver {
         Self {
             role,
             socket: Some(socket),
+            armed: Instant::now(),
+            left: 0,
+            full: None,
             dialing: None,
             target: None,
             stopped: None,
@@ -888,35 +1050,84 @@ impl Driver {
         }
     }
 
-    async fn run(mut self, mut outside: Outside, inbox: Arc<Inbox>) {
-        let mut last = Instant::now();
-        let mut next = last + REST;
-        loop {
-            match self.turn(Some(&mut outside)).await {
-                Ok(true) => {
-                    self.deliver(&inbox);
-                    // A busy server and a client with a large pipe always find something to
-                    // read, so the runtime would take this task off its thread only after
-                    // many turns. An application that shares the thread waits all that time,
-                    // and so does every call.
-                    let now = Instant::now();
-                    if now - last >= REST {
-                        next = now + REST;
-                    }
-                    last = now;
-                    self.restless = now >= next;
-                    if self.load.busy || self.restless {
-                        yield_now().await;
-                        next = Instant::now() + TURN;
-                    }
-                }
-                Ok(false) => break,
-                Err(e) => return inbox.end(e.into()),
+    fn lend(&mut self, wake: Option<Instant>) -> Option<(Wait, Instant)> {
+        if let Some(conn) = self.full {
+            if self
+                .socket
+                .as_mut()?
+                .endpoint()
+                .stats(conn)
+                .is_some_and(|s| s.queued_bytes > A_LITTLE)
+            {
+                return None;
             }
-            if let Some(reason) = self.stopped {
-                return inbox.end(Error::Ended(reason));
+            self.full = None;
+        }
+        if self.hub.has_pipes()
+            || self.load.busy
+            || self.behind
+            || self.unflushed
+            || self.hub.has_actions()
+        {
+            return None;
+        }
+        let socket = self.socket.as_ref()?.wait();
+        let due = socket.until()?;
+        Some((socket, wake.map_or(due, |at| at.min(due))))
+    }
+
+    async fn receive_now(&mut self) -> io::Result<bool> {
+        if let Some(socket) = &mut self.socket {
+            let (hub, last_end) = (&mut self.hub, &mut self.last_end);
+            if socket.recv_now(|event| hear(hub, last_end, event)).await? {
+                self.gather()?;
+                return Ok(true);
             }
         }
+        Ok(false)
+    }
+
+    /// A small send can finish without another task. Leave longer batches intact
+    /// so the socket can send several datagrams per system call.
+    fn send_here(&mut self) -> bool {
+        let Some(socket) = self.socket.as_mut() else {
+            return false;
+        };
+        if !self.hub.little_to_send() {
+            return false;
+        }
+        while let Some(Action::Send(conn, channel, message)) = self.hub.next_send() {
+            let result = if self.unflushed || self.hub.has_actions() {
+                socket.queue(conn, channel as u8, &message).map(|()| false)
+            } else {
+                socket.try_send(conn, channel as u8, &message)
+            };
+            match result {
+                Ok(done) => self.unflushed = !done,
+                Err(e) => {
+                    if let Some(error) = e.get_ref().and_then(|e| e.downcast_ref::<SendError>()) {
+                        self.hub.refused(conn, channel, *error);
+                    }
+                    return false;
+                }
+            }
+            if socket
+                .endpoint()
+                .stats(conn)
+                .is_some_and(|s| s.queued_bytes > A_LITTLE)
+            {
+                self.full = Some(conn);
+            }
+        }
+        if self.unflushed {
+            self.unflushed = !socket.try_flush();
+        }
+        let done = !self.unflushed && socket.wait().until().is_some_and(|at| at >= self.armed);
+        self.hold_messages();
+        done
+    }
+
+    async fn wind_up(&mut self) {
         // The application has let go of the node. What it sent before still counts.
         let _ = timeout(FLUSH, async {
             while self.queued() > 0 && self.turn(None).await.is_ok() {
@@ -931,12 +1142,16 @@ impl Driver {
             }
         })
         .await;
-        inbox.end(Error::Closed);
     }
 
     /// Do what is due, then wait for one thing to happen. Returns false once the
     /// node is gone.
     async fn turn(&mut self, mut outside: Option<&mut Outside>) -> io::Result<bool> {
+        let wake = self.prepare(outside.as_deref_mut()).await?;
+        self.wait_for_one(outside, wake).await
+    }
+
+    async fn prepare(&mut self, outside: Option<&mut Outside>) -> io::Result<Option<Instant>> {
         if let Some(o) = &outside {
             let behind = o.inbox.lock().losses > 0;
             self.hub.hold(behind);
@@ -952,6 +1167,13 @@ impl Driver {
         if let Some(o) = &outside {
             self.deliver(&o.inbox);
         }
+        Ok(wake)
+    }
+    async fn wait_for_one(
+        &mut self,
+        mut outside: Option<&mut Outside>,
+        wake: Option<Instant>,
+    ) -> io::Result<bool> {
         if self.stopped.is_some() {
             return Ok(true);
         }
@@ -1032,6 +1254,11 @@ impl Driver {
         if received {
             self.gather()?;
         }
+        self.finish(outside).await?;
+        Ok(true)
+    }
+
+    async fn finish(&mut self, outside: Option<&mut Outside>) -> io::Result<()> {
         if let Some(o) = outside {
             self.answer(&mut o.commands);
             // Before anything is waited for, so that what the application just left is not
@@ -1041,8 +1268,7 @@ impl Driver {
                 self.attend(o).await;
             }
         }
-        self.act().await?;
-        Ok(true)
+        self.act().await
     }
 
     /// Run what else the application has asked for. Taking one request a turn starves
@@ -1213,13 +1439,16 @@ impl Driver {
             }
         }
         self.flush().await?;
+        self.hold_messages();
+        Ok(())
+    }
+    fn hold_messages(&mut self) {
         if self.role == Role::Client {
             // Pipes have a bound of their own, and must not hold up what people say.
             let much = self.queued().saturating_sub(self.hub.in_pipes()) > ENOUGH;
             let much = much || self.few_left();
             self.hub.congested(much);
         }
-        Ok(())
     }
 
     /// Hand a message to the engine: at once, or queued until the next `flush`.
@@ -1583,6 +1812,133 @@ mod tests {
         assert!(!after(BUSY - 1, WINDOW));
         assert!(after(BUSY, WINDOW));
         assert!(!after(BUSY, WINDOW * 2), "after a pause");
+    }
+
+    /// Poll the real task ourselves. No peer, timer or scheduler can hide a missed wake.
+    #[tokio::test]
+    async fn what_is_left_to_the_task_wakes_it() {
+        use std::{
+            pin::pin,
+            sync::atomic::{AtomicUsize, Ordering},
+            task::{Context, Wake, Waker},
+        };
+        #[derive(Default)]
+        struct Wakes(AtomicUsize);
+        impl Wake for Wakes {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        for way in 0..3 {
+            let local = "127.0.0.1:0".parse().unwrap();
+            let limits = Limits::default();
+            let config = config(Role::Server, Identity::from_private([1; 32]), &limits);
+            let socket = AsyncSocket::listen(local, config).await.unwrap();
+            let driver = Driver::new(Role::Server, socket, Hub::new(Role::Server, &limits));
+            let (mut handle, commands) = Handle::new();
+            let (_alive, gone) = oneshot::channel();
+            let inbox = Arc::new(Inbox::new(Role::Server));
+            let shared = Shared::new(driver, &inbox, &mut handle);
+            let mut task = pin!(shared.clone().run(Outside {
+                commands,
+                gone,
+                inbox
+            }));
+            let wakes = Arc::new(Wakes::default());
+            let waker = Waker::from(wakes.clone());
+            let mut cx = Context::from_waker(&waker);
+            assert!(task.as_mut().poll(&mut cx).is_pending());
+            // An idle caller needs neither a turn of the task nor a wake.
+            handle.try_with(|_, _, _| ()).unwrap();
+            assert_eq!(shared.driver.try_lock().unwrap().left, HERE - 1);
+            assert_eq!(wakes.0.load(Ordering::Relaxed), 0);
+            let guard = shared.driver.try_lock().unwrap();
+            let (tell, mut told) = oneshot::channel();
+            let mut request = pin!(async {
+                match way {
+                    0 => assert!(handle.queue(|_, _, _| tell.send(()).unwrap()).await),
+                    1 => handle.try_with(|_, _, _| tell.send(()).unwrap()).unwrap(),
+                    _ => handle.ask(|_| tell.send(()).unwrap()).await.unwrap(),
+                }
+            });
+            let mut caller = Context::from_waker(Waker::noop());
+            assert_eq!(request.as_mut().poll(&mut caller).is_pending(), way == 2);
+            drop(guard);
+            assert_eq!(wakes.0.load(Ordering::Relaxed), 1, "way {way}");
+            // A free lock alone does not let a caller jump the queue.
+            let (last, mut after) = oneshot::channel();
+            handle.try_with(|_, _, _| last.send(()).unwrap()).unwrap();
+            assert!(after.try_recv().is_err());
+            assert!(task.as_mut().poll(&mut cx).is_pending());
+            told.try_recv().unwrap();
+            after.try_recv().unwrap();
+            if way == 2 {
+                assert!(request.as_mut().poll(&mut caller).is_ready());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_pipe_keeps_the_driver_on_its_task() {
+        use std::{
+            pin::pin,
+            task::{Context, Waker},
+        };
+        let (mut server, client, _) = pair().await;
+        let mut writer = client.open_pipe(b"").await.unwrap();
+        let offer = loop {
+            if let Event::Pipe(offer) = soon(server.next()).await.unwrap() {
+                break offer;
+            }
+        };
+        let mut reader = offer.accept().unwrap();
+        // A whole staging buffer must not be pumped by the application before
+        // it can even start its call.
+        let mut cx = Context::from_waker(Waker::noop());
+        let part = vec![3; 64 << 10];
+        let mut write = pin!(writer.write(&part));
+        assert!(write.as_mut().poll(&mut cx).is_pending());
+        let mut call = pin!(client.call(1, b"", Duration::from_secs(10)));
+        assert!(call.as_mut().poll(&mut cx).is_pending());
+        let answer = async {
+            loop {
+                if let Event::Call(call) = server.next().await.unwrap() {
+                    call.answer(b"ok").await.unwrap();
+                    break;
+                }
+            }
+        };
+        let (written, reply, ()) = soon(async { tokio::join!(write, call, answer) }).await;
+        written.unwrap();
+        assert_eq!(reply.unwrap(), b"ok");
+        assert!(soon(reader.read()).await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn an_application_that_only_sends_leaves_time_for_the_network() {
+        let (mut server, mut client, _) = pair().await;
+        let (room, served) = tokio::join!(soon(client.join("a", b"")), let_in(&mut server));
+        let _room = room.unwrap();
+        // More than the engine queues, so acknowledgements have to come in between.
+        const COUNT: u32 = 4000;
+        let send = async {
+            for n in 0..COUNT {
+                let mut body = n.to_be_bytes().to_vec();
+                body.resize(1000, 0);
+                served.send(&body).await.unwrap();
+            }
+        };
+        let hear = async {
+            let mut next = 0;
+            while next < COUNT {
+                if let Event::Message { body, .. } = client.next().await.unwrap() {
+                    assert_eq!(body[..4], next.to_be_bytes());
+                    next += 1;
+                }
+            }
+        };
+        soon(async { tokio::join!(send, hear) }).await;
     }
 
     #[tokio::test]
