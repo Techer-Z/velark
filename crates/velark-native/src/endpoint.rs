@@ -829,6 +829,8 @@ impl Endpoint {
         s.opened = now;
         if let Some(took) = h.sent.since(now) {
             s.conn.recovery.expect(took);
+            // What is on its way is now due sooner.
+            s.conn.refresh_due();
         }
         let peer = s.peer;
         self.attempts.remove(&h.attempt);
@@ -1522,6 +1524,47 @@ mod tests {
         // Nobody knows which of two tries was answered, so the client expects a long path.
         let careful = first_repairs(true)[0];
         assert!(careful.as_millis() >= 300, "{careful:?}");
+    }
+
+    /// The server answers an early message before it has heard that the client has the keys.
+    /// That tells how long the way is, so the answer has to be repeated sooner.
+    #[test]
+    fn the_timer_moves_when_the_client_confirms() {
+        let ms = time::Duration::from_millis;
+        let channels = || vec![crate::ChannelConfig::reliable(1).early(true)];
+        let (c, s) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+        let (client, key) = (c.public(), s.public());
+        let mut now = time::Instant::now();
+        let mut server = Endpoint::new(now, Config::new(s, channels()).allow(client)).unwrap();
+        let mut client = Endpoint::new(now, Config::new(c, channels())).unwrap();
+        let (mut init, mut out) = ([0; MAX_DATAGRAM], [0; MAX_DATAGRAM]);
+        let ask = Some((1, &b"ask"[..]));
+        client.connect_early(now, addr(1), key, None, ask).unwrap();
+        let (n, _) = client.poll_transmit(now, &mut init).unwrap();
+        now += ms(5);
+        let mut met = None;
+        let n = server.receive(now, addr(2), &mut init[..n], &mut out, |e| {
+            if let Event::Connected { conn, .. } = e {
+                met = Some(conn);
+            }
+        });
+        let (id, mut response) = (met.unwrap(), out);
+        server.send(now, id, 1, b"answer", &mut out).unwrap();
+        while server.poll_transmit(now, &mut out).is_some() {}
+        now += ms(5);
+        client.receive(now, addr(1), &mut response[..n.unwrap()], &mut out, |_| {});
+        let mut confirm = [0; MAX_DATAGRAM];
+        let (n, _) = client.poll_transmit(now, &mut confirm).unwrap();
+        now += ms(5);
+        server.receive(now, addr(2), &mut confirm[..n], &mut out, |_| {});
+        let s = server.session_mut(id).unwrap();
+        assert!(s.half_open.is_none(), "not confirmed");
+        let repair = s
+            .conn
+            .recovery
+            .deadline()
+            .expect("the answer is on its way");
+        assert!(server.due[id.index()] <= repair, "the timer is late");
     }
 
     #[test]
