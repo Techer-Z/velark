@@ -703,6 +703,18 @@ impl Node {
         self.queue(0, async move { ended.await.map_err(|e| ending(&e).0) })
     }
 
+    pub(super) fn open_room(&self, name: &[u8]) -> Outcome<u64> {
+        let name = str::from_utf8(name).map_err(|_| VELARK_ERROR_ARGUMENT)?;
+        let opening = self.up()?.open_room(name);
+        let room = self.ask(async move { opening.await.map_err(room_error) })?;
+        Ok(room.number())
+    }
+    pub(super) fn close_room(&mut self, room: u64, code: u8) -> Outcome {
+        let at = self.room(room)?;
+        self.ask(async move { at.close(code).await.map_err(room_error) })?;
+        self.forget(room);
+        Ok(())
+    }
     pub(super) fn join(&mut self, name: &[u8], ticket: &[u8]) -> Outcome<u32> {
         let name = str::from_utf8(name).map_err(|_| VELARK_ERROR_ARGUMENT)?;
         let joining = self.up()?.join(name, ticket);
@@ -1163,6 +1175,7 @@ fn room_error(e: RoomError) -> Failure {
     match e {
         RoomError::TooLarge => VELARK_ERROR_TOO_LARGE,
         RoomError::Full => VELARK_ERROR_FULL,
+        RoomError::BadName => VELARK_ERROR_ARGUMENT,
         RoomError::WrongRole => VELARK_ERROR_WRONG_ROLE,
         _ => VELARK_ERROR_GONE,
     }

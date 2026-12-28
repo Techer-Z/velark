@@ -288,6 +288,23 @@ pub unsafe extern "C" fn velark_node_disconnect(node: *mut Node, peer: u64, code
 // ---- rooms ----
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn velark_node_open_room(
+    node: *mut Node,
+    name: *const c_void,
+    name_len: usize,
+    room: *mut u64,
+) -> i32 {
+    done(|| {
+        if room.is_null() {
+            return Err(VELARK_ERROR_ARGUMENT);
+        }
+        // SAFETY: the caller gives a node that no other call uses, `name_len` bytes, and room
+        // for a number.
+        unsafe { write(room, change(node)?.open_room(bytes(name, name_len)?)?) }
+    })
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn velark_node_join(
     node: *mut Node,
     name: *const c_void,
@@ -380,6 +397,12 @@ pub unsafe extern "C" fn velark_room_kick(
 ) -> i32 {
     // SAFETY: the caller gives a node that no other call uses.
     done(|| unsafe { change(node) }?.kick(room, member, byte(code)?))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn velark_room_close(node: *mut Node, room: u64, code: u32) -> i32 {
+    // SAFETY: the caller gives a node that no other call uses.
+    done(|| unsafe { change(node) }?.close_room(room, byte(code)?))
 }
 
 #[unsafe(no_mangle)]

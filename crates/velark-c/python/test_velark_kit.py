@@ -115,6 +115,27 @@ class Together(unittest.TestCase):
         self.server.kick(room, who_a, 9)
         self.assertEqual(self.wait(a, kit.REMOVED).code, 9)
 
+    def test_a_room_that_stays(self):
+        a = self.client()
+        room = self.server.open_room("hall")
+        self.assertEqual(self.server.open_room("hall"), room)
+        for value in (b"red", b"blue"):
+            self.server.set(room, 7, value)  # while nobody is there
+            self.assertEqual(self.server.members(room), [])
+            same, at_a, _ = self.enter(a)
+            self.assertEqual(same, room)
+            self.assertEqual(self.wait(a, kit.STATE).data, value)
+            a.leave(at_a)
+            self.wait(self.server, kit.MEMBER_LEFT)
+        self.enter(a)
+        self.server.close_room(room, 9)
+        self.assertEqual(self.wait(a, kit.REMOVED).code, 9)
+        with self.assertRaises(velark.VelarkError):
+            self.server.close_room(room)
+        with self.assertRaises(velark.VelarkError):
+            a.open_room("hall")
+        self.assertNotEqual(self.server.open_room("hall"), room)
+
     def test_calls(self):
         client = self.client()
         request = client.call(3, b"what?")

@@ -234,6 +234,80 @@ fn a_room_with_words_and_state() {
 }
 
 #[test]
+fn a_room_stays_until_it_is_closed() {
+    let (mut server, mut clients) = nodes(1);
+    let a = &mut clients[0];
+    let (mut room, mut again, mut world) = (0, 0, 0);
+    let ((name, n), (red, len)) = (text("hall"), text("red"));
+    // SAFETY: the nodes live in all of this, and lengths are right.
+    unsafe {
+        let open = velark_node_open_room;
+        assert_eq!(
+            open(server.node, name, n, null_mut()),
+            VELARK_ERROR_ARGUMENT
+        );
+        assert_eq!(open(server.node, name, 0, &mut room), VELARK_ERROR_ARGUMENT);
+        let long = [b'x'; 65];
+        let too_long = open(server.node, long.as_ptr().cast(), 65, &mut room);
+        assert_eq!(too_long, VELARK_ERROR_ARGUMENT);
+        assert_eq!(open(a.node, name, n, &mut room), VELARK_ERROR_WRONG_ROLE);
+        assert_eq!(open(server.node, name, n, &mut room), 0);
+        assert_eq!(open(server.node, name, n, &mut again), 0);
+        assert_eq!(room, again);
+        // Nobody is there yet.
+        assert_eq!(velark_room_members(server.node, room, null_mut(), 0), 0);
+        assert_eq!(velark_room_set(server.node, room, 7, red, len), 0);
+        let opened = velark_room_open_stream(server.node, room, VELARK_STREAM_DATA, &mut world);
+        assert_eq!(opened, 0);
+    }
+    let mut last = 0;
+    for value in ["red", "blue"] {
+        let (same, at_a, member) = in_room(&mut server, a);
+        assert_eq!(same, room);
+        assert!(member > last);
+        last = member;
+        assert_eq!(a.wait(VELARK_KIT_STATE).data, value.as_bytes());
+        let (blue, len) = text("blue");
+        // SAFETY: as above.
+        unsafe {
+            assert_eq!(velark_room_leave(a.node, at_a), 0);
+            assert_eq!(server.wait(VELARK_KIT_MEMBER_LEFT).raw.member, member);
+            assert_eq!(velark_room_set(server.node, room, 7, blue, len), 0);
+        }
+    }
+
+    let (_, at_a, member) = in_room(&mut server, a);
+    // SAFETY: as above.
+    unsafe {
+        assert_eq!(velark_stream_push(server.node, world, 5, 0, red, len), 0);
+        assert_eq!(a.wait(VELARK_KIT_STREAM).data, b"red");
+        assert_eq!(velark_room_close(a.node, at_a, 9), VELARK_ERROR_WRONG_ROLE);
+        let bad_code = velark_room_close(server.node, room, 256);
+        assert_eq!(bad_code, VELARK_ERROR_ARGUMENT);
+        assert_eq!(velark_room_close(server.node, room, 9), 0);
+        assert_eq!(velark_room_close(server.node, room, 9), VELARK_ERROR_GONE);
+        let push = velark_stream_push(server.node, world, 6, 0, red, len);
+        assert_eq!(push, VELARK_ERROR_GONE);
+    }
+    let out = a.wait(VELARK_KIT_REMOVED).raw;
+    assert_eq!((out.room, out.code), (at_a, 9));
+    let left = server.wait(VELARK_KIT_MEMBER_LEFT).raw;
+    assert_eq!((left.room, left.member), (room, member));
+
+    // The next one of this name is another room, without the state of the first.
+    a.passed.clear();
+    // SAFETY: as above.
+    unsafe {
+        let opened = velark_node_open_room(server.node, name, n, &mut again);
+        assert_eq!(opened, 0);
+        assert_ne!(room, again);
+        assert_eq!(velark_room_set(server.node, again, 8, red, len), 0);
+    }
+    assert_eq!(in_room(&mut server, a).0, again);
+    assert_eq!(a.wait(VELARK_KIT_STATE).raw.item, 8);
+}
+
+#[test]
 fn nobody_hears_of_a_room_before_joining_it() {
     let (mut server, mut clients) = nodes(1);
     let client = &mut clients[0];

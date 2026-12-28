@@ -272,6 +272,20 @@ namespace Velark.Kit
 
         // ---- rooms ----
 
+        /// <summary>Server: the room of this name, which is made if there is none. It stays when its
+        /// last member leaves, with its state, until CloseRoom. Clients still ask to join it.</summary>
+        public ulong OpenRoom(string name)
+        {
+            byte[] text = Encoding.UTF8.GetBytes(name);
+            ulong room;
+            Check(NativeKit.velark_node_open_room(Open(), text, Size(text), out room));
+            return room;
+        }
+        /// <summary>Server: put everybody out, and end the room with its state.</summary>
+        public void CloseRoom(ulong room, byte code = 0)
+        {
+            Check(NativeKit.velark_room_close(Open(), room, code));
+        }
         /// <summary>Client: ask to join a room, with a ticket for the server to judge. Returns the
         /// Request that Joined or JoinFailed will have.</summary>
         public uint Join(string name, byte[] ticket = null)
@@ -282,7 +296,8 @@ namespace Velark.Kit
             Check(NativeKit.velark_node_join(Open(), text, Size(text), ticket, Size(ticket), out request));
             return request;
         }
-        /// <summary>Server: let somebody in. The first one in makes the room.</summary>
+        /// <summary>Server: let somebody in. Makes the room if there is none of this name, and such a
+        /// room ends when its last member leaves.</summary>
         public ulong Admit(uint request, out uint member)
         {
             ulong room;
@@ -466,6 +481,8 @@ namespace Velark.Kit
         [DllImport(Library, CallingConvention = C)] internal static extern int velark_node_allow(IntPtr node, byte[] key);
         [DllImport(Library, CallingConvention = C)] internal static extern int velark_node_revoke(IntPtr node, byte[] key, uint code);
         [DllImport(Library, CallingConvention = C)] internal static extern int velark_node_disconnect(IntPtr node, ulong peer, uint code);
+        [DllImport(Library, CallingConvention = C)] internal static extern int velark_node_open_room(IntPtr node, byte[] name, UIntPtr nameLength, out ulong room);
+        [DllImport(Library, CallingConvention = C)] internal static extern int velark_room_close(IntPtr node, ulong room, uint code);
         [DllImport(Library, CallingConvention = C)] internal static extern int velark_node_join(IntPtr node, byte[] name, UIntPtr nameLength, byte[] ticket, UIntPtr ticketLength, out uint request);
         [DllImport(Library, CallingConvention = C)] internal static extern int velark_node_admit(IntPtr node, uint request, out ulong room, out uint member);
         [DllImport(Library, CallingConvention = C)] internal static extern int velark_node_turn_away(IntPtr node, uint request, uint code);
