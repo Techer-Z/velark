@@ -75,7 +75,7 @@ const AS_LONG: u32 = 2;
 const LONGEST: Duration = Duration::from_millis(20);
 /// How long a busy server goes on answering its application before it sends.
 const ATTENTION: Duration = Duration::from_millis(1);
-/// Datagrams are counted over this long to tell whether a server is busy.
+/// Reads are counted over this long to tell whether a server is busy.
 const WINDOW: Duration = Duration::from_millis(100);
 /// From this many in a window it is. A look that finds nothing waiting costs a quiet
 /// server more than it saves, and on Windows delayed some voice frames by 50 ms.
@@ -90,7 +90,7 @@ const REST: Duration = Duration::from_millis(1);
 /// How often a server that works without a pause reads once more in a turn.
 const A_FEW: usize = 4;
 
-/// How many datagrams come in.
+/// How much there is to read.
 struct Load {
     since: Instant,
     count: u32,
@@ -109,8 +109,15 @@ impl Load {
             always: false,
         }
     }
-    /// Count `datagrams` and tell whether there are many, judging by the last window.
-    fn busy(&mut self, now: Instant, datagrams: u32) -> bool {
+    /// One read can bring many joined datagrams. Give a server that fell behind a
+    /// full window to catch up, however few reads it counted.
+    fn behind(&mut self, now: Instant) {
+        self.since = now;
+        self.count = 0;
+        self.busy = true;
+    }
+    /// Count reads and tell whether there were many in the last window.
+    fn busy(&mut self, now: Instant, reads: u32) -> bool {
         let passed = now.saturating_duration_since(self.since);
         if passed >= WINDOW {
             // After a pause, what was counted says nothing about now.
@@ -118,10 +125,10 @@ impl Load {
             self.since = now;
             self.count = 0;
         }
-        self.count = self.count.saturating_add(datagrams);
+        self.count = self.count.saturating_add(reads);
         #[cfg(test)]
         if self.always {
-            return true;
+            self.busy = true;
         }
         self.busy
     }
@@ -1036,6 +1043,9 @@ impl Driver {
         }
         if received {
             self.gather()?;
+        } else if self.load.busy {
+            // The application may go on asking long after the last packet.
+            self.load.busy(Instant::now(), 0);
         }
         if let Some(o) = outside {
             self.answer(&mut o.commands);
@@ -1145,10 +1155,16 @@ impl Driver {
         let (hub, last_end) = (&mut self.hub, &mut self.last_end);
         for _ in 0..A_FEW {
             if !socket.try_recv(|event| hear(hub, last_end, event))? {
-                break;
+                return Ok(());
             }
             self.unflushed = true;
         }
+        // We reached the limit without seeing the socket empty. Send all that is
+        // due now and gather on the next turn.
+        self.behind = true;
+        self.reads = AT_ONCE;
+        self.read_at = Instant::now();
+        self.load.behind(self.read_at);
         Ok(())
     }
 
@@ -1436,6 +1452,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_server_that_uses_up_its_few_reads_is_busy() {
+        let limits = Limits::default();
+        let local = "127.0.0.1:0".parse().unwrap();
+        let config = config(Role::Server, Identity::from_private([1; 32]), &limits);
+        let socket = AsyncSocket::listen(local, config).await.unwrap();
+        let at = socket.local_addr().unwrap();
+        let mut driver = Driver::new(Role::Server, socket, Hub::new(Role::Server, &limits));
+        let stranger = UdpSocket::bind(local).unwrap();
+        // A new socket takes one datagram per read. Only the reads after the first count here.
+        for waiting in [A_FEW - 1, A_FEW] {
+            for _ in 0..=waiting {
+                stranger.send_to(&[7; 100], at).unwrap();
+            }
+            let socket = driver.socket.as_mut().unwrap();
+            soon(socket.recv(|_| {})).await.unwrap();
+            driver.restless = false;
+            driver.gather().unwrap();
+            assert!(!driver.unflushed);
+            driver.restless = true;
+            driver.gather().unwrap();
+            assert!(driver.unflushed);
+            assert_eq!(driver.load.busy, waiting == A_FEW);
+            assert_eq!(driver.behind, waiting == A_FEW);
+            driver.flush().await.unwrap();
+            assert!(!driver.behind);
+        }
+    }
+
+    #[tokio::test]
     async fn a_server_that_cannot_read_all_sends_all() {
         let limits = Limits::default();
         let local = "127.0.0.1:0".parse().unwrap();
@@ -1533,6 +1578,7 @@ mod tests {
         let socket = AsyncSocket::listen(local, config).await.unwrap();
         let hub = Hub::new(Role::Server, &limits);
         let mut driver = Driver::new(Role::Server, socket, hub);
+        driver.load.always = true;
         driver.load.busy = true;
         let (handle, commands) = Handle::new();
         let (_alive, gone) = oneshot::channel();
@@ -1578,11 +1624,27 @@ mod tests {
     }
 
     #[test]
-    fn only_many_datagrams_make_a_server_busy() {
+    fn a_server_that_fell_behind_gets_one_window_to_catch_up() {
         let start = Instant::now();
-        let after = |datagrams, passed| {
+        let mut load = Load::new(start);
+        load.busy(start, BUSY);
+        let now = start + WINDOW / 2;
+        load.behind(now);
+        assert!(load.busy(now, 0));
+        assert!(load.busy(now + WINDOW - Duration::from_nanos(1), 0));
+        assert!(!load.busy(now + WINDOW, 0));
+
+        load.behind(now + WINDOW);
+        assert!(load.busy(now + WINDOW, BUSY));
+        assert!(load.busy(now + WINDOW * 2, 0));
+    }
+
+    #[test]
+    fn many_reads_make_a_server_busy() {
+        let start = Instant::now();
+        let after = |reads, passed| {
             let mut load = Load::new(start);
-            assert!(!load.busy(start, datagrams), "nothing is known yet");
+            assert!(!load.busy(start, reads), "nothing is known yet");
             load.busy(start + passed, 1)
         };
         assert!(!after(BUSY - 1, WINDOW));
