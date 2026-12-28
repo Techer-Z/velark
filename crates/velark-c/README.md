@@ -104,7 +104,8 @@ sends one and makes calls meanwhile:
 
 Two clients can also go past the server. It calls `velark_node_introduce`, both get
 `VELARK_KIT_INTRODUCED`, and `velark_node_meet` gives each a node of its own for the other. If their
-routers let nothing through, that node says so and both carry on through the server. See
+routers let nothing through, that node says so and both carry on through the server.
+[examples/meet.c](examples/meet.c) does all of it, and CI runs it behind simulated routers. See
 [the kit](../velark-kit/README.md#straight-to-another-client).
 
 ## Safety

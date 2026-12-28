@@ -81,6 +81,12 @@ jobs:
       - run: rustup toolchain install stable --profile minimal
       - run: cargo +stable build --locked -p velark-kit --example meet
       - run: sudo crates/velark-kit/tests/routers.sh target/debug/examples/meet
+      - name: The same with a program in C
+        run: |
+          cargo +stable build --locked -p velark-c --features kit
+          cc -std=c99 -Wall -Wextra -Werror -Icrates/velark-c/include crates/velark-c/examples/meet.c \
+            target/debug/libvelark_c.so "-Wl,-rpath,$PWD/target/debug" -o target/debug/meet-c
+          sudo crates/velark-kit/tests/routers.sh target/debug/meet-c
 
   languages:
     name: Call it from C, C++, Python and C# on ${{ matrix.os }}
