@@ -518,31 +518,36 @@ impl Node {
     /// is of no use any more.
     pub async fn next(&mut self) -> Result<Event, Error> {
         loop {
-            {
-                let mut waiting = self.inbox.lock();
-                if let Some(mut event) = waiting.pop() {
-                    // A call whose time ran out is never handed over.
-                    if matches!(&event, Event::Call(call) if !call.take(Instant::now())) {
-                        continue;
-                    }
-                    event.attach(&self.handle);
-                    if matches!(event, Event::Disconnected { .. }) {
-                        self.inbox.caught_up.notify_one();
-                    }
-                    return Ok(event);
-                }
-                if let Some(error) = waiting.ended.take() {
-                    return Err(error);
-                }
-            }
-            if self.task.is_finished() {
-                return Err(Error::Closed);
+            if let Some(event) = self.try_next()? {
+                return Ok(event);
             }
             tokio::select! {
                 () = self.inbox.changed.notified() => {}
                 // It has ended, which the next round notices.
                 _ = &mut self.task => {}
             }
+        }
+    }
+    /// The next event if one waits.
+    pub(crate) fn try_next(&mut self) -> Result<Option<Event>, Error> {
+        let mut waiting = self.inbox.lock();
+        while let Some(mut event) = waiting.pop() {
+            // A call whose time ran out is never handed over.
+            if matches!(&event, Event::Call(call) if !call.take(Instant::now())) {
+                continue;
+            }
+            event.attach(&self.handle);
+            if matches!(event, Event::Disconnected { .. }) {
+                self.inbox.caught_up.notify_one();
+            }
+            return Ok(Some(event));
+        }
+        if let Some(error) = waiting.ended.take() {
+            return Err(error);
+        }
+        match self.task.is_finished() {
+            true => Err(Error::Closed),
+            false => Ok(None),
         }
     }
 
