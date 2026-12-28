@@ -261,6 +261,7 @@ impl Drop for PipeWriter {
 }
 
 /// Never waits. The next look at all pipes finds what this could not say.
+/// Not to be called with a pipe locked.
 fn nudge(handle: &Handle, peer: PeerId) {
     let _ = handle.try_with(move |p, _, _| p.pipes.touch(peer));
 }
@@ -380,8 +381,13 @@ impl PipeReader {
                 let mut s = self.shared.lock();
                 if let Some(chunk) = s.chunks.pop_front() {
                     s.read += chunk.len() as u64;
-                    if s.complete() || s.read - self.told >= GRANT_EVERY {
+                    let tell = s.complete() || s.read - self.told >= GRANT_EVERY;
+                    if tell {
                         self.told = s.read;
+                    }
+                    // The part looks at this pipe at once, on this thread if it can.
+                    drop(s);
+                    if tell {
                         nudge(&self.handle, self.peer);
                     }
                     return Ok(Some(chunk));
@@ -898,6 +904,10 @@ impl Pipes {
         if let Some(p) = self.peers.get_mut(&peer) {
             p.pace.repairs = stats.min_rtt.unwrap_or_default() * REPAIRS;
         }
+    }
+    /// While a pipe is open, a tick may fill the send window.
+    pub fn active(&self) -> bool {
+        self.touched || self.poll.is_some()
     }
     /// Bytes that the engine may still hold for the one peer of a client.
     pub fn on_the_way(&self) -> usize {

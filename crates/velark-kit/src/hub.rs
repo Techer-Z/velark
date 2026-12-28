@@ -27,6 +27,9 @@ use velark_native::{CloseReason, ConnId, PublicKey, SendError, Stats};
 /// See `Hub::much_to_send`. Far below what the engine keeps for one session.
 const MANY_ACTIONS: usize = 64;
 const MUCH_TO_SEND: usize = 64 << 10;
+/// One small batch can go on the caller's thread.
+const FEW_ACTIONS: usize = 4;
+const LITTLE_TO_SEND: usize = 16 << 10;
 
 /// Whether messages of these sizes are many, or large.
 fn much(sizes: impl ExactSizeIterator<Item = usize>) -> bool {
@@ -556,6 +559,29 @@ impl Hub {
         }))
     }
 
+    pub fn has_pipes(&self) -> bool {
+        self.parts.pipes.active()
+    }
+    /// At most one small batch on the thread of the caller.
+    pub fn little_to_send(&self) -> bool {
+        self.actions.len() <= FEW_ACTIONS
+            && self
+                .actions
+                .iter()
+                .map(|a| match a {
+                    Action::Send(_, _, message) => message.len(),
+                    _ => 0,
+                })
+                .sum::<usize>()
+                <= LITTLE_TO_SEND
+    }
+    pub fn next_send(&mut self) -> Option<Action> {
+        match self.actions.front() {
+            Some(Action::Send(..)) => self.actions.pop_front(),
+            _ => None,
+        }
+    }
+
     pub fn action(&mut self) -> Option<Action> {
         self.actions.pop_front()
     }
@@ -663,6 +689,25 @@ impl Hub {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_small_room_fits_on_the_callers_thread() {
+        let fits = |members, bytes| {
+            let mut hub = Hub::new(Role::Server, &Limits::default());
+            for id in 0..members {
+                hub.actions.push_back(Action::Send(
+                    ConnId::from(id),
+                    Channel::Messages,
+                    vec![0; bytes],
+                ));
+            }
+            hub.little_to_send()
+        };
+        assert!(fits(4u32, 64));
+        assert!(!fits(10, 64));
+        assert!(!fits(100, 64));
+        assert!(!fits(3, 8192));
+    }
 
     #[test]
     fn many_messages_or_large_ones_are_much_to_send() {

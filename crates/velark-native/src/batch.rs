@@ -193,6 +193,45 @@ impl Batch {
             }
         }
     }
+    /// A datagram waits because the kernel had no room for it.
+    pub fn holds_back(&self) -> bool {
+        self.carried.is_some()
+    }
+    /// Send this one before all others. Only if none is held back yet.
+    pub fn hold_back(&mut self, datagram: &[u8], to: SocketAddr) {
+        self.tx[..datagram.len()].copy_from_slice(datagram);
+        self.carried = Some((0, datagram.len(), to));
+        self.more = true;
+    }
+    /// Send a few datagrams one by one, as far as the kernel takes them at once. False if
+    /// there may be more, for `flush`.
+    pub fn try_flush(
+        &mut self,
+        now: Instant,
+        endpoint: &mut Endpoint,
+        socket: &UdpSocket,
+        connected: bool,
+    ) -> bool {
+        self.more = true;
+        if self.holds_back() || self.whole {
+            return false;
+        }
+        for _ in 0..SEGMENTS {
+            let Some(out) = self.tx.first_chunk_mut() else {
+                return false;
+            };
+            let Some((n, to)) = endpoint.poll_transmit_at(now, out) else {
+                self.more = false;
+                return true;
+            };
+            if !try_transmit(socket, &self.tx[..n], to, connected) {
+                self.carried = Some((0, n, to));
+                return false;
+            }
+        }
+        false
+    }
+
     async fn send_batch(&self, socket: &UdpSocket, mut parts: &[Part]) {
         let Mode::Batched(system) = &self.mode else {
             return;

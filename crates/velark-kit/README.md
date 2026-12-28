@@ -316,7 +316,11 @@ To wake a sleeping thread often takes longer than all the work on a message. So 
 | | There and back wakes |
 |---|---|
 | `Polled`, or a node in a Tokio runtime of the kind `current_thread` | the thread of each end, once |
-| A node in a runtime with workers, used from a thread outside of them | also a worker at each end, for what is sent and for what arrives |
+| A node in a runtime with workers, used from a thread outside of them | also a worker at each end for what arrives, and sometimes for what is sent |
+
+When the node is idle, the caller can send calls, and small messages to up to four members, on its own thread.
+The worker sends large batches, runs requests that had to queue and handles all sends
+while a pipe is open.
 
 `Polled` is for programs with a loop of their own, such as games. It needs no async runtime, and nothing runs between two calls of `poll`:
 
@@ -362,7 +366,7 @@ One server uses one thread. This is what it carried over loopback, with everybod
 
 So 384 clients were fine and 512 are too many. The machine was a desktop PC with 8 cores (16 threads) and Windows 11. The clients ran on it too, and loopback loses and delays nothing, so a real network will give other numbers. `cargo run --release -p velark-kit --example load` measures yours.
 
-**On Linux, raise the limit for receive buffers.** The engine asks for 2 MiB, and Linux gives no more than `net.core.rmem_max`, often 208 KiB, without an error. That is only some hundred small packets, so a busy server loses what arrives while it works. On a machine with 4 cores, 320 clients of this kind lost 3 to 16 % of the voice with 208 KiB and 0 to 9 % with 1 MiB. `sysctl -w net.core.rmem_max=4194304` raises it until the next start, a file in `/etc/sysctl.d` for good. `nstat -az UdpRcvbufErrors` counts the packets lost this way.
+**On Linux, raise the limit for receive buffers.** The engine asks for 2 MiB, and Linux gives no more than `net.core.rmem_max`, often 208 KiB, without an error. That is only some hundred small packets, so a busy server loses what arrives while it works. On a machine with 4 cores, 320 clients of this kind lost 3 to 16 % of the voice with 208 KiB and 0 to 9 % with 1 MiB. More room helps with bursts, but when the server cannot keep up, the longer the queue, the older the voice. With 256 clients on half a core under a flood of joined datagrams, 2 MiB instead of 208 KiB raised the share of voice late or lost from 11 to 23 % on one machine and from 6 to 10 % on another, while without a flood it made no difference on two cores with 256 or 512 clients. `sysctl -w net.core.rmem_max=4194304` raises it until the next start, a file in `/etc/sysctl.d` for good. `nstat -az UdpRcvbufErrors` counts the packets lost this way.
 
 ## For those who build the parts
 
@@ -371,7 +375,7 @@ So 384 clients were fine and 512 are too many. The machine was a desktop PC with
 | `part.rs` | The `Part` trait that every part implements, and `Out`, which collects what it wants to send and report |
 | `wire.rs` | Channels, message kinds, reading and writing |
 | `hub.rs` | Sessions, the hello, and handing messages to the parts. No I/O and no clock |
-| `handle.rs` | `Handle`, which runs code in the task of the node, and `Room`, to which every part adds its own methods |
+| `handle.rs` | `Handle`, which runs code with the hub of the node, and `Room`, to which every part adds its own methods |
 | `node.rs` | Runs the hub over a socket in one Tokio task |
 | `polled.rs` | `Polled`, a node that the loop of the application runs |
 | `sim.rs` | Runs several hubs over a simulated network that loses and reorders. For tests |

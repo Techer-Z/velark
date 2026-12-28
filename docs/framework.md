@@ -57,9 +57,11 @@ A server and its clients form a star. The server owns every room and decides who
 what. Clients address each other through it. A server can also introduce two clients to each
 other. Each then has a second node, with the other as its only peer and the same API.
 
-One task owns the socket. Handles such as `Room` send to it through bounded queues, so a
-slow part of the application gets an error and cannot stall the network. `Polled` runs this task
-in the loop of the application, without any thread. Every part of the kit is a plain state machine
+One task waits for the network. While it waits, a handle such as `Room` can send a small
+batch on the caller's thread. If another request is waiting or the driver is busy, the
+request goes through a bounded queue. While a pipe is open the task keeps the driver, so
+the application can start a call without having to send pipe data first. `Polled` runs
+this task in the loop of the application, without any thread. Every part of the kit is a plain state machine
 without I/O, clock or task:
 
 ```rust,ignore
