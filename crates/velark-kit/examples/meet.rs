@@ -38,7 +38,13 @@ async fn server(addr: SocketAddr) -> Result<()> {
         match node.next().await? {
             Event::Connected { peer, .. } => match waiting.take() {
                 None => waiting = Some(peer),
-                Some(first) => node.introduce(first, peer).await?,
+                Some(first) => {
+                    if let Err(e) = node.introduce(first, peer).await {
+                        // Such as when the first one has just left. Then this one waits.
+                        println!("{e}");
+                        waiting = Some(peer);
+                    }
+                }
             },
             Event::Disconnected { peer, .. } if waiting == Some(peer) => waiting = None,
             Event::Call(call) => {

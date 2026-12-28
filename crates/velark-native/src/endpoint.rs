@@ -88,6 +88,9 @@ pub struct Config {
     /// Unfinished ones that have not proved their address do not count.
     pub max_strangers_per_host: usize,
     /// Inbound handshakes that may reach public-key cryptography each second.
+    /// They are handed out evenly, and what nobody used in the last second is kept, so a single
+    /// second after a quiet one can hold twice as many. One address gets a quarter of it. Raise
+    /// this if many clients share one, for example players behind the router of a school.
     pub handshakes_per_second: u32,
     /// How many of these may skip the proof that the client receives at its address, which
     /// saves it a round trip. Further ones first have to return a cookie, and so do all
@@ -852,6 +855,8 @@ impl Endpoint {
         s.opened = now;
         if let Some(took) = h.sent.since(now) {
             s.conn.recovery.expect(took);
+            // What is on its way is now due sooner.
+            s.conn.refresh_due();
         }
         let peer = s.peer;
         self.attempts.remove(&h.attempt);
@@ -1582,6 +1587,49 @@ mod tests {
         // Nobody knows which of two tries was answered, so the client expects a long path.
         let careful = first_repairs(true)[0];
         assert!(careful.as_millis() >= 300, "{careful:?}");
+    }
+
+    /// The server answers an early message before it has heard that the client has the keys.
+    /// That tells how long the way is, so the answer has to be repeated sooner.
+    #[test]
+    fn the_timer_moves_when_the_client_confirms() {
+        let ms = time::Duration::from_millis;
+        let channels = || vec![crate::ChannelConfig::reliable(1).early(true)];
+        let (c, s) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+        let (client, key) = (c.public(), s.public());
+        let mut now = time::Instant::now();
+        let mut server = Endpoint::new(now, Config::new(s, channels()).allow(client)).unwrap();
+        let mut client = Endpoint::new(now, Config::new(c, channels())).unwrap();
+        let mut out = [0; MAX_DATAGRAM];
+        let ask = Some((1, &b"ask"[..]));
+        client.connect_early(now, addr(1), key, None, ask).unwrap();
+        // The server first wants to know that the client gets what it sends.
+        let id = loop {
+            let mut init = [0; MAX_DATAGRAM];
+            let (n, _) = client.poll_transmit(now, &mut init).unwrap();
+            now += ms(5);
+            let mut met = None;
+            let n = server.receive(now, addr(2), &mut init[..n], &mut out, |e| {
+                if let Event::Connected { conn, .. } = e {
+                    met = Some(conn);
+                }
+            });
+            let (mut reply, n) = (out, n.unwrap());
+            if let Some(id) = met {
+                break id;
+            }
+            now += ms(5);
+            client.receive(now, addr(1), &mut reply[..n], &mut out, |_| {});
+        };
+        server.send(now, id, 1, b"answer", &mut out).unwrap();
+        while server.poll_transmit(now, &mut out).is_some() {}
+        now += ms(10);
+        // The first packet of the client also asks for an answer, and that is due so soon that a
+        // late timer does not show. It may get lost, and the next one may not ask.
+        server.confirm(server.clock.read(now), id, &mut |_| {});
+        let conn = &server.session_mut(id).unwrap().conn;
+        assert!(conn.recovery.in_flight() > 0, "nothing to repair");
+        assert!(conn.due() <= conn.next_timeout(), "the timer is late");
     }
 
     #[test]
