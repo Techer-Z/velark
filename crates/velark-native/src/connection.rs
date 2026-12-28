@@ -17,8 +17,6 @@ const ACK_EVERY: u32 = 8;
 /// Fill datagrams beyond the ordinary size only while the window holds this many, so that
 /// a small window is not spent on one or two.
 const LARGE_AFTER: u64 = 8;
-/// What fits an Ethernet path. Every reliable segment fits a datagram of this size.
-const ORDINARY: usize = 1452;
 /// Without a sign of life for this long, larger datagrams are suspected.
 const SILENCE: Duration = Duration::from_secs(1);
 /// Redundancy allowed per data packet on top of its own size, so that small messages
@@ -103,6 +101,9 @@ pub struct Stats {
     /// Packets sent that the peer has to acknowledge, unlike those that only acknowledge.
     /// Of the others nobody learns whether they arrived, so losses are among these.
     pub packets_tracked: u64,
+    /// Outgoing datagrams carrying a retransmitted segment or unreliable unit.
+    /// Each counts once, even with fresh data. New sums and parity do not count.
+    pub packets_resent: u64,
     /// Datagrams that the peer did not acknowledge in time.
     pub packets_lost: u64,
     /// Bytes of parity and sums sent to survive loss. Never more than the
@@ -956,6 +957,7 @@ impl Connection {
         let mut segments = Segments::default();
         let (mut eliciting, mut lazy) = (false, false);
         let (mut covered, mut any_small) = (false, false);
+        let mut resent = false;
         let free = probe || self.recovery.can_send(now);
         let ahead = !free && self.overtakes(now);
         if self.backlog.any() && (free || ahead) {
@@ -1045,6 +1047,7 @@ impl Connection {
                             eliciting = true;
                             lazy &= small && c.patient;
                             any_small |= small;
+                            resent |= frame.resent;
                             if frame.redundant {
                                 redundant += w.at - before;
                             }
@@ -1114,6 +1117,9 @@ impl Connection {
         }
         let (pn, len) = self.seal(now, out, end)?;
         if eliciting {
+            if resent {
+                self.stats.packets_resent += 1;
+            }
             self.track(now, pn, len, lazy, segments);
         }
         if covered {

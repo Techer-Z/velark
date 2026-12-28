@@ -48,7 +48,8 @@ pub struct Limits {
     /// How long a session lasts without a word from the peer, held to 1 to 60 seconds.
     pub idle_timeout: Duration,
     /// Sessions at the same time with one key. One more ends the oldest, with
-    /// `Reason::Replaced`.
+    /// `Reason::Replaced`. Set to 1 for one device per key. The old member leaves
+    /// all rooms before any join request from the new session.
     pub sessions_per_key: usize,
     /// How many of the sessions may have keys that the server does not know. The
     /// application tells them from others by the key in `Event::Connected`. 0 admits none.

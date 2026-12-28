@@ -135,6 +135,9 @@ static class Test
                 }
                 NoGarbage(server, client, session);
                 Must(client.Read(session, Stat.RttUs) > 0, "a round trip");
+                ulong tracked = client.Read(session, Stat.PacketsTracked);
+                Must(tracked > 0 && tracked <= client.Read(session, Stat.PacketsSent), "tracked");
+                Must(client.Read(session, Stat.PacketsResent) <= tracked, "resent");
                 Must(client.PeerAddress(session) == server.LocalAddress, "the address");
                 Must(Fails(delegate { client.Send(session, 9, new byte[1]); }) == Error.UnknownChannel, "no channel 9");
                 client.Close(session, 7);

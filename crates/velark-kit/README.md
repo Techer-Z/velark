@@ -54,6 +54,8 @@ A server hears streams of data and has its own, see [A server that decides](#a-s
 
 `StreamKind::Data` hands over every piece as soon as it arrives, up to 16 KiB less 21 bytes. A piece may be missing or come after a later one; `Frame::number` tells the order. `open_stream` fails with `Unsupported` if the server is older than this, and members with an older version do not hear of the stream.
 
+For smooth movement keep a `Timeline` per data stream. Add each decoded position with `track.add(now, frame.number, frame.captured_at, position)`. For a scalar, `track.at(now, delay, |a, b, t| a + (b - a) * t)` interpolates between samples. Use the same local clock both times. A delay of two or three frame intervals usually leaves a sample ahead. The helper estimates the clock difference from recent fast arrivals. A server checking speed should still use its own clock.
+
 Two things that are easy to miss:
 
 * **A room ends when the last member leaves, and its state with it.** The next one to join makes a new room without any values. If yours should stay, make it with `node.open_room(name)`, also before anybody is there: then it lasts, with its values, until `room.close(code)` or until the server stops. Nothing is stored on a disk.
@@ -172,7 +174,7 @@ loop {
 
 * **Bit rate.** `Stream::bitrate` is what the way to the server and on to the listeners can carry, between `Limits::video_floor` and `video_ceiling` (0.1 and 8 Mbit/s; it starts at 1 Mbit/s). It falls fast and rises slowly, about 8 % a second. The slowest fifth of the listeners is left out, see [the design](../../docs/framework.md#bit-rate). The server has to be new enough, else only the way to the server counts.
 * **Frames that build on others.** Send them with `push_video` and nobody is shown a delta frame whose reference is missing. Answer `KeyFrameWanted` with a key frame. Plain `push` works as before.
-* **Quality.** `Node::quality(peer)`, or `server_quality` on a client, gives round trip, its variation, loss and drops of the last five seconds, and a grade: good, fair or poor. `Event::Quality` says when the grade changes. Loss is of what this side sends, so a client that only watches learns little from it. `stats` and `server_stats` give the engine's counters behind it.
+* **Quality.** `Node::quality(peer)`, or `server_quality` on a client, gives round trip, its variation, loss and drops of the last five seconds, and a grade: good, fair or poor. `Event::Quality` says when the grade changes. Loss is of what this side sends, so a client that only watches learns little from it. `packets_tracked` counts packets sent expecting an acknowledgement in that window and `packets_resent` counts those carrying repeated data. `stats` and `server_stats` give the totals since connecting. A retransmission can carry several repairs or share a packet with new data.
 * **Incoming streams.** `room.stream_stats(member, stream)` counts frames played, late, lost and held back, and gives the delay of the jitter buffer.
 
 ## Files, pictures and everything else that is large
@@ -246,15 +248,14 @@ A client that loses its session dials again by itself and joins its rooms again,
 ```rust,no_run
 use velark_kit::{Error, Event, Node, Room, StreamKind};
 
-# async fn example(mut node: Node, mut room: Room) -> Result<(), Box<dyn std::error::Error>> {
-let mut mic = Some(room.open_stream(StreamKind::Voice).await?);
+# async fn example(mut node: Node, room: Room) -> Result<(), Box<dyn std::error::Error>> {
+let mut streams = room.open_streams(&[StreamKind::Voice]).await?;
 loop {
-    match node.next().await {
-        // Calls in flight end as `Unknown`. Until `Rejoined`, the old `Room` fails.
-        Ok(Event::Disconnected { .. }) => mic = None,
-        Ok(Event::Rejoined { room: new, .. }) => {
-            room = new; // We are a new member. `room.me()` has the new id.
-            mic = Some(room.open_stream(StreamKind::Voice).await?);
+    // This wait is safe in tokio::select!, even while reopening streams.
+    match streams.next(&mut node).await {
+        Ok(Event::Rejoined { .. }) => {
+            let (me, outgoing) = streams.current()?;
+            println!("now {me:?}, microphone {:?}", outgoing[0].id());
         }
         // The state is current again. What changed was reported before this.
         Ok(Event::Resynced { .. }) => {}
@@ -269,13 +270,13 @@ loop {
 # }
 ```
 
-* It dials again after a lost or slow session, one replaced by a newer one with the same key, and a server that stopped. It does not if either application disconnected the other, the versions differ or the protocol was broken.
+* It dials again after a lost or slow session and after a server that stopped. It stays away if told it was replaced, if either application disconnected the other, if the versions differ or if the protocol was broken.
 * `Disconnected` says which it is: `reconnecting` is true on a client that is going to dial again. It may still give up later.
 * It gives up after `Limits::reconnect`: 5 minutes by default. Zero never dials again: `reconnecting` is false and there is no `Error::Ended`.
 * A session is only lost after 15 s of silence. A shorter outage does not end it.
 * Room messages that were on their way may or may not have arrived. Nothing is sent again.
-* The server sees a newcomer and decides again. If it has not noticed the loss yet, the old member is still there for a while.
-* Streams and pipes are not opened again.
+* The server decides again. By default up to four devices can share a key, so the old member may stay until its session times out. For one player per key set `limits.sessions_per_key = 1` on the server. Once a new session proves that key, the old one leaves all rooms before the new `JoinRequest`, even if admission is refused. Leave a spare session in the server and stranger limits for the new connection. Introductions also need a spare session per key.
+* For one room, `Room::open_streams` keeps a group of outgoing streams together. Use `streams.next(&mut node)` for every event. `streams.room()` follows the membership. `current()` gives the new member id and streams in the requested order, or the error if any open failed. Other rooms pass through unchanged. Open individual streams and pipes again yourself.
 
 ## Who may connect
 

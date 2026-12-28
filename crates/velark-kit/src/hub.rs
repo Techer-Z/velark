@@ -166,20 +166,25 @@ impl Hub {
         let hello = self.hello.write();
         self.actions
             .push_back(Action::Send(conn, Channel::Control, hello));
-        self.replace(key);
+        self.replace(now, key);
     }
     /// End the oldest session of a key that has one too many, and say so. The engine would
     /// only forget it, and the client would talk to nobody until it takes itself for lost.
-    fn replace(&mut self, key: PublicKey) {
+    fn replace(&mut self, now: Instant, key: PublicKey) {
         if self.role != Role::Server {
             return;
         }
         let its = |s: &Session| s.key == key && s.closing.is_none();
         let its = || self.sessions.iter().filter(|(_, s)| its(s));
         if its().count() > self.sessions_per_key.max(1)
-            && let Some((&oldest, _)) = its().min_by_key(|(_, s)| s.peer.0)
+            && let Some((&oldest, session)) = its().min_by_key(|(_, s)| s.peer.0)
         {
+            let peer = session.peer;
             self.close(oldest, Reason::Replaced);
+            // A join can arrive in the same batch, before the driver reports the close.
+            // Take the memberships and pending requests now. Nothing is left on close.
+            self.parts.rooms.gone(now, peer, &mut self.out);
+            self.settle(now, Some(peer));
         }
     }
 
