@@ -315,7 +315,10 @@ impl Client {
     }
 
     fn message(&mut self, channel: u8, data: &[u8], at: Instant) {
-        if let Some(gap) = self.seen.gaps.arrived(at) {
+        // Once nothing is measured any more, silence is no stall.
+        if self.probing
+            && let Some(gap) = self.seen.gaps.arrived(at)
+        {
             let ms = gap.as_millis();
             self.note(format!("traffic stood still for {ms} ms"));
         }

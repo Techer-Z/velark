@@ -73,5 +73,6 @@ and links.
 Anything else may work and nobody has tried it, such as musl, 32-bit systems, FreeBSD, the iOS
 simulator, Unity, Unreal and Godot. Browsers are impossible, because they offer no UDP.
 
-**No version has been tested on a real network.** CI uses loopback, simulated networks and routers
-of the Linux kernel on one machine.
+**It has hardly been tested on a real network**, only in
+[two short runs](../crates/velark-probe/README.md#first-results) between one phone and one server.
+CI uses loopback, simulated networks and routers of the Linux kernel on one machine.

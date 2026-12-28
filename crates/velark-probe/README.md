@@ -1,7 +1,8 @@
 # velark-probe
 
-Measures `velark-native` between two real devices. Every other number in this repository comes
-from one phone talking to itself or from a simulation, so results of this are welcome.
+Measures `velark-native` between two real devices. Every number elsewhere in this repository comes
+from one machine talking to itself or from a simulation, so results of this are welcome. The first
+ones are [below](#first-results).
 
 For a chosen time it sends small pings, voice (50 frames a second both ways) and reliable
 events, then transfers in bulk each way. At the same moments it sends plain UDP over the same
@@ -77,3 +78,33 @@ whether the server followed you.
 The server talks only to keys it was given. A client gets one run per session, of limited
 length, and plain echoes go only to the address that the client has proved, at most 50 a
 second. The key files hold private keys. Do not share or commit them.
+
+## First results
+
+On 28 December 2026 an Android phone behind its router ran this twice over the internet against one
+of GitHub's Linux machines, which is behind a router too. A small helper outside this repository
+first opened the way through both. Each run took 40 seconds plus 5 of transfer each way, over IPv4.
+
+| Round trips in ms, median / 99 % / worst | Run 1 | Run 2 |
+| --- | ---: | ---: |
+| Velark ping | 23.9 / 27.4 / 28.4 | 24.8 / 86.3 / 174.9 |
+| Plain UDP ping | 23.0 / 27.8 / 29.1 | 23.4 / 159.3 / 215.4 |
+| Reliable event | 23.4 / 27.6 / 28.1 | 24.6 / 86.0 / 174.8 |
+| Velark ping during the upload | 24.9 / 29.9 / 29.9 | 28.0 / 36.8 / 36.8 |
+| Velark ping during the download | 27.7 / 37.1 / 37.1 | 26.7 / 42.3 / 42.3 |
+
+| | Run 1 | Run 2 |
+| --- | ---: | ---: |
+| Time to connect | 27 ms | 78 ms |
+| Voice frames missing, up and down | 0 of 2000, 0 of 2027 | 0 of 2001, 0 of 2034 |
+| Voice frames late, up and down | 0, 0 | 6, 6 |
+| Transfer up | 159 Mbit/s | 117 Mbit/s |
+| Transfer down | 134 Mbit/s | 121 Mbit/s |
+
+No ping and no event got lost, so this says nothing about repairs on a real network. In the second
+run the plain pings beside the transfers did badly: 21 of 50 lost during the upload and 30 of 50
+during the download, with medians of 643 and 777 ms. In the first run they were as quick as
+Velark's. We do not know why, and do not count it as an advantage of Velark. We also do not know
+what limited the transfers, since nothing else was measured beside them.
+
+One phone, one server, two runs a minute apart: this shows that it works, not how it does elsewhere.
