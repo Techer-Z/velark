@@ -88,6 +88,9 @@ pub struct Config {
     /// Unfinished ones that have not proved their address do not count.
     pub max_strangers_per_host: usize,
     /// Inbound handshakes that may reach public-key cryptography each second.
+    /// They are handed out evenly, and what nobody used in the last second is kept, so a single
+    /// second after a quiet one can hold twice as many. One address gets a quarter of it. Raise
+    /// this if many clients share one, for example players behind the router of a school.
     pub handshakes_per_second: u32,
     /// How many of these may skip the proof that the client receives at its address, which
     /// saves it a round trip. Further ones first have to return a cookie, and so do all
