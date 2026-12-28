@@ -318,7 +318,7 @@ To wake a sleeping thread often takes longer than all the work on a message. So 
 | `Polled`, or a node in a Tokio runtime of the kind `current_thread` | the thread of each end, once |
 | A node in a runtime with workers, used from a thread outside of them | also a worker at each end for what arrives, and sometimes for what is sent |
 
-When the node is idle, the caller can send small messages and calls on its own thread.
+When the node is idle, the caller can send calls, and small messages to up to four members, on its own thread.
 The worker sends large batches, runs requests that had to queue and handles all sends
 while a pipe is open.
 
