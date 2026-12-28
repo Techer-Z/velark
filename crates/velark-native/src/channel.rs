@@ -314,6 +314,7 @@ pub(crate) struct Written {
     pub unit: u16,
     /// Parity, which the redundancy budget pays for.
     pub redundant: bool,
+    pub resent: bool,
 }
 
 pub(crate) struct Channel {
@@ -602,6 +603,7 @@ impl Channel {
         if !wrote {
             return None;
         }
+        let resent = seg.state == State::Lost;
         seg.begun = half == Some(false) && seg.arrived & 2 == 0;
         if !seg.begun {
             match seg.state {
@@ -618,6 +620,7 @@ impl Channel {
             number,
             unit: half.map_or(0, |second| 1 + u16::from(second)),
             redundant: false,
+            resent,
         })
     }
 

@@ -213,6 +213,10 @@ impl Socket {
             VELARK_STAT_PACKETS_RECEIVED => s.packets_received,
             VELARK_STAT_PACKETS_LOST => s.packets_lost,
             VELARK_STAT_MESSAGES_DROPPED => s.messages_dropped,
+            VELARK_STAT_PACKETS_TRACKED => s.packets_tracked,
+            VELARK_STAT_PACKETS_RESENT => s.packets_resent,
+            VELARK_STAT_PACKETS_REBUILT => s.packets_rebuilt,
+            VELARK_STAT_MESSAGES_REBUILT => s.messages_rebuilt,
             _ => return Err(VELARK_ERROR_ARGUMENT),
         })
     }
