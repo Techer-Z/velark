@@ -5,7 +5,7 @@ use crate::{
     hello::Limits,
     hub::{Action, Hub},
     part::Role,
-    wire::{Channel, MANY, SESSION_WAITING, channels},
+    wire::{Channel, channels, session_waiting},
 };
 use std::{
     collections::BTreeMap,
@@ -109,6 +109,8 @@ pub struct World {
     pub now: Instant,
     pub nodes: Vec<SimNode>,
     pub link: Link,
+    /// Bytes that anybody sent, lost or not.
+    pub posted: u64,
     key: PublicKey,
     /// What each node was made from, to start one anew.
     configs: Vec<Config>,
@@ -129,8 +131,9 @@ impl World {
         let keys: Vec<_> = ids.iter().map(Identity::public).collect();
         let configs: Vec<Config> = (ids.into_iter().enumerate())
             .map(|(i, id)| {
-                let mut config = Config::new(id, channels());
-                config.session_queue_bytes = SESSION_WAITING;
+                let role = if i == 0 { Role::Server } else { Role::Client };
+                let mut config = Config::new(id, channels(role));
+                config.session_queue_bytes = session_waiting(role);
                 if i == 0 {
                     config.allowed_peers.extend(&keys[1..]);
                 }
@@ -158,6 +161,7 @@ impl World {
             nodes: nodes.collect(),
             configs,
             link,
+            posted: 0,
             key: keys[0],
             wire: BTreeMap::new(),
             serial: 0,
@@ -208,6 +212,7 @@ impl World {
         self.sent = (self.sent.0 + 1, self.sent.1 + data.len() as u64);
         let sender = self.nodes.iter().position(|n| n.addr == from);
         let mut through = self.now;
+        self.posted += data.len() as u64;
         if let Some(s) = sender {
             if let Some(pipe) = &mut self.nodes[s].up {
                 let Some(done) = pipe.pass(through, data.len()) else {
@@ -279,8 +284,8 @@ impl World {
                         }
                     }
                     Action::Stop(reason) => n.stopped = Some(reason),
-                    Action::Widen(conn) => {
-                        let wide = n.end.set_window(conn, Channel::Messages as u8, MANY);
+                    Action::Widen(conn, channel, segments) => {
+                        let wide = n.end.set_window(conn, channel as u8, segments);
                         n.wide += usize::from(wide);
                     }
                 }
@@ -411,7 +416,7 @@ mod tests {
         assert!(w.run(LONG, met));
         assert_eq!(
             w.nodes.iter().map(|n| n.wide).collect::<Vec<_>>(),
-            [1, 0, 1]
+            [2, 0, 1]
         );
     }
 
