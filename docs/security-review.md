@@ -30,11 +30,13 @@ The review of December 2026 covered `velark-native`, `velark-sys`, `velark-kit`,
 
 ## What was found and fixed
 
-All three took an established session, so a key that the other side admits, or a server that lets strangers in. Nothing had been released with any of them.
+All of them took an established session, so a key that the other side admits, or a server that lets strangers in. Nothing had been released with any of them.
 
 * **Lone fragments cost much processor time.** When the first fragment of a message arrives on an unreliable channel, the receiver has to set aside and clear room for all of it. Tiny fragments of ever new messages, of different sizes, cost far more processor time than their traffic should: on a channel for 256 KB about 34 Mbit/s were enough to keep one core of an x86 server busy. In the kit that slowed down all sessions of a node. Memory stayed within its limits, and no keys or content were exposed. Now arrived bytes have to pay for room, see the limits in the [protocol](../crates/velark-native/docs/protocol.md).
 * **A false count of bytes stopped a node.** A peer that claimed to have seen more of a pipe than it was sent made a subtraction overflow, which panics in builds that check for it, as debug builds do. The kit had stored the count before it checked it. This review had read that code and missed it. Longer fuzzing of the kit found it. Afterwards `velark-kit` and `velark-native` were searched for the same pattern. No second case was found.
 * **A peer could change keys with every packet.** Each change makes the receiver derive new keys, which took about 5.8 µs on an x86 server, for a packet of 25 bytes. By calculation about 170,000 such packets a second would keep one core busy. Now a peer gets 64 changes in a row and one more for each 10 ms. An honest one needs one for 2^20 packets or 120 seconds. The search for late packets to acknowledge, which grew with the numbers that a peer left out, now begins where the replay window does.
+
+* **Repairs of small messages cost much processor time.** A packet of about 95 bytes with three sums over packets that the receiver had, and over some that never came, took about 22 µs on the fastest core of a phone. By calculation about 34 Mbit/s of them would keep it busy. Memory stayed within its limits. Now such a packet takes 10.5 µs at most in the same test, and an ordinary repair next to larger packets takes 2.5 µs instead of 9.5. That is still several times what other packets of this size cost.
 
 ## What was added
 
