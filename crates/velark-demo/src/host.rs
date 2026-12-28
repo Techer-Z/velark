@@ -44,9 +44,12 @@ impl Host {
         identity: Identity,
         tell: impl Fn(String) + Send + Sync + 'static,
     ) -> Result<Self, Failure> {
-        let mut limits = Limits::anyone(MOST_PLAYERS);
+        // Leave a session free for a player coming back before the old one times out.
+        let mut limits = Limits::anyone(MOST_PLAYERS + 1);
+        limits.members = MOST_PLAYERS as u16;
+        limits.sessions_per_key = 1;
         // Bots share an address.
-        limits.strangers_per_address = MOST_PLAYERS;
+        limits.strangers_per_address = limits.sessions;
         let key = identity.public();
         let node = Node::listen(listen, identity, [], limits).await?;
         let addr = node.local_addr();
@@ -148,13 +151,6 @@ impl Arena {
             return None;
         }
         let (room, member) = ask.admit().await.ok()?;
-        // Whoever lost the connection may be back before we have noticed the loss.
-        if let Some(i) = self.seats.iter().position(|s| s.key == ask.key()) {
-            let old = self.seats.swap_remove(i);
-            self.left.insert(old.key, (old.score, old.at));
-            let _ = room.remove(player_key(old.member)).await;
-            let _ = room.kick(old.member, 0).await;
-        }
         // Whoever is new begins in the corner, as `Player` does.
         let (score, at) = self.left.remove(&ask.key()).unwrap_or_default();
         let _ = room

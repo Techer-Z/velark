@@ -2411,6 +2411,60 @@ mod tests {
     }
 
     #[test]
+    fn rejoining_with_one_session_frees_the_seat_before_admission() {
+        let now = Instant::now();
+        for limit in [1, 2] {
+            let limits = Limits {
+                sessions_per_key: limit,
+                members: 2,
+                ..Limits::default()
+            };
+            let mut hub = Hub::new(Role::Server, &limits);
+            let hello = crate::hello::Hello::new(&limits).write();
+            // Feed a whole batch before the driver reports any closes.
+            let request = |hub: &mut Hub, id: u32, key| {
+                let conn = id.into();
+                hub.connected(now, conn, key);
+                hub.message(now, conn, Channel::Control as u8, &hello);
+                let join = join_message(1, "a", b"same ticket");
+                hub.message(now, conn, Channel::Messages as u8, &join);
+                let mut events = hub.take_events();
+                let Some(Event::JoinRequest(ask)) = events.pop() else {
+                    panic!("missing join");
+                };
+                let left: Vec<_> = events
+                    .iter()
+                    .filter_map(|e| match e {
+                        Event::MemberLeft { member, .. } => Some(*member),
+                        _ => None,
+                    })
+                    .collect();
+                (ask, left)
+            };
+            let admit = |hub: &mut Hub, ask: JoinRequest| {
+                hub.with(now, |p, _, out| {
+                    p.rooms.accept(ask.peer(), ask.0.serial, out)
+                })
+            };
+            for i in 1..=2 {
+                let (ask, left) = request(&mut hub, i, [i as u8; 32]);
+                assert!(left.is_empty());
+                admit(&mut hub, ask).unwrap();
+            }
+            let (ask, left) = request(&mut hub, 3, [1; 32]);
+            if limit == 1 {
+                assert_eq!(left, [MemberId(1)]);
+                let id = admit(&mut hub, ask).unwrap();
+                let members = hub.with(now, |p, _, _| p.rooms.members(id)).unwrap();
+                assert_eq!(members, [MemberId(2), MemberId(3)]);
+            } else {
+                assert!(left.is_empty());
+                assert_eq!(admit(&mut hub, ask), Err(RoomError::Full));
+            }
+        }
+    }
+
+    #[test]
     fn a_client_is_in_at_most_so_many_rooms() {
         let mut w = world(1, 1, Link::good());
         for i in 0..8 {

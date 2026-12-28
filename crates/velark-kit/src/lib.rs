@@ -17,9 +17,11 @@ mod part;
 mod pipes;
 mod quality;
 mod reconnect;
+mod room_streams;
 mod rooms;
 mod state;
 mod streams;
+mod timeline;
 mod video;
 mod wire;
 
@@ -41,9 +43,11 @@ pub use node::{Error, Node};
 pub use part::{MemberId, PeerId, RoomId};
 pub use pipes::{MAX_PIPE_LABEL, PipeError, PipeOffer, PipeReader, PipeWriter};
 pub use quality::{Grade, Quality};
+pub use room_streams::RoomStreams;
 pub use rooms::{JoinError, JoinRequest, RoomError};
 pub use state::StateError;
 pub use streams::{Hear, Route, Stream, StreamError, StreamId, StreamKind, StreamStats};
+pub use timeline::Timeline;
 pub use velark_native::{Identity, PublicKey, Stats};
 pub use video::FrameKind;
 

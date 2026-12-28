@@ -14,7 +14,7 @@ use std::{
 use tokio::{sync::watch, task::JoinHandle};
 use velark_kit::{
     CallError, Error, Event, Identity, Invite, Limits, MemberId, Node, PipeError, PipeWriter,
-    Quality, Reason, Room, Stats, Stream, StreamKind,
+    Quality, Reason, RoomStreams, Stats, StreamKind,
 };
 
 /// How often a player tells its position.
@@ -52,10 +52,8 @@ pub enum News {
 
 pub struct Player {
     node: Node,
-    room: Room,
     pub me: MemberId,
-    /// None while there is no session.
-    moves: Option<Stream>,
+    moves: RoomStreams,
     start: Instant,
     pub at: Spot,
     pub facts: Facts,
@@ -81,11 +79,11 @@ impl Player {
         let me = Identity::generate()?;
         let node = Node::connect(addr, invite.key, me, Limits::default()).await?;
         let room = node.join(ROOM, name.as_bytes()).await?;
+        let moves = room.open_streams(&[StreamKind::Data]).await?;
         Ok(Self {
-            me: room.me().await?,
-            moves: Some(room.open_stream(StreamKind::Data).await?),
+            me: moves.current()?.0,
+            moves,
             node,
-            room,
             start: Instant::now(),
             at: Spot::default(),
             facts: Facts::default(),
@@ -98,19 +96,17 @@ impl Player {
         })
     }
 
-    /// Wait for something to happen, and give it to `take`. Cancelling this loses nothing,
-    /// which cannot be said of `take`. That is why there are two.
-    pub async fn event(&mut self) -> Result<Event, Error> {
-        self.node.next().await
-    }
-    pub async fn take(&mut self, event: Event) -> Option<News> {
-        match event {
+    /// Safe to cancel in `select!`, even while opening the new stream.
+    pub async fn event(&mut self) -> Result<Option<News>, Error> {
+        match self.moves.next(&mut self.node).await? {
             // Movement: at once or not at all, so there may be gaps.
             Event::StreamOpened { from, .. } => {
                 self.tracks.insert(from, Track::default());
             }
             Event::Stream { from, frame, .. } => {
-                let spot = Spot::read(&frame.data)?;
+                let Some(spot) = Spot::read(&frame.data) else {
+                    return Ok(None);
+                };
                 let track = self.tracks.entry(from).or_default();
                 let late = track.add(self.start.elapsed(), frame.number, frame.captured_at, spot);
                 if self.delays.len() < 100_000 {
@@ -123,30 +119,29 @@ impl Player {
             // Chat: in order and once.
             Event::Message { from, body, .. } => {
                 let text = clean(&String::from_utf8_lossy(&body), MAX_CHAT);
-                return Some(News::Said((from != MemberId::SERVER).then_some(from), text));
+                let who = (from != MemberId::SERVER).then_some(from);
+                return Ok(Some(News::Said(who, text)));
             }
             // The kit dials again and joins again. What we had opened is gone.
             Event::Disconnected { reason, .. } => {
-                self.moves = None;
                 self.tracks.clear();
-                return Some(News::Down(reason));
+                return Ok(Some(News::Down(reason)));
             }
-            Event::Rejoined { room, .. } => {
-                // If one of these fails the session is lost again, and this comes again.
-                self.me = room.me().await.ok()?;
-                self.moves = room.open_stream(StreamKind::Data).await.ok();
-                self.room = room;
-                return Some(News::Back);
+            Event::Rejoined { .. } => {
+                if let Ok((me, _)) = self.moves.current() {
+                    self.me = me;
+                    return Ok(Some(News::Back));
+                }
             }
             _ => {}
         }
-        None
+        Ok(None)
     }
 
     /// Tell the others where we are. Do it every `STEP`, also when standing still: whoever
     /// joins later learns it from this alone.
     pub fn stand(&self) {
-        if let Some(moves) = &self.moves {
+        if let Ok((_, [moves])) = self.moves.current() {
             // The next one is due soon, so one that does not go out is no loss.
             let _ = moves.push(self.start.elapsed(), &self.at.write());
         }
@@ -179,7 +174,7 @@ impl Player {
     }
 
     pub async fn say(&self, text: &str) -> Result<(), Failure> {
-        Ok(self.room.send(text.as_bytes()).await?)
+        Ok(self.moves.room().send(text.as_bytes()).await?)
     }
     /// The dice says something to everybody. The time is what the call took.
     pub fn roll(&self) -> impl Future<Output = Result<Duration, CallError>> + Send + use<> {

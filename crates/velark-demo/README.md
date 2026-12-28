@@ -32,7 +32,7 @@ Velark demo, 4 here                                       BAD LINE 20% +40-50 ms
 │                                          │ Cleo rolled a 3
 └──────────────────────────────────────────┘ Ada: #1 nice weather today
 line  89 ms round trip, 21.0 % lost, poor    Ann sent 20.0 MB in 8.4 s
-fixed 273 losses undone without asking       Ben: #1 who rolls a six?
+fixed 273 rebuilt, … resent                  Ben: #1 who rolls a six?
 feel  moves +4 ms (worst +36), call 145 ms   Cleo: #1 over here!
 file  0.5 of 20 MB, 0.7 Mbit/s               Ada: #2 who rolls a six?
                                              Ben: #2 over here!
@@ -41,7 +41,7 @@ arrows move  enter chat  r dice  f big file  b bad line  q quit
 ```
 
 * **line**: the connection as `Node::server_quality` sees it. Loss is of what this side sent in the last five seconds.
-* **fixed**: lost packets and messages that were restored from what else arrived, so nobody had to ask for them again and wait a round trip.
+* **fixed**: incoming packets and messages rebuilt from sums and parity, and outgoing packets carrying retransmitted data, since connecting.
 * **feel**: how much later than the fastest the positions of others came in the last second, half of them and the worst, and how long a call to the server took.
 
 ## With others
@@ -84,13 +84,13 @@ A position goes over two such lines, from one bot to the server and on to the ne
 
 | What one sees | How it goes | Where |
 | --- | --- | --- |
-| Movement | A stream of `StreamKind::Data` with 30 positions a second. Only the newest counts, and `Track` moves evenly between the last two | `player.rs`, `track.rs` |
+| Movement | A stream of `StreamKind::Data` with 30 positions a second. Only the newest counts, and `Timeline` interpolates between samples | `player.rs`, `track.rs` |
 | Chat | `room.send`, which the server passes on with `send_to_others` | `player.rs`, `host.rs` |
 | Where players may be | The server hears the positions as well, with `room.hear`, and follows them as far as one can walk | `host.rs` |
 | Coins, names and scores | The state of the room, which only the server sets. It made the room with `node.open_room`, so the coins stay when nobody is there | `host.rs` |
 | Taking a coin, the dice | `node.call`. It runs at most once, so no coin counts twice | `player.rs`, `host.rs` |
 | The big file | `node.open_pipe` | `player.rs`, `host.rs` |
-| Coming back | The kit dials and joins again. Only the stream has to be opened again | `Event::Rejoined` in `player.rs` |
+| Coming back | The kit dials, joins and opens the movement stream again with `RoomStreams::next` | `Event::Rejoined` in `player.rs` |
 | The bad line | A UDP relay that knows nothing about Velark | `line.rs` |
 | The screen | `velark_sys::terminal` for raw keys, and a grid of cells | `play.rs`, `screen.rs`, `keys.rs` |
 

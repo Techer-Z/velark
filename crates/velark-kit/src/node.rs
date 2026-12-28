@@ -2302,6 +2302,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cancelling_room_streams_next_keeps_the_rejoin_and_both_streams() {
+        let (mut server, mut client, _) = pair().await;
+        let (first, host) = tokio::join!(client.join("a", b""), let_in(&mut server));
+        let first = first.unwrap();
+        host.hear(StreamKind::Data, crate::Hear::Alone)
+            .await
+            .unwrap();
+        let kinds = [StreamKind::Voice, StreamKind::Data];
+        let mut group = first.open_streams(&kinds).await.unwrap();
+        let was = first.number();
+        let old = group.current().unwrap().0;
+        // Use a second membership so that its id really differs.
+        let _kept = server.open_room("a").await.unwrap();
+        first.leave().await.unwrap();
+        let (second, _) = tokio::join!(client.join("a", b""), let_in(&mut server));
+        let room = second.unwrap();
+        let me = room.me().await.unwrap();
+        assert_ne!(old, me);
+
+        // Put the event at the front. On this thread the task cannot answer even the
+        // first request until select has cancelled the wait.
+        let event = Event::Rejoined {
+            room: room.clone(),
+            was,
+        };
+        client.inbox.lock().retain(|_| false);
+        client.inbox.push(vec![(None, event.clone())]);
+        tokio::select! {
+            biased;
+            _ = group.next(&mut client) => panic!("opened without the node"),
+            () = std::future::ready(()) => {}
+        }
+        assert_eq!(soon(group.next(&mut client)).await.unwrap(), event);
+        assert_eq!(group.room(), &room);
+        let (member, streams) = group.current().unwrap();
+        assert_eq!(member, me);
+        assert_eq!(
+            streams.iter().map(crate::Stream::kind).collect::<Vec<_>>(),
+            kinds
+        );
+        streams[1].push(Duration::ZERO, b"back").unwrap();
+        until(&mut server, |e| {
+            matches!(e, Event::Stream { from, frame, .. }
+            if *from == me && frame.data == b"back")
+        })
+        .await;
+    }
+
+    #[tokio::test]
     async fn a_server_that_restarts_on_its_port_is_joined_again() {
         let (identity, c) = (Identity::generate().unwrap(), Identity::generate().unwrap());
         let (key, client_key, limits) = (identity.public(), c.public(), Limits::default());

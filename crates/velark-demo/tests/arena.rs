@@ -82,7 +82,7 @@ async fn players_come_back_after_the_server_was_gone() {
     let play = async {
         loop {
             tokio::select! {
-                event = ann.event() => news.extend(ann.take(event.unwrap()).await),
+                event = ann.event() => news.extend(event.unwrap()),
                 () = tokio::time::sleep(STEP) => ann.walk(Spot { x: 9.0, y: 5.0 }).await,
             }
             if let Some(host) = host.take() {
@@ -98,7 +98,7 @@ async fn players_come_back_after_the_server_was_gone() {
             if let Some(ben) = &mut ben {
                 // Not for longer, since Ann has to move meanwhile.
                 if let Ok(event) = tokio::time::timeout(STEP, ben.event()).await {
-                    ben.take(event.unwrap()).await;
+                    event.unwrap();
                 }
                 let seen = ben.tracks.get(&ann.me).and_then(|t| t.last());
                 if seen.is_some() && ben.facts == ann.facts && ann.facts.players.len() == 2 {
@@ -123,8 +123,7 @@ async fn a_player_who_jumps_gets_no_coin_sooner() {
     let mut eve = Player::join(host.invite, None, "Eve").await.unwrap();
     let jump = async {
         while eve.facts.coins.len() < COINS as usize {
-            let event = eve.event().await.unwrap();
-            eve.take(event).await;
+            eve.event().await.unwrap();
         }
         let places = eve.facts.coins.values().map(|&(x, y)| Spot {
             x: f32::from(x) + 0.5,
@@ -135,7 +134,7 @@ async fn a_player_who_jumps_gets_no_coin_sooner() {
         while eve.won == 0 {
             eve.walk(goal).await;
             if let Ok(event) = tokio::time::timeout(STEP, eve.event()).await {
-                eve.take(event.unwrap()).await;
+                event.unwrap();
             }
         }
         away(&goal)
