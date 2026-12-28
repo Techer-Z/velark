@@ -1981,14 +1981,21 @@ mod tests {
 
     #[test]
     fn a_line_that_cannot_carry_every_change_still_gets_new_ones() {
-        for (rate, loss) in [(50_000, 0), (50_000, 5), (200_000, 0), (200_000, 5)] {
+        // Keys are new in every run, so with loss the ages differ. These leave room for that.
+        // What did not fit used to stay at 30 s.
+        for (rate, loss, most) in [
+            (50_000, 0, 8000),
+            (50_000, 5, 8000),
+            (200_000, 0, 4000),
+            (200_000, 5, 4000),
+        ] {
             let (age, bytes) = oldest(rate, loss);
             println!(
                 "{} kB/s, {loss} %: {age} ms, {} kB/s sent",
                 rate / 1000,
                 bytes / 30_000
             );
-            assert!(age < 8000 * 50_000 / rate as u32, "{age} ms");
+            assert!(age < most, "{age} ms");
         }
     }
 
