@@ -189,10 +189,10 @@ pub fn messages(data: &[u8]) {
                 0 | 1 => side.join(NAMES[more % 2]),
                 2 => side
                     .hub
-                    .with(now, |p, _, out| drop(p.rooms.send(room, &[step; 100], out))),
+                    .with(now, |p, _, out| _ = p.rooms.send(room, &[step; 100], out)),
                 _ => side
                     .hub
-                    .with(now, |p, _, out| drop(p.rooms.leave(room, None, out))),
+                    .with(now, |p, _, out| _ = p.rooms.leave(room, None, out)),
             },
             5 => side.hub.with(now, |p, _, out| match more % 8 {
                 0 => drop(p.rooms.send(room, &[step; 100], out)),
