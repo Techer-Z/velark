@@ -10,6 +10,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
+velark-kit = { path = "../crates/velark-kit" }
 velark-native = { path = "../crates/velark-native", default-features = false }
 
 [[bin]]
@@ -22,6 +23,13 @@ bench = false
 [[bin]]
 name = "packets"
 path = "fuzz_targets/packets.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "messages"
+path = "fuzz_targets/messages.rs"
 test = false
 doc = false
 bench = false

@@ -53,6 +53,10 @@ pub use timeline::Timeline;
 pub use velark_native::{Identity, PublicKey, Stats};
 pub use video::FrameKind;
 
+#[cfg(any(test, fuzzing))]
+#[doc(hidden)]
+pub use rooms::guided as fuzzing;
+
 #[cfg(test)]
 mod attack;
 
