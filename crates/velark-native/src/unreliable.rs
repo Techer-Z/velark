@@ -624,7 +624,7 @@ impl Inbox {
             return Err(Violation);
         }
         let len_ok = match shard {
-            Shard::Data { index, .. } if index + 1 == count => !d.payload.is_empty(),
+            Shard::Data { index, .. } if index == count - 1 => !d.payload.is_empty(),
             Shard::Data { index, .. } => index < count && d.payload.len() == MAX_FRAGMENT,
             Shard::Parity { row, last_len, .. } => {
                 (row as usize) < fec::MAX_PARITY
@@ -1131,6 +1131,24 @@ mod tests {
         };
         whole(&mut i, 1000);
         assert!(whole(&mut i, 1001));
+    }
+
+    #[test]
+    fn a_fragment_behind_the_end_is_refused() {
+        let mut i = Inbox::new(&ChannelConfig::unordered(1));
+        // The last number there is overflowed once, found by the guided fuzzer.
+        for index in [3, 4, u16::MAX] {
+            let d = Data {
+                mode: Mode::Unordered as u8,
+                channel: 1,
+                seq: 0,
+                short: false,
+                shard: Some(Shard::Data { index, count: 3 }),
+                more: false,
+                payload: &[1; MAX_FRAGMENT],
+            };
+            assert!(i.receive(&d, |_| {}).is_err());
+        }
     }
 
     #[test]
