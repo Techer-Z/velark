@@ -8,7 +8,7 @@ cargo run --release -p velark-kit --example soak -- 10 24 5       # rooms, state
 crates/velark-kit/tests/fuzz.sh 600                               # seeded tests for ten minutes
 ```
 
-The numbers of a soak are minutes, clients, minutes of a round, and a seed. Memory and open files are read on Linux only. The workflow [`soak.yml`](../.github/workflows/soak.yml) runs all three every Sunday, and by hand for as long as you like. Pull requests do not wait for it.
+The numbers of a soak are minutes, clients, minutes of a round, and a seed. Memory and open files are read on Linux only. The workflow [`soak.yml`](../.github/workflows/soak.yml) runs all three every Sunday, with the [fuzzers that coverage guides](../fuzz/README.md), and by hand for as long as you like. Pull requests do not wait for it.
 
 ## What a soak does
 

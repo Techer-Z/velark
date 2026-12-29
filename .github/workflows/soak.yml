@@ -77,6 +77,30 @@ jobs:
           first=$(((GITHUB_RUN_NUMBER * 2 + ${{ matrix.half }}) * 1000000000))
           crates/velark-kit/tests/fuzz.sh $((MINUTES * 60)) "$first"
 
+  guided:
+    name: Fuzz ${{ matrix.target }} by coverage
+    if: github.event_name != 'schedule' || !github.event.repository.fork
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [handshake, packets, messages]
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install nightly --profile minimal
+      - run: cargo +nightly install cargo-fuzz --locked
+      - run: cargo +nightly fuzz build ${{ matrix.target }}
+      - run: >
+          cargo +nightly fuzz run ${{ matrix.target }} --jobs 4 --
+          -max_total_time=$((MINUTES * 60)) -max_len=6000 -timeout=10
+      - name: Show the inputs that failed
+        if: failure()
+        run: |
+          for f in fuzz/artifacts/*/*; do echo "$f"; base64 "$f"; done
+
   memory-errors:
     name: AddressSanitizer
     if: github.event_name != 'schedule' || !github.event.repository.fork
