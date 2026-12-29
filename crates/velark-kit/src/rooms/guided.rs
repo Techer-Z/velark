@@ -1,11 +1,13 @@
 //! The entry point for a fuzzer that is guided by coverage, see `fuzz/README.md`. Its peers have
 //! passed the handshake and send whatever the input says. Not part of the crate otherwise.
 use super::*;
-use crate::{Hear, Limits, StreamKind, hub::Hub, part::Role};
+use crate::hub::{Action, Hub};
+use crate::{Hear, Limits, StreamKind, part::Role};
 use std::{collections::VecDeque, sync::OnceLock, time::Duration};
 use velark_native::{CloseReason, Config, ConnId, Endpoint, Identity};
 
 const NAMES: [&str; 2] = ["a", "b"];
+const KINDS: [StreamKind; 3] = [StreamKind::Voice, StreamKind::Video, StreamKind::Data];
 
 /// Two sessions. Only the engine can make their names, which takes far longer than the rest.
 fn sessions(now: Instant) -> [ConnId; 2] {
@@ -21,8 +23,99 @@ fn sessions(now: Instant) -> [ConnId; 2] {
     })
 }
 
+struct Side {
+    hub: Hub,
+    role: Role,
+    now: Instant,
+    peers: Vec<ConnId>,
+    hello: Vec<u8>,
+    /// Joins that the application of a server has yet to answer.
+    asked: VecDeque<Arc<Ask>>,
+    /// Joins of a client, which are over when nobody holds these.
+    answers: VecDeque<Answer>,
+    /// The next room that a client gets into.
+    next: u16,
+}
+impl Side {
+    /// Begin a session and get into a room. No input would do that often.
+    fn meet(&mut self, i: usize) {
+        let (now, conn) = (self.now, self.peers[i]);
+        self.hub.connected(now, conn, [i as u8; 32]);
+        self.hub.message(now, conn, 0, &self.hello);
+        self.hub.message(now, conn, 0, &[crate::hello::WELCOME]);
+        if self.role == Role::Server {
+            self.hub
+                .message(now, conn, 0, &[JOIN, 0, 0, 0, 0, 1, b'a', 0, 0]);
+            self.collect();
+            if let Some(ask) = self.asked.pop_back() {
+                self.accept(&ask);
+            }
+            return;
+        }
+        // After an accident it asks for its old rooms by itself.
+        if self.answers.is_empty() {
+            self.join("a");
+        }
+        while let Some(action) = self.hub.action() {
+            let Action::Send(_, _, message) = action else {
+                continue;
+            };
+            if let [JOIN, a, b, c, d, ..] = message[..] {
+                let [high, low] = self.next.to_be_bytes();
+                self.next = self.next % 3 + 1;
+                // We are member 1, and there is member 2.
+                let answer = [
+                    ACCEPTED, a, b, c, d, high, low, 0, 0, 0, 1, 0, 1, 0, 0, 0, 2,
+                ];
+                self.hub.message(now, conn, 0, &answer);
+            }
+        }
+    }
+    fn join(&mut self, name: &str) {
+        let join = |p: &mut Parts, _, out: &mut Out| p.rooms.join(name.into(), b"", out);
+        self.answers.extend(self.hub.with(self.now, join));
+        // As an application that gives up on the oldest.
+        if self.answers.len() > 4 {
+            self.answers.pop_front();
+        }
+    }
+    fn accept(&mut self, ask: &Ask) {
+        self.hub.with(self.now, |p, _, out| {
+            let _ = p.rooms.accept(ask.peer, ask.serial, out);
+        });
+    }
+    /// Take what the application hears.
+    fn collect(&mut self) {
+        for (_, event) in self.hub.take_caused() {
+            if let Event::JoinRequest(JoinRequest(ask)) = event {
+                self.asked.push_back(ask);
+            }
+        }
+        self.asked.truncate(16);
+    }
+    /// Do what the driver does after each step. Who broke the rules comes back.
+    fn settle(&mut self) {
+        let mut ended = vec![];
+        while let Some(action) = self.hub.action() {
+            if let Action::Close(conn, _) = action {
+                ended.push(conn);
+            }
+        }
+        self.collect();
+        for conn in ended {
+            if let Some(i) = self.peers.iter().position(|&p| p == conn) {
+                self.again(i);
+            }
+        }
+    }
+    fn again(&mut self, i: usize) {
+        self.hub.closed(self.now, self.peers[i], CloseReason::Idle);
+        self.meet(i);
+    }
+}
+
 /// Messages of two clients to a server, or of a server to a client, between things that the
-/// application does.
+/// application does. All begin in one room.
 ///
 /// The first byte of the input says who we are. The rest is a list of steps, and each begins with
 /// a byte that says what to do.
@@ -30,85 +123,112 @@ pub fn messages(data: &[u8]) {
     let Some((&role, mut data)) = data.split_first() else {
         return;
     };
-    let role = match role % 2 {
-        0 => Role::Server,
-        _ => Role::Client,
+    let (role, count) = match role % 2 {
+        0 => (Role::Server, 2),
+        _ => (Role::Client, 1),
     };
-    let mut now = Instant::now();
-    let limits = Limits::default();
-    let mut hub = Hub::new(role, &limits);
-    let peers = &sessions(now)[..if role == Role::Server { 2 } else { 1 }];
-    // Both agree on everything, since no input would get past that often.
-    let hello = crate::hello::Hello::new(&limits).write();
-    let meet = |hub: &mut Hub, now, i: usize| {
-        hub.connected(now, peers[i], [i as u8; 32]);
-        hub.message(now, peers[i], 0, &hello);
-        hub.message(now, peers[i], 0, &[crate::hello::WELCOME]);
+    let (now, limits) = (Instant::now(), Limits::default());
+    let mut side = Side {
+        hub: Hub::new(role, &limits),
+        role,
+        now,
+        peers: sessions(now)[..count].to_vec(),
+        hello: crate::hello::Hello::new(&limits).write(),
+        asked: VecDeque::new(),
+        answers: VecDeque::new(),
+        next: 1,
     };
-    (0..peers.len()).for_each(|i| meet(&mut hub, now, i));
-    let mut asked = VecDeque::new();
-    let mut answers = VecDeque::new();
+    (0..count).for_each(|i| side.meet(i));
+    side.settle();
+    // Or this would search next to nothing, without a word.
+    side.hub.with(now, |p, _, _| match role {
+        Role::Server => assert_eq!(p.rooms.server.rooms[&RoomId(1)].members.len(), 2),
+        Role::Client => assert!(p.rooms.client.rooms.contains_key(&RoomId(1))),
+    });
+    let mut streams: VecDeque<(u64, Arc<AtomicBool>)> = VecDeque::new();
     while let Some((&step, rest)) = data.split_first() {
         data = rest;
         let more = usize::from(step >> 3);
         let room = RoomId(more as u16 % 4);
         let key = more as u32 % 5;
+        let now = side.now;
         match step & 7 {
-            0..=3 => {
+            0..=2 => {
                 let Some((len, rest)) = data.split_first_chunk() else {
                     return;
                 };
                 let len = u16::from_be_bytes(*len);
-                let peer = peers[usize::from(len >> 15) % peers.len()];
+                let peer = side.peers[usize::from(len >> 15) % count];
                 let len = usize::from(len & 0x7fff).min(rest.len());
                 let (message, rest) = rest.split_at(len);
                 data = rest;
-                hub.message(now, peer, more as u8 % 10, message);
+                // Mostly the channel that the message belongs to.
+                let kind = message.first().copied().unwrap_or(0);
+                let right = (0..10).find(|&c| crate::wire::Area::of(kind, c).is_some());
+                let channel = match (more, right) {
+                    (10.., Some(right)) => right,
+                    _ => more as u8 % 10,
+                };
+                side.hub.message(now, peer, channel, message);
+            }
+            3 => {
+                let started = side.hub.with(now, |p, now, out| {
+                    let to = (more >= 16).then_some(MemberId(key));
+                    p.streams.start(now, room, to, KINDS[more % 3], out)
+                });
+                streams.extend(started.map(|(slot, _, over, _)| (slot, over)));
+                if streams.len() > 4 {
+                    streams.pop_front();
+                }
             }
             4 => {
-                now += Duration::from_millis((more * more * more) as u64);
-                hub.tick(now);
+                side.now += Duration::from_millis((more * more * more) as u64);
+                side.hub.tick(side.now);
             }
-            5 if role == Role::Client => hub.with(now, |p, _, out| match more % 4 {
-                0 | 1 => answers.extend(p.rooms.join(NAMES[more % 2].into(), b"", out)),
-                2 => drop(p.rooms.send(room, &[step; 100], out)),
-                _ => drop(p.rooms.leave(room, None, out)),
-            }),
-            5 => hub.with(now, |p, now, out| match more % 8 {
+            5 if role == Role::Client => match more % 4 {
+                0 | 1 => side.join(NAMES[more % 2]),
+                2 => side
+                    .hub
+                    .with(now, |p, _, out| drop(p.rooms.send(room, &[step; 100], out))),
+                _ => side
+                    .hub
+                    .with(now, |p, _, out| drop(p.rooms.leave(room, None, out))),
+            },
+            5 => side.hub.with(now, |p, _, out| match more % 8 {
                 0 => drop(p.rooms.send(room, &[step; 100], out)),
                 1 | 2 => drop(p.state.set(room, key, &vec![step; more * 100])),
                 3 => drop(p.state.remove(room, key)),
                 4 => drop(p.rooms.kick(room, MemberId(key), 1, out)),
-                5 => drop(p.streams.hear(room, StreamKind::Voice, Hear::Too)),
-                6 => drop(p.streams.hear(room, StreamKind::Data, Hear::Alone)),
-                _ => drop(p.streams.start(now, room, None, StreamKind::Data, out)),
+                5 => drop(p.state.set_for(room, key, &[step; 50], &[MemberId(1)])),
+                n => drop(
+                    p.streams
+                        .hear(room, KINDS[more % 3], [Hear::Too, Hear::Alone][n % 2]),
+                ),
             }),
+            6 if more % 4 == 0 => {
+                if let Some(ask) = side.asked.pop_front() {
+                    side.accept(&ask);
+                }
+            }
+            6 if more % 4 == 1 => {
+                let within = now + Duration::from_secs(1);
+                side.hub.with(now, |p, now, out| {
+                    let to = Some(PeerId(1 + more as u64 / 16));
+                    drop(p.calls.start(now, to, 1, &[step; 20], within, out));
+                });
+            }
             6 => {
-                if let Some(JoinRequest(ask)) = asked.pop_front() {
-                    hub.with(now, |p, _, out| match more % 4 {
-                        0 => p.rooms.drop_request(ask.peer, ask.serial, out),
-                        _ => drop(p.rooms.accept(ask.peer, ask.serial, out)),
+                for (slot, over) in &streams {
+                    let meta = (more as u32, more as u64 * 1000, None);
+                    side.hub.with(now, |p, now, out| {
+                        p.streams.push(now, *slot, over, meta, &[step; 60], out)
                     });
                 }
             }
-            // One goes and another comes.
-            _ => {
-                let i = more % peers.len();
-                hub.closed(now, peers[i], CloseReason::Idle);
-                meet(&mut hub, now, i);
-            }
+            // One goes and comes again.
+            _ => side.again(more % count),
         }
-        while hub.action().is_some() {}
-        for (_, event) in hub.take_caused() {
-            if let Event::JoinRequest(ask) = event {
-                asked.push_back(ask);
-            }
-        }
-        // As an application that keeps the newest only.
-        asked.truncate(16);
-        while answers.len() > 4 {
-            answers.pop_front();
-        }
+        side.settle();
     }
 }
 
