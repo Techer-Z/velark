@@ -517,6 +517,96 @@ impl CookieJar {
     }
 }
 
+/// For the fuzzer, see `fuzzing.rs`. Nothing here is random, so an input always does the same.
+#[cfg(any(test, fuzzing))]
+pub(crate) fn fuzz(data: &[u8]) {
+    let secret = |n| Zeroizing::new([n; 32]);
+    let (client, server) = (
+        Identity::from_private([1; 32]),
+        Identity::from_private([2; 32]),
+    );
+    let from = SocketAddr::from(([192, 0, 2, 1], 5));
+    let Some((&way, data)) = data.split_first() else {
+        return;
+    };
+    // An INIT with the input where nothing is encrypted, or as all of it.
+    let mut packet = [0; BASE_DATAGRAM];
+    let n = data.len().min(BASE_DATAGRAM);
+    packet[..n].copy_from_slice(&data[..n]);
+    if way & 1 == 1 {
+        packet[..4].copy_from_slice(if way & 2 == 2 {
+            &MAGIC_EXTENDED
+        } else {
+            &MAGIC
+        });
+    }
+    if let Some(init) = Init::parse(&packet) {
+        let jar = CookieJar::new(&[3; 32]);
+        assert!(!jar.valid(from, &init, 100), "forged cookie");
+        assert_eq!(jar.issue(from, &init, 100).len(), COOKIE_REPLY);
+        let tokens = TokenJar::new(&[4; 32]);
+        assert!(!tokens.valid(from.ip(), init.cookie, 100), "forged token");
+        assert!(init.respond(&server).is_none(), "forged handshake");
+    }
+
+    // The input as what a client with a key encrypts.
+    let mut packet = [0; BASE_DATAGRAM];
+    let (magic, len) = match way & 2 {
+        0 => (&MAGIC, 0),
+        _ => (&MAGIC_EXTENDED, PLAIN),
+    };
+    let mut plain = [0; PLAIN];
+    let n = data.len().min(PLAIN);
+    plain[..n].copy_from_slice(&data[..n]);
+    packet[..4].copy_from_slice(magic);
+    packet[PREFIX..PREFIX + COOKIE].copy_from_slice(&plain[..COOKIE]);
+    let label = prologue(&packet[..PREFIX]);
+    let message = &mut packet[PREFIX + COOKIE..];
+    let noise = Client::start(
+        &client,
+        &server.public,
+        &label,
+        secret(5),
+        &plain[..len],
+        &mut message[..MSG1 + len],
+    )
+    .expect("sizes fit");
+    let init = Init::parse(&packet).expect("a valid INIT");
+    let responder = init.respond(&server).expect("it holds the key");
+    assert_eq!(responder.peer, client.public);
+    if let Some((_, early)) = responder.early() {
+        assert!(init.extended && early.len() <= MAX_EARLY);
+    }
+    let _ = responder.token();
+
+    // The input as what a server with a key answers, and then raw.
+    let mut packet = [0; RESPONSE_EXTENDED];
+    let used = if init.extended { EXTRA } else { 4 };
+    let end = 5 + used + MSG2 - 4;
+    let answered = (responder.noise).answer(secret(6), &plain[..used], &mut packet[5..end]);
+    assert!(answered.is_some());
+    let mut initiator = Initiator {
+        identity: client,
+        peer: server.public,
+        noise: vec![noise],
+        packet: Box::new([0; BASE_DATAGRAM]),
+        extension: init.extended.then_some(Extension {
+            token: None,
+            early: None,
+        }),
+        done: None,
+        granted: Granted::default(),
+    };
+    assert!(!initiator.response(data), "forged response");
+    // One with an extension would start again, with a random key.
+    if !init.extended {
+        initiator.cookie(data);
+    }
+    assert!(initiator.response(&packet[..end]));
+    let (_, granted) = initiator.finish().expect("it is done");
+    assert_eq!(granted.token.is_some(), init.extended);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

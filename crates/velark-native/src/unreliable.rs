@@ -748,7 +748,7 @@ impl Inbox {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, fuzzing))]
 impl Outbox {
     pub fn check(&self, cfg: &ChannelConfig) {
         let live = self.kept.iter().filter(|m| !m.done);
@@ -777,7 +777,7 @@ impl Outbox {
         }
     }
 }
-#[cfg(test)]
+#[cfg(any(test, fuzzing))]
 impl Inbox {
     pub fn newest(&self) -> u64 {
         self.newest

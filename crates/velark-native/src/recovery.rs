@@ -1692,7 +1692,7 @@ impl Recovery {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, fuzzing))]
 impl Recovery {
     pub fn check(&self) {
         let flying = self.sent.iter().filter(|p| p.status == Status::Flying);
