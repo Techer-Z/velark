@@ -609,14 +609,14 @@ impl Rebuild {
 }
 const _: () = assert!(MAX_SUM < 1 << 15 && F_REPAIR == 7);
 
-#[cfg(test)]
+#[cfg(any(test, fuzzing))]
 impl Shield {
     pub fn check(&self) {
         assert!(self.kept.len() <= COVERED && self.spare.len() <= SPARE);
         assert!((0.0..=MAX_DEBT).contains(&self.debt));
     }
 }
-#[cfg(test)]
+#[cfg(any(test, fuzzing))]
 impl Rebuild {
     pub fn check(&self) {
         assert!(self.known.len() <= KEPT && self.rows.len() <= MAX_ROWS);

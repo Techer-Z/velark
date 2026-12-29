@@ -18,3 +18,6 @@ velark-native.workspace = true
 tokio = { version = "1.30", features = ["rt-multi-thread"] }
 # For the allocator that tests count memory with.
 velark-sys = { path = "../velark-sys" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }

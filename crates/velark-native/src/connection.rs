@@ -1555,7 +1555,7 @@ impl Connection {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, fuzzing))]
 impl Connection {
     /// Seal any plaintext as the next packet, as a peer with the keys but no manners could.
     pub fn forge(&mut self, now: Instant, plain: &[u8], out: &mut [u8; MAX_DATAGRAM]) -> usize {

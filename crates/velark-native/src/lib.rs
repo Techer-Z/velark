@@ -18,6 +18,7 @@
 #![doc = include_str!("../README.md")]
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
+#![cfg_attr(fuzzing, allow(dead_code))]
 
 #[cfg(feature = "tokio")]
 mod batch;
@@ -26,6 +27,10 @@ mod connection;
 mod crypto;
 mod endpoint;
 mod fec;
+#[cfg(any(test, fuzzing))]
+#[doc(hidden)]
+#[cfg_attr(test, allow(dead_code))]
+pub mod fuzzing;
 mod goodbye;
 mod handshake;
 mod mtu;

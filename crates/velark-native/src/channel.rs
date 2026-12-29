@@ -907,7 +907,7 @@ fn join(
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(any(test, fuzzing))]
 impl Channel {
     pub fn expects(&self) -> u64 {
         match self.reliable() {

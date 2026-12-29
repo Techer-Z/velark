@@ -1623,6 +1623,8 @@ impl Part for Rooms {
     }
 }
 
+#[cfg(any(test, fuzzing))]
+pub mod guided;
 #[cfg(test)]
 #[path = "reconnect_sim.rs"]
 mod reconnect_sim;
