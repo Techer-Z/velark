@@ -44,6 +44,5 @@ one server. Everything else ran on loopback, in simulation or between Linux netw
 ### Known limits
 
 - One server uses one thread.
-- The kit has no pipes, routes and direct connections in C, C# and Python yet.
 - Recorded traffic is not safe from a future quantum computer.
 - The [protocol](crates/velark-native/docs/protocol.md#known-gaps) lists the other gaps.

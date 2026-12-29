@@ -1,18 +1,24 @@
-//! A node with its own thread, and what the caller only knows by number.
+//! A node with a thread that stands in for the caller, and what the caller only knows by number.
 use super::{RawKitEvent, constants::*};
 use crate::{Failure, Outcome, constants::*};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     future::Future,
+    io,
     net::SocketAddr,
     pin::{Pin, pin},
+    sync::{
+        Arc, Condvar, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicUsize, Ordering},
+    },
     task::{Context, Poll, Waker},
-    time::Duration,
+    thread,
+    time::{Duration, Instant},
 };
 use tokio::{
     runtime::{Builder, Runtime},
-    sync::{mpsc, oneshot},
-    task::JoinHandle,
+    sync::{Notify, mpsc, oneshot},
+    task::{JoinHandle, yield_now},
     time::timeout,
 };
 use velark_kit::{
@@ -29,6 +35,11 @@ const PATIENCE: Duration = Duration::from_secs(1);
 const JOBS: usize = 1024;
 /// As many introductions as one client can be part of at once. Older ones are of no use.
 const INTRODUCTIONS: usize = 8;
+/// How long the caller may be away before our thread runs the network. Shorter would mean more
+/// changes of hands, and longer that the peers wait longer for acknowledgements.
+const AWAY: Duration = Duration::from_millis(2);
+/// A caller that comes back after that lets our thread serve it for this long at first.
+const SETTLED: Duration = Duration::from_millis(20);
 
 /// `velark_node_config`
 #[derive(Clone)]
@@ -92,6 +103,135 @@ impl Pipe {
     }
 }
 
+/// Who runs the network. The runtime has no thread of its own: whoever is inside `block_on`
+/// runs it, one at a time, and others that wait there are served by that one. So a caller that
+/// waits for events is woken by the network itself and not by another thread. While the caller
+/// is busy elsewhere, a thread of ours takes over.
+struct Keeper {
+    watch: Mutex<Watch>,
+    changed: Condvar,
+    /// Asks our thread to leave the network to the caller.
+    leave: Notify,
+}
+#[derive(Default)]
+struct Watch {
+    /// The caller runs the network, or is served by our thread.
+    inside: bool,
+    /// When it was last inside.
+    left: Option<Instant>,
+    /// Our thread runs the network.
+    driving: bool,
+    /// Our thread sleeps until it is told that the caller has left.
+    asleep: bool,
+    over: bool,
+}
+impl Keeper {
+    /// Start the thread.
+    fn start(runtime: &Arc<Runtime>) -> io::Result<(Arc<Self>, Thread)> {
+        let keeper = Arc::new(Self {
+            watch: Mutex::default(),
+            changed: Condvar::new(),
+            leave: Notify::new(),
+        });
+        let (this, runtime) = (keeper.clone(), runtime.clone());
+        let thread = thread::Builder::new()
+            .name("velark".into())
+            .spawn(move || {
+                while this.deserted() {
+                    runtime.block_on(this.leave.notified());
+                }
+            })?;
+        Ok((keeper.clone(), Thread(keeper, Some(thread))))
+    }
+    fn lock(&self) -> MutexGuard<'_, Watch> {
+        self.watch.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+    /// Wait until the caller has been away for `AWAY`. False if the node is over.
+    fn deserted(&self) -> bool {
+        let mut watch = self.lock();
+        watch.driving = false;
+        loop {
+            if watch.over {
+                return false;
+            }
+            let away = watch.left.map(|at| at.elapsed());
+            let wait = match away {
+                _ if watch.inside => None,
+                Some(away) if away < AWAY => Some(AWAY - away),
+                _ => break,
+            };
+            watch = match wait {
+                None => {
+                    watch.asleep = true;
+                    let woken = self.changed.wait(watch);
+                    woken.unwrap_or_else(PoisonError::into_inner)
+                }
+                Some(rest) => {
+                    let woken = self.changed.wait_timeout(watch, rest);
+                    woken.unwrap_or_else(PoisonError::into_inner).0
+                }
+            };
+            watch.asleep = false;
+        }
+        watch.driving = true;
+        true
+    }
+
+    /// The caller begins to wait.
+    fn enter(&self) -> Visit<'_> {
+        let mut watch = self.lock();
+        watch.inside = true;
+        let quick = watch.left.is_some_and(|at| at.elapsed() < AWAY);
+        Visit {
+            keeper: self,
+            served: (watch.driving && !quick).then_some(SETTLED),
+        }
+    }
+    /// The caller runs the network from now on.
+    fn take(&self) {
+        if self.lock().driving {
+            self.leave.notify_one();
+        }
+    }
+    fn driving(&self) -> bool {
+        self.lock().driving
+    }
+    fn end(&self) {
+        self.lock().over = true;
+        self.changed.notify_one();
+        self.leave.notify_one();
+    }
+}
+/// While the caller waits for events.
+struct Visit<'a> {
+    keeper: &'a Keeper,
+    /// How long it should let our thread serve it first: one that was away for long will be
+    /// again, and then a change of hands is only work.
+    served: Option<Duration>,
+}
+impl Drop for Visit<'_> {
+    fn drop(&mut self) {
+        let mut watch = self.keeper.lock();
+        watch.inside = false;
+        watch.left = Some(Instant::now());
+        // If it only dozes it will look at the time by itself.
+        if watch.asleep {
+            self.keeper.changed.notify_one();
+        }
+    }
+}
+/// Our thread. It ends with this.
+struct Thread(Arc<Keeper>, Option<thread::JoinHandle<()>>);
+impl Drop for Thread {
+    fn drop(&mut self) {
+        self.0.end();
+        if let Some(thread) = self.1.take() {
+            // If it panicked there is nothing left to end.
+            let _ = thread.join();
+        }
+    }
+}
+
 enum State {
     Dialing(JoinHandle<Result<velark_kit::Node, End>>),
     Up(Box<velark_kit::Node>),
@@ -103,6 +243,8 @@ pub struct Node {
     state: State,
     limits: Limits,
     jobs: mpsc::Sender<Job>,
+    /// Jobs that are queued or under way.
+    pending: Arc<AtomicUsize>,
     done: mpsc::UnboundedSender<Done>,
     finished: mpsc::UnboundedReceiver<Done>,
     asks: HashMap<u32, JoinRequest>,
@@ -126,8 +268,11 @@ pub struct Node {
     last_number: u32,
     /// What the caller may still be reading.
     lent: Lent,
+    keeper: Arc<Keeper>,
     /// Last, so that everything above goes while it still runs.
-    runtime: Runtime,
+    #[expect(dead_code, reason = "ends when it is dropped")]
+    thread: Thread,
+    runtime: Arc<Runtime>,
 }
 #[derive(Default)]
 struct Lent {
@@ -145,28 +290,26 @@ fn now<T>(f: impl Future<Output = T>) -> Option<T> {
 }
 
 impl Node {
-    fn start() -> Outcome<(Runtime, mpsc::Sender<Job>)> {
-        let runtime = Builder::new_multi_thread()
-            .worker_threads(1)
-            .thread_name("velark")
-            .enable_all()
-            .build()
-            .map_err(|_| VELARK_ERROR_SYSTEM)?;
+    fn new(limits: Limits) -> Outcome<Self> {
+        let runtime = Builder::new_current_thread().enable_all().build();
+        let runtime = Arc::new(runtime.map_err(|_| VELARK_ERROR_SYSTEM)?);
         let (jobs, mut waiting) = mpsc::channel::<Job>(JOBS);
+        let pending = Arc::<AtomicUsize>::default();
+        let left = pending.clone();
         // One after the other, which keeps the order.
         runtime.spawn(async move {
             while let Some(job) = waiting.recv().await {
                 job.await;
+                left.fetch_sub(1, Ordering::Release);
             }
         });
-        Ok((runtime, jobs))
-    }
-    fn new(runtime: Runtime, jobs: mpsc::Sender<Job>, state: State, limits: Limits) -> Self {
+        let (keeper, thread) = Keeper::start(&runtime).map_err(|_| VELARK_ERROR_SYSTEM)?;
         let (done, finished) = mpsc::unbounded_channel();
-        Self {
-            state,
+        Ok(Self {
+            state: State::Over,
             limits,
             jobs,
+            pending,
             done,
             finished,
             asks: HashMap::new(),
@@ -182,36 +325,40 @@ impl Node {
             held: None,
             last_number: 0,
             lent: Lent::default(),
+            keeper,
+            thread,
             runtime,
-        }
+        })
     }
     pub(super) fn listen(local: SocketAddr, config: NodeConfig) -> Outcome<Self> {
-        let (runtime, jobs) = Self::start()?;
+        let mut this = Self::new(config.limits)?;
         let NodeConfig {
             identity,
             allowed,
             limits,
         } = config;
-        let node = runtime.block_on(velark_kit::Node::listen(local, identity, allowed, limits));
-        let node = node.map_err(|e| ending(&e).0)?;
-        Ok(Self::new(runtime, jobs, State::Up(Box::new(node)), limits))
+        let listening = velark_kit::Node::listen(local, identity, allowed, limits);
+        let node = this.runtime.block_on(listening);
+        this.state = State::Up(Box::new(node.map_err(|e| ending(&e).0)?));
+        Ok(this)
     }
     pub(super) fn connect(remote: SocketAddr, key: PublicKey, config: NodeConfig) -> Outcome<Self> {
-        let (runtime, jobs) = Self::start()?;
+        let mut this = Self::new(config.limits)?;
         let dial = velark_kit::Node::connect(remote, key, config.identity, config.limits);
-        let dialing = runtime.spawn(async move { dial.await.map_err(|e| ending(&e)) });
-        let state = State::Dialing(dialing);
-        Ok(Self::new(runtime, jobs, state, config.limits))
+        let dialing = async move { dial.await.map_err(|e| ending(&e)) };
+        this.state = State::Dialing(this.runtime.spawn(dialing));
+        Ok(this)
     }
     /// A node for the other client of an introduction, or one that says why there is none.
     pub(super) fn meet(&mut self, request: u32, limits: Option<Limits>) -> Outcome<Self> {
         let limits = limits.unwrap_or(self.limits);
-        let (runtime, jobs) = Self::start()?;
+        let mut this = Self::new(limits)?;
         let introduction = self.introductions.remove(&request);
         let introduction = introduction.ok_or(VELARK_ERROR_GONE)?;
         let meeting = self.up()?.meet(introduction, limits);
-        let meeting = runtime.spawn(async move { meeting.await.map_err(meet_error) });
-        Ok(Self::new(runtime, jobs, State::Dialing(meeting), limits))
+        let meeting = async move { meeting.await.map_err(meet_error) };
+        this.state = State::Dialing(this.runtime.spawn(meeting));
+        Ok(this)
     }
     pub(super) fn decline(&mut self, request: u32) -> Outcome {
         let introduction = self.introductions.remove(&request);
@@ -233,7 +380,7 @@ impl Node {
         self.streams.clear();
         self.pipes.clear();
         let State::Up(node) = std::mem::replace(&mut self.state, State::Over) else {
-            return self.runtime.shutdown_background();
+            return;
         };
         let (last, reached) = oneshot::channel();
         let marked = self.jobs.try_send(Box::pin(async move {
@@ -249,7 +396,6 @@ impl Node {
             })
             .await;
         });
-        self.runtime.shutdown_background();
     }
 
     fn number(&mut self) -> u32 {
@@ -273,8 +419,12 @@ impl Node {
         &self,
         job: impl Future<Output = Result<T, Failure>> + Send + 'static,
     ) -> Outcome<T> {
+        let mut job = Box::pin(job);
+        if let Some(done) = self.at_once(job.as_mut()) {
+            return done;
+        }
         let (mut reply, answer) = oneshot::channel();
-        self.push(Box::pin(async move {
+        self.enqueue(Box::pin(async move {
             tokio::select! {
                 done = job => drop(reply.send(done)),
                 () = reply.closed() => {}
@@ -295,26 +445,113 @@ impl Node {
     ) -> Outcome {
         self.up()?;
         let done = self.done.clone();
-        self.push(Box::pin(async move {
+        let mut job: Job = Box::pin(async move {
             if let Err(error) = job.await {
                 let _ = done.send(Done::Failed(room, error));
             }
-        }))
-    }
-    fn push(&self, job: Job) -> Outcome {
-        self.jobs.try_send(job).map_err(|_| VELARK_ERROR_FULL)
+        });
+        match self.at_once(job.as_mut()) {
+            Some(()) => Ok(()),
+            None => self.enqueue(job),
+        }
     }
     /// Begin it after everything that was queued before, but let the next ones not wait for it.
     fn begin(&self, job: impl Future<Output = Done> + Send + 'static) -> Outcome {
         let done = self.done.clone();
-        self.push(Box::pin(async move {
-            tokio::spawn(async move {
-                let _ = done.send(job.await);
-            });
-        }))
+        let mut job: Job = Box::pin(async move {
+            let _ = done.send(job.await);
+        });
+        if !self.nothing_waits() {
+            return self.enqueue(Box::pin(async move {
+                tokio::spawn(job);
+            }));
+        }
+        // A call leaves here. What waits for the answer is polled again by the runtime.
+        if self.at_once(job.as_mut()).is_none() {
+            self.runtime.spawn(job);
+            self.settle();
+        }
+        Ok(())
+    }
+    fn nothing_waits(&self) -> bool {
+        self.pending.load(Ordering::Acquire) == 0
+    }
+    /// Do as much of it as goes without waiting, on this thread, unless something else was
+    /// queued before. `None` if it is not done.
+    fn at_once<T>(&self, job: Pin<&mut (impl Future<Output = T> + ?Sized)>) -> Option<T> {
+        if !self.nothing_waits() {
+            return None;
+        }
+        let done = {
+            let _inside = self.runtime.enter();
+            now(job)
+        };
+        self.settle();
+        done
+    }
+    fn enqueue(&self, job: Job) -> Outcome {
+        self.pending.fetch_add(1, Ordering::AcqRel);
+        if self.jobs.try_send(job).is_err() {
+            self.pending.fetch_sub(1, Ordering::AcqRel);
+            return Err(VELARK_ERROR_FULL);
+        }
+        self.settle();
+        Ok(())
+    }
+    /// Let the tasks of the runtime do what they were just left, such as sending a large
+    /// message, if nobody else is running them.
+    fn settle(&self) {
+        if self.runtime.metrics().global_queue_depth() > 0 && !self.keeper.driving() {
+            self.runtime.block_on(yield_now());
+        }
     }
 
     // ---- events ----
+
+    /// What comes next, if it does within `wait`.
+    fn look(&mut self, wait: Duration, held: bool) -> Option<Next> {
+        let Self {
+            state,
+            finished,
+            pipes,
+            turn,
+            runtime,
+            keeper,
+            ..
+        } = self;
+        if wait.is_zero() {
+            let mut glance = || {
+                let _inside = runtime.enter();
+                now(pin!(wake(state, finished, pipes, *turn, held)))
+            };
+            let next = glance();
+            if next.is_some() || keeper.driving() {
+                return next;
+            }
+            // Nobody else looks at the socket. The first lets the runtime do it, the second
+            // the task of the node.
+            let _visit = keeper.enter();
+            runtime.block_on(async {
+                yield_now().await;
+                yield_now().await;
+            });
+            return glance();
+        }
+        let start = Instant::now();
+        let visit = keeper.enter();
+        let mut within = |wait: Duration| {
+            let next = wake(state, finished, pipes, *turn, held);
+            runtime.block_on(async { timeout(wait, next).await.ok() })
+        };
+        if let Some(served) = visit.served
+            && let next = within(served.min(wait))
+            && (next.is_some() || served >= wait)
+        {
+            return next;
+        }
+        keeper.take();
+        within(wait.saturating_sub(start.elapsed()))
+    }
 
     pub(super) fn next(&mut self, wait: Duration) -> Option<RawKitEvent> {
         self.lent = Lent::default();
@@ -329,32 +566,7 @@ impl Node {
                 return Some(over(e));
             }
             let held = self.held.is_some();
-            // Timers and sockets are the business of the other thread, so without waiting a
-            // single look is enough.
-            let next = match wait.is_zero() {
-                true => {
-                    let _inside = self.runtime.enter();
-                    now(wake(
-                        &mut self.state,
-                        &mut self.finished,
-                        &mut self.pipes,
-                        self.turn,
-                        held,
-                    ))
-                }
-                false => {
-                    let next = wake(
-                        &mut self.state,
-                        &mut self.finished,
-                        &mut self.pipes,
-                        self.turn,
-                        held,
-                    );
-                    let within = async { timeout(wait, next).await.ok() };
-                    self.runtime.block_on(within)
-                }
-            };
-            let next = next?;
+            let next = self.look(wait, held)?;
             let shown = match next {
                 Next::Done(done) => Some(self.finish(done)),
                 Next::Up(node) => {
@@ -922,11 +1134,15 @@ impl Node {
             VELARK_FRAME_DISPOSABLE => FrameKind::Disposable,
             _ => return Err(VELARK_ERROR_ARGUMENT),
         };
-        stream.push_video(at, frame, data).map_err(stream_error)
+        let pushed = stream.push_video(at, frame, data).map_err(stream_error);
+        self.settle();
+        pushed
     }
     pub(super) fn close_stream(&mut self, stream: u32) -> Outcome {
         let closed = self.streams.remove(&stream);
-        closed.map(drop).ok_or(VELARK_ERROR_GONE)
+        let closed = closed.map(drop).ok_or(VELARK_ERROR_GONE);
+        self.settle();
+        closed
     }
 
     pub(super) fn open_pipe(&mut self, peer: u64, label: &[u8]) -> Outcome<u32> {
@@ -960,6 +1176,7 @@ impl Node {
             return Err(VELARK_ERROR_GONE);
         };
         *pipe = Pipe::Reading(offer.clone().accept().ok_or(VELARK_ERROR_GONE)?);
+        self.settle();
         Ok(())
     }
     /// How much of it was taken.
@@ -969,6 +1186,7 @@ impl Node {
         };
         let taken = writer.try_write(data).map_err(|e| pipe_error(e).0)?;
         *short = taken < data.len();
+        self.settle();
         Ok(taken)
     }
     pub(super) fn finish_pipe(&mut self, number: u32) -> Outcome {
@@ -976,11 +1194,15 @@ impl Node {
             Some((peer, Pipe::Writing { writer, .. })) => {
                 let mut end: Pin<Box<dyn Future<Output = _> + Send>> = Box::pin(writer.finish());
                 // It says so when it is first looked at, which must not wait for `next`.
-                let _inside = self.runtime.enter();
-                if let Some(ended) = now(end.as_mut()) {
+                let ended = {
+                    let _inside = self.runtime.enter();
+                    now(end.as_mut())
+                };
+                if let Some(ended) = ended {
                     end = Box::pin(std::future::ready(ended));
                 }
                 self.pipes.insert(number, (peer, Pipe::Finishing(end)));
+                self.settle();
                 Ok(())
             }
             Some(other) => {
@@ -997,6 +1219,7 @@ impl Node {
             // Dropping it says that the rest will not come.
             Pipe::Writing { .. } | Pipe::Finishing(_) => {}
         }
+        self.settle();
         Ok(())
     }
 }

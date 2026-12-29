@@ -1,8 +1,8 @@
 /* velark-kit for C and every language that can call it: rooms, shared state, calls, streams and pipes.
  * Only in a library that was built with the feature "kit". See README.md.
  *
- * A node is a server with rooms, or a client of one. It has a thread of its own for the network,
- * so nothing waits for your frames. You take events with velark_node_next.
+ * A node is a server with rooms, or a client of one. While you wait in velark_node_next, your thread
+ * runs the network. While you are away, a thread of the node does, so nothing waits for your frames.
  *
  * Rules, beside those of velark.h:
  * - Calls on one node must not overlap.

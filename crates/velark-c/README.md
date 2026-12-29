@@ -79,14 +79,15 @@ cargo build --release -p velark-c --features kit
 [examples/room.c](examples/room.c) is a whole program. For C# take
 [csharp/VelarkKit.cs](csharp/VelarkKit.cs) as well. What differs from the sockets above:
 
-* **It has a thread of its own** for the network. Repairs and acknowledgements do not wait for
-  your frames, and a client that lost its server dials again by itself.
+* **It has a thread of its own**, so repairs and acknowledgements do not wait for your frames, and a
+  client that lost its server dials again by itself. While you wait in `velark_node_next`, your
+  thread does the work of the network. The other one takes over 2 ms after you have left.
 * **You still poll.** `velark_node_next(node, 0, &event)` never blocks, and nothing calls you.
 * **Most functions only queue.** What then fails comes back as `VELARK_KIT_FAILED`. The few that
   wait for the thread say so in the header.
 * Joins and calls get a number at once, and the event with the answer has the same number.
-* The way through that thread costs little: a call and its answer take 74 µs (median, 163 µs p99)
-  between two nodes on one Windows PC over loopback, and `velark_node_next` without an event 0.2 µs.
+* That costs little: on GitHub's servers a message through a room and back took 30 to 68 µs over
+  loopback (median, both nodes on one machine), and 40 to 250 µs if one was sent every 5 ms.
 
 A room ends when its last member leaves. One that `velark_node_open_room` made stays with its state
 until `velark_room_close`.
