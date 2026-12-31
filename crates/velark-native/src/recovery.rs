@@ -956,7 +956,7 @@ impl Recovery {
                 // So it was no overflow. Later losses may never come to tell.
                 self.restore();
             } else if rounds > 1 {
-                // What got lost is missing in the first of them.
+                // What got lost is missing in the first of them, and in the next after a longer gap.
                 self.doubling = Some((before, rounds - 1));
             }
         }
@@ -1290,7 +1290,7 @@ impl Recovery {
             Verdict::Unknown if self.undo.is_some() && self.trend.loss() < 0.1 => return,
             Verdict::Unknown => {
                 let doubling = self.undo.is_none() && self.window < self.threshold;
-                self.doubling = doubling.then_some((self.arrival, 2));
+                self.doubling = doubling.then_some((self.arrival, 3));
                 self.undo = self.undo.or(Some((self.window, self.threshold)));
                 // What a new connection may send blindly is no risk here either.
                 floor = INITIAL_WINDOW.min(self.window);
