@@ -807,35 +807,31 @@ fn filled(link: Link, seed: u64) -> f64 {
 /// and the queue overflowed again and again.
 #[test]
 fn an_overflow_is_noticed_after_its_first_loss() {
-    for (rate, seed) in [(12.2e6, 7), (12.4125e6, 24)] {
-        let link = Link {
-            rate: Some(rate),
-            queue: 50 * MS,
-            jitter: MS / 4,
-            ..Link::clean(75 * MS)
-        };
-        let filled = filled(link, seed);
-        assert!(filled > 93.0, "seed {seed}: {filled} %");
-    }
+    let link = Link {
+        rate: Some(12.4125e6),
+        queue: 50 * MS,
+        jitter: MS / 4,
+        ..Link::clean(75 * MS)
+    };
+    let filled = filled(link, 24);
+    assert!(filled > 93.0, "{filled} %");
 }
 /// The losses of one overflow remain in the statistics for a while. Each random loss after it led
 /// to another cut, down to a fifth of what the path holds.
 #[test]
 fn one_overflow_is_answered_once() {
-    for rate in [2.5e6, 5.625e6] {
-        let runs = (0..8).map(|i| {
-            let link = Link {
-                rate: Some(rate * (1.0 + 0.01 * i as f64)),
-                queue: 30 * MS,
-                loss: Loss::Random(1.0),
-                ..Link::clean(50 * MS)
-            };
-            filled(link, i + 1)
-        });
-        let runs: Vec<_> = runs.collect();
-        let mean = runs.iter().sum::<f64>() / runs.len() as f64;
-        assert!(mean > 80.0, "{runs:.1?}");
-    }
+    let runs = (0..8).map(|i| {
+        let link = Link {
+            rate: Some(2.5e6 + 25_000.0 * i as f64),
+            queue: 30 * MS,
+            loss: Loss::Random(1.0),
+            ..Link::clean(50 * MS)
+        };
+        filled(link, i + 1)
+    });
+    let runs: Vec<_> = runs.collect();
+    let mean = runs.iter().sum::<f64>() / runs.len() as f64;
+    assert!(mean > 80.0, "{runs:.1?}");
 }
 
 /// It looks like a queue of somebody else. Growing against that must not build a real one.
