@@ -1422,6 +1422,8 @@ impl Recovery {
         };
         let target = target.max(MIN_WINDOW).min(self.window);
         self.calm = None;
+        // This ends slow start, so look for room from now on, however short the queue was.
+        self.deep |= !refresh && self.threshold == u64::MAX;
         // Half of what would be missing if it all depended on us.
         let half = (1.0 + (target as f64 / used as f64).min(1.0)) / 2.0;
         self.drain = Some(Drain {
