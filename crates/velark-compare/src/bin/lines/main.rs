@@ -196,15 +196,16 @@ async fn main() -> Result<(), Error> {
 mod tests {
     use super::*;
 
-    /// Nobody else may have it, neither for TCP nor for UDP.
-    fn free_address() -> SocketAddr {
-        loop {
-            let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let address = tcp.local_addr().unwrap();
-            if std::net::UdpSocket::bind(address).is_ok() {
-                return address;
-            }
-        }
+    /// An address that TCP and UDP can both use, another one for each run. Its port is below those
+    /// that Linux hands out by itself, or somebody else could get it before the server does.
+    fn free(run: u16) -> SocketAddr {
+        let first = 20_000 + (std::process::id() % 256) as u16 * 32 + run;
+        (first..32_000)
+            .map(|port| SocketAddr::from(([127, 0, 0, 1], port)))
+            .find(|at| {
+                std::net::TcpListener::bind(at).is_ok() && std::net::UdpSocket::bind(at).is_ok()
+            })
+            .unwrap()
     }
 
     /// Judged by what arrives, not by time, so a busy machine does not matter.
@@ -239,7 +240,7 @@ mod tests {
             let dir = root.join(n.to_string());
             std::fs::create_dir_all(&dir).unwrap();
             let task = Task {
-                address: free_address(),
+                address: free(n as u16),
                 program,
                 length: Duration::from_secs(1),
                 drain: Duration::from_secs(1),
