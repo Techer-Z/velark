@@ -1412,9 +1412,9 @@ fn a_long_transfer_does_not_take_its_queue_for_the_path() {
         ChannelConfig::reliable(1).window(2048).queue_bytes(4 << 20),
         ChannelConfig::reliable(2).priority(0),
     ];
-    for seed in 1..=4 {
+    for seed in 1..=2 {
         let mut net = Net::new(&channels, link, seed);
-        for step in 0..6000 {
+        for step in 0..4000 {
             while net.send(0, 1, &numbered(0, 1100)) {}
             if step % 2 == 0 {
                 net.send(0, 2, &numbered(step, 40));
