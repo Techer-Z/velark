@@ -491,6 +491,9 @@ pub(crate) struct Recovery {
     /// Growth too small for a whole byte so far, in the units of `grow`.
     unspent: u64,
     threshold: u64,
+    /// Round trips left in which nothing is sent faster than the window asks for. Filling up a
+    /// reduced window more quickly overflowed a short queue again.
+    steady: u8,
     recovering_since: Option<Instant>,
     /// When losses were last judged. Packets sent before belong to that judgement.
     judged_at: Option<Instant>,
@@ -584,6 +587,7 @@ impl Recovery {
             window: INITIAL_WINDOW,
             unspent: 0,
             threshold: u64::MAX,
+            steady: 0,
             recovering_since: None,
             judged_at: None,
             undo: None,
@@ -709,7 +713,7 @@ impl Recovery {
     }
 
     fn rate(&self) -> f64 {
-        let gain = if self.tight.is_some() {
+        let gain = if self.tight.is_some() || self.steady > 0 {
             1.0
         } else if self.window < self.threshold {
             2.0
@@ -928,6 +932,7 @@ impl Recovery {
 
     fn end_round(&mut self, now: Instant, next_pn: u64) {
         self.round_end = next_pn;
+        self.steady = self.steady.saturating_sub(1);
         self.round_due = now + MIN_ROUND;
         self.path_moved = true;
         if self
@@ -1282,6 +1287,7 @@ impl Recovery {
         let before = self.used();
         self.window = (before * 7 / 10).max(floor);
         self.threshold = self.window;
+        self.steady = STEADY;
         self.drain = None;
         // What the path itself held: the rest was in the queue.
         let share = self.min_rtt.0.as_secs_f64() / self.latest.max(self.min_rtt.0).as_secs_f64();
@@ -1710,6 +1716,8 @@ impl Recovery {
 
 /// Seconds of traffic that pacing releases at once.
 const TICKS: f64 = 0.002;
+/// Round trips without hurry after the window was reduced.
+const STEADY: u8 = 3;
 /// Avoids a zero-length wait when rounding pacing deadlines.
 const TICK: Duration = Duration::from_micros(1);
 
