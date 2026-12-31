@@ -503,6 +503,8 @@ pub(crate) struct Recovery {
     /// shown one.
     empty: u32,
     deep: bool,
+    /// The longest queue that stood for a round trip.
+    longest: Duration,
     trend: Trend,
     /// Loss up to this rate was found to be the path's own.
     trusted: f64,
@@ -591,6 +593,7 @@ impl Recovery {
             peak: 0,
             empty: 0,
             deep: false,
+            longest: Duration::ZERO,
             trend: Trend::default(),
             trusted: 0.0,
             bursts: Trend::default(),
@@ -1033,6 +1036,9 @@ impl Recovery {
 
     fn look_for_room(&mut self, round_rtt: Duration) {
         let queue = self.queue(round_rtt);
+        if round_rtt != Duration::MAX {
+            self.longest = self.longest.max(queue);
+        }
         self.deep |= round_rtt != Duration::MAX && queue >= DEEP + self.reorder / 2;
         let full = self.round_peak * 4 >= self.window * 3;
         if self.deep && full && queue <= QUEUE_EVIDENCE && self.drain.is_none() {
@@ -1267,8 +1273,14 @@ impl Recovery {
         match verdict {
             Verdict::Random => return self.restore(),
             // The path loses this much anyway, and its queue holds more. So let that drain, but
-            // keep the path busy.
-            Verdict::Congestion if queue && !full && self.usual_loss() && !self.contended(now) => {
+            // keep the path busy. A queue that was never long may be full already.
+            Verdict::Congestion
+                if queue
+                    && !full
+                    && self.longest >= DEEP
+                    && self.usual_loss()
+                    && !self.contended(now) =>
+            {
                 self.undo = None;
                 self.congested_at = Some(now);
                 floor = self.drained(self.latest).max(MIN_WINDOW);

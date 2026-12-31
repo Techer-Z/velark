@@ -705,6 +705,25 @@ fn a_small_buffer_is_shared_with_reno_flows() {
     }
 }
 
+/// What several others make overflow is not a path that loses packets anyway.
+#[test]
+fn a_small_buffer_is_shared_with_cubic_flows() {
+    let runs = std::thread::scope(|s| {
+        let runs = [0.93, 0.97, 1.0, 1.03, 1.07].map(|scale| {
+            let link = Link {
+                rate: Some(2.5e6 * scale),
+                queue: 5 * MS,
+                ..Link::clean(10 * MS)
+            };
+            s.spawn(move || share_with(link, 3, true))
+        });
+        runs.map(|r| r.join().unwrap())
+    });
+    let sum = |i: usize| runs.iter().map(|r| r[i]).sum::<f64>();
+    let ratio = sum(0) / sum(1);
+    assert!((0.5..1.7).contains(&ratio), "{ratio}");
+}
+
 /// Many home routers can hold back a second of data, and one download fills that. Whoever
 /// waits for it to drain gets nothing.
 #[test]
