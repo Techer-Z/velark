@@ -1255,6 +1255,22 @@ fn a_transfer_keeps_its_queue_short_for_more_important_messages() {
     assert!(rate > 19.0, "{rate}");
     assert!(median < 11.0 && worst < 18.0, "{median} {worst}");
 }
+/// Each loss that came while our own short queue stood was taken for an overflow. The window went
+/// below what the path holds, and 5 to 6 % of the line stayed unused.
+#[test]
+fn random_losses_leave_no_gap_in_a_transfer() {
+    for (loss, least) in [(1.0, 18.7), (5.0, 17.7)] {
+        let link = Link {
+            rate: Some(2.5e6),
+            queue: 50 * MS,
+            loss: Loss::Random(loss),
+            ..Link::clean(25 * MS)
+        };
+        let runs = [1, 2, 3].map(|seed| beside_bulk(link, Rate::Steady, Other::Nobody, seed)[0]);
+        let bulk = runs.iter().sum::<f64>() / 3.0;
+        assert!(bulk > least, "{loss} %: {bulk} Mbit/s");
+    }
+}
 /// The rest of a queue on a line that had just got slower was taken for that of somebody else,
 /// and for ten seconds nothing held it back. It was 200 ms in the mean.
 #[test]
