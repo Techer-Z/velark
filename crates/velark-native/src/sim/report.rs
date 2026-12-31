@@ -813,6 +813,7 @@ fn a_short_gap_does_not_end_slow_start() {
         (11.5e6, 150, 948),
         (125e6, 20, 67),
         (125e6, 20, 104),
+        (125e6, 10, 65),
     ] {
         let link = Link {
             rate: Some(rate),
@@ -826,7 +827,7 @@ fn a_short_gap_does_not_end_slow_start() {
         net.conn(0).allow_large();
         net.conn(1).allow_large();
         let mut bytes = 0;
-        let end = 24 * rtt as usize;
+        let end = (24 * rtt as usize).max(600);
         for step in 0..end {
             let lost = if (at..at + 4).contains(&step) {
                 100.0
