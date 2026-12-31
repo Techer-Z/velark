@@ -1006,6 +1006,9 @@ impl Recovery {
             } else if rounds > 1 {
                 // What got lost is missing in the first of them, and in the next after a longer gap.
                 self.doubling = Some((before, rounds - 1));
+            } else if self.undo.is_some() {
+                // Nothing shows what it was. Look for room with care instead of doubling.
+                self.deep = true;
             }
         }
         self.look_for_room(self.round_rtt[0]);
