@@ -196,6 +196,17 @@ async fn main() -> Result<(), Error> {
 mod tests {
     use super::*;
 
+    /// Nobody else may have it, neither for TCP nor for UDP.
+    fn free_address() -> SocketAddr {
+        loop {
+            let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = tcp.local_addr().unwrap();
+            if std::net::UdpSocket::bind(address).is_ok() {
+                return address;
+            }
+        }
+    }
+
     /// Judged by what arrives, not by time, so a busy machine does not matter.
     #[tokio::test]
     async fn every_transport_carries_its_programs() {
@@ -227,16 +238,13 @@ mod tests {
         for (n, (transport, program)) in runs.enumerate() {
             let dir = root.join(n.to_string());
             std::fs::create_dir_all(&dir).unwrap();
-            // Nobody else may have it, and TCP and UDP both need it.
-            let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let task = Task {
-                address: free.local_addr().unwrap(),
+                address: free_address(),
                 program,
                 length: Duration::from_secs(1),
                 drain: Duration::from_secs(1),
                 dir: dir.clone(),
             };
-            drop(free);
             let name = format!("{transport}, {program:?}");
             let sending = async {
                 let sent = client(&task, transport).await;
