@@ -822,18 +822,20 @@ fn an_overflow_is_noticed_after_its_first_loss() {
 /// to another cut, down to a fifth of what the path holds.
 #[test]
 fn one_overflow_is_answered_once() {
-    let runs = (1..=6).map(|seed| {
-        let link = Link {
-            rate: Some(5.625e6 + 62_500.0 * (seed - 1) as f64),
-            queue: 30 * MS,
-            loss: Loss::Random(1.0),
-            ..Link::clean(50 * MS)
-        };
-        filled(link, seed)
-    });
-    let runs: Vec<_> = runs.collect();
-    let mean = runs.iter().sum::<f64>() / runs.len() as f64;
-    assert!(mean > 80.0, "{runs:.1?}");
+    for rate in [2.5e6, 5.625e6] {
+        let runs = (0..8).map(|i| {
+            let link = Link {
+                rate: Some(rate * (1.0 + 0.01 * i as f64)),
+                queue: 30 * MS,
+                loss: Loss::Random(1.0),
+                ..Link::clean(50 * MS)
+            };
+            filled(link, i + 1)
+        });
+        let runs: Vec<_> = runs.collect();
+        let mean = runs.iter().sum::<f64>() / runs.len() as f64;
+        assert!(mean > 80.0, "{runs:.1?}");
+    }
 }
 
 /// It looks like a queue of somebody else. Growing against that must not build a real one.

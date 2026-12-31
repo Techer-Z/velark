@@ -237,11 +237,13 @@ impl Trend {
     fn loss(&self) -> f64 {
         if self.n > 0.0 { self.y / self.n } else { 0.0 }
     }
-    /// Whether losses would be left at this load if they really depend on it.
+    /// Whether at least half of the losses would be left at this load if they really depend on it.
+    /// Any at all would be too few: a straight line through what one overflow left behind expects
+    /// some even where there is no queue.
     fn expects_loss(&self, load: f64) -> bool {
         let (mean, loss) = (self.x / self.n, self.loss());
         let spread = self.xx / self.n - mean * mean;
-        loss * spread + (self.xy / self.n - mean * loss) * (load - mean) > 0.0
+        loss * spread / 2.0 + (self.xy / self.n - mean * loss) * (load - mean) > 0.0
     }
     /// A path with capacity C loses 1 - C/load, so relative to the load the slope
     /// is 1 - loss. Of a shared one we own only a part, and the slope is flatter. On a
