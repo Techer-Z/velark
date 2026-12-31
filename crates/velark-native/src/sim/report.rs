@@ -808,11 +808,16 @@ fn a_longer_path_is_not_a_rival_for_long() {
 /// that back, and a gap of 4 ms in slow start left a transfer at 26 % of the line.
 #[test]
 fn a_short_gap_does_not_end_slow_start() {
-    for (rate, at) in [(10.25e6, 780), (11.5e6, 948)] {
+    for (rate, rtt, at) in [
+        (10.25e6, 150, 780),
+        (11.5e6, 150, 948),
+        (125e6, 20, 67),
+        (125e6, 20, 104),
+    ] {
         let link = Link {
             rate: Some(rate),
-            queue: 50 * MS,
-            ..Link::clean(75 * MS)
+            queue: 20 * MS,
+            ..Link::clean(rtt * MS / 2)
         };
         let bulk = [ChannelConfig::reliable(1)
             .window(4096)
@@ -821,7 +826,8 @@ fn a_short_gap_does_not_end_slow_start() {
         net.conn(0).allow_large();
         net.conn(1).allow_large();
         let mut bytes = 0;
-        for step in 0..5000 {
+        let end = 24 * rtt as usize;
+        for step in 0..end {
             let lost = if (at..at + 4).contains(&step) {
                 100.0
             } else {
@@ -832,9 +838,9 @@ fn a_short_gap_does_not_end_slow_start() {
             net.run_for(MS);
             net.inbox[0].clear();
             let got: usize = net.inbox[1].drain(..).map(|m| m.len).sum();
-            bytes += if step >= 2000 { got } else { 0 };
+            bytes += if step >= end / 2 { got } else { 0 };
         }
-        let share = bytes as f64 / 3.0 / rate;
+        let share = bytes as f64 / (end / 2) as f64 * 1e3 / rate;
         assert!(share > 0.8, "{rate} B/s, gap at {at} ms: {share}");
     }
 }
