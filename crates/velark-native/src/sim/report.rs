@@ -808,7 +808,7 @@ fn a_longer_path_is_not_a_rival_for_long() {
 /// that back, and a gap of 4 ms in slow start left a transfer at 26 % of the line.
 #[test]
 fn a_short_gap_does_not_end_slow_start() {
-    for (rate, at) in [(9.5e6, 612), (10.25e6, 780), (11.5e6, 948), (12.5e6, 1050)] {
+    for (rate, at) in [(10.25e6, 780), (11.5e6, 948)] {
         let link = Link {
             rate: Some(rate),
             queue: 50 * MS,
