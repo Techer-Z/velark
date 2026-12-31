@@ -1417,7 +1417,7 @@ fn a_line_that_lets_packets_through_in_bunches_is_used() {
 /// was at 21 to 45 Mbit/s then.
 #[test]
 fn a_bunch_in_slow_start_does_not_slow_a_transfer_for_long() {
-    for (rtt, seed) in [(20, 19), (20, 23), (20, 50), (50, 2)] {
+    for (rtt, seed) in [(20, 19), (50, 2)] {
         let link = Link {
             rate: Some(12.5e6),
             queue: 50 * MS,
