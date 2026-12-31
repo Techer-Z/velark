@@ -822,6 +822,38 @@ fn lone_events_survive_loss_without_waiting_for_a_round_trip() {
     }
 }
 
+/// Packets that waited for a busy computer looked like a queue and ended slow start. From there it
+/// grew by one packet for each round trip and got no further than 11 % of the line.
+#[test]
+fn a_computer_that_was_busy_for_a_moment_does_not_end_slow_start() {
+    for (end, at) in [(0, 60), (0, 90), (1, 70), (1, 110)] {
+        let link = Link {
+            rate: Some(125e6),
+            queue: 20 * MS,
+            ..Link::clean(10 * MS)
+        };
+        let bulk = [ChannelConfig::reliable(1)
+            .window(2048)
+            .queue_bytes(16 << 20)];
+        let mut net = Net::new(&bulk, link, 1);
+        net.conn(0).allow_large();
+        net.conn(1).allow_large();
+        let mut bytes = 0;
+        for step in 0..2000 {
+            if step == at {
+                net.stall(end, 25 * MS);
+            }
+            while net.send(0, 1, &numbered(0, 16_384)) {}
+            net.run_for(MS);
+            net.inbox[0].clear();
+            let got: usize = net.inbox[1].drain(..).map(|m| m.len).sum();
+            bytes += if step >= 1000 { got } else { 0 };
+        }
+        let share = bytes as f64 / 125e6;
+        assert!(share > 0.9, "end {end} at {at} ms: {share}");
+    }
+}
+
 /// Pieces of 40 bytes, so many a second, that are of use for 150 ms. How long each took, with the
 /// packets and bytes that both ends sent for it.
 fn input(channel: ChannelConfig, link: Link, seed: u64, hz: u32, count: u32) -> (Flow, [f64; 2]) {
