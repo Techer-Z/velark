@@ -524,8 +524,9 @@ pub(crate) struct Recovery {
     excused_loss: Option<f64>,
     /// Window and threshold before the last reduction that nothing yet confirms.
     undo: Option<(u64, u64)>,
-    /// That was in slow start, in this round trip.
-    doubling: bool,
+    /// If that was in slow start: the rate of arrival before it, and for how many more round trips
+    /// a higher one shows that it was no overflow.
+    doubling: Option<(f64, u8)>,
     /// Most bytes in flight in this round trip and over the recent ones.
     round_peak: u64,
     peak: u64,
@@ -625,7 +626,7 @@ impl Recovery {
             judged_at: None,
             excused_loss: None,
             undo: None,
-            doubling: false,
+            doubling: None,
             round_peak: 0,
             peak: 0,
             empty: 0,
@@ -998,9 +999,14 @@ impl Recovery {
         self.earlier = self.arrival;
         self.arrival = self.round_bytes as f64 / took.as_secs_f64().max(1e-6);
         (self.round_start, self.round_bytes) = (now, 0);
-        if std::mem::take(&mut self.doubling) && self.arrival >= self.earlier * GROWS {
-            // So it was no overflow. Later losses may never come to tell.
-            self.restore();
+        if let Some((before, rounds)) = self.doubling.take() {
+            if self.arrival >= before * GROWS {
+                // So it was no overflow. Later losses may never come to tell.
+                self.restore();
+            } else if rounds > 1 {
+                // What got lost is missing in the first of them.
+                self.doubling = Some((before, rounds - 1));
+            }
         }
         self.look_for_room(self.round_rtt[0]);
         self.steer(now, self.round_rtt[0]);
@@ -1380,7 +1386,8 @@ impl Recovery {
             // get the benefit of the doubt.
             Verdict::Unknown if self.undo.is_some() && self.trend.loss() < 0.1 => return,
             Verdict::Unknown => {
-                self.doubling = self.undo.is_none() && self.window < self.threshold;
+                let doubling = self.undo.is_none() && self.window < self.threshold;
+                self.doubling = doubling.then_some((self.arrival, 2));
                 self.undo = self.undo.or(Some((self.window, self.threshold)));
                 // What a new connection may send blindly is no risk here either.
                 floor = INITIAL_WINDOW.min(self.window);
