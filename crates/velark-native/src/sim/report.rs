@@ -1477,7 +1477,6 @@ fn over_changes(link: Link, parts: &[f64], every: u32, seed: u64) -> f64 {
     }
     (got(&net) - before) / could * 100.0
 }
-/// It was 32 %, because the window grew by half a packet per round trip.
 /// Filling up the reduced window faster than the line takes it overflowed the queue again.
 #[test]
 fn a_short_queue_overflows_once() {
@@ -1505,6 +1504,7 @@ fn a_short_queue_overflows_once() {
         assert!(share > least, "{mbit} Mbit/s, {rtt} ms: {share}");
     }
 }
+/// It was 32 %, because the window grew by half a packet per round trip.
 #[test]
 fn a_line_that_recovers_is_used_again() {
     let link = Link {
