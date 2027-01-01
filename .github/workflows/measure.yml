@@ -1,0 +1,20 @@
+name: measure
+on: push
+permissions: { contents: read }
+env: { RUSTFLAGS: "-C overflow-checks=on -C debug-assertions=on" }
+jobs:
+  seeded:
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    strategy: { fail-fast: false, matrix: { crate: [velark-kit], part: [1, 2, 3, 4, 5] } }
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          rustup toolchain install 1.101.0 --profile minimal
+          cargo +1.101.0 test --release --locked -p ${{ matrix.crate }} --lib --no-run
+          for k in 0 1 2 3; do
+            FUZZ_SECS=3000 FUZZ_SEED=$((9000000000 + ${{ matrix.part }} * 100000000 + k * 10000000)) cargo +1.101.0 test --release --locked -p ${{ matrix.crate }} --lib fuzz -- --nocapture > s$k.txt 2>&1 &
+            pids="$pids $!"
+          done
+          bad=0; for p in $pids; do wait $p || bad=1; done
+          for k in 0 1 2 3; do tail -25 s$k.txt | sed "s/^/SEEDED ${{ matrix.crate }} ${{ matrix.part }}.$k /"; done; exit $bad
