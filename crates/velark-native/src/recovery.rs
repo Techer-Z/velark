@@ -114,6 +114,10 @@ const SURE: f64 = 3.0;
 const SURE_FULL: f64 = 3.5;
 /// Loss below this fraction never counts as congestion without signs of a queue.
 const TOLERATED: f64 = 0.005;
+/// Pieces that show an overflow. On lines of the Linux kernel it made 116 to 174, a gap 1 or 2.
+const TORN: u32 = 12;
+/// Only those count that are lost while so many are.
+const HEAVY: f64 = 0.25;
 /// How long another sender is assumed to keep filling the queue.
 const CONTENDED: Duration = Duration::from_secs(10);
 /// After congestion, redundancy stays off for this long.
@@ -573,6 +577,11 @@ pub(crate) struct Recovery {
     /// Loss process as seen in sending order.
     slow: Tally,
     fast: f64,
+    /// When the window was last reduced to see whether that helps, and into how many pieces heavy
+    /// loss tore the packets sent before.
+    tried_at: Option<Instant>,
+    torn: u32,
+    last_gone: u64,
     again: Tally,
     burst: Duration,
     burst_from: Option<Instant>,
@@ -657,6 +666,9 @@ impl Recovery {
             refilled: now,
             slow: Tally::default(),
             fast: 0.0,
+            tried_at: None,
+            torn: 0,
+            last_gone: u64::MAX,
             again: Tally::default(),
             burst: Duration::ZERO,
             burst_from: None,
@@ -1370,8 +1382,14 @@ impl Recovery {
             self.recovering_since = Some(now);
             return;
         }
+        self.count_pieces(now);
         let mut floor = MIN_WINDOW;
         match verdict {
+            // These are only the last ones of many.
+            Verdict::Random if self.overflowed() => {
+                self.undo = Some((self.window, self.threshold));
+                return;
+            }
             Verdict::Random => return self.restore(),
             // The path loses this much anyway, and its queue holds more. So let that drain, but
             // keep the path busy. A queue that was never long may be full already.
@@ -1432,6 +1450,21 @@ impl Recovery {
     /// would change nothing.
     fn used(&self) -> u64 {
         self.window.min(self.round_peak.max(self.peak))
+    }
+    /// Start to count them, unless a reduction is being tried already.
+    fn count_pieces(&mut self, now: Instant) {
+        if self.undo.is_none() {
+            self.tried_at = Some(now);
+            self.torn = 0;
+        }
+    }
+    /// Slow start ended because the path was full. A full queue still takes a packet now and
+    /// then, so what gets lost is torn into many pieces. A gap loses everything in one.
+    fn overflowed(&self) -> bool {
+        self.torn >= TORN
+            && self
+                .undo
+                .is_some_and(|(_, threshold)| threshold == u64::MAX)
     }
     /// The last reduction was a mistake.
     fn restore(&mut self) {
@@ -1599,6 +1632,11 @@ impl Recovery {
                 newest = Some(p.at);
                 self.fast = self.fast * (31.0 / 32.0) + 1.0 / 32.0;
                 self.path_moved = true;
+                let apart = self.last_gone.wrapping_add(1) != p.pn;
+                if apart && self.fast >= HEAVY && self.tried_at.is_some_and(|t| p.at <= t) {
+                    self.torn += 1;
+                }
+                self.last_gone = p.pn;
                 p.repeat(&mut lost);
             } else {
                 // Those sent later have more time left.
@@ -1798,6 +1836,7 @@ impl Recovery {
             }
         } else if self.timeouts <= 3 {
             // Nothing gets through. Slow down, but aim for what worked before.
+            self.count_pieces(now);
             self.undo = self.undo.or(Some((self.window, self.threshold)));
             self.threshold = (self.used() / 2).max(MIN_WINDOW);
             self.window = if self.timeouts == 2 {
@@ -1921,6 +1960,28 @@ mod tests {
             let share = (sent * MTU) as f64 / expected;
             assert!((0.7..1.1).contains(&share), "{share}, tight: {tight}");
         }
+    }
+
+    #[test]
+    fn an_overflow_is_told_from_a_gap_by_its_pieces() {
+        let overflowed = |lost: fn(u64) -> bool| {
+            let start = Instant::now();
+            let mut r = Recovery::new(start);
+            for pn in 0..400 {
+                send(&mut r, start, pn);
+            }
+            r.count_pieces(start);
+            r.undo = Some((r.window, r.threshold));
+            let now = start + Duration::from_millis(40);
+            for pn in (0..400).filter(|pn| !lost(*pn)) {
+                r.on_ack(now, 400, &ack(pn as u32, 1), |_, _| {}).unwrap();
+            }
+            r.overflowed()
+        };
+        assert!(overflowed(|pn| pn > 100 && pn % 2 == 0));
+        assert!(overflowed(|pn| pn > 100 && pn % 8 > 2), "in bursts");
+        assert!(!overflowed(|pn| (100..350).contains(&pn)), "a gap");
+        assert!(!overflowed(|pn| pn % 20 == 0), "5 % at random");
     }
 
     #[test]
