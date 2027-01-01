@@ -1018,8 +1018,10 @@ impl Recovery {
         (self.round_start, self.round_bytes) = (now, 0);
         if let Some((before, rounds)) = self.doubling.take() {
             if self.arrival >= before * GROWS {
-                // So it was no overflow. Later losses may never come to tell.
-                self.restore();
+                // So it was no overflow, unless the losses say so. Later ones may never come to tell.
+                if !self.overflowed() {
+                    self.restore();
+                }
             } else if rounds > 1 {
                 // What got lost is missing in the first of them, and in the next after a longer gap.
                 self.doubling = Some((before, rounds - 1));
