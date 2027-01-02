@@ -17,6 +17,6 @@ while read -r delay jitter rate; do
   else
     at s "$path" server 10.8.1.2:7000 > "$logs/s" 2>&1 & sleep 0.5
     at c timeout 30 "$path" client 10.8.1.2:7000 "$(sed -n 's/^key //p' "$logs/s")" ${SECS:-15} > "$logs/c" 2>&1
-    echo "LINE $label $delay±$jitter/$rate $(awk '$1+0>0 {printf "%s/%s ", $2, $11}' "$logs/c")"
+    echo "LINE $label $delay±$jitter/$rate $(awk '$1+0>0 {printf "%s/%s ", $2, $9}' "$logs/c")"
   fi
 done <<<"$LINES_"

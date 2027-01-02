@@ -1,0 +1,326 @@
+diff --git a/crates/velark-native/src/recovery.rs b/crates/velark-native/src/recovery.rs
+index 5a44e81..82b0085 100644
+--- a/crates/velark-native/src/recovery.rs
++++ b/crates/velark-native/src/recovery.rs
+@@ -92,6 +92,14 @@ const DEEP: Duration = Duration::from_millis(10);
+ const ROOM: u32 = 2;
+ /// This many round trips after congestion, go no further than what the path held then.
+ const SETTLED: u32 = 25;
++/// Our own queue and those of others spread the round trips of every round by this much.
++const SPREAD: Duration = Duration::from_millis(2);
++/// An allowance for a wandering delay is missed if only this part arrives without it. Allow for it
++/// for so many rounds, more each time if that shows within [`SOON_MISSED`] rounds.
++const MISSED: f64 = 0.9;
++const LEAST_ALLOWED: u32 = 32;
++const MOST_ALLOWED: u32 = 1024;
++const SOON_MISSED: u32 = 256;
+ /// Standard errors that make a dependence on load certain.
+ const SURE: f64 = 3.0;
+ /// The same for losses that strike while the queue is fuller than usual. At 3 some
+@@ -400,6 +408,84 @@ impl Bunches {
+     }
+ }
+ 
++/// A delay that goes up and down without packets overtaking each other, because what comes behind
++/// a late one waits for it. So no packet of a busy round trip meets the least delay ever seen.
++///
++/// A line that lets packets through in short bunches looks the same, but is full without more of
++/// a queue. So stop allowing for it now and then, and go on only if less arrives without.
++struct Wandering {
++    /// The longest round trip of this round.
++    longest: Duration,
++    /// How far apart the shortest and the longest one were in the last rounds.
++    spreads: [Duration; 8],
++    /// What arrives, averaged over some rounds.
++    pace: f64,
++    /// The most of that since we stopped allowing for it.
++    most: f64,
++    stage: Stage,
++    /// For how many rounds to allow for it before the next try without.
++    rounds: u32,
++}
++#[derive(Clone, Copy)]
++enum Stage {
++    /// For so many more rounds.
++    Allowed(u32),
++    /// For so many rounds already.
++    Without(u32),
++}
++impl Wandering {
++    fn new() -> Self {
++        Self {
++            longest: Duration::ZERO,
++            spreads: [Duration::ZERO; 8],
++            pace: 0.0,
++            most: 0.0,
++            stage: Stage::Allowed(LEAST_ALLOWED),
++            rounds: LEAST_ALLOWED,
++        }
++    }
++    /// `shortest` is the least round trip of this round, in which `rate` bytes per second arrived.
++    fn end_round(&mut self, shortest: Duration, rate: f64) {
++        let longest = std::mem::take(&mut self.longest);
++        if shortest == Duration::MAX {
++            return;
++        }
++        self.spreads.rotate_right(1);
++        // One packet more or less in front of it says nothing.
++        let packet = Duration::from_secs_f64((MTU as f64 / rate.max(1.0)).min(1.0));
++        self.spreads[0] = longest.saturating_sub(shortest + packet);
++        self.pace += (rate - self.pace) / 8.0;
++        self.stage = match self.stage {
++            Stage::Allowed(0) => {
++                self.most = self.pace;
++                Stage::Without(0)
++            }
++            Stage::Allowed(left) => Stage::Allowed(left - 1),
++            Stage::Without(rounds) if self.pace < self.most * MISSED => {
++                // The sooner it was missed, the longer until the next try.
++                self.rounds = match rounds < SOON_MISSED {
++                    true => (self.rounds * 2).min(MOST_ALLOWED),
++                    false => LEAST_ALLOWED,
++                };
++                Stage::Allowed(self.rounds)
++            }
++            Stage::Without(rounds) => {
++                self.most = self.most.max(self.pace);
++                Stage::Without(rounds.saturating_add(1))
++            }
++        };
++    }
++    /// What it adds to the least delay. A queue that grows or shrinks also spreads round trips,
++    /// but not by much in every round.
++    fn held(&self) -> Duration {
++        let least = self.spreads.iter().min().copied().unwrap_or_default();
++        match self.stage {
++            Stage::Allowed(_) => least.saturating_sub(SPREAD),
++            Stage::Without(_) => Duration::ZERO,
++        }
++    }
++}
++
+ /// Growth while somebody else fills the queue: CUBIC of RFC 9438, as most senders use it.
+ /// Soon back to where it was, careful there, and then faster and faster.
+ #[derive(Clone, Copy)]
+@@ -486,6 +572,7 @@ pub(crate) struct Recovery {
+     reorder: Duration,
+     reordered_at: Instant,
+     bunches: Bunches,
++    wandering: Wandering,
+ 
+     window: u64,
+     /// Growth too small for a whole byte so far, in the units of `grow`.
+@@ -581,6 +668,7 @@ impl Recovery {
+             reorder: Duration::ZERO,
+             reordered_at: now,
+             bunches: Bunches::new(now),
++            wandering: Wandering::new(),
+             window: INITIAL_WINDOW,
+             unspent: 0,
+             threshold: u64::MAX,
+@@ -944,6 +1032,7 @@ impl Recovery {
+         self.earlier = self.arrival;
+         self.arrival = self.round_bytes as f64 / took.as_secs_f64().max(1e-6);
+         (self.round_start, self.round_bytes) = (now, 0);
++        self.wandering.end_round(self.round_rtt[0], self.arrival);
+         self.look_for_room(self.round_rtt[0]);
+         self.steer(now, self.round_rtt[0]);
+         self.round_rtt = [Duration::MAX, self.round_rtt[0]];
+@@ -964,7 +1053,7 @@ impl Recovery {
+         let (since, bytes) = self.lately;
+         let took = now.saturating_duration_since(since);
+         // Where packets come in bunches, the delay always goes up and down.
+-        let quick = self.quick(now) && self.bunches.held <= MAX_ACK_DELAY;
++        let quick = self.quick(now) && self.held() <= MAX_ACK_DELAY;
+         let every = if quick { GLANCE } else { COLLAPSE };
+         if took < every || bytes < 8 * MTU {
+             return;
+@@ -989,7 +1078,7 @@ impl Recovery {
+         };
+         let holds = self.holds(rate, spare).max(INITIAL_WINDOW);
+         if self.samples < 8
+-            || least <= self.min_rtt.0 + self.bunches.held + self.reorder + queue
++            || least <= self.min_rtt.0 + self.held() + self.reorder + queue
+             || !slower
+             || holds as f64 * factor > self.window as f64
+             || self.contended(now)
+@@ -1020,15 +1109,24 @@ impl Recovery {
+         self.round_rtt[0] = Duration::MAX;
+         (self.round_start, self.round_bytes) = (now, 0);
+     }
++    /// How much longer than the least round trip one takes without any queue of ours.
++    fn held(&self) -> Duration {
++        let bunches = self.bunches.held;
++        match bunches > MAX_ACK_DELAY {
++            true => bunches,
++            // Where packets overtake each other, `reorder` allows for it already.
++            false => bunches.max(self.wandering.held().saturating_sub(self.reorder)),
++        }
++    }
+     /// What the path holds at this rate, with so much of a queue.
+     fn holds(&self, rate: f64, spare: Duration) -> u64 {
+-        (rate * (self.min_rtt.0 + self.bunches.held + spare).as_secs_f64()) as u64
++        (rate * (self.min_rtt.0 + self.held() + spare).as_secs_f64()) as u64
+     }
+ 
+     /// How much of a round trip a queue took. The least one ever seen met an opening of the
+     /// line right away, and most do not.
+     fn queue(&self, rtt: Duration) -> Duration {
+-        rtt.saturating_sub(self.min_rtt.0 + self.bunches.held)
++        rtt.saturating_sub(self.min_rtt.0 + self.held())
+     }
+ 
+     fn look_for_room(&mut self, round_rtt: Duration) {
+@@ -1076,6 +1174,7 @@ impl Recovery {
+             rtt
+         };
+         self.round_rtt[0] = self.round_rtt[0].min(adjusted);
++        self.wandering.longest = self.wandering.longest.max(adjusted);
+         self.recent[self.samples % 8] = adjusted;
+         self.samples += 1;
+         self.srtt = Some(match self.srtt {
+@@ -1391,7 +1490,7 @@ impl Recovery {
+                     .cubic
+                     .is_some_and(|c| queue > c.level + DELAY_TARGET * 2))
+         {
+-            let share = (self.min_rtt.0 + self.bunches.held + QUEUE_EVIDENCE).as_secs_f64()
++            let share = (self.min_rtt.0 + self.held() + QUEUE_EVIDENCE).as_secs_f64()
+                 / round_rtt.as_secs_f64();
+             (used as f64 * share.max(0.4)) as u64
+         } else {
+diff --git a/crates/velark-native/src/sim.rs b/crates/velark-native/src/sim.rs
+index 1a30838..c9c2deb 100644
+--- a/crates/velark-native/src/sim.rs
++++ b/crates/velark-native/src/sim.rs
+@@ -25,6 +25,7 @@ fn every_mode_keeps_its_promise_on_a_terrible_link() {
+             mtu: MAX_DATAGRAM,
+             delay: 20 * MS,
+             jitter: 30 * MS,
++            wander: Duration::ZERO,
+             bunches: None,
+             loss: Loss::Random(20.0),
+             duplicate: 10.0,
+diff --git a/crates/velark-native/src/sim/chaos.rs b/crates/velark-native/src/sim/chaos.rs
+index 9608ba9..1f7f573 100644
+--- a/crates/velark-native/src/sim/chaos.rs
++++ b/crates/velark-native/src/sim/chaos.rs
+@@ -50,6 +50,7 @@ impl Pick {
+         Link {
+             delay: MS * self.of(&[0, 1, 5, 20, 100, 300]) + Duration::from_micros(50),
+             jitter: MS * self.of(&[0, 0, 3, 50]),
++            wander: Duration::ZERO,
+             bunches: self
+                 .of(&[false, false, false, true])
+                 .then(|| (5 * MS, 25 * MS)),
+diff --git a/crates/velark-native/src/sim/net.rs b/crates/velark-native/src/sim/net.rs
+index 11e416b..ccc66ce 100644
+--- a/crates/velark-native/src/sim/net.rs
++++ b/crates/velark-native/src/sim/net.rs
+@@ -44,6 +44,9 @@ pub struct Link {
+     pub delay: Duration,
+     /// Extra delay, uniform per packet, so packets overtake each other.
+     pub jitter: Duration,
++    /// The delay is up to this much shorter or longer for each packet, but nothing overtakes:
++    /// what comes behind a late one waits for it. As netem does with a rate, and most radios.
++    pub wander: Duration,
+     /// Packets wait for the next opening and then arrive together, as on Wi-Fi and mobile
+     /// networks. The least and the longest time between two of them.
+     pub bunches: Option<(Duration, Duration)>,
+@@ -60,6 +63,7 @@ impl Link {
+         Self {
+             delay,
+             jitter: Duration::ZERO,
++            wander: Duration::ZERO,
+             bunches: None,
+             loss: Loss::Random(0.0),
+             duplicate: 0.0,
+@@ -106,6 +110,8 @@ pub struct Net {
+     fates: [Rng; 2],
+     /// When the line last let packets through, in each direction.
+     openings: [Instant; 2],
++    /// When the last packet of each way arrives.
++    latest: [Instant; 2],
+     pub worst_queue: Duration,
+     pub packets: Vec<u64>,
+     pub bytes: Vec<u64>,
+@@ -132,6 +138,7 @@ impl Net {
+             fates: [1, 2]
+                 .map(|way| Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(way) | 1)),
+             openings: [now; 2],
++            latest: [now; 2],
+             worst_queue: Duration::ZERO,
+             packets: vec![],
+             bytes: vec![],
+@@ -255,6 +262,16 @@ impl Net {
+                 j => self.rng.next() % j,
+             };
+             let mut at = leave + self.link.delay + Duration::from_nanos(jitter);
++            if !self.link.wander.is_zero() {
++                let delay = self.link.delay;
++                let off = self.link.wander.as_secs_f64() * 2.0 * self.rng.unit();
++                let sent = self.now + delay - self.link.wander + Duration::from_secs_f64(off);
++                let takes = self.link.rate.map_or(0.0, |r| packet.len() as f64 / r);
++                at = self.latest[way].max(sent) + Duration::from_secs_f64(takes);
++                self.latest[way] = at;
++                // What waits for it waits in the queue.
++                self.busy[way] = at.max(self.now + delay) - delay;
++            }
+             if let Some((least, most)) = self.link.bunches {
+                 while self.openings[way] < at {
+                     let part = self.fates[way].unit();
+diff --git a/crates/velark-native/src/sim/report.rs b/crates/velark-native/src/sim/report.rs
+index 2831488..a8f969c 100644
+--- a/crates/velark-native/src/sim/report.rs
++++ b/crates/velark-native/src/sim/report.rs
+@@ -1317,6 +1317,51 @@ fn a_small_message_need_not_wait_for_a_window_full_of_bulk() {
+     assert!(room(&mut net) > -3 * 1200, "{}", room(&mut net));
+     assert!(net.packets[0] > before + 1);
+ }
++/// Only the luckiest packet met the least delay, and all others seemed to wait in a queue. It was
++/// 5, 1.2 and 23 Mbit/s.
++#[test]
++fn a_line_whose_delay_wanders_is_used() {
++    for (mbit, delay, wander, least) in [
++        (50.0, 10, 5, 30.0),
++        (10.0, 30, 10, 7.0),
++        (50.0, 30, 5, 33.0),
++    ] {
++        let link = Link {
++            rate: Some(mbit / 8.0 * 1e6),
++            queue: 200 * MS,
++            wander: wander * MS,
++            ..Link::clean(delay * MS)
++        };
++        let [bulk, _, worst, _] = beside_bulk(link, Rate::Steady, Other::Nobody, 2);
++        assert!(bulk > least && worst < 50.0, "{mbit}: {bulk} {worst}");
++    }
++}
++#[test]
++#[ignore = "benchmark"]
++fn report_wandering_delay() {
++    let mut rows = vec![];
++    for (mbit, delay, wander) in [
++        (10.0, 30, 0),
++        (10.0, 30, 2),
++        (10.0, 30, 5),
++        (10.0, 30, 10),
++        (50.0, 30, 5),
++        (50.0, 10, 5),
++        (100.0, 10, 2),
++    ] {
++        let link = Link {
++            rate: Some(mbit / 8.0 * 1e6),
++            queue: 200 * MS,
++            wander: wander * MS,
++            ..Link::clean(delay * MS)
++        };
++        rows.push((format!("{mbit} | {delay}±{wander} |"), link));
++    }
++    print_rows(&rows, |name, &link| {
++        let [bulk, median, worst, ..] = mean_beside_bulk(link, Rate::Steady, Other::Nobody, false);
++        format!("{name} {bulk:.1} | {median:.1} | {worst:.1} |")
++    });
++}
+ #[test]
+ #[ignore = "benchmark"]
+ fn report_beside_bulk() {
