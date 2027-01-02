@@ -8,7 +8,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with: { persist-credentials: false }
-      - run: sudo apt-get update -q >/dev/null; sudo apt-get install -y linux-modules-extra-$(uname -r) >/dev/null 2>&1 || true; sudo modprobe sch_netem; cargo build --release -p velark-native --example path; cp target/release/examples/path old; git apply roam.patch; cargo build --release -p velark-native --example path; cp target/release/examples/path new
-      - run: git apply -R roam.patch; git apply back.patch; cargo build --release -p velark-native --example path; cp target/release/examples/path back
       - run: |
-          for i in 1 2 3; do for w in new back; do sudo CASES="back both same gone between" SECS=20 NOARP=1 RUNS=$i bash roam.sh $w $w; done; done
+          sudo apt-get update -q >/dev/null; sudo apt-get install -y linux-modules-extra-$(uname -r) >/dev/null 2>&1 || true; sudo modprobe sch_netem
+          make() { cargo build --release -p velark-native --example path; cp target/release/examples/path $1; }
+          make main
+          git apply oneway.patch; make oneway
+          git apply roam.patch; make sooner
+          git apply -R roam.patch; git apply back.patch; make all
+      - run: |
+          for i in 1 2 3; do for w in main oneway sooner all; do sudo CASES="back both gone same" SECS=14 NOARP=1 RUNS=$i bash roam.sh $w $w; done; done
