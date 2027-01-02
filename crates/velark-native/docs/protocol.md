@@ -477,17 +477,20 @@ initial window. It departs from it for interactive traffic on lossy links.
 * **Both ways.** While the peer sends much as well, acknowledgements wait in the queue of the
   way back. That one is the peer's, and sending less would not shorten it. So an ACK carries
   the time at which its highest packet arrived, in units of 16 µs since the session began by
-  the clock of whoever received it, modulo 2^24. A short ACK has no room for it. There an
-  ARRIVED frame before it in the same packet does the same, only if the newest packet was
-  longer than 1000 bytes and four full packets or more of the sender's own are on their way.
-  The sender subtracts when the packet left. What that exceeds the least such difference by
-  is the queue on the way there, and the rest of the added round trip is the way back, which
-  counts neither as a queue nor for the minimum RTT. Timeouts count it. Where one packet
-  takes 3 ms or longer, the average queue on the way there counts instead of the shortest of
-  a round trip, less one packet: acknowledgements that waited come in bunches, and release
-  packets in bunches. This lasts until 200 ms after the last packet of more than 1000 bytes
-  came. The clocks need not agree. When the minimum RTT is measured again and has risen, the
-  least difference rises by as much, so clocks that drift apart do no harm. A peer that lies
+  the clock of whoever received it, modulo 2^24. Zero says that the ACK tells no time, as one
+  does that only reports late packets. A short ACK has no room for it. There an ARRIVED frame
+  before it in the same packet does the same, only if the newest packet was longer than 1000
+  bytes and four full packets or more of the sender's own are on their way. The sender
+  subtracts when the packet left. What that exceeds the least such difference by is the queue
+  on the way there, and the rest of the added round trip is the way back, which counts neither
+  as a queue nor for the minimum RTT. Timeouts count it. Where one packet takes 3 ms or longer,
+  the average queue on the way there counts instead of the shortest of a round trip, less one
+  packet: acknowledgements that waited come in bunches, and release packets in bunches. This
+  lasts until 200 ms after the last packet of more than 1000 bytes came. The clocks need not
+  agree. When the minimum RTT is measured again and has risen, the least difference rises by as
+  much. When both begin to send much, it also rises if the queue on the way there would be
+  longer than all that the round trip took beyond the minimum RTT, by 1/5000 of the time since
+  it last did so at most. So clocks that drifted apart before do no harm. A peer that lies
   about the time makes the sender fill the queue towards that peer until packets get lost.
 * **A wandering delay.** Radio links often delay packets by varying amounts but keep their
   order, so what comes behind a late one waits for it, and no packet of a busy round trip

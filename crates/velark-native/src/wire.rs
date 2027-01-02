@@ -403,7 +403,8 @@ pub(crate) fn read_frame<'a>(r: &mut Reader<'a>) -> Option<Frame<'a>> {
                 largest: u32::from_be_bytes(largest),
                 short: false,
                 delay_us: u32::from(delay) * DELAY_UNIT,
-                arrived: Some(u32::from_be_bytes([0, a, b, c])),
+                // Zero says that there is none.
+                arrived: Some(u32::from_be_bytes([0, a, b, c])).filter(|at| *at != 0),
                 words,
                 len,
             })

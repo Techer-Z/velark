@@ -87,6 +87,8 @@ const AHEAD: u64 = 3 * MTU;
 const QUEUE_EVIDENCE: Duration = Duration::from_millis(4);
 /// A line that takes so long for one packet is slow: a few of them are a long queue.
 const SLOW_PACKET: Duration = Duration::from_millis(3);
+/// Two clocks drift apart by one part in so many at most.
+const DRIFT: u32 = 5000;
 /// A queue this long shows that the buffer holds more than a few packets, so that the next
 /// queue is noticed before anything gets lost.
 const DEEP: Duration = Duration::from_millis(10);
@@ -517,6 +519,8 @@ impl Wandering {
 pub(crate) struct BothWays {
     /// Start of our clock.
     born: Instant,
+    /// When `least` last followed the drift of the clocks.
+    adjusted: Instant,
     /// Least difference between the peer's clock when a packet arrived and ours when it left.
     least: Option<u32>,
     /// How long acknowledgements waited lately.
@@ -533,6 +537,7 @@ impl BothWays {
     fn new(now: Instant) -> Self {
         Self {
             born: now,
+            adjusted: now,
             least: None,
             back: Duration::ZERO,
             told_at: None,
@@ -573,7 +578,18 @@ impl BothWays {
             t.is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(200))
         };
         match there {
-            Some(there) if lately(self.bulk_came) => {
+            Some(mut there) if lately(self.bulk_came) => {
+                // No packet waits longer than its round trip took, so the clocks drifted apart, by
+                // no more than the time since allows. Later on `least` may itself have waited on
+                // its way back, and looks the same.
+                let most = rtt.saturating_sub(least);
+                if there > most && !lately(self.told_at) {
+                    let since = now.saturating_duration_since(self.adjusted);
+                    let drift = (there - most).min(since / DRIFT);
+                    self.longer(drift);
+                    self.adjusted = now;
+                    there = there - drift;
+                }
                 let back = rtt.saturating_sub(least + there);
                 self.back = (self.back * 7 + back) / 8;
                 if !lately(self.told_at) {
@@ -1008,7 +1024,6 @@ impl Recovery {
         ack: &Ack,
         mut fate: impl FnMut(Segment, Fate),
     ) -> Result<(), BogusAck> {
-        let told = self.ways.told.take().or(ack.arrived);
         let last = next_pn.checked_sub(1).ok_or(BogusAck)?;
         // Anything beyond `last` wraps to an impossibly old number.
         let behind = u64::from((last as u32).wrapping_sub(ack.largest));
@@ -1081,7 +1096,7 @@ impl Recovery {
             };
             // A late timer is no part of the round trip.
             let delay = Duration::from_micros(ack.delay_us.into()).min(meant + PEER_TIMER);
-            let there = told.map(|arrived| self.ways.there(at, arrived));
+            let there = ack.arrived.map(|arrived| self.ways.there(at, arrived));
             self.sample(now, took, delay, there);
             if lazy {
                 // An earlier packet did not have to wait for this acknowledgement.
@@ -2441,6 +2456,31 @@ mod tests {
             let arrived = offset + 400_080 * 1000 / CLOCK_UNIT as u32;
             let seen = ways.there(start + 400_016 * ms, arrived & 0xff_ffff);
             assert!(seen < 5 * ms, "{seen:?}");
+        }
+    }
+
+    /// In an hour without much data of the peer its clock got ahead by 180 ms.
+    #[test]
+    fn clocks_that_drift_apart_look_like_no_queue_for_long() {
+        let ms = Duration::from_millis(1);
+        for packet in [ms / 10, 5 * ms] {
+            let start = Instant::now();
+            let mut ways = BothWays::new(start);
+            ways.there(start, 20_000 / CLOCK_UNIT as u32);
+            for i in 0..3 {
+                let sent = 3_600_000 + i * 20;
+                let now = start + (sent + 40) * ms;
+                ways.bulk_came = Some(now);
+                let arrived = (sent + 20 + 180) * 1000 / CLOCK_UNIT as u32;
+                let there = ways.there(start + sent * ms, arrived & 0xff_ffff);
+                // The round trip is as short as ever, so nothing can have waited.
+                let seen = ways.without_back(now, 40 * ms, 40 * ms, packet, Some(there));
+                assert!(seen <= 41 * ms, "{packet:?} {i}: {seen:?}");
+            }
+            // From here on a queue shows as it is.
+            let arrived = (3_601_000 + 20 + 180 + 30) * 1000 / CLOCK_UNIT as u32;
+            let seen = ways.there(start + 3_601_000 * ms, arrived & 0xff_ffff);
+            assert!(seen.abs_diff(30 * ms) < ms, "{seen:?}");
         }
     }
 }

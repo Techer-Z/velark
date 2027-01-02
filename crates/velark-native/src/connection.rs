@@ -1428,6 +1428,9 @@ impl Connection {
 
     #[inline(always)]
     fn on_ack(&mut self, now: Instant, mut ack: Ack) -> Result<(), crate::recovery::BogusAck> {
+        // Also if this one is ignored: it is no time of the next one.
+        let told = self.recovery.ways.told.take();
+        ack.arrived = ack.arrived.or(told);
         if ack.short && (self.outdated() || self.ambiguous(ack.largest as u16)) {
             return Ok(());
         }
@@ -1723,6 +1726,62 @@ mod change_of_keys {
         for pn in [first + 10, first + 500, first + 900] {
             assert!(reported.contains(&pn), "{} is missing", pn - first);
         }
+    }
+
+    /// The peer would take any time in it for the arrival of its newest packet.
+    #[test]
+    fn a_report_of_late_packets_tells_no_time() {
+        let mut net = Net::new(&[ChannelConfig::reliable(1)], Link::clean(20 * MS), 1);
+        net.run_for(Duration::from_secs(1));
+        let c = net.conn(0);
+        let first = c.window.next();
+        for pn in [first + 900, first + 150, first + 10] {
+            c.window.commit(pn);
+        }
+        let mut buf = [0; MAX_DATAGRAM];
+        let mut w = Writer {
+            buf: &mut buf,
+            at: 0,
+            end: MAX_DATAGRAM,
+        };
+        c.write_late((first + 10, first + 10), &mut w);
+        let len = w.at;
+        let Some(Frame::Ack(ack)) = read_frame(&mut Reader(&buf[..len])) else {
+            panic!()
+        };
+        assert!(ack.covers(first + 10));
+        assert_eq!(ack.arrived, None);
+    }
+
+    #[test]
+    fn the_time_of_an_ignored_report_is_forgotten() {
+        let mut net = Net::new(&[ChannelConfig::reliable(1)], Link::clean(20 * MS), 1);
+        net.run_for(Duration::from_secs(1));
+        let now = net.now;
+        let c = net.conn(0);
+        // More packets overtook this one than a short report may be behind.
+        c.newest = c.window.next() - 40;
+        let mut buf = [0; 64];
+        let mut w = Writer {
+            buf: &mut buf,
+            at: 0,
+            end: 64,
+        };
+        w.put(&[F_ARRIVED, 1, 2, 3]);
+        let mut words = [0; ACK_WORDS];
+        words[0] = 1;
+        let ack = Ack {
+            largest: 0,
+            short: true,
+            delay_us: 0,
+            arrived: None,
+            words,
+            len: 1,
+        };
+        ack.write(1, &mut w);
+        let len = w.at;
+        c.process(now, &buf[..len], |_, _| {}).unwrap();
+        assert_eq!(c.recovery.ways.told, None);
     }
 
     #[test]
