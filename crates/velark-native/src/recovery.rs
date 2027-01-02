@@ -1695,7 +1695,9 @@ impl Recovery {
         } else if self.timeouts <= 3 {
             // Nothing gets through. Slow down, but aim for what worked before.
             self.count_pieces(now);
-            self.undo = self.undo.or(Some((self.window, self.threshold)));
+            // The window may have grown beyond what an earlier reduction began with.
+            let (window, threshold) = self.undo.unwrap_or_default();
+            self.undo = Some((window.max(self.window), threshold.max(self.threshold)));
             self.threshold = (self.used() / 2).max(MIN_WINDOW);
             self.window = if self.timeouts == 2 {
                 self.threshold
@@ -2060,6 +2062,26 @@ mod tests {
         )
         .unwrap();
         assert_eq!((r.lost, r.window), (0, before));
+    }
+
+    /// An earlier reduction may still be remembered, and the window has grown since.
+    #[test]
+    fn a_timeout_taken_back_leads_to_the_window_before_it() {
+        let t = Instant::now();
+        let mut r = Recovery::new(t);
+        r.undo = Some((MIN_WINDOW, MIN_WINDOW));
+        let before = 100 * MTU;
+        (r.window, r.threshold) = (before, before);
+        let (mut at, mut next) = (t, 0);
+        while r.timeouts < 2 {
+            (next..next + 4).for_each(|pn| send(&mut r, at, pn));
+            next += 4;
+            at = r.deadline().unwrap();
+            r.on_timeout(at, |_| {});
+        }
+        assert!(r.window < before);
+        r.on_ack(at, next, &ack(3, 0b1111), |_, _| {}).unwrap();
+        assert!(r.window >= before, "{} of {before}", r.window);
     }
 
     /// As when the peer has more to read than it keeps up with, and drops what we need to hear.
