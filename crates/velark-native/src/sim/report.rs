@@ -1799,6 +1799,17 @@ fn report_changes() {
         }
     });
 }
+/// It was 52 %, because the window never grew by more than an eighth in a round trip.
+#[test]
+fn a_long_line_that_recovers_is_used_again() {
+    let link = Link {
+        rate: Some(6.25e6),
+        queue: 30 * MS,
+        ..Link::clean(75 * MS)
+    };
+    let used = over_changes(link, &[0.1, 1.0], 5000, 1);
+    assert!(used > 57.0, "{used}");
+}
 
 /// With few packets on the way, all of them wait for the next bunch. That passed for a queue, so
 /// even fewer went out. These were at 4 to 5 Mbit/s.
