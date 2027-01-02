@@ -9,7 +9,6 @@ jobs:
       - uses: actions/checkout@v4
         with: { persist-credentials: false }
       - run: sudo apt-get update -q >/dev/null; sudo apt-get install -y linux-modules-extra-$(uname -r) >/dev/null 2>&1 || true; sudo modprobe sch_netem; cargo build --release -p velark-native --example path; cp target/release/examples/path old; git apply roam.patch; cargo build --release -p velark-native --example path; cp target/release/examples/path new
+      - run: git apply -R roam.patch; git apply back.patch; cargo build --release -p velark-native --example path; cp target/release/examples/path back
       - run: |
-          export CASES=down
-          for i in 1 2 3; do for w in old new; do sudo CASES=down NOARP=1 RUNS=$i bash roam.sh $w noarp-$w; done; done
-          for w in old new; do sudo CASES=down SEE=1 RUNS=1 bash roam.sh $w arp-$w; done
+          for i in 1 2 3; do for w in new back; do sudo CASES="back both same gone between" SECS=20 NOARP=1 RUNS=$i bash roam.sh $w $w; done; done
