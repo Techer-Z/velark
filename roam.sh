@@ -27,7 +27,9 @@ cell() {
 }
 # As Android, macOS and Windows: a socket stays with the network of its address.
 stick() { at c ip route add default via 10.9.3.1 dev cell table 103; at c ip rule add from 10.9.3.2 lookup 103; }
-wifi() { at c ip link set wifi up; at c ip addr add 10.9.1.2/24 dev wifi 2>/dev/null; at c ip route replace default via 10.9.1.1 dev wifi metric 100; }
+wifi() { at c ip link set wifi up; at c ip addr add 10.9.1.2/24 dev wifi 2>/dev/null; at c ip route replace default via 10.9.1.1 dev wifi metric 100
+  # As if the router had been asked for before.
+  [ -z "${KNOWN:-}" ] || at c ip neigh replace 10.9.1.1 lladdr "$(at r cat /sys/class/net/left/address)" nud permanent dev wifi; }
 gone() { at c ip addr flush dev wifi; at c ip link set wifi down; }
 for case in ${CASES:-gone down silent between}; do
   for run in $RUNS; do
@@ -39,7 +41,7 @@ for case in ${CASES:-gone down silent between}; do
     (sleep 5
      case $case in
        gone) gone;;
-       back) wifi;;
+       back) [ -z "${SEE:-}" ] || { at c timeout 4 tcpdump -ttt -n -e -i any "arp or (udp and dst host 10.9.2.2)" > "$logs/d" 2>/dev/null & sleep 0.3; }; wifi;;
        both) gone; sleep 3; wifi;;
        same) ;;
        down) [ -z "${SEE:-}" ] || { at c timeout 3 tcpdump -ttt -n -i cell -c 14 > "$logs/d" 2>/dev/null & sleep 0.5; }; at c ip link set wifi down;;
@@ -47,7 +49,7 @@ for case in ${CASES:-gone down silent between}; do
        between) gone; sleep 2; cell;;
      esac) &
     at c timeout 30 "$path" client 10.9.2.2:7000 "$key" ${SECS:-14} > "$logs/c" 2>&1
-    [ -z "${SEE:-}" ] || sed "s/^/SEE $label /" "$logs/d" | cut -c1-150
+    [ -z "${SEE:-}" ] || grep -E 'ARP|wifi' "$logs/d" | head -25 | sed "s/^/SEE $label /" | cut -c1-190
     echo "ROW $label $case $run gap $(awk '$1+0>=5 && $11+0>m {m=$11} END {print m+0}' "$logs/c") ms, seconds: $(awk '$1+0>=5 {printf "%s:%s/%s/%s ", $1, $2, $8, $11}' "$logs/c") $(grep -iE 'closed|error' "$logs/c")"
   done
 done
