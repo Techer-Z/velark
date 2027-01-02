@@ -58,6 +58,8 @@ struct Rebind {
     after: Option<Duration>,
     last: Option<Instant>,
     factor: u32,
+    /// Routers let just this socket through, so silence alone is no reason to leave it.
+    keep: bool,
 }
 impl Rebind {
     fn new(local: SocketAddr) -> Self {
@@ -66,11 +68,12 @@ impl Rebind {
             after: (local.port() == 0).then_some(REBIND_AFTER),
             last: None,
             factor: 1,
+            keep: false,
         }
     }
     /// When to rebind if silence lasts since `since`.
     fn due(&mut self, since: Instant) -> Instant {
-        let Some(after) = self.after else {
+        let Some(after) = self.after.filter(|_| !self.keep) else {
             return Instant::FAR;
         };
         if self.last.is_some_and(|t| t < since) {
@@ -229,7 +232,7 @@ impl Core {
     fn prefers(&mut self, now: Instant) -> bool {
         let heard = self.session.and_then(|id| self.endpoint.stats(id));
         let heard = heard.is_some_and(|s| s.packets_received > 0);
-        if !heard || self.rebind.after.is_none() {
+        if !heard || self.rebind.after.is_none() || self.rebind.keep {
             return false;
         }
         if now < *self.looked.get_or_insert(now) + self.content {
@@ -619,6 +622,7 @@ pub use self::with_tokio::{AsyncSocket, Wait};
 mod with_tokio {
     use super::*;
     use crate::batch::{self, Batch, try_transmit};
+    use std::net::{Ipv4Addr, Ipv6Addr};
     use std::{future::Future, future::poll_fn, pin::Pin, sync::Arc, task::Poll};
     use tokio::time::Sleep;
 
@@ -668,6 +672,32 @@ mod with_tokio {
             socket.set_nonblocking(true)?;
             let local = socket.local_addr()?;
             Self::on(tokio::net::UdpSocket::from_std(socket)?, local, config)
+        }
+        /// Connect this socket to `remote` and dial the holder of `peer` from it, for example
+        /// after both have opened their routers for each other. For one session only, and
+        /// [`Event::Connected`] or [`Event::Closed`] tells how it went.
+        ///
+        /// The socket is kept however long the other is silent, since another one would not get
+        /// through. Only if the system would then send from another address, because the network
+        /// of this one is gone, does the session move to a new socket. That helps if the other
+        /// can be reached from anywhere or is in the same network.
+        pub async fn dial(&mut self, remote: SocketAddr, peer: PublicKey) -> io::Result<ConnId> {
+            if self.core.session.is_some() {
+                return Err(ErrorKind::AlreadyExists.into());
+            }
+            self.socket.connect(remote).await?;
+            self.core.remote = Some(remote);
+            self.core.source = source(self.socket.local_addr());
+            // The address that it has now may be gone later.
+            self.core.local = match remote {
+                SocketAddr::V4(_) => (Ipv4Addr::UNSPECIFIED, 0).into(),
+                SocketAddr::V6(_) => (Ipv6Addr::UNSPECIFIED, 0).into(),
+            };
+            self.core.rebind.keep = true;
+            self.core.set_auto_rebind(Some(REBIND_AFTER.into()));
+            let id = self.core.dial(peer, None)?;
+            self.send_due(self.core.clock.now()).await;
+            Ok(id)
         }
         /// Give the socket back. Sessions end without a word to the peers.
         /// Fails with `ResourceBusy` if a [`Wait`] still holds this socket.
@@ -1137,6 +1167,51 @@ mod with_tokio {
             let took = moved.expect("no move");
             assert!(took >= ms(190) && took < ms(600), "{took:?}");
             assert!(client.core.content > Duration::from_millis(200));
+        }
+
+        /// Two routers may let just this socket through, so silence is no reason to leave it. A
+        /// network that is gone is one.
+        #[tokio::test]
+        async fn a_dialed_socket_is_kept_until_its_network_is_gone() {
+            let here: SocketAddr = "127.0.0.1:0".parse().unwrap();
+            let (c, s) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+            let channels = || vec![ChannelConfig::reliable(1)];
+            let config = Config::new(s.clone(), channels()).allow(c.public());
+            let mut server = AsyncSocket::listen(here, config).await.unwrap();
+            let socket = UdpSocket::bind(here).unwrap();
+            let old = socket.local_addr().unwrap();
+            let mut client = AsyncSocket::from_std(socket, Config::new(c, channels())).unwrap();
+            let at = server.local_addr().unwrap();
+            let id = client.dial(at, s.public()).await.unwrap();
+            assert!(client.dial(at, s.public()).await.is_err());
+            let (mut from, mut heard) = (None, false);
+            while !heard {
+                let on_event = |e: Event<'_>| {
+                    if let Event::Connected { conn, .. } = e {
+                        from = Some(conn);
+                    }
+                };
+                tokio::select! {
+                    r = client.recv(|e| heard |= matches!(e, Event::Message { .. })) => r.unwrap(),
+                    r = server.recv(on_event) => r.unwrap(),
+                }
+                if let Some(conn) = from.take() {
+                    server.send(conn, 1, b"welcome").await.unwrap();
+                }
+            }
+            drop(server);
+            client.send(id, 1, b"hello?").await.unwrap();
+            let ms = time::Duration::from_millis;
+            let start = time::Instant::now();
+            while start.elapsed() < ms(1500) {
+                let _ = tokio::time::timeout(ms(10), client.recv(|_| {})).await;
+            }
+            assert_eq!(client.local_addr().unwrap(), old);
+            client.core.source = Some([127, 0, 0, 2].into());
+            while client.local_addr().unwrap() == old && start.elapsed() < LONG {
+                let _ = tokio::time::timeout(ms(10), client.recv(|_| {})).await;
+            }
+            assert_ne!(client.local_addr().unwrap(), old);
         }
 
         /// A phone that leaves its Wi-Fi was silent for more than a second, although the system
