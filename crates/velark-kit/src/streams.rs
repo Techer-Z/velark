@@ -655,9 +655,9 @@ pub(crate) struct Streams {
     speakers: BTreeMap<PeerId, Speaker>,
     own: BTreeMap<u64, Own>,
     last_slot: u64,
-    /// The latest id of an own stream, for a room and for each member. An id comes back only
-    /// after all others, when nobody remembers it.
-    last_ids: BTreeMap<(RoomId, Option<MemberId>), u16>,
+    /// The latest id of an own stream in a room, and of those for one member. An id comes back
+    /// only after all others, when nobody remembers it.
+    last_ids: BTreeMap<(RoomId, bool), u16>,
     /// What the application listens to.
     ears: BTreeMap<(RoomId, u8), Hear>,
     /// Server: rooms that stay without members, and so do the two above for them.
@@ -931,7 +931,7 @@ impl Streams {
     }
     fn end_room(&mut self, room: RoomId) {
         self.end_own(|o| o.room == room);
-        self.last_ids.remove(&(room, None));
+        self.last_ids.retain(|(r, _), _| *r != room);
         self.ears.retain(|ear, _| ear.0 != room);
     }
     fn end_own(&mut self, which: impl Fn(&Own) -> bool) {
@@ -979,7 +979,7 @@ impl Streams {
         if open >= self.most || used.len() >= usize::from(FOR_ONE - 1) {
             return Err(StreamError::TooMany);
         }
-        let last = self.last_ids.entry((room, to)).or_default();
+        let last = self.last_ids.entry((room, to.is_some())).or_default();
         let id = loop {
             *last = *last % (FOR_ONE - 1) + 1;
             let id = *last + if to.is_some() { FOR_ONE } else { 0 };
@@ -1669,7 +1669,6 @@ impl Streams {
             return;
         };
         self.members.remove(&(room, member));
-        self.last_ids.remove(&(room, Some(member)));
         self.end_own(|o| o.room == room && o.to == Some(member));
         if self.ended_room(room) {
             self.end_room(room);
@@ -2556,6 +2555,17 @@ mod tests {
             let start = s.start(now, ROOM, Some(member(2)), StreamKind::Data, out);
             assert_eq!(start.err(), Some(StreamError::NotInRoom));
         });
+    }
+
+    /// Whoever opened the first may still know it by its id, which events name.
+    #[test]
+    fn the_id_for_a_member_that_left_is_not_that_of_the_next_one() {
+        let mut call = Call::new(1, 2, Link::good());
+        let (_, first, over) = call.announce(Some(member(1)), StreamKind::Data);
+        call.moved(1, false);
+        assert!(over.load(Relaxed));
+        let (_, second, _) = call.announce(Some(member(2)), StreamKind::Data);
+        assert_ne!(first, second);
     }
 
     #[test]
