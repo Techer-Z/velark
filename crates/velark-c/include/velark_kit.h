@@ -163,6 +163,10 @@ int32_t velark_node_allow(velark_node *node, const uint8_t key[VELARK_KEY_BYTES]
 int32_t velark_node_revoke(velark_node *node, const uint8_t key[VELARK_KEY_BYTES], uint32_t code);
 /* Queued: end the session with a peer and tell it `code`, 0 to 255. */
 int32_t velark_node_disconnect(velark_node *node, uint64_t peer, uint32_t code);
+/* Queued: the system says that the network has changed, as Android and iOS do. A client moves to the
+ * new one at once if it has to, and one that waits to dial again does so now. Without this, a client
+ * that has nothing to say learns of it only after some seconds. Does nothing on a server. */
+int32_t velark_node_network_changed(velark_node *node);
 
 /* ---- straight to another client ---- */
 

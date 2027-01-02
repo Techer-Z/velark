@@ -156,6 +156,8 @@ class Together(unittest.TestCase):
         for client in (a, b):
             client.call(1)
             peers.append(self.wait(self.server, kit.CALL).peer)
+        for node in (self.server, a):
+            node.network_changed()
         self.server.introduce(*peers)
         to_b, to_a = self.wait(a, kit.INTRODUCED), self.wait(b, kit.INTRODUCED)
         self.assertEqual((to_b.value, to_a.value), (1, 0))

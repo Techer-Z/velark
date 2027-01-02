@@ -250,6 +250,10 @@ namespace Velark.Kit
             Check(NativeKit.velark_node_disconnect(Open(), peer, code));
         }
 
+        /// <summary>The system says that the network has changed. A client moves to the new one at once
+        /// if it has to, and one that waits to dial again does so now.</summary>
+        public void NetworkChanged() { Check(NativeKit.velark_node_network_changed(Open())); }
+
         // ---- straight to another client ----
 
         /// <summary>Server: suggest a direct connection to two clients, which both get Introduced.
@@ -512,6 +516,7 @@ namespace Velark.Kit
         [DllImport(Library, CallingConvention = C)] internal static extern int velark_node_refuse(IntPtr node, uint request, uint code);
         [DllImport(Library, CallingConvention = C)] internal static extern int velark_room_open_stream(IntPtr node, ulong room, uint kind, out uint stream);
         [DllImport(Library, CallingConvention = C)] internal static extern int velark_room_open_stream_to(IntPtr node, ulong room, uint member, uint kind, out uint stream);
+        [DllImport(Library, CallingConvention = C)] internal static extern int velark_node_network_changed(IntPtr node);
         [DllImport(Library, CallingConvention = C)] internal static extern int velark_node_introduce(IntPtr node, ulong host, ulong guest);
         [DllImport(Library, CallingConvention = C)] internal static extern int velark_node_meet(IntPtr node, uint request, IntPtr config, out IntPtr direct);
         [DllImport(Library, CallingConvention = C)] internal static extern int velark_node_meet_again(IntPtr node, uint request, IntPtr direct);

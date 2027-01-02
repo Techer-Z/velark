@@ -273,6 +273,7 @@ loop {
 
 * It dials again after a lost or slow session and after a server that stopped. It stays away if told it was replaced, if either application disconnected the other, if the versions differ or if the protocol was broken.
 * `Disconnected` says which it is: `reconnecting` is true on a client that is going to dial again. It may still give up later.
+* A client that changes networks keeps its session. Tell it with `Node::network_changed` when the system says so: then it moves at once, and one that waits to dial again does not wait any longer.
 * It gives up after `Limits::reconnect`: 5 minutes by default. Zero never dials again: `reconnecting` is false and there is no `Error::Ended`.
 * A session is only lost after 15 s of silence. A shorter outage does not end it.
 * Room messages that were on their way may or may not have arrived. Nothing is sent again.

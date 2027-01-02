@@ -931,6 +931,11 @@ impl Node {
         self.queue(0, async move { ended.await.map_err(|e| ending(&e).0) })
     }
 
+    pub(super) fn network_changed(&self) -> Outcome {
+        let told = self.up()?.network_changed();
+        self.queue(0, async move { told.await.map_err(|e| ending(&e).0) })
+    }
+
     pub(super) fn open_room(&self, name: &[u8]) -> Outcome<u64> {
         let name = str::from_utf8(name).map_err(|_| VELARK_ERROR_ARGUMENT)?;
         let opening = self.up()?.open_room(name);

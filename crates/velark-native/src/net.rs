@@ -426,6 +426,17 @@ impl Socket {
         self.flush(now);
         Ok(())
     }
+    /// The system has told the application that the network changed. Moves a dialed session to a
+    /// new socket if it would now send from another address, without waiting for a silence, and
+    /// returns whether it did. Costs two system calls and sends nothing if all is as before. Does
+    /// nothing for a server.
+    pub fn network_changed(&mut self) -> io::Result<bool> {
+        let moved = self.core.session.is_some() && self.core.moved();
+        if moved {
+            self.rebind(self.core.elsewhere())?;
+        }
+        Ok(moved)
+    }
     /// Rebind by itself once the server has been silent for this long while
     /// owing a reply, then with backoff. It keeps the local IP and takes any port.
     /// Much sooner if the system would now send from another address, as on a phone that has
@@ -932,6 +943,17 @@ mod with_tokio {
             let now = self.core.rebound();
             self.send_due(now).await;
             Ok(())
+        }
+        /// The system has told the application that the network changed. Moves a dialed session to a
+        /// new socket if it would now send from another address, without waiting for a silence, and
+        /// returns whether it did. Costs two system calls and sends nothing if all is as before. Does
+        /// nothing for a server.
+        pub async fn network_changed(&mut self) -> io::Result<bool> {
+            let moved = self.core.session.is_some() && self.core.moved();
+            if moved {
+                self.rebind(self.core.elsewhere()).await?;
+            }
+            Ok(moved)
         }
         /// Rebind by itself once the server has been silent for this long while
         /// owing a reply, then with backoff. It keeps the local IP and takes any port.
@@ -1489,6 +1511,51 @@ mod with_tokio {
             assert_eq!((client.local_addr().unwrap(), client.core.local), before);
             assert_eq!(client.core.rebind.after, None);
             assert!(!client.core.rebind.keep);
+        }
+
+        /// Nothing is on its way that could be missed, so only the application can tell.
+        #[tokio::test]
+        async fn a_client_moves_when_it_is_told_that_the_network_changed() {
+            let (any, here) = ("0.0.0.0:0", "127.0.0.1:0");
+            let (c, s) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+            let channels = || vec![ChannelConfig::reliable(1)];
+            let config = Config::new(s.clone(), channels()).allow(c.public());
+            let server = AsyncSocket::listen(here.parse().unwrap(), config).await;
+            let mut server = server.unwrap();
+            let at = server.local_addr().unwrap();
+            let config = Config::new(c, channels());
+            let connecting = AsyncSocket::connect(any.parse().unwrap(), at, s.public(), config);
+            let mut from = None;
+            let (client, _) = tokio::join!(connecting, async {
+                while from.is_none() {
+                    let on_event = |e: Event<'_>| {
+                        if let Event::Connected { conn, .. } = e {
+                            from = Some(conn);
+                        }
+                    };
+                    server.recv(on_event).await.unwrap();
+                }
+            });
+            let ((mut client, _), from) = (client.unwrap(), from.unwrap());
+            let old = client.local_addr().unwrap();
+            assert!(!client.network_changed().await.unwrap());
+            assert!(!server.network_changed().await.unwrap());
+            assert_eq!(client.local_addr().unwrap(), old);
+
+            client.core.source = Some([127, 0, 0, 2].into());
+            assert!(client.network_changed().await.unwrap());
+            let new = client.local_addr().unwrap();
+            assert_ne!(new, old);
+            let start = time::Instant::now();
+            while server.endpoint().address(from) != Some(new) {
+                assert!(start.elapsed() < LONG, "the server does not follow");
+                tokio::select! {
+                    r = client.recv(|_| {}) => r.unwrap(),
+                    r = server.recv(|_| {}) => r.unwrap(),
+                }
+            }
+            assert!(start.elapsed() < time::Duration::from_secs(1));
+            assert!(!client.network_changed().await.unwrap());
         }
 
         /// A phone that leaves its Wi-Fi was silent for more than a second, although the system
