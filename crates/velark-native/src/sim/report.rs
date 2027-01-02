@@ -1336,6 +1336,32 @@ fn a_line_whose_delay_wanders_is_used() {
         assert!(bulk > least && worst < 60.0, "{mbit}: {bulk} {worst}");
     }
 }
+/// A transfer of 5 MB was over before the sender knew the line. Together they took 90 s.
+#[test]
+fn a_short_transfer_learns_soon_that_the_delay_wanders() {
+    let mut all = Duration::ZERO;
+    for seed in 1..=16 {
+        let link = Link {
+            rate: Some(1.25e6),
+            queue: 100 * MS,
+            wander: 10 * MS,
+            loss: Loss::Random(1.0),
+            ..Link::clean(30 * MS)
+        };
+        let channels = [ChannelConfig::reliable(1).window(4096).queue_bytes(8 << 20)];
+        let mut net = Net::new(&channels, link, seed);
+        net.run_for(500 * MS);
+        let from = net.now;
+        (0..5000).for_each(|i| assert!(net.send(0, 1, &numbered(i, 1000))));
+        while net.inbox[1].len() < 5000 {
+            net.run_for(MS);
+            assert!(net.now - from < 60_000 * MS, "{seed}");
+        }
+        all = all + (net.now - from);
+    }
+    let all = all.as_secs_f64();
+    assert!(all < 84.0, "{all}");
+}
 /// Packets that came late just before a loss looked like a full queue. Half of the runs got less
 /// than half of the line.
 #[test]

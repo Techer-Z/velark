@@ -96,6 +96,8 @@ const SETTLED: u32 = 25;
 const SPREAD: Duration = Duration::from_millis(2);
 /// Look at no fewer round trip times than this to see how far apart they are.
 const SPREAD_OVER: u32 = 16;
+/// As often before it counts. Short transfers are over soon.
+const LEAST_LOOKS: usize = 3;
 /// An allowance for a wandering delay is missed if only this part arrives without it. Allow for it
 /// for so many rounds, more each time if that shows within [`SOON_MISSED`] rounds.
 const MISSED: f64 = 0.9;
@@ -420,8 +422,9 @@ struct Wandering {
     shortest: Duration,
     longest: Duration,
     seen: u32,
-    /// How far apart they were lately.
+    /// How far apart they were lately, and how often that was looked at.
     spreads: [Duration; 8],
+    looks: usize,
     /// What arrives, averaged over some rounds.
     pace: f64,
     /// The most of that since we stopped allowing for it.
@@ -444,6 +447,7 @@ impl Wandering {
             longest: Duration::ZERO,
             seen: 0,
             spreads: [Duration::ZERO; 8],
+            looks: 0,
             pace: 0.0,
             most: 0.0,
             stage: Stage::Allowed(LEAST_ALLOWED),
@@ -460,6 +464,7 @@ impl Wandering {
         if self.seen >= SPREAD_OVER {
             // One packet more or less in front of it says nothing.
             let packet = Duration::from_secs_f64((MTU as f64 / rate.max(1.0)).min(1.0));
+            self.looks += 1;
             self.spreads.rotate_right(1);
             self.spreads[0] = self.longest.saturating_sub(self.shortest + packet);
             (self.shortest, self.longest, self.seen) = (Duration::MAX, Duration::ZERO, 0);
@@ -488,8 +493,11 @@ impl Wandering {
     /// By how much the delay goes up and down. A queue that grows or shrinks also spreads round
     /// trips, but not by much in every round.
     fn spread(&self) -> Duration {
-        let least = self.spreads.iter().min().copied().unwrap_or_default();
-        least.saturating_sub(SPREAD)
+        if self.looks < LEAST_LOOKS {
+            return Duration::ZERO;
+        }
+        let least = self.spreads.iter().take(self.looks).min();
+        least.map_or(Duration::ZERO, |s| s.saturating_sub(SPREAD))
     }
     /// What it adds to the least delay.
     fn held(&self) -> Duration {
