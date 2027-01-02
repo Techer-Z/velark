@@ -6,7 +6,7 @@ use crate::{
     event::{Event, Reason},
     handle::{COMMANDS, Command, Handle, Room},
     hello::{LOOK, Limits, SEEN},
-    hub::{Action, Hub},
+    hub::{Action, Hub, Way},
     part::{PeerId, Role, RoomId},
     pipes::{self, PipeError, PipeWriter},
     rooms::{JoinError, RoomError},
@@ -695,8 +695,8 @@ impl Node {
     /// Client only: connect directly to the one that the server has introduced. The new node
     /// has nothing to do with this one, and its first event is `Connected`. It does not dial
     /// again after a loss: ask the server for another introduction then. If our side is the
-    /// client and this device changes networks, the session goes on only where the other can be
-    /// reached without its router's leave, as within one home.
+    /// client and this device changes networks, the session goes on by itself only where the
+    /// other can be reached without its router's leave, as within one home. See `meet_again`.
     ///
     /// Finding a way usually takes a few round trips once the other goes along, for which it
     /// has half a minute. It can take two and a half seconds, and always does without one: then
@@ -717,14 +717,56 @@ impl Node {
             result
         }
     }
-    async fn find(
+    /// Client only: find another way for `direct`, the node that `meet` once returned, and go on
+    /// there. All that is open in it stays, such as rooms, calls and streams, and what was on its
+    /// way is sent again. For when one of the two is in another network now and its router, or
+    /// that of the other, lets nothing through any more.
+    ///
+    /// The server introduces the two again for this, in any order, and both call this. It has to
+    /// happen before the direct connection ends for lack of an answer, after
+    /// `Limits::idle_timeout`. On error `direct` goes on as before, as far as it can.
+    pub fn meet_again(
+        &self,
+        introduction: Introduction,
+        direct: &Node,
+    ) -> impl Future<Output = Result<(), MeetError>> + Send + 'static + use<> {
+        let (handle, target) = (self.handle.clone(), self.target.clone());
+        let direct = direct.handle.clone();
+        async move {
+            let result = Self::switch(&handle, target, &introduction, &direct).await;
+            if result.is_err() {
+                introduction.refuse();
+            }
+            result
+        }
+    }
+    async fn switch(
         handle: &Handle,
         target: Option<Target>,
         introduction: &Introduction,
-        limits: Limits,
-    ) -> Result<Node, MeetError> {
+        direct: &Handle,
+    ) -> Result<(), MeetError> {
         let target = target.ok_or(MeetError::NotAClient)?;
-        let looked = timeout(LOOKING, look(&target, introduction.attempt)).await;
+        let key = introduction.key();
+        let met = direct.ask(move |hub| hub.met(key).is_some()).await;
+        if !met.unwrap_or(false) {
+            return Err(MeetError::NotMet);
+        }
+        let (socket, found) = Self::way(handle, &target, introduction).await?;
+        let to = found.ok_or(MeetError::NoWay)?;
+        let (done, switched) = oneshot::channel();
+        let way = Way { socket, to, done };
+        let asked = direct.ask(move |hub| hub.switch(key, way)).await;
+        asked.map_err(|_| MeetError::NotMet)?;
+        Ok(switched.await.map_err(|_| MeetError::NotMet)??)
+    }
+    /// A socket of our own, and where the other is for it if there is a way.
+    async fn way(
+        handle: &Handle,
+        target: &Target,
+        introduction: &Introduction,
+    ) -> Result<(UdpSocket, Option<SocketAddr>), MeetError> {
+        let looked = timeout(LOOKING, look(target, introduction.attempt)).await;
         let (socket, ours) = looked.map_err(|_| MeetError::Declined)??;
         let attempt = introduction.attempt;
         let answer = handle
@@ -735,7 +777,16 @@ impl Node {
 
         let socket = tokio::net::UdpSocket::from_std(socket)?;
         let found = direct::punch(&socket, introduction, ours, theirs).await;
-        let socket = socket.into_std()?;
+        Ok((socket.into_std()?, found))
+    }
+    async fn find(
+        handle: &Handle,
+        target: Option<Target>,
+        introduction: &Introduction,
+        limits: Limits,
+    ) -> Result<Node, MeetError> {
+        let target = target.ok_or(MeetError::NotAClient)?;
+        let (socket, found) = Self::way(handle, &target, introduction).await?;
         let limits = Limits {
             strangers: 0,
             // The way through the routers belongs to this socket, so dialing from another
@@ -755,7 +806,9 @@ impl Node {
             let to = found.ok_or(MeetError::NoWay)?;
             socket.dial(to, introduction.key()).await?;
         }
-        let driver = Driver::new(role, socket, Hub::new(role, &limits));
+        let mut hub = Hub::new(role, &limits);
+        hub.direct = true;
+        let driver = Driver::new(role, socket, hub);
         match timeout(OPENING, Self::begin(driver)).await {
             Ok(Ok(node)) => Ok(node),
             Ok(Err(Error::Io(e))) => Err(e.into()),
@@ -1446,6 +1499,13 @@ impl Driver {
                     self.socket = None;
                     self.unflushed = false;
                     self.dialing = self.target.as_ref().map(Target::dial);
+                }
+                Action::Switch(conn) => {
+                    self.flush().await?;
+                    if let (Some(way), Some(socket)) = (self.hub.way.take(), &mut self.socket) {
+                        let result = socket.switch(way.socket, conn, way.to).await;
+                        let _ = way.done.send(result);
+                    }
                 }
                 Action::Stop(reason) => {
                     self.dialing = None;
@@ -2261,6 +2321,50 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[tokio::test]
+    async fn a_direct_connection_goes_on_another_way() {
+        let limits = Limits::default();
+        let (server, [mut a, mut b], [host, guest]) = three(limits).await;
+        server.introduce(host, guest).await.unwrap();
+        let (to_b, to_a) = (introduced(&mut a).await, introduced(&mut b).await);
+        let (at_a, at_b) = tokio::join!(soon(a.meet(to_b, limits)), soon(b.meet(to_a, limits)));
+        let (mut at_a, mut at_b) = (at_a.unwrap(), at_b.unwrap());
+        for node in [&mut at_a, &mut at_b] {
+            let event = soon(node.next()).await.unwrap();
+            assert!(matches!(event, Event::Connected { .. }));
+        }
+        // Whoever hosts this time does not matter, and neither does what is under way.
+        for (host, guest) in [(guest, host), (host, guest)] {
+            let call = at_b.call(7, b"hello", Duration::from_secs(5));
+            let meanwhile = async {
+                let Event::Call(call) = soon(at_a.next()).await.unwrap() else {
+                    panic!("no call");
+                };
+                server.introduce(host, guest).await.unwrap();
+                let (to_b, to_a) = (introduced(&mut a).await, introduced(&mut b).await);
+                let (x, y) = tokio::join!(
+                    soon(a.meet_again(to_b, &at_a)),
+                    soon(b.meet_again(to_a, &at_b))
+                );
+                x.unwrap();
+                y.unwrap();
+                call.answer(b"you").await.unwrap();
+            };
+            let (reply, ()) = tokio::join!(soon(call), meanwhile);
+            assert_eq!(reply.unwrap(), b"you");
+        }
+        // It is for the two of one direct connection only.
+        server.introduce(host, guest).await.unwrap();
+        let (to_b, to_a) = (introduced(&mut a).await, introduced(&mut b).await);
+        let wrong = soon(a.meet_again(to_b, &server)).await;
+        assert!(matches!(wrong, Err(MeetError::NotMet)));
+        soon(at_b.close()).await;
+        let event = soon(at_a.next()).await.unwrap();
+        assert!(matches!(event, Event::Disconnected { .. }));
+        let late = soon(b.meet_again(to_a, &at_a)).await;
+        assert!(matches!(late, Err(MeetError::NotMet)));
     }
 
     #[tokio::test]

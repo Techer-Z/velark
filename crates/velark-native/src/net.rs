@@ -686,6 +686,50 @@ mod with_tokio {
                 return Err(ErrorKind::AlreadyExists.into());
             }
             self.socket.connect(remote).await?;
+            self.stay(remote);
+            let id = self.core.dial(peer, None)?;
+            self.send_due(self.core.clock.now()).await;
+            Ok(id)
+        }
+        /// Go on with session `id` from `socket`, to where the peer is for that one. Both ends do
+        /// this after they have opened their routers for each other once more, for example since
+        /// one of them is in another network now. What was on its way is sent again.
+        ///
+        /// For a socket with this one session, since others would lose theirs. What `remote` sent
+        /// to `socket` before is still read. On error the old socket stays in use.
+        pub async fn switch(
+            &mut self,
+            socket: UdpSocket,
+            id: ConnId,
+            remote: SocketAddr,
+        ) -> io::Result<()> {
+            let dialed = match self.core.session {
+                Some(session) if session != id => return Err(ErrorKind::NotFound.into()),
+                session => session.is_some(),
+            };
+            if self.core.endpoint.stats(id).is_none() {
+                return Err(ErrorKind::NotConnected.into());
+            }
+            let _ = velark_sys::udp::set_receive_buffer(&socket, RECEIVE_BUFFER);
+            socket.set_nonblocking(true)?;
+            let local = socket.local_addr()?;
+            let socket = tokio::net::UdpSocket::from_std(socket)?;
+            if dialed {
+                socket.connect(remote).await?;
+            }
+            self.batch.restart(&socket);
+            self.socket = Arc::new(socket);
+            match dialed {
+                true => self.stay(remote),
+                false => self.core.local = local,
+            }
+            let now = time::Instant::now();
+            self.core.endpoint.peer_moved(now, id, remote);
+            self.send_due(self.core.clock.read(now)).await;
+            Ok(())
+        }
+        /// The socket is now connected to `remote`, and routers let just this one through.
+        fn stay(&mut self, remote: SocketAddr) {
             self.core.remote = Some(remote);
             self.core.source = source(self.socket.local_addr());
             // The address that it has now may be gone later.
@@ -695,9 +739,6 @@ mod with_tokio {
             };
             self.core.rebind.keep = true;
             self.core.set_auto_rebind(Some(REBIND_AFTER.into()));
-            let id = self.core.dial(peer, None)?;
-            self.send_due(self.core.clock.now()).await;
-            Ok(id)
         }
         /// Give the socket back. Sessions end without a word to the peers.
         /// Fails with `ResourceBusy` if a [`Wait`] still holds this socket.
@@ -1212,6 +1253,60 @@ mod with_tokio {
                 let _ = tokio::time::timeout(ms(10), client.recv(|_| {})).await;
             }
             assert_ne!(client.local_addr().unwrap(), old);
+        }
+
+        /// Both ends leave their sockets for new ones, and what was sent before still arrives.
+        #[tokio::test]
+        async fn a_session_goes_on_from_other_sockets() {
+            let here: SocketAddr = "127.0.0.1:0".parse().unwrap();
+            let (c, s) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+            let channels = || vec![ChannelConfig::reliable(1)];
+            let config = Config::new(s.clone(), channels()).allow(c.public());
+            let mut server = AsyncSocket::listen(here, config).await.unwrap();
+            let config = Config::new(c, channels());
+            let mut client = AsyncSocket::listen(here, config).await.unwrap();
+            let at = server.local_addr().unwrap();
+            let id = client.dial(at, s.public()).await.unwrap();
+            // Not before it is open.
+            let early = client.switch(UdpSocket::bind(here).unwrap(), id, at).await;
+            assert_eq!(early.unwrap_err().kind(), ErrorKind::NotConnected);
+            let mut from = None;
+            while from.is_none() || client.endpoint().stats(id).is_none() {
+                let on_event = |e: Event<'_>| {
+                    if let Event::Connected { conn, .. } = e {
+                        from = Some(conn);
+                    }
+                };
+                tokio::select! {
+                    r = client.recv(|_| {}) => r.unwrap(),
+                    r = server.recv(on_event) => r.unwrap(),
+                }
+            }
+            let from = from.unwrap();
+            let [a, b] = [(); 2].map(|()| UdpSocket::bind(here).unwrap());
+            let (to_a, to_b) = (a.local_addr().unwrap(), b.local_addr().unwrap());
+            client.send(id, 1, b"before").await.unwrap();
+            client.switch(b, id, to_a).await.unwrap();
+            client.send(id, 1, b"between").await.unwrap();
+            server.switch(a, from, to_b).await.unwrap();
+            server.send(from, 1, b"after").await.unwrap();
+            let (mut there, mut back) = (vec![], vec![]);
+            let start = time::Instant::now();
+            while (there.len() < 2 || back.is_empty()) && start.elapsed() < LONG {
+                let keep = |to: &mut Vec<Vec<u8>>, e: Event<'_>| {
+                    if let Event::Message { payload, .. } = e {
+                        to.push(payload.to_vec());
+                    }
+                };
+                tokio::select! {
+                    r = client.recv(|e| keep(&mut back, e)) => r.unwrap(),
+                    r = server.recv(|e| keep(&mut there, e)) => r.unwrap(),
+                }
+            }
+            assert_eq!(there, [&b"before"[..], b"between"]);
+            assert_eq!(back, [b"after"]);
+            assert_eq!(client.local_addr().unwrap(), to_b);
+            assert_eq!(server.endpoint().address(from), Some(to_b));
         }
 
         /// A phone that leaves its Wi-Fi was silent for more than a second, although the system
