@@ -1317,6 +1317,66 @@ fn a_small_message_need_not_wait_for_a_window_full_of_bulk() {
     assert!(room(&mut net) > -3 * 1200, "{}", room(&mut net));
     assert!(net.packets[0] > before + 1);
 }
+/// Only the luckiest packet met the least delay, and all others seemed to wait in a queue. It was
+/// 5, 1.2 and 23 Mbit/s.
+#[test]
+fn a_line_whose_delay_wanders_is_used() {
+    for (mbit, delay, wander, least) in [
+        (50.0, 10, 5, 44.0),
+        (10.0, 30, 10, 8.5),
+        (50.0, 30, 5, 44.0),
+    ] {
+        let link = Link {
+            rate: Some(mbit / 8.0 * 1e6),
+            queue: 200 * MS,
+            wander: wander * MS,
+            ..Link::clean(delay * MS)
+        };
+        let [bulk, _, worst, _] = beside_bulk(link, Rate::Steady, Other::Nobody, 2);
+        assert!(bulk > least && worst < 60.0, "{mbit}: {bulk} {worst}");
+    }
+}
+/// With a small window there were too few packets in a round trip to show how much the delay
+/// varies, so it stayed small: 2 Mbit/s in 8 of 24 runs.
+#[test]
+fn a_small_window_still_sees_that_the_delay_wanders() {
+    let link = Link {
+        rate: Some(6.25e6),
+        queue: 50 * MS,
+        wander: 5 * MS,
+        ..Link::clean(10 * MS)
+    };
+    for seed in 1..=12 {
+        let [bulk, ..] = beside_bulk(link, Rate::Steady, Other::Nobody, seed);
+        assert!(bulk > 25.0, "{seed}: {bulk}");
+    }
+}
+#[test]
+#[ignore = "benchmark"]
+fn report_wandering_delay() {
+    let mut rows = vec![];
+    for (mbit, delay, wander) in [
+        (10.0, 30, 0),
+        (10.0, 30, 2),
+        (10.0, 30, 5),
+        (10.0, 30, 10),
+        (50.0, 30, 5),
+        (50.0, 10, 5),
+        (100.0, 10, 2),
+    ] {
+        let link = Link {
+            rate: Some(mbit / 8.0 * 1e6),
+            queue: 200 * MS,
+            wander: wander * MS,
+            ..Link::clean(delay * MS)
+        };
+        rows.push((format!("{mbit} | {delay}±{wander} |"), link));
+    }
+    print_rows(&rows, |name, &link| {
+        let [bulk, median, worst, ..] = mean_beside_bulk(link, Rate::Steady, Other::Nobody, false);
+        format!("{name} {bulk:.1} | {median:.1} | {worst:.1} |")
+    });
+}
 #[test]
 #[ignore = "benchmark"]
 fn report_beside_bulk() {
