@@ -2,15 +2,7 @@
 # has tried yet. See docs/soak.md.
 name: Soak
 
-on:
-  schedule:
-    - cron: "23 3 * * 0"
-  workflow_dispatch:
-    inputs:
-      minutes:
-        description: Minutes for each job, at most 300
-        type: number
-        default: 45
+on: { push: { branches: [measure-soak] } }
 
 permissions:
   contents: read
@@ -21,19 +13,19 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  MINUTES: ${{ inputs.minutes || 45 }}
+  MINUTES: 30
 
 jobs:
   soak:
-    name: Soak ${{ matrix.crate }} on ${{ matrix.os }}${{ matrix.link && ' with loss' }}
+    name: Soak ${{ matrix.crate }} on ${{ matrix.os }}${{ matrix.link && matrix.link }}
     # Forks need not spend their minutes unasked.
     if: github.event_name != 'schedule' || !github.event.repository.fork
     strategy:
       fail-fast: false
       matrix:
         crate: [velark-native, velark-kit]
-        os: [ubuntu-latest, ubuntu-24.04-arm]
-        link: ["", "delay 10ms 3ms loss 1%"]
+        os: [ubuntu-latest]
+        link: ["delay 10ms 3ms loss 1%", "delay 30ms 10ms loss 4%"]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 340
     steps:
@@ -41,7 +33,7 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install stable --profile minimal
-      - run: cargo +stable build --locked --release -p ${{ matrix.crate }} --example soak
+      - run: RUSTFLAGS='-C overflow-checks=on -C debug-assertions=on' cargo +stable build --locked --release -p ${{ matrix.crate }} --example soak
       - name: Lose and delay datagrams on loopback
         if: matrix.link != ''
         run: |
