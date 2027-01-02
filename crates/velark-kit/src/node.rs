@@ -724,7 +724,8 @@ impl Node {
     ///
     /// The server introduces the two again for this, in any order, and both call this. It has to
     /// happen before the direct connection ends for lack of an answer, after
-    /// `Limits::idle_timeout`. On error `direct` goes on as before, as far as it can.
+    /// `Limits::idle_timeout`. On error `direct` goes on as before, as far as it can. If only one
+    /// of the two moves, that one comes back after some two seconds.
     pub fn meet_again(
         &self,
         introduction: Introduction,
@@ -758,7 +759,7 @@ impl Node {
         let way = Way { socket, to, done };
         let asked = direct.ask(move |hub| hub.switch(key, way)).await;
         asked.map_err(|_| MeetError::NotMet)?;
-        Ok(switched.await.map_err(|_| MeetError::NotMet)??)
+        switched.await.map_err(|_| MeetError::NotMet)?
     }
     /// A socket of our own, and where the other is for it if there is a way.
     async fn way(
@@ -1068,6 +1069,8 @@ struct Driver {
     /// `None` between two sessions of a client.
     socket: Option<AsyncSocket>,
     dialing: Option<Dialing>,
+    /// Who waits for the peer to come to another socket.
+    switching: Option<oneshot::Sender<Result<(), MeetError>>>,
     target: Option<Target>,
     /// Set once nothing will be dialed any more.
     stopped: Option<Reason>,
@@ -1096,6 +1099,7 @@ impl Driver {
             left: 0,
             full: None,
             dialing: None,
+            switching: None,
             target: None,
             stopped: None,
             hub,
@@ -1217,6 +1221,12 @@ impl Driver {
         }
         let now = Instant::now();
         if let Some(socket) = &mut self.socket {
+            if self.switching.is_some()
+                && let Some(came) = socket.switched()
+                && let Some(done) = self.switching.take()
+            {
+                let _ = done.send(came.then_some(()).ok_or(MeetError::NoWay));
+            }
             let endpoint = socket.endpoint();
             self.hub.measure(now, |conn| endpoint.stats(conn));
         }
@@ -1503,8 +1513,10 @@ impl Driver {
                 Action::Switch(conn) => {
                     self.flush().await?;
                     if let (Some(way), Some(socket)) = (self.hub.way.take(), &mut self.socket) {
-                        let result = socket.switch(way.socket, conn, way.to).await;
-                        let _ = way.done.send(result);
+                        match socket.switch(way.socket, conn, way.to).await {
+                            Ok(()) => self.switching = Some(way.done),
+                            Err(e) => drop(way.done.send(Err(e.into()))),
+                        }
                     }
                 }
                 Action::Stop(reason) => {
@@ -2365,6 +2377,50 @@ mod tests {
         assert!(matches!(event, Event::Disconnected { .. }));
         let late = soon(b.meet_again(to_a, &at_a)).await;
         assert!(matches!(late, Err(MeetError::NotMet)));
+    }
+
+    /// The application at the other end does something else with its introduction, or stops.
+    #[tokio::test]
+    async fn who_moves_alone_comes_back() {
+        let limits = Limits::default();
+        let (server, [mut a, mut b], [host, guest]) = three(limits).await;
+        server.introduce(host, guest).await.unwrap();
+        let (to_b, to_a) = (introduced(&mut a).await, introduced(&mut b).await);
+        let (at_a, at_b) = tokio::join!(soon(a.meet(to_b, limits)), soon(b.meet(to_a, limits)));
+        let (mut at_a, mut at_b) = (at_a.unwrap(), at_b.unwrap());
+        for node in [&mut at_a, &mut at_b] {
+            let event = soon(node.next()).await.unwrap();
+            assert!(matches!(event, Event::Connected { .. }));
+        }
+        // First the host of the connection moves alone, then the guest.
+        for turn in 0..2 {
+            let (first, second) = match turn {
+                0 => (guest, host),
+                _ => (host, guest),
+            };
+            server.introduce(first, second).await.unwrap();
+            let (to_b, to_a) = (introduced(&mut a).await, introduced(&mut b).await);
+            let (alone, other) = match turn {
+                0 => tokio::join!(soon(a.meet_again(to_b, &at_a)), soon(b.meet(to_a, limits))),
+                _ => tokio::join!(soon(b.meet_again(to_a, &at_b)), soon(a.meet(to_b, limits))),
+            };
+            assert!(other.is_err());
+            assert!(matches!(alone, Err(MeetError::NoWay)), "{alone:?}");
+            let call = at_b.call(7, b"hello", Duration::from_secs(5));
+            let answer = async {
+                let call = loop {
+                    match soon(at_a.next()).await.unwrap() {
+                        Event::Call(call) => break call,
+                        // What was lost on the other way counts.
+                        Event::Quality { .. } => {}
+                        other => panic!("{other:?}"),
+                    }
+                };
+                call.answer(b"you").await.unwrap();
+            };
+            let (reply, ()) = tokio::join!(soon(call), answer);
+            assert_eq!(reply.unwrap(), b"you");
+        }
     }
 
     #[tokio::test]

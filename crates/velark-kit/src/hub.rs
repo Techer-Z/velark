@@ -2,7 +2,7 @@
 //! `node` can run it over a socket and `sim` over a simulated network.
 use crate::{
     calls::Calls,
-    direct::{Direct, IntroduceError, write},
+    direct::{Direct, IntroduceError, MeetError, write},
     event::{Event, Reason, SHUTDOWN},
     hello::{
         Agreed, FAR_PIPES, HELLO, Hello, LONG_WAYS, LOOK, Limits, PATIENCE, REJOINS, SEEN, WELCOME,
@@ -19,7 +19,6 @@ use crate::{
 use std::{
     collections::{HashMap, VecDeque, hash_map::RandomState},
     hash::BuildHasher,
-    io,
     net::{SocketAddr, UdpSocket},
     time::Instant,
 };
@@ -62,7 +61,7 @@ pub(crate) enum Action {
 pub(crate) struct Way {
     pub socket: UdpSocket,
     pub to: SocketAddr,
-    pub done: oneshot::Sender<io::Result<()>>,
+    pub done: oneshot::Sender<Result<(), MeetError>>,
 }
 
 struct Session {
