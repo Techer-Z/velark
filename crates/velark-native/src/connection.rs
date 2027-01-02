@@ -1760,7 +1760,8 @@ mod change_of_keys {
         let now = net.now;
         let c = net.conn(0);
         // More packets overtook this one than a short report may be behind.
-        c.newest = c.window.next() - 40;
+        c.newest = c.window.next();
+        c.window.commit(c.newest + 40);
         let mut buf = [0; 64];
         let mut w = Writer {
             buf: &mut buf,
