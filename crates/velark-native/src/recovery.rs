@@ -1704,6 +1704,7 @@ impl Recovery {
                 largest_acked: self.largest_acked,
                 skipped: self.skipped,
                 lost: self.lost,
+                most: self.most,
                 ..Self::new(now)
             };
         }
@@ -1763,6 +1764,17 @@ mod tests {
             f.sample(Duration::from_millis(20), 1, 4);
             assert!(!f.overflowed(Duration::from_millis(20)));
         }
+    }
+
+    /// The channels are still the same ones there.
+    #[test]
+    fn a_wide_window_stays_wide_in_another_network() {
+        let now = Instant::now();
+        let mut r = Recovery::new(now);
+        r.make_room(4096);
+        assert_eq!(r.most(), MAX_TRACKED);
+        r.on_path_change(now, true, |_| {});
+        assert_eq!(r.most(), MAX_TRACKED);
     }
 
     #[test]
