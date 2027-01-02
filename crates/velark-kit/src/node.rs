@@ -633,6 +633,15 @@ impl Node {
     ) -> impl Future<Output = Result<(), Error>> + Send + 'static + use<> {
         self.later(move |hub| hub.disconnect(peer, code))
     }
+    /// Call this when the system says that the network has changed, as Android and iOS do. A
+    /// client then moves to the new one at once if it has to, and one that waits to dial again
+    /// does so now. Without it, a client that has nothing to say learns of it only after some
+    /// seconds. Does nothing if all is as before, or on a server.
+    pub fn network_changed(
+        &self,
+    ) -> impl Future<Output = Result<(), Error>> + Send + 'static + use<> {
+        self.later(|hub| hub.network_changed(Instant::now()))
+    }
     fn later<F: FnOnce(&mut Hub) + Send + 'static>(
         &self,
         f: F,
@@ -1519,6 +1528,12 @@ impl Driver {
                             Ok(()) => self.switching = Some(way.done),
                             Err(e) => drop(way.done.send(Err(e.into()))),
                         }
+                    }
+                }
+                Action::LookAround => {
+                    if let Some(socket) = &mut self.socket {
+                        // Without any network this fails, and the old socket stays.
+                        let _ = socket.network_changed().await;
                     }
                 }
                 Action::Stop(reason) => {
@@ -2471,6 +2486,29 @@ mod tests {
         );
         let one = soon(one).await.unwrap();
         assert!(matches!(one, Err(MeetError::NoWay)), "{one:?}");
+    }
+
+    #[tokio::test]
+    async fn a_network_that_has_not_changed_changes_nothing() {
+        let (server, [a, _b], _) = three(Limits::default()).await;
+        for node in [&server, &a, &a] {
+            soon(node.network_changed()).await.unwrap();
+        }
+        let port = |node: &Node| {
+            let shared = node.handle.shared.upgrade().unwrap();
+            async move {
+                let driver = shared.driver.lock().await;
+                driver.socket.as_ref().unwrap().local_addr().unwrap()
+            }
+        };
+        let (at_server, at_a) = (port(&server).await, port(&a).await);
+        assert_eq!(
+            (at_server, at_a.port()),
+            (server.local_addr(), a.local_addr().port())
+        );
+        let over = a.network_changed();
+        soon(a.close()).await;
+        assert!(soon(over).await.is_err());
     }
 
     #[tokio::test]

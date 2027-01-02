@@ -286,6 +286,12 @@ pub unsafe extern "C" fn velark_node_allow(node: *mut Node, key: *const PublicKe
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn velark_node_network_changed(node: *mut Node) -> i32 {
+    // SAFETY: the caller gives a node that no other call uses.
+    done(|| unsafe { change(node) }?.network_changed())
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn velark_node_revoke(
     node: *mut Node,
     key: *const PublicKey,

@@ -217,6 +217,7 @@ static class TestKit
 
     static void Meeting(Node server, Node a, Node b)
     {
+        a.NetworkChanged();
         a.Call(1, new byte[0]);
         ulong host = Wait(server, NodeEventKind.Call).Peer;
         b.Call(1, new byte[0]);

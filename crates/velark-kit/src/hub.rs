@@ -54,6 +54,8 @@ pub(crate) enum Action {
     Dial,
     /// Go on with this session on the way in `way`.
     Switch(ConnId),
+    /// See whether the system would send from another address now.
+    LookAround,
     /// The session ended for good and nothing will be dialed any more.
     Stop(Reason),
 }
@@ -550,6 +552,14 @@ impl Hub {
         }
         self.parts.streams.advise(now, &mut self.out);
         self.settle(now, None);
+    }
+
+    /// The system says that the network has changed.
+    pub fn network_changed(&mut self, now: Instant) {
+        if let Some(redial) = &mut self.redial {
+            redial.hurry(now);
+        }
+        self.actions.push_back(Action::LookAround);
     }
 
     /// Returns when to call this again.

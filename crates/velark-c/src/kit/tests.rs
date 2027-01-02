@@ -952,6 +952,9 @@ fn wrong_arguments_give_errors() {
         assert_eq!(join(name, len, null_mut()), BAD);
         assert_eq!(join(name, len, &mut number), VELARK_ERROR_NOT_CONNECTED);
         assert_eq!(velark_node_disconnect(node, 1, 256), BAD);
+        assert_eq!(velark_node_network_changed(null_mut()), BAD);
+        let early = velark_node_network_changed(node);
+        assert_eq!(early, VELARK_ERROR_NOT_CONNECTED);
         assert_eq!(velark_node_refuse(node, 1, 1 << 16), BAD);
         assert_eq!(velark_node_refuse(node, 1, 1), VELARK_ERROR_GONE);
         let started = Instant::now();

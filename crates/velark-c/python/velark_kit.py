@@ -87,6 +87,7 @@ def _declare():
         ("pipe_stop", any_, u32, u32),
         ("node_introduce", any_, u64, u64), ("node_decline", any_, u32),
         ("node_meet", any_, u32, any_, c.POINTER(any_)), ("node_meet_again", any_, u32, any_),
+        ("node_network_changed", any_),
     ]:
         f = getattr(_lib, "velark_" + function)
         f.argtypes, f.restype = arguments, i32
@@ -199,6 +200,11 @@ class Node:
 
     def disconnect(self, peer, code=0):
         self._do(_lib.velark_node_disconnect, peer, code)
+
+    def network_changed(self):
+        """The system says that the network has changed. A client moves to the new one at once if it
+        has to, and one that waits to dial again does so now."""
+        self._do(_lib.velark_node_network_changed)
 
     # ---- straight to another client ----
 
