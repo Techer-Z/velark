@@ -485,12 +485,16 @@ impl Wandering {
             }
         };
     }
-    /// What it adds to the least delay. A queue that grows or shrinks also spreads round trips,
-    /// but not by much in every round.
-    fn held(&self) -> Duration {
+    /// By how much the delay goes up and down. A queue that grows or shrinks also spreads round
+    /// trips, but not by much in every round.
+    fn spread(&self) -> Duration {
         let least = self.spreads.iter().min().copied().unwrap_or_default();
+        least.saturating_sub(SPREAD)
+    }
+    /// What it adds to the least delay.
+    fn held(&self) -> Duration {
         match self.stage {
-            Stage::Allowed(_) => least.saturating_sub(SPREAD),
+            Stage::Allowed(_) => self.spread(),
             Stage::Without(_) => Duration::ZERO,
         }
     }
@@ -1416,10 +1420,10 @@ impl Recovery {
             self.threshold = self.threshold.max(threshold);
         }
     }
-    /// Standing delay that proves a queue rather than jitter. A queue keeps order,
-    /// so an overtaking path needs more proof.
+    /// Standing delay that proves a queue rather than jitter. A queue keeps order, so an
+    /// overtaking path needs more proof, and so does one whose delay goes up and down anyway.
     fn evidence(&self) -> Duration {
-        QUEUE_EVIDENCE.max(self.min_rtt.0 / 16) + self.reorder / 2
+        QUEUE_EVIDENCE.max(self.min_rtt.0 / 16) + self.reorder / 2 + self.wandering.spread()
     }
 
     /// Once per round trip: measure the path without our own queue now and then,

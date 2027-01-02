@@ -1336,6 +1336,22 @@ fn a_line_whose_delay_wanders_is_used() {
         assert!(bulk > least && worst < 60.0, "{mbit}: {bulk} {worst}");
     }
 }
+/// Packets that came late just before a loss looked like a full queue. Half of the runs got less
+/// than half of the line.
+#[test]
+fn a_loss_is_no_overflow_because_the_delay_wanders() {
+    let link = Link {
+        rate: Some(6.25e6),
+        queue: 50 * MS,
+        wander: 5 * MS,
+        loss: Loss::Random(3.0),
+        ..Link::clean(10 * MS)
+    };
+    for seed in 1..=8 {
+        let [bulk, ..] = beside_bulk(link, Rate::Steady, Other::Nobody, seed);
+        assert!(bulk > 25.0, "{seed}: {bulk}");
+    }
+}
 /// With a small window there were too few packets in a round trip to show how much the delay
 /// varies, so it stayed small: 2 Mbit/s in 8 of 24 runs.
 #[test]
