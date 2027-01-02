@@ -756,6 +756,52 @@ fn alone_on_a_slow_line_it_does_not_keep_the_buffer_full() {
     }
 }
 
+/// Acknowledgements wait behind what the other side sends. Taken for a queue of its own, that
+/// left the direction with the small messages at 26 of 50 Mbit/s.
+#[test]
+fn much_data_goes_both_ways_at_once() {
+    for (mbit, delay) in [(50.0, 30), (10.0, 20)] {
+        let link = Link {
+            rate: Some(mbit / 8.0 * 1e6),
+            queue: 100 * MS,
+            ..Link::clean(delay * MS)
+        };
+        let channels = [
+            ChannelConfig::reliable(1).window(2048).queue_bytes(4 << 20),
+            ChannelConfig::reliable(2).priority(0),
+        ];
+        let mut net = Net::new(&channels, link, 1);
+        let (mut i, mut sent) = ([0; 2], vec![]);
+        for step in 0..2500 {
+            for (side, i) in i.iter_mut().enumerate() {
+                while net.send(side, 1, &numbered(*i, 1100)) {
+                    *i += 1;
+                }
+            }
+            if step % 2 == 0 {
+                net.send(0, 2, &numbered(sent.len() as u32, 40));
+                sent.push(net.now);
+            }
+            net.run_for(10 * MS);
+        }
+        let from = net.start + 5000 * MS;
+        for inbox in &net.inbox {
+            let late = inbox.iter().filter(|m| m.channel == 1 && m.at > from);
+            let used = late.map(|m| m.len).sum::<usize>() as f64 * 8e-6 / 20.0 / mbit;
+            assert!(used > 0.8, "{mbit} Mbit/s: {used}");
+        }
+        let small = net.inbox[1]
+            .iter()
+            .filter(|m| m.channel == 2 && m.at > from);
+        let mut waits: Vec<_> = small
+            .map(|m| m.at.saturating_duration_since(sent[m.number as usize]))
+            .collect();
+        waits.sort();
+        let most = waits[waits.len() * 99 / 100];
+        assert!(most < link.delay + 75 * MS, "{mbit} Mbit/s: {most:?}");
+    }
+}
+
 /// Growing by one packet for each round trip, it stayed at 62 % for minutes.
 #[test]
 fn after_a_loss_a_long_and_fast_path_fills_again() {

@@ -13,7 +13,7 @@ use crate::{
     mtu::Doubt,
     repair::{Capacity, Path},
     time::{Duration, Instant},
-    wire::{ACK_WORDS, Ack, BASE_DATAGRAM, ORDINARY},
+    wire::{ACK_WORDS, Ack, BASE_DATAGRAM, CLOCK_UNIT, ORDINARY},
 };
 use std::{cmp::Ordering, collections::VecDeque};
 
@@ -85,6 +85,8 @@ const RIVALS: Duration = Duration::from_secs(30);
 const AHEAD: u64 = 3 * MTU;
 /// Queueing delay that marks a loss as an overflow.
 const QUEUE_EVIDENCE: Duration = Duration::from_millis(4);
+/// A line that takes so long for one packet is slow: a few of them are a long queue.
+const SLOW_PACKET: Duration = Duration::from_millis(3);
 /// A queue this long shows that the buffer holds more than a few packets, so that the next
 /// queue is noticed before anything gets lost.
 const DEEP: Duration = Duration::from_millis(10);
@@ -508,6 +510,95 @@ impl Wandering {
     }
 }
 
+/// Much data in both directions. Acknowledgements then wait in the queue of the way back. The
+/// peer fills that one, so sending less here would not shorten it, and a sender that took it
+/// for its own left its direction half empty. So the peer tells when packets arrived. How much
+/// longer than the least they took is the queue on the way there, whatever the clocks show.
+pub(crate) struct BothWays {
+    /// Start of our clock.
+    born: Instant,
+    /// Least difference between the peer's clock when a packet arrived and ours when it left.
+    least: Option<u32>,
+    /// How long acknowledgements waited lately.
+    back: Duration,
+    told_at: Option<Instant>,
+    /// The queue on the way there, on average.
+    mean: Duration,
+    /// What the peer says of the acknowledgement that comes next.
+    pub told: Option<u32>,
+    /// When the last large packet of the peer arrived.
+    pub bulk_came: Option<Instant>,
+}
+impl BothWays {
+    fn new(now: Instant) -> Self {
+        Self {
+            born: now,
+            least: None,
+            back: Duration::ZERO,
+            told_at: None,
+            mean: Duration::ZERO,
+            told: None,
+            bulk_came: None,
+        }
+    }
+    /// How long a packet waited on its way there.
+    fn there(&mut self, sent: Instant, arrived: u32) -> Duration {
+        let sent = sent.saturating_duration_since(self.born).as_micros() / CLOCK_UNIT;
+        let took = arrived.wrapping_sub(sent as u32);
+        // Of 24 bits, so that the highest one is the sign.
+        let longer = took.wrapping_sub(*self.least.get_or_insert(took)) << 8;
+        if longer as i32 <= 0 {
+            self.least = Some(took);
+            return Duration::ZERO;
+        }
+        Duration::from_micros(u64::from(longer >> 8) * CLOCK_UNIT)
+    }
+    /// The path got longer, or the clocks drifted apart.
+    fn longer(&mut self, by: Duration) {
+        if let Some(least) = &mut self.least {
+            *least = least.wrapping_add((by.as_micros() / CLOCK_UNIT) as u32);
+        }
+    }
+    /// A round trip without the queue of the way back. `least` is one without any queue, and
+    /// `packet` how long the line takes for one.
+    fn without_back(
+        &mut self,
+        now: Instant,
+        rtt: Duration,
+        least: Duration,
+        packet: Duration,
+        there: Option<Duration>,
+    ) -> Duration {
+        let lately = |t: Option<Instant>| {
+            t.is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(200))
+        };
+        match there {
+            Some(there) if lately(self.bulk_came) => {
+                let back = rtt.saturating_sub(least + there);
+                self.back = (self.back * 7 + back) / 8;
+                if !lately(self.told_at) {
+                    self.mean = there;
+                }
+                self.mean = (self.mean * 7 + there) / 8;
+                self.told_at = Some(now);
+                if packet < SLOW_PACKET {
+                    return rtt - back;
+                }
+                // Acknowledgements come in bunches, and so do the packets they release. On a
+                // slow line these are the queue, which the shortest wait of a round misses.
+                least + self.mean.saturating_sub(packet)
+            }
+            None if lately(self.bulk_came) && lately(self.told_at) => {
+                rtt.saturating_sub(self.back).max(least.min(rtt))
+            }
+            _ => {
+                self.back = Duration::ZERO;
+                rtt
+            }
+        }
+    }
+}
+
 /// Growth while somebody else fills the queue: CUBIC of RFC 9438, as most senders use it.
 /// Soon back to where it was, careful there, and then faster and faster.
 #[derive(Clone, Copy)]
@@ -594,6 +685,7 @@ pub(crate) struct Recovery {
     reorder: Duration,
     reordered_at: Instant,
     bunches: Bunches,
+    pub ways: BothWays,
     wandering: Wandering,
 
     window: u64,
@@ -690,6 +782,7 @@ impl Recovery {
             reorder: Duration::ZERO,
             reordered_at: now,
             bunches: Bunches::new(now),
+            ways: BothWays::new(now),
             wandering: Wandering::new(),
             window: INITIAL_WINDOW,
             unspent: 0,
@@ -915,6 +1008,7 @@ impl Recovery {
         ack: &Ack,
         mut fate: impl FnMut(Segment, Fate),
     ) -> Result<(), BogusAck> {
+        let told = self.ways.told.take().or(ack.arrived);
         let last = next_pn.checked_sub(1).ok_or(BogusAck)?;
         // Anything beyond `last` wraps to an impossibly old number.
         let behind = u64::from((last as u32).wrapping_sub(ack.largest));
@@ -987,7 +1081,8 @@ impl Recovery {
             };
             // A late timer is no part of the round trip.
             let delay = Duration::from_micros(ack.delay_us.into()).min(meant + PEER_TIMER);
-            self.sample(now, took, delay);
+            let there = told.map(|arrived| self.ways.there(at, arrived));
+            self.sample(now, took, delay, there);
             if lazy {
                 // An earlier packet did not have to wait for this acknowledgement.
                 took = took.saturating_sub(delay);
@@ -1140,6 +1235,10 @@ impl Recovery {
             false => bunches.max(self.wandering.held().saturating_sub(self.reorder)),
         }
     }
+    /// Enough is on the way for a queue in front of it.
+    pub fn busy(&self) -> bool {
+        self.in_flight >= MIN_WINDOW
+    }
     /// What the path holds at this rate, with so much of a queue.
     fn holds(&self, rate: f64, spare: Duration) -> u64 {
         (rate * (self.min_rtt.0 + self.held() + spare).as_secs_f64()) as u64
@@ -1174,7 +1273,13 @@ impl Recovery {
         }
     }
 
-    fn sample(&mut self, now: Instant, rtt: Duration, ack_delay: Duration) {
+    fn sample(
+        &mut self,
+        now: Instant,
+        rtt: Duration,
+        ack_delay: Duration,
+        there: Option<Duration>,
+    ) {
         let mut least = rtt;
         let mut ack_delay = ack_delay;
         if ack_delay > MAX_ACK_DELAY {
@@ -1183,7 +1288,6 @@ impl Recovery {
             least = rtt.saturating_sub(ack_delay);
             ack_delay = rtt - least;
         }
-        self.latest = rtt;
         if least <= self.min_rtt.0 {
             self.min_rtt = (least, now);
         } else if least - self.min_rtt.0 <= GRANULARITY.max(self.min_rtt.0 / 32) + self.reorder / 2
@@ -1191,24 +1295,32 @@ impl Recovery {
             // Close enough to confirm it.
             self.min_rtt.1 = now;
         }
-        let adjusted = if rtt >= self.min_rtt.0 + ack_delay {
+        let whole = if rtt >= self.min_rtt.0 + ack_delay {
             rtt - ack_delay
         } else {
             rtt
         };
+        let packet = Duration::from_secs_f64((MTU as f64 / self.arrival.max(1.0)).min(1.0));
+        let ways = &mut self.ways;
+        let adjusted = ways.without_back(now, whole, self.min_rtt.0, packet, there);
+        if there.is_some() && adjusted <= self.min_rtt.0 + GRANULARITY {
+            self.min_rtt.1 = now;
+        }
+        self.latest = (rtt + adjusted).saturating_sub(whole);
         self.round_rtt[0] = self.round_rtt[0].min(adjusted);
         self.wandering.longest = self.wandering.longest.max(adjusted);
         self.wandering.seen += 1;
         self.recent[self.samples % 8] = adjusted;
         self.samples += 1;
+        // Timeouts wait for the whole of it.
         self.srtt = Some(match self.srtt {
             None => {
-                self.rttvar = adjusted / 2;
-                adjusted
+                self.rttvar = whole / 2;
+                whole
             }
             Some(s) => {
-                self.rttvar = (self.rttvar * 3 + s.abs_diff(adjusted)) / 4;
-                (s * 7 + adjusted) / 8
+                self.rttvar = (self.rttvar * 3 + s.abs_diff(whole)) / 4;
+                (s * 7 + whole) / 8
             }
         });
     }
@@ -1450,6 +1562,7 @@ impl Recovery {
             let queue = self.queue(d.floor);
             self.drain = None;
             if d.refresh {
+                self.ways.longer(d.floor.saturating_sub(self.min_rtt.0));
                 self.min_rtt = (d.floor, now);
                 self.window = self.window.max(d.window);
             } else if d.floor < d.ours.0 && self.arrival > d.ours.1 {
@@ -1502,6 +1615,7 @@ impl Recovery {
         let refresh = now.saturating_duration_since(self.min_rtt.1) >= MIN_RTT_WINDOW;
         if refresh && queue <= QUEUE_EVIDENCE {
             // The path itself changed a little. No need to look closer.
+            self.ways.longer(round_rtt.saturating_sub(self.min_rtt.0));
             self.min_rtt = (round_rtt, now);
             return;
         }
@@ -1915,6 +2029,7 @@ mod tests {
         *now += after;
         let ack = Ack {
             delay_us: held.as_micros() as u32,
+            arrived: None,
             ..ack(pn as u32, 1)
         };
         r.on_ack(*now, pn + 1, &ack, |_, _| {}).unwrap();
@@ -1940,6 +2055,7 @@ mod tests {
         now = sent + ms(16);
         let ack = Ack {
             delay_us: 15_000,
+            arrived: None,
             ..ack(50, 1)
         };
         r.on_ack(now, 51, &ack, |_, _| {}).unwrap();
@@ -1990,6 +2106,7 @@ mod tests {
             largest,
             short: false,
             delay_us: 0,
+            arrived: None,
             words: [bits, 0, 0, 0],
             len: 1,
         }
@@ -2296,6 +2413,34 @@ mod tests {
                 let ratio = sent as f64 / allowed;
                 assert!((0.9..1.1).contains(&ratio), "{size}, {tight}: {ratio}");
             }
+        }
+    }
+
+    /// The clock of the peer started long before or after ours, and wraps around.
+    #[test]
+    fn the_queue_on_the_way_there_shows_whatever_the_clocks_do() {
+        let ms = Duration::from_millis(1);
+        for offset in [0, 1000, 0x7f_ffff, 0xff_fff0] {
+            let start = Instant::now();
+            let mut ways = BothWays::new(start);
+            let mut there = |sent: u32, queue: u32| {
+                let arrived = offset + (sent + 20 + queue) * 1000 / CLOCK_UNIT as u32;
+                ways.there(start + sent * ms, arrived & 0xff_ffff)
+            };
+            // The first one already waited.
+            assert_eq!(there(0, 8), Duration::ZERO);
+            assert_eq!(there(16, 0), Duration::ZERO);
+            for sent in (32..400_000).step_by(4000) {
+                let queue = sent / 4000 % 5 * 8;
+                let seen = there(sent, queue);
+                assert!(seen.abs_diff(queue * ms) < ms, "{offset} {sent}: {seen:?}");
+            }
+            // The path got 40 ms longer, and a new look at it shows that.
+            assert!(there(400_000, 40).abs_diff(40 * ms) < ms);
+            ways.longer(40 * ms);
+            let arrived = offset + 400_080 * 1000 / CLOCK_UNIT as u32;
+            let seen = ways.there(start + 400_016 * ms, arrived & 0xff_ffff);
+            assert!(seen < 5 * ms, "{seen:?}");
         }
     }
 }
