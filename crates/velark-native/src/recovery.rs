@@ -109,6 +109,12 @@ const ROOM: u32 = 2;
 const CALM: u32 = 3;
 /// This many round trips after congestion, go no further than what the path held then.
 const SETTLED: u32 = 25;
+/// Round trips to compare before and after the window grew on trial, and how long to wait after it
+/// did not help.
+const TRIED: u32 = 8;
+const REST: u32 = 64;
+/// Below this part of what the line carried before, try again.
+const CARRIED: f64 = 0.85;
 /// Standard errors that make a dependence on load certain.
 const SURE: f64 = 3.0;
 /// The same for losses that strike while the queue is fuller than usual. At 3 some
@@ -231,6 +237,22 @@ impl Tally {
             0.0
         }
     }
+}
+
+/// A larger window on trial.
+#[derive(Clone, Copy, Default)]
+struct Trial {
+    /// The window before, and what is still to be added to it.
+    window: u64,
+    more: u64,
+    /// Mean round trip in seconds and bytes per second with it.
+    usual: Option<(f64, f64)>,
+    /// Sums of the same since it grew.
+    rtt: f64,
+    arrival: f64,
+    rounds: u32,
+    /// Round trips to wait.
+    rest: u32,
 }
 
 /// Relates losses to the load at sending time, forgetting old packets.
@@ -585,6 +607,10 @@ pub(crate) struct Recovery {
     torn: u32,
     last_gone: u64,
     again: Tally,
+    trial: Trial,
+    /// Bytes per second over some round trips, and what was the most when a trial did not help.
+    pace: f64,
+    carried: f64,
     burst: Duration,
     burst_from: Option<Instant>,
     last_lost: bool,
@@ -672,6 +698,9 @@ impl Recovery {
             torn: 0,
             last_gone: u64::MAX,
             again: Tally::default(),
+            trial: Trial::default(),
+            pace: 0.0,
+            carried: 0.0,
             burst: Duration::ZERO,
             burst_from: None,
             last_lost: false,
@@ -1031,6 +1060,7 @@ impl Recovery {
             }
         }
         self.look_for_room(self.round_rtt[0]);
+        self.try_more(self.round_rtt[0]);
         self.steer(now, self.round_rtt[0]);
         self.resume_slow_start(now, self.round_rtt[0]);
         self.round_rtt = [Duration::MAX, self.round_rtt[0]];
@@ -1246,6 +1276,7 @@ impl Recovery {
     }
 
     fn grow(&mut self, now: Instant, bytes: u64) {
+        self.window += std::mem::take(&mut self.trial.more);
         let least = self.recent.iter().min().copied().unwrap_or_default();
         let queue = self.queue(least);
         // Few packets show the jitter rather than the queue. More of them also see the least
@@ -1604,6 +1635,67 @@ impl Recovery {
         self.window = target;
         self.threshold = self.threshold.min(self.window);
     }
+    /// With jitter, a round trip of few packets never meets the least delay, which looks like a
+    /// queue, and the window stays small. So use a little more and see: on a full line all of that
+    /// waits in the queue.
+    fn try_more(&mut self, round_rtt: Duration) {
+        self.pace += (self.arrival - self.pace) / 8.0;
+        if self.carried > 0.0 && self.pace >= self.carried * CARRIED {
+            self.trial = Trial::default();
+            return;
+        }
+        let full = self.round_peak * 4 >= self.window * 3;
+        if self.reorder / 2 <= QUEUE_EVIDENCE
+            || !full
+            || round_rtt == Duration::MAX
+            || self.window < self.threshold.max(self.trial.window)
+            || self.drain.is_some()
+            || self.contended.is_some()
+            || self.tight.is_some()
+        {
+            self.trial = Trial {
+                rest: self.trial.rest,
+                ..Trial::default()
+            };
+            return;
+        }
+        let t = &mut self.trial;
+        if t.rest > 0 {
+            t.rest -= 1;
+            return;
+        }
+        t.rounds += 1;
+        // The first ones still show the window from before.
+        if t.rounds <= 2 {
+            return;
+        }
+        t.rtt += round_rtt.as_secs_f64();
+        t.arrival += self.arrival;
+        if t.rounds < 2 + TRIED {
+            return;
+        }
+        let (rtt, arrival) = (t.rtt / f64::from(TRIED), t.arrival / f64::from(TRIED));
+        if let Some((before, rate)) = t.usual {
+            let queued = (self.window - t.window) as f64 / rate.max(1.0);
+            if rtt - before > queued / 2.0 {
+                self.window = t.window;
+                self.carried = arrival;
+                self.trial = Trial {
+                    rest: REST,
+                    ..Trial::default()
+                };
+                return;
+            }
+        }
+        let more = ((arrival * SPARE.as_secs_f64()) as u64).min(self.window / 8);
+        self.trial = Trial {
+            window: self.window,
+            more: more.max(MTU),
+            usual: Some((rtt, arrival)),
+            ..Trial::default()
+        };
+    }
+
     /// Another sender keeps the queue full, so delay says nothing about our share.
     fn contended(&self, now: Instant) -> bool {
         self.contended
