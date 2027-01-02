@@ -5,12 +5,12 @@
 #   cargo build -p velark-kit --example meet
 #   sudo crates/velark-kit/tests/routers.sh target/debug/examples/meet [move]
 #
-# With `move` one of them also gets another address while they talk.
+# With `move` one of them also changes its address, or its network, while they talk.
 set -euo pipefail
 meet=$(realpath "$1")
 move=${2:-}
 logs=$(mktemp -d)
-spaces="wan srv ra rb a b"
+spaces="wan srv ra rb rc a b"
 at() { ip netns exec "velark-$1" "${@:2}"; }
 
 clean() {
@@ -66,7 +66,7 @@ indoors() {
 }
 
 # $1: name, $2: what both have to say in the end, $3: address of the server, $4: address that
-# the guest moves to after two of six seconds.
+# the guest moves to after two of six seconds, $5: router of another home that it moves to.
 try() {
   at srv "$meet" server "$3" > "$logs/server" 2>&1 &
   for _ in $(seq 50); do
@@ -85,19 +85,24 @@ try() {
   at b timeout 60 "$meet" client "$3" "$key" ${4:+6} > "$logs/b" 2>&1 & second=$!
   if [ -n "${4:-}" ]; then
     for _ in $(seq 100); do
-      grep -q "^fastest" "$logs/b" && break
+      grep -q "^calling" "$logs/b" && break
       sleep 0.1
     done
     sleep 2
-    at b ip addr flush dev eth0
-    at b ip addr add "$4/24" dev eth0
-    at b ip route add default via "${4%.*}.1"
+    if [ -n "${5:-}" ]; then
+      at b ip link del eth0
+      indoors b "$5" "$4"
+    else
+      at b ip addr flush dev eth0
+      at b ip addr add "$4/24" dev eth0
+      at b ip route add default via "${4%.*}.1"
+    fi
   fi
   good=yes
   wait $first || good=no
   wait $second || good=no
   [ "$(tail -n 1 "$logs/a") $(tail -n 1 "$logs/b")" = "$2 $2" ] || good=no
-  echo "== $1: $good, $(grep -h "found\|fastest\|slowest\|no direct" "$logs/a" "$logs/b" | paste -sd, -)"
+  echo "== $1: $good, $(grep -h "found\|fastest\|slowest\|another way\|no direct" "$logs/a" "$logs/b" | paste -sd, -)"
   if [ $good = no ]; then
     head -n 20 "$logs/server" "$logs/a" "$logs/b"
     exit 1
@@ -123,6 +128,21 @@ if [ "$move" = move ]; then
   indoors a ra 10.1.0.2
   indoors b ra 10.1.0.3
   try "one home, and one of them moves" DIRECT 203.0.113.1:7000 10.1.0.9
+
+  start
+  home ra 203.0.113.11 10.1.0 ""
+  home rb 203.0.113.12 10.2.0 ""
+  indoors a ra 10.1.0.2
+  indoors b ra 10.1.0.3
+  try "one home, and one of them leaves it" DIRECT 203.0.113.1:7000 10.2.0.2 rb
+
+  start
+  home ra 203.0.113.11 10.1.0 ""
+  home rb 203.0.113.12 10.2.0 ""
+  home rc 203.0.113.13 10.3.0 ""
+  indoors a ra 10.1.0.2
+  indoors b rb 10.2.0.2
+  try "two homes, and one of them goes to a third" DIRECT 203.0.113.1:7000 10.3.0.2 rc
 fi
 
 start
