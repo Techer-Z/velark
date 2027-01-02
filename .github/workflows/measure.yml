@@ -1,0 +1,12 @@
+name: The host of a direct connection moves
+on: { push: { branches: [measure-direct] } }
+permissions: { contents: read }
+jobs:
+  move:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - run: cargo build -p velark-kit --example meet
+      - run: for i in 1 2 3; do echo "RUN $i"; sudo crates/velark-kit/tests/routers.sh target/debug/examples/meet move || true; done
