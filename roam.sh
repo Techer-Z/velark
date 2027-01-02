@@ -50,6 +50,11 @@ for case in ${CASES:-gone down silent between}; do
      esac) &
     at c timeout 30 "$path" client 10.9.2.2:7000 "$key" ${SECS:-14} > "$logs/c" 2>&1
     [ -z "${SEE:-}" ] || grep -E 'ARP|wifi' "$logs/d" | head -25 | sed "s/^/SEE $label /" | cut -c1-190
+    if [ -n "${ROOM:-}" ]; then
+      awk -v p="ROOM $label $case $run" '/^DOWN/ && ($2<4 || $2>13) {next} {print p, $0}' "$logs/c"
+      awk -v p="ROOM $label $case $run" '/^key/ || (/^UP/ && ($2<4 || $2>14)) {next} {print p, $0}' "$logs/s"
+      continue
+    fi
     echo "ROW $label $case $run gap $(awk '$1+0>=5 && $11+0>m {m=$11} END {print m+0}' "$logs/c") ms, seconds: $(awk '$1+0>=5 {printf "%s:%s/%s/%s ", $1, $2, $8, $11}' "$logs/c") $(grep -iE 'closed|error' "$logs/c")"
   done
 done

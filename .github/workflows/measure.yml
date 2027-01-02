@@ -10,11 +10,8 @@ jobs:
         with: { persist-credentials: false }
       - run: |
           sudo apt-get update -q >/dev/null; sudo apt-get install -y linux-modules-extra-$(uname -r) >/dev/null 2>&1 || true; sudo modprobe sch_netem
-          make() { cargo build --release -p velark-native --example path; cp target/release/examples/path $1; }
+          make() { cargo build --release -p velark-kit --example across; cp target/release/examples/across $1; }
           make main
-          git apply oneway.patch; make oneway
-          git apply roam.patch; make sooner
-          git apply -R roam.patch; git apply back.patch; make all
+          git apply --exclude=Cargo.lock allkit.patch; make all
       - run: |
-          for i in 1 2 3; do for k in "" 1; do sudo KNOWN=$k CASES="back both" NOARP=1 RUNS=$i bash roam.sh all all-known-$k; done; done
-          sudo SEE=1 CASES=back NOARP=1 RUNS=1 SECS=10 bash roam.sh all look
+          for i in 1 2; do for w in main all; do sudo ROOM=1 CASES="gone back both" NOARP=1 RUNS=$i bash roam.sh $w $w; done; done
