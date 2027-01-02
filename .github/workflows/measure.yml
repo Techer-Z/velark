@@ -8,5 +8,5 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with: { persist-credentials: false }
-      - run: sudo apt-get install -y linux-modules-extra-$(uname -r) >/dev/null 2>&1; sudo modprobe sch_netem; cargo build --release -p velark-native --example path
+      - run: sudo apt-get update -q >/dev/null; sudo apt-get install -y linux-modules-extra-$(uname -r) >/dev/null 2>&1 || true; sudo modprobe sch_netem; cargo build --release -p velark-native --example path
       - run: sudo bash roam.sh target/release/examples/path main
