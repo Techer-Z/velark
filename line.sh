@@ -10,7 +10,7 @@ while read -r delay jitter rate; do
   ip netns add line-c; ip netns add line-s
   ip link add out netns line-c type veth peer name out netns line-s
   n=1; for o in c s; do at $o ip link set lo up; at $o ip addr add 10.8.1.$n/24 dev out; at $o ip link set out up; at $o ethtool -K out tso off gso off gro off >/dev/null 2>&1; n=2
-    at $o tc qdisc add dev out root netem delay ${delay}ms ${jitter}ms rate ${rate}mbit limit 200; done
+    at $o tc qdisc add dev out root netem delay ${delay}ms ${jitter}ms rate ${rate}mbit limit 200 ${LOSS:+loss $LOSS%}; done
   if [ $label = cubic ] || [ $label = bbr ]; then
     at s iperf3 -s -1 >/dev/null & sleep 0.3
     echo "LINE $label $delay±$jitter/$rate $(at c iperf3 -c 10.8.1.2 -t ${SECS:-15} -C $label -f m | awk '/sec/ && !/sender|receiver/ && $3+0<1e6 {printf "%s ", $7}')"
