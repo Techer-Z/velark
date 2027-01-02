@@ -40,6 +40,11 @@ fn bind(local: SocketAddr) -> io::Result<UdpSocket> {
 /// After a silence of this and two round trips, a client asks the system whether it would
 /// now send from another address, and asks again as often while the silence lasts.
 const LOOK_AGAIN: Duration = Duration::from_millis(100);
+/// How often a client asks the same while all is well, for a better network may have come
+/// back. Twice as long after each such move, so that it cannot go to and fro for ever.
+const CONTENT: Duration = Duration::from_secs(5);
+/// Longest time between two such questions.
+const MOST_CONTENT: Duration = Duration::from_secs(80);
 /// Default silence before a client tries another socket.
 const REBIND_AFTER: Duration = Duration::from_secs(1);
 /// Below this, ordinary jitter would look like a lost network.
@@ -104,6 +109,8 @@ struct Core {
     rebind: Rebind,
     /// When the system was last asked for another address.
     looked: Option<Instant>,
+    /// How long to wait before asking again while all is well.
+    content: Duration,
     /// When to look whether silence has lasted too long. Only worked out once a
     /// wait has ended with nothing, which happens well before that time.
     rebind_by: Instant,
@@ -125,6 +132,7 @@ impl Core {
             local,
             rebind: Rebind::new(local),
             looked: None,
+            content: CONTENT,
             rebind_by: Instant::FAR,
             rx: Box::new([0; MAX_DATAGRAM + 1]),
             tx: Box::new([0; MAX_DATAGRAM]),
@@ -204,7 +212,7 @@ impl Core {
         self.endpoint.on_timeout_at(now, sink);
         self.rebind_by = self.rebind_at();
         if self.rebind_by > now {
-            return false;
+            return self.prefers(now);
         }
         self.looked = Some(now);
         let silence = self.silent_since();
@@ -215,6 +223,24 @@ impl Core {
         }
         self.rebind_by = self.rebind_at();
         elsewhere
+    }
+    /// Whether the system would now rather use another network than this one that works.
+    /// Only asked when a timer runs anyway, so a device that sleeps is not woken for it.
+    fn prefers(&mut self, now: Instant) -> bool {
+        let heard = self.session.and_then(|id| self.endpoint.stats(id));
+        let heard = heard.is_some_and(|s| s.packets_received > 0);
+        if !heard || self.rebind.after.is_none() {
+            return false;
+        }
+        if now < *self.looked.get_or_insert(now) + self.content {
+            return false;
+        }
+        self.looked = Some(now);
+        let better = self.moved();
+        if better {
+            self.content = (self.content * 2).min(MOST_CONTENT);
+        }
+        better
     }
     /// The next time anything needs attention.
     fn deadline(&self) -> Instant {
@@ -386,8 +412,9 @@ impl Socket {
     /// Rebind by itself once the server has been silent for this long while
     /// owing a reply, then with backoff. It keeps the local IP and takes any port.
     /// Much sooner if the system would now send from another address, as on a phone that has
-    /// left its Wi-Fi. `None` disables both. Clients that bind port 0 start with one second,
-    /// others with `None`.
+    /// left its Wi-Fi, and without any silence some time after a better network came back.
+    /// `None` disables all of it. Clients that bind port 0 start with one second, others with
+    /// `None`.
     pub fn set_auto_rebind(&mut self, after: Option<time::Duration>) {
         self.core.set_auto_rebind(after);
     }
@@ -736,8 +763,9 @@ mod with_tokio {
         /// Rebind by itself once the server has been silent for this long while
         /// owing a reply, then with backoff. It keeps the local IP and takes any port.
         /// Much sooner if the system would now send from another address, as on a phone that has
-        /// left its Wi-Fi. `None` disables both. Clients that bind port 0 start with one second,
-        /// others with `None`.
+        /// left its Wi-Fi, and without any silence some time after a better network came back.
+        /// `None` disables all of it. Clients that bind port 0 start with one second, others with
+        /// `None`.
         pub fn set_auto_rebind(&mut self, after: Option<time::Duration>) {
             self.core.set_auto_rebind(after);
         }
@@ -1058,6 +1086,57 @@ mod with_tokio {
                     client.recv(|_| {}).await.unwrap();
                 }
             }
+        }
+
+        /// The Wi-Fi is back, and the session would stay with mobile data until the end.
+        #[tokio::test]
+        async fn a_client_goes_back_to_the_network_that_the_system_prefers() {
+            let (any, here) = ("0.0.0.0:0", "127.0.0.1:0");
+            let (c, s) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+            let channels = || vec![ChannelConfig::reliable(1)];
+            let config = Config::new(s.clone(), channels()).allow(c.public());
+            let server = AsyncSocket::listen(here.parse().unwrap(), config).await;
+            let mut server = server.unwrap();
+            let at = server.local_addr().unwrap();
+            let config = Config::new(c, channels());
+            let connecting = AsyncSocket::connect(any.parse().unwrap(), at, s.public(), config);
+            let (client, _) = tokio::join!(connecting, async {
+                let mut there = false;
+                while !there {
+                    let on_event = |e: Event<'_>| there |= matches!(e, Event::Connected { .. });
+                    server.recv(on_event).await.unwrap();
+                }
+            });
+            let (mut client, id) = client.unwrap();
+            let old = client.local_addr().unwrap();
+            let ms = time::Duration::from_millis;
+            client.core.source = Some([127, 0, 0, 2].into());
+            client.core.content = Duration::from_millis(200);
+            let start = time::Instant::now();
+            let (mut moved, mut came) = (None, 0);
+            for sent in 1..=50 {
+                client.send(id, 1, b"tick").await.unwrap();
+                let end = tokio::time::Instant::now() + ms(20);
+                let on_event = |e: Event<'_>| came += u32::from(matches!(e, Event::Message { .. }));
+                let mut on_event = on_event;
+                let both = async {
+                    loop {
+                        tokio::select! {
+                            r = client.recv(|_| {}) => r.unwrap(),
+                            r = server.recv(&mut on_event) => r.unwrap(),
+                        }
+                    }
+                };
+                let _ = tokio::time::timeout_at(end, both).await;
+                if client.local_addr().unwrap() != old {
+                    moved.get_or_insert_with(|| start.elapsed());
+                }
+                // Each one leaves and arrives, also around the move.
+                assert!(came + 3 >= sent, "{came} of {sent}");
+            }
+            let took = moved.expect("no move");
+            assert!(took >= ms(190) && took < ms(600), "{took:?}");
+            assert!(client.core.content > Duration::from_millis(200));
         }
 
         /// A phone that leaves its Wi-Fi was silent for more than a second, although the system
