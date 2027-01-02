@@ -1641,7 +1641,7 @@ index 9cd9e91..b566052 100644
          const SESSIONS: usize = 40;
          const LONG: time::Duration = time::Duration::from_secs(10);
 diff --git a/crates/velark-native/src/recovery.rs b/crates/velark-native/src/recovery.rs
-index 5a44e81..9b28d41 100644
+index 5a44e81..45dd21f 100644
 --- a/crates/velark-native/src/recovery.rs
 +++ b/crates/velark-native/src/recovery.rs
 @@ -20,11 +20,14 @@ use std::{cmp::Ordering, collections::VecDeque};
@@ -2223,7 +2223,16 @@ index 5a44e81..9b28d41 100644
          self.deep |= round_rtt != Duration::MAX && queue >= DEEP + self.reorder / 2;
          let full = self.round_peak * 4 >= self.window * 3;
          if self.deep && full && queue <= QUEUE_EVIDENCE && self.drain.is_none() {
-@@ -1047,8 +1316,9 @@ impl Recovery {
+@@ -1041,14 +1310,16 @@ impl Recovery {
+             self.empty = 0;
+         }
+         // It was the line that held packets back, and not a queue, that ended slow start. One
+-        // odd bunch does not show that.
+-        let known = self.bunches.seen >= 8 && self.bunches.held > MAX_ACK_DELAY;
++        // odd bunch or late packet does not show that.
++        let bunched = self.bunches.seen >= 8 && self.bunches.held > MAX_ACK_DELAY;
++        let known = bunched || !self.held().is_zero();
+         if known
              && !self.deep
              && queue.is_zero()
              && self.drain.is_none()
@@ -2234,7 +2243,7 @@ index 5a44e81..9b28d41 100644
              self.threshold = u64::MAX;
          }
      }
-@@ -1065,7 +1335,8 @@ impl Recovery {
+@@ -1065,7 +1336,8 @@ impl Recovery {
          self.latest = rtt;
          if least <= self.min_rtt.0 {
              self.min_rtt = (least, now);
@@ -2244,7 +2253,7 @@ index 5a44e81..9b28d41 100644
          {
              // Close enough to confirm it.
              self.min_rtt.1 = now;
-@@ -1076,6 +1347,8 @@ impl Recovery {
+@@ -1076,6 +1348,8 @@ impl Recovery {
              rtt
          };
          self.round_rtt[0] = self.round_rtt[0].min(adjusted);
@@ -2253,7 +2262,7 @@ index 5a44e81..9b28d41 100644
          self.recent[self.samples % 8] = adjusted;
          self.samples += 1;
          self.srtt = Some(match self.srtt {
-@@ -1137,21 +1410,24 @@ impl Recovery {
+@@ -1137,21 +1411,24 @@ impl Recovery {
      }
  
      fn grow(&mut self, now: Instant, bytes: u64) {
@@ -2280,7 +2289,7 @@ index 5a44e81..9b28d41 100644
              }
              self.window += bytes;
          } else if queue <= self.target(now) + noise || self.contended.is_some() {
-@@ -1168,7 +1444,7 @@ impl Recovery {
+@@ -1168,7 +1445,7 @@ impl Recovery {
                  self.window += self.room(now) * bytes / self.window;
              }
          }
@@ -2289,7 +2298,7 @@ index 5a44e81..9b28d41 100644
      }
  
      /// How much to add in this round trip because the path seems to carry more, such as after
-@@ -1182,7 +1458,13 @@ impl Recovery {
+@@ -1182,7 +1459,13 @@ impl Recovery {
          let Some(doubled) = self.empty.checked_sub(rounds) else {
              return 0;
          };
@@ -2304,7 +2313,7 @@ index 5a44e81..9b28d41 100644
          let settling = self
              .congested_at
              .is_some_and(|t| now.saturating_duration_since(t) < self.min_rtt.0 * SETTLED);
-@@ -1205,14 +1487,16 @@ impl Recovery {
+@@ -1205,14 +1488,16 @@ impl Recovery {
          // Spread over the round trip in which the acknowledgements come.
          let target = cubic.target(now + self.srtt.unwrap_or(self.first));
          let missing = target.min(self.window * 3 / 2).saturating_sub(self.window);
@@ -2323,7 +2332,7 @@ index 5a44e81..9b28d41 100644
              // Bursts do not fit through the bottleneck.
              self.tight = Some(now);
              return Verdict::Congestion;
-@@ -1224,6 +1508,8 @@ impl Recovery {
+@@ -1224,6 +1509,8 @@ impl Recovery {
                  self.trusted = loss * 1.3 + 0.01;
                  Verdict::Random
              }
@@ -2332,7 +2341,7 @@ index 5a44e81..9b28d41 100644
              Verdict::Congestion => {
                  self.trusted = 0.0;
                  Verdict::Congestion
-@@ -1238,11 +1524,18 @@ impl Recovery {
+@@ -1238,11 +1525,18 @@ impl Recovery {
          ((self.again.lost + 4.0 * loss) / (self.again.total + 4.0)).clamp(loss, 0.95)
      }
  
@@ -2353,7 +2362,7 @@ index 5a44e81..9b28d41 100644
          if !queue && self.slow.rate().max(self.trend.loss()) < TOLERATED && self.fast < 0.1 {
              return;
          }
-@@ -1251,6 +1544,7 @@ impl Recovery {
+@@ -1251,6 +1545,7 @@ impl Recovery {
          } else {
              self.verdict(now)
          };
@@ -2361,7 +2370,7 @@ index 5a44e81..9b28d41 100644
          if let Some(d) = &mut self.drain
              && verdict == Verdict::Congestion
          {
-@@ -1262,9 +1556,28 @@ impl Recovery {
+@@ -1262,9 +1557,28 @@ impl Recovery {
              self.recovering_since = Some(now);
              return;
          }
@@ -2390,7 +2399,7 @@ index 5a44e81..9b28d41 100644
              Verdict::Congestion => {
                  self.undo = None;
                  self.congested_at = Some(now);
-@@ -1273,6 +1586,8 @@ impl Recovery {
+@@ -1273,6 +1587,8 @@ impl Recovery {
              // get the benefit of the doubt.
              Verdict::Unknown if self.undo.is_some() && self.trend.loss() < 0.1 => return,
              Verdict::Unknown => {
@@ -2399,7 +2408,7 @@ index 5a44e81..9b28d41 100644
                  self.undo = self.undo.or(Some((self.window, self.threshold)));
                  // What a new connection may send blindly is no risk here either.
                  floor = INITIAL_WINDOW.min(self.window);
-@@ -1281,7 +1596,9 @@ impl Recovery {
+@@ -1281,7 +1597,9 @@ impl Recovery {
          self.recovering_since = Some(now);
          let before = self.used();
          self.window = (before * 7 / 10).max(floor);
@@ -2409,7 +2418,7 @@ index 5a44e81..9b28d41 100644
          self.drain = None;
          // What the path itself held: the rest was in the queue.
          let share = self.min_rtt.0.as_secs_f64() / self.latest.max(self.min_rtt.0).as_secs_f64();
-@@ -1293,11 +1610,36 @@ impl Recovery {
+@@ -1293,11 +1611,36 @@ impl Recovery {
              *cubic = Cubic::new(now, before, self.window, cubic.level);
          }
      }
@@ -2446,7 +2455,7 @@ index 5a44e81..9b28d41 100644
      /// The last reduction was a mistake.
      fn restore(&mut self) {
          if let Some((window, threshold)) = self.undo.take() {
-@@ -1305,10 +1647,15 @@ impl Recovery {
+@@ -1305,10 +1648,15 @@ impl Recovery {
              self.threshold = self.threshold.max(threshold);
          }
      }
@@ -2463,7 +2472,7 @@ index 5a44e81..9b28d41 100644
      }
  
      /// Once per round trip: measure the path without our own queue now and then,
-@@ -1377,27 +1724,39 @@ impl Recovery {
+@@ -1377,27 +1725,39 @@ impl Recovery {
          }
          let queue = self.queue(round_rtt);
          let refresh = now.saturating_duration_since(self.min_rtt.1) >= MIN_RTT_WINDOW;
@@ -2507,7 +2516,7 @@ index 5a44e81..9b28d41 100644
          // Half of what would be missing if it all depended on us.
          let half = (1.0 + (target as f64 / used as f64).min(1.0)) / 2.0;
          self.drain = Some(Drain {
-@@ -1412,9 +1771,71 @@ impl Recovery {
+@@ -1412,9 +1772,71 @@ impl Recovery {
              rounds: 0,
              again: false,
          });
@@ -2579,7 +2588,7 @@ index 5a44e81..9b28d41 100644
      /// Another sender keeps the queue full, so delay says nothing about our share.
      fn contended(&self, now: Instant) -> bool {
          self.contended
-@@ -1431,7 +1852,12 @@ impl Recovery {
+@@ -1431,7 +1853,12 @@ impl Recovery {
          } else {
              self.reorder
          };
@@ -2593,7 +2602,7 @@ index 5a44e81..9b28d41 100644
          let mut newest = None;
          for p in &mut self.sent {
              if p.pn >= largest {
-@@ -1451,16 +1877,28 @@ impl Recovery {
+@@ -1451,16 +1878,28 @@ impl Recovery {
                  newest = Some(p.at);
                  self.fast = self.fast * (31.0 / 32.0) + 1.0 / 32.0;
                  self.path_moved = true;
@@ -2626,7 +2635,7 @@ index 5a44e81..9b28d41 100644
          {
              self.on_loss(now);
          }
-@@ -1481,7 +1919,14 @@ impl Recovery {
+@@ -1481,7 +1920,14 @@ impl Recovery {
      /// Drop settled packets in sending order and learn from them. A lost one is kept for a
      /// while, since it may only be late, and for `unheard` if no later one is acknowledged.
      fn forget(&mut self, now: Instant, unheard: Duration) {
@@ -2642,7 +2651,7 @@ index 5a44e81..9b28d41 100644
          while let Some(p) = self.sent.front() {
              let lost = match p.status {
                  Status::Flying => break,
-@@ -1492,7 +1937,7 @@ impl Recovery {
+@@ -1492,7 +1938,7 @@ impl Recovery {
                          _ => patience.max(unheard),
                      };
                      if now.saturating_duration_since(p.at) < patience
@@ -2651,7 +2660,7 @@ index 5a44e81..9b28d41 100644
                      {
                          break;
                      }
-@@ -1650,6 +2095,7 @@ impl Recovery {
+@@ -1650,6 +2096,7 @@ impl Recovery {
              }
          } else if self.timeouts <= 3 {
              // Nothing gets through. Slow down, but aim for what worked before.
@@ -2659,7 +2668,7 @@ index 5a44e81..9b28d41 100644
              self.undo = self.undo.or(Some((self.window, self.threshold)));
              self.threshold = (self.used() / 2).max(MIN_WINDOW);
              self.window = if self.timeouts == 2 {
-@@ -1699,17 +2145,19 @@ impl Recovery {
+@@ -1699,17 +2146,19 @@ impl Recovery {
          let bytes: u64 = flying.map(|p| u64::from(p.bytes)).sum();
          assert_eq!(self.in_flight, bytes, "bytes in flight");
          assert!(
@@ -2681,7 +2690,7 @@ index 5a44e81..9b28d41 100644
  /// Avoids a zero-length wait when rounding pacing deadlines.
  const TICK: Duration = Duration::from_micros(1);
  
-@@ -1773,6 +2221,28 @@ mod tests {
+@@ -1773,6 +2222,28 @@ mod tests {
          }
      }
  
@@ -2710,7 +2719,7 @@ index 5a44e81..9b28d41 100644
      #[test]
      fn an_rtt_spike_does_not_pace_request_response_traffic() {
          let mut now = Instant::now();
-@@ -1963,6 +2433,38 @@ mod tests {
+@@ -1963,6 +2434,38 @@ mod tests {
          assert!(r.deadline().is_none());
      }
  
@@ -2946,7 +2955,7 @@ index 11e416b..898525c 100644
          self.run(self.now + d).expect("session stays healthy");
      }
 diff --git a/crates/velark-native/src/sim/report.rs b/crates/velark-native/src/sim/report.rs
-index 2831488..d598e5e 100644
+index 2831488..713e83c 100644
 --- a/crates/velark-native/src/sim/report.rs
 +++ b/crates/velark-native/src/sim/report.rs
 @@ -705,6 +705,25 @@ fn a_small_buffer_is_shared_with_reno_flows() {
@@ -3355,9 +3364,9 @@ index 2831488..d598e5e 100644
 +#[test]
 +fn a_line_whose_delay_wanders_is_used() {
 +    for (mbit, delay, wander, least) in [
-+        (50.0, 10, 5, 30.0),
++        (50.0, 10, 5, 40.0),
 +        (10.0, 30, 10, 7.0),
-+        (50.0, 30, 5, 33.0),
++        (50.0, 30, 5, 40.0),
 +    ] {
 +        let link = Link {
 +            rate: Some(mbit / 8.0 * 1e6),

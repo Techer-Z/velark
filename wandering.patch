@@ -1,8 +1,8 @@
 diff --git a/crates/velark-native/docs/protocol.md b/crates/velark-native/docs/protocol.md
-index 6f68644..938a8fb 100644
+index 6f68644..b3eb264 100644
 --- a/crates/velark-native/docs/protocol.md
 +++ b/crates/velark-native/docs/protocol.md
-@@ -473,6 +473,14 @@ initial window. It departs from it for interactive traffic on lossy links.
+@@ -473,6 +473,15 @@ initial window. It departs from it for interactive traffic on lossy links.
    seconds ago and the limit is 25 ms, slow start goes on once, until a loss. If the queue
    becomes 50 ms longer than what the others kept, it drains again, and gives that growth
    up if the addition was its own.
@@ -10,15 +10,16 @@ index 6f68644..938a8fb 100644
 +  order, so what comes behind a late one waits for it, and no packet of a busy round trip
 +  meets the minimum RTT. The sender looks at how far apart the shortest and the longest RTT
 +  of a round trip are, or of several together until there are 16 samples. If that was more
-+  than 2 ms and one packet's transmission time in each of the last eight looks, the least of what is
-+  beyond that counts as delay of the path, not as a queue. Lines that let packets through in
-+  bunches look the same but do not need it. So the sender leaves it out now and then, and
-+  takes it back once less than 90 % as much arrives.
++  than 2 ms and one packet's transmission time in each of the last eight looks, the least of
++  what is beyond that counts as delay of the path, not as a queue. Lines that let packets
++  through in bunches look the same but do not need it. So the sender leaves it out now and then, and
++  takes it back once less than 90 % as much arrives. If it was only that delay
++  which ended slow start, slow start goes on.
  * **Small messages next to bulk.** While that limit of 6 ms holds, a queue that stays after
    one drain is not yet called somebody else's, because a line that gets slower meanwhile
    looks the same. A second drain decides. A message of up to 300 bytes that overtakes less
 diff --git a/crates/velark-native/src/recovery.rs b/crates/velark-native/src/recovery.rs
-index 5a44e81..c1d894e 100644
+index 5a44e81..17aa862 100644
 --- a/crates/velark-native/src/recovery.rs
 +++ b/crates/velark-native/src/recovery.rs
 @@ -92,6 +92,16 @@ const DEEP: Duration = Duration::from_millis(10);
@@ -200,7 +201,19 @@ index 5a44e81..c1d894e 100644
      }
  
      fn look_for_room(&mut self, round_rtt: Duration) {
-@@ -1076,6 +1184,8 @@ impl Recovery {
+@@ -1041,8 +1149,9 @@ impl Recovery {
+             self.empty = 0;
+         }
+         // It was the line that held packets back, and not a queue, that ended slow start. One
+-        // odd bunch does not show that.
+-        let known = self.bunches.seen >= 8 && self.bunches.held > MAX_ACK_DELAY;
++        // odd bunch or late packet does not show that.
++        let bunched = self.bunches.seen >= 8 && self.bunches.held > MAX_ACK_DELAY;
++        let known = bunched || !self.held().is_zero();
+         if known
+             && !self.deep
+             && queue.is_zero()
+@@ -1076,6 +1185,8 @@ impl Recovery {
              rtt
          };
          self.round_rtt[0] = self.round_rtt[0].min(adjusted);
@@ -209,7 +222,7 @@ index 5a44e81..c1d894e 100644
          self.recent[self.samples % 8] = adjusted;
          self.samples += 1;
          self.srtt = Some(match self.srtt {
-@@ -1391,7 +1501,7 @@ impl Recovery {
+@@ -1391,7 +1502,7 @@ impl Recovery {
                      .cubic
                      .is_some_and(|c| queue > c.level + DELAY_TARGET * 2))
          {
@@ -299,7 +312,7 @@ index 11e416b..ccc66ce 100644
                  while self.openings[way] < at {
                      let part = self.fates[way].unit();
 diff --git a/crates/velark-native/src/sim/report.rs b/crates/velark-native/src/sim/report.rs
-index 2831488..55b45d4 100644
+index 2831488..1d39344 100644
 --- a/crates/velark-native/src/sim/report.rs
 +++ b/crates/velark-native/src/sim/report.rs
 @@ -1317,6 +1317,66 @@ fn a_small_message_need_not_wait_for_a_window_full_of_bulk() {
@@ -311,9 +324,9 @@ index 2831488..55b45d4 100644
 +#[test]
 +fn a_line_whose_delay_wanders_is_used() {
 +    for (mbit, delay, wander, least) in [
-+        (50.0, 10, 5, 30.0),
-+        (10.0, 30, 10, 7.0),
-+        (50.0, 30, 5, 33.0),
++        (50.0, 10, 5, 44.0),
++        (10.0, 30, 10, 8.5),
++        (50.0, 30, 5, 44.0),
 +    ] {
 +        let link = Link {
 +            rate: Some(mbit / 8.0 * 1e6),
