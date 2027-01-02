@@ -1,5 +1,5 @@
 diff --git a/crates/velark-native/docs/protocol.md b/crates/velark-native/docs/protocol.md
-index 6f68644..60dece3 100644
+index 6f68644..f7e4c63 100644
 --- a/crates/velark-native/docs/protocol.md
 +++ b/crates/velark-native/docs/protocol.md
 @@ -473,6 +473,16 @@ initial window. It departs from it for interactive traffic on lossy links.
@@ -10,20 +10,20 @@ index 6f68644..60dece3 100644
 +  order, so what comes behind a late one waits for it, and no packet of a busy round trip
 +  meets the minimum RTT. The sender looks at how far apart the shortest and the longest RTT
 +  of a round trip are, or of several together until there are 16 samples. If that was more
-+  than 2 ms and one packet's transmission time in each of the last eight looks, the least of
-+  what is beyond that counts as delay of the path, not as a queue. Lines that let packets
-+  through in bunches look the same but do not need it. So the sender leaves it out now and then, and
-+  takes it back once less than 90 % as much arrives. If it was only that delay
-+  which ended slow start, slow start goes on. A queue has to be longer by as much
-+  before it marks a loss as congestion.
++  than 2 ms and one packet's transmission time in each of the last three to eight looks,
++  the least of what is beyond that counts as delay of the path, not as a queue. Lines that
++  let packets through in bunches look the same but do not need it. So the sender leaves it
++  out now and then, and takes it back once less than 90 % as much arrives. If it was only
++  that delay which ended slow start, slow start goes on. A queue has to be longer by as
++  much before it marks a loss as congestion.
  * **Small messages next to bulk.** While that limit of 6 ms holds, a queue that stays after
    one drain is not yet called somebody else's, because a line that gets slower meanwhile
    looks the same. A second drain decides. A message of up to 300 bytes that overtakes less
 diff --git a/crates/velark-native/src/recovery.rs b/crates/velark-native/src/recovery.rs
-index 5a44e81..a1b5598 100644
+index 5a44e81..6487c15 100644
 --- a/crates/velark-native/src/recovery.rs
 +++ b/crates/velark-native/src/recovery.rs
-@@ -92,6 +92,16 @@ const DEEP: Duration = Duration::from_millis(10);
+@@ -92,6 +92,18 @@ const DEEP: Duration = Duration::from_millis(10);
  const ROOM: u32 = 2;
  /// This many round trips after congestion, go no further than what the path held then.
  const SETTLED: u32 = 25;
@@ -31,6 +31,8 @@ index 5a44e81..a1b5598 100644
 +const SPREAD: Duration = Duration::from_millis(2);
 +/// Look at no fewer round trip times than this to see how far apart they are.
 +const SPREAD_OVER: u32 = 16;
++/// As often before it counts. Short transfers are over soon.
++const LEAST_LOOKS: usize = 3;
 +/// An allowance for a wandering delay is missed if only this part arrives without it. Allow for it
 +/// for so many rounds, more each time if that shows within [`SOON_MISSED`] rounds.
 +const MISSED: f64 = 0.9;
@@ -40,7 +42,7 @@ index 5a44e81..a1b5598 100644
  /// Standard errors that make a dependence on load certain.
  const SURE: f64 = 3.0;
  /// The same for losses that strike while the queue is fuller than usual. At 3 some
-@@ -400,6 +410,96 @@ impl Bunches {
+@@ -400,6 +412,102 @@ impl Bunches {
      }
  }
  
@@ -54,8 +56,9 @@ index 5a44e81..a1b5598 100644
 +    shortest: Duration,
 +    longest: Duration,
 +    seen: u32,
-+    /// How far apart they were lately.
++    /// How far apart they were lately, and how often that was looked at.
 +    spreads: [Duration; 8],
++    looks: usize,
 +    /// What arrives, averaged over some rounds.
 +    pace: f64,
 +    /// The most of that since we stopped allowing for it.
@@ -78,6 +81,7 @@ index 5a44e81..a1b5598 100644
 +            longest: Duration::ZERO,
 +            seen: 0,
 +            spreads: [Duration::ZERO; 8],
++            looks: 0,
 +            pace: 0.0,
 +            most: 0.0,
 +            stage: Stage::Allowed(LEAST_ALLOWED),
@@ -94,6 +98,7 @@ index 5a44e81..a1b5598 100644
 +        if self.seen >= SPREAD_OVER {
 +            // One packet more or less in front of it says nothing.
 +            let packet = Duration::from_secs_f64((MTU as f64 / rate.max(1.0)).min(1.0));
++            self.looks += 1;
 +            self.spreads.rotate_right(1);
 +            self.spreads[0] = self.longest.saturating_sub(self.shortest + packet);
 +            (self.shortest, self.longest, self.seen) = (Duration::MAX, Duration::ZERO, 0);
@@ -122,8 +127,11 @@ index 5a44e81..a1b5598 100644
 +    /// By how much the delay goes up and down. A queue that grows or shrinks also spreads round
 +    /// trips, but not by much in every round.
 +    fn spread(&self) -> Duration {
-+        let least = self.spreads.iter().min().copied().unwrap_or_default();
-+        least.saturating_sub(SPREAD)
++        if self.looks < LEAST_LOOKS {
++            return Duration::ZERO;
++        }
++        let least = self.spreads.iter().take(self.looks).min();
++        least.map_or(Duration::ZERO, |s| s.saturating_sub(SPREAD))
 +    }
 +    /// What it adds to the least delay.
 +    fn held(&self) -> Duration {
@@ -137,7 +145,7 @@ index 5a44e81..a1b5598 100644
  /// Growth while somebody else fills the queue: CUBIC of RFC 9438, as most senders use it.
  /// Soon back to where it was, careful there, and then faster and faster.
  #[derive(Clone, Copy)]
-@@ -486,6 +586,7 @@ pub(crate) struct Recovery {
+@@ -486,6 +594,7 @@ pub(crate) struct Recovery {
      reorder: Duration,
      reordered_at: Instant,
      bunches: Bunches,
@@ -145,7 +153,7 @@ index 5a44e81..a1b5598 100644
  
      window: u64,
      /// Growth too small for a whole byte so far, in the units of `grow`.
-@@ -581,6 +682,7 @@ impl Recovery {
+@@ -581,6 +690,7 @@ impl Recovery {
              reorder: Duration::ZERO,
              reordered_at: now,
              bunches: Bunches::new(now),
@@ -153,7 +161,7 @@ index 5a44e81..a1b5598 100644
              window: INITIAL_WINDOW,
              unspent: 0,
              threshold: u64::MAX,
-@@ -944,6 +1046,7 @@ impl Recovery {
+@@ -944,6 +1054,7 @@ impl Recovery {
          self.earlier = self.arrival;
          self.arrival = self.round_bytes as f64 / took.as_secs_f64().max(1e-6);
          (self.round_start, self.round_bytes) = (now, 0);
@@ -161,7 +169,7 @@ index 5a44e81..a1b5598 100644
          self.look_for_room(self.round_rtt[0]);
          self.steer(now, self.round_rtt[0]);
          self.round_rtt = [Duration::MAX, self.round_rtt[0]];
-@@ -964,7 +1067,7 @@ impl Recovery {
+@@ -964,7 +1075,7 @@ impl Recovery {
          let (since, bytes) = self.lately;
          let took = now.saturating_duration_since(since);
          // Where packets come in bunches, the delay always goes up and down.
@@ -170,7 +178,7 @@ index 5a44e81..a1b5598 100644
          let every = if quick { GLANCE } else { COLLAPSE };
          if took < every || bytes < 8 * MTU {
              return;
-@@ -989,7 +1092,7 @@ impl Recovery {
+@@ -989,7 +1100,7 @@ impl Recovery {
          };
          let holds = self.holds(rate, spare).max(INITIAL_WINDOW);
          if self.samples < 8
@@ -179,7 +187,7 @@ index 5a44e81..a1b5598 100644
              || !slower
              || holds as f64 * factor > self.window as f64
              || self.contended(now)
-@@ -1020,15 +1123,24 @@ impl Recovery {
+@@ -1020,15 +1131,24 @@ impl Recovery {
          self.round_rtt[0] = Duration::MAX;
          (self.round_start, self.round_bytes) = (now, 0);
      }
@@ -206,7 +214,7 @@ index 5a44e81..a1b5598 100644
      }
  
      fn look_for_room(&mut self, round_rtt: Duration) {
-@@ -1041,8 +1153,9 @@ impl Recovery {
+@@ -1041,8 +1161,9 @@ impl Recovery {
              self.empty = 0;
          }
          // It was the line that held packets back, and not a queue, that ended slow start. One
@@ -218,7 +226,7 @@ index 5a44e81..a1b5598 100644
          if known
              && !self.deep
              && queue.is_zero()
-@@ -1076,6 +1189,8 @@ impl Recovery {
+@@ -1076,6 +1197,8 @@ impl Recovery {
              rtt
          };
          self.round_rtt[0] = self.round_rtt[0].min(adjusted);
@@ -227,7 +235,7 @@ index 5a44e81..a1b5598 100644
          self.recent[self.samples % 8] = adjusted;
          self.samples += 1;
          self.srtt = Some(match self.srtt {
-@@ -1305,10 +1420,10 @@ impl Recovery {
+@@ -1305,10 +1428,10 @@ impl Recovery {
              self.threshold = self.threshold.max(threshold);
          }
      }
@@ -241,7 +249,7 @@ index 5a44e81..a1b5598 100644
      }
  
      /// Once per round trip: measure the path without our own queue now and then,
-@@ -1391,7 +1506,7 @@ impl Recovery {
+@@ -1391,7 +1514,7 @@ impl Recovery {
                      .cubic
                      .is_some_and(|c| queue > c.level + DELAY_TARGET * 2))
          {
@@ -331,10 +339,10 @@ index 11e416b..ccc66ce 100644
                  while self.openings[way] < at {
                      let part = self.fates[way].unit();
 diff --git a/crates/velark-native/src/sim/report.rs b/crates/velark-native/src/sim/report.rs
-index 2831488..2bf86a8 100644
+index 2831488..76de1e7 100644
 --- a/crates/velark-native/src/sim/report.rs
 +++ b/crates/velark-native/src/sim/report.rs
-@@ -1317,6 +1317,82 @@ fn a_small_message_need_not_wait_for_a_window_full_of_bulk() {
+@@ -1317,6 +1317,108 @@ fn a_small_message_need_not_wait_for_a_window_full_of_bulk() {
      assert!(room(&mut net) > -3 * 1200, "{}", room(&mut net));
      assert!(net.packets[0] > before + 1);
  }
@@ -356,6 +364,32 @@ index 2831488..2bf86a8 100644
 +        let [bulk, _, worst, _] = beside_bulk(link, Rate::Steady, Other::Nobody, 2);
 +        assert!(bulk > least && worst < 60.0, "{mbit}: {bulk} {worst}");
 +    }
++}
++/// A transfer of 5 MB was over before the sender knew the line. Together they took 90 s.
++#[test]
++fn a_short_transfer_learns_soon_that_the_delay_wanders() {
++    let mut all = Duration::ZERO;
++    for seed in 1..=16 {
++        let link = Link {
++            rate: Some(1.25e6),
++            queue: 100 * MS,
++            wander: 10 * MS,
++            loss: Loss::Random(1.0),
++            ..Link::clean(30 * MS)
++        };
++        let channels = [ChannelConfig::reliable(1).window(4096).queue_bytes(8 << 20)];
++        let mut net = Net::new(&channels, link, seed);
++        net.run_for(500 * MS);
++        let from = net.now;
++        (0..5000).for_each(|i| assert!(net.send(0, 1, &numbered(i, 1000))));
++        while net.inbox[1].len() < 5000 {
++            net.run_for(MS);
++            assert!(net.now - from < 60_000 * MS, "{seed}");
++        }
++        all = all + (net.now - from);
++    }
++    let all = all.as_secs_f64();
++    assert!(all < 84.0, "{all}");
 +}
 +/// Packets that came late just before a loss looked like a full queue. Half of the runs got less
 +/// than half of the line.
