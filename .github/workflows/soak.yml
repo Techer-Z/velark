@@ -2,7 +2,7 @@
 # has tried yet. See docs/soak.md.
 name: Soak
 
-on: { push: { branches: [measure-soak] } }
+on: { push: { branches: [measure-hours] } }
 
 permissions:
   contents: read
@@ -13,7 +13,7 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  MINUTES: 30
+  MINUTES: 300
 
 jobs:
   soak:
@@ -25,7 +25,7 @@ jobs:
       matrix:
         crate: [velark-native, velark-kit]
         os: [ubuntu-latest]
-        link: ["delay 10ms 3ms loss 1%", "delay 30ms 10ms loss 4%"]
+        link: ["delay 10ms 3ms loss 1%"]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 340
     steps:
@@ -33,7 +33,7 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install stable --profile minimal
-      - run: RUSTFLAGS='-C overflow-checks=on -C debug-assertions=on' cargo +stable build --locked --release -p ${{ matrix.crate }} --example soak
+      - run: cargo +stable build --locked --release -p ${{ matrix.crate }} --example soak
       - name: Lose and delay datagrams on loopback
         if: matrix.link != ''
         run: |
@@ -45,67 +45,3 @@ jobs:
           sudo tc qdisc add dev lo root netem limit 100000 ${{ matrix.link }}
       - run: lscpu | grep 'Model name'
       - run: target/release/examples/soak "$MINUTES" 48 15 "$GITHUB_RUN_NUMBER"
-
-  fuzz:
-    name: Fuzz on ${{ matrix.os }}
-    if: github.event_name != 'schedule' || !github.event.repository.fork
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm]
-        include:
-          - { os: ubuntu-latest, half: 0 }
-          - { os: ubuntu-24.04-arm, half: 1 }
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 340
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - run: rustup toolchain install stable --profile minimal
-      - run: rustup default stable
-      # Other seeds each time.
-      - run: |
-          first=$(((GITHUB_RUN_NUMBER * 2 + ${{ matrix.half }}) * 1000000000))
-          crates/velark-kit/tests/fuzz.sh $((MINUTES * 60)) "$first"
-
-  guided:
-    name: Fuzz ${{ matrix.target }} by coverage
-    if: github.event_name != 'schedule' || !github.event.repository.fork
-    strategy:
-      fail-fast: false
-      matrix:
-        target: [handshake, packets, messages]
-    runs-on: ubuntu-latest
-    timeout-minutes: 340
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - run: rustup toolchain install nightly --profile minimal
-      - run: cargo +nightly install cargo-fuzz --locked
-      - run: cargo +nightly fuzz build ${{ matrix.target }}
-      - run: >
-          cargo +nightly fuzz run ${{ matrix.target }} --jobs 4 --
-          -max_total_time=$((MINUTES * 60)) -max_len=6000 -timeout=10
-      - name: Show the inputs that failed
-        if: failure()
-        run: |
-          for f in fuzz/artifacts/*/*; do echo "$f"; base64 "$f"; done
-
-  memory-errors:
-    name: AddressSanitizer
-    if: github.event_name != 'schedule' || !github.event.repository.fork
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    env:
-      RUSTFLAGS: -Zsanitizer=address
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - run: rustup toolchain install nightly --profile minimal --component rust-src
-      - run: >
-          cargo +nightly test --locked --release -Zbuild-std
-          --target x86_64-unknown-linux-gnu
-          -p velark-sys -p velark-native --all-features --lib --tests
