@@ -23,7 +23,7 @@ start() {
 cell() { at c ip route add default via 10.9.3.1 dev cell metric 600; }
 gone() { at c ip addr flush dev wifi; at c ip link set wifi down; }
 for case in gone down silent between; do
-  for run in 1 2 3; do
+  for run in $RUNS; do
     start; [ $case = between ] || cell
     at s "$path" server 10.9.2.2:7000 > "$logs/s" 2>&1 & sleep 0.5
     key=$(sed -n 's/^key //p' "$logs/s")
