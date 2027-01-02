@@ -1,5 +1,5 @@
 name: From Wi-Fi to mobile data
-on: { push: { branches: [measure-roam] } }
+on: { push: { branches: [measure-rooms] } }
 permissions: { contents: read }
 jobs:
   roam:
