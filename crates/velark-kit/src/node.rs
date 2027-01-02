@@ -725,7 +725,8 @@ impl Node {
     /// The server introduces the two again for this, in any order, and both call this. It has to
     /// happen before the direct connection ends for lack of an answer, after
     /// `Limits::idle_timeout`. On error `direct` goes on as before, as far as it can. If only one
-    /// of the two moves, that one comes back after some two seconds.
+    /// of the two moves, that one comes back after some two seconds. But if the new way lets
+    /// through only one direction for so long, they part, and the connection ends.
     pub fn meet_again(
         &self,
         introduction: Introduction,
@@ -1221,12 +1222,7 @@ impl Driver {
         }
         let now = Instant::now();
         if let Some(socket) = &mut self.socket {
-            if self.switching.is_some()
-                && let Some(came) = socket.switched()
-                && let Some(done) = self.switching.take()
-            {
-                let _ = done.send(came.then_some(()).ok_or(MeetError::NoWay));
-            }
+            tell_switched(&mut self.switching, socket);
             let endpoint = socket.endpoint();
             self.hub.measure(now, |conn| endpoint.stats(conn));
         }
@@ -1513,6 +1509,7 @@ impl Driver {
                 Action::Switch(conn) => {
                     self.flush().await?;
                     if let (Some(way), Some(socket)) = (self.hub.way.take(), &mut self.socket) {
+                        tell_switched(&mut self.switching, socket);
                         match socket.switch(way.socket, conn, way.to).await {
                             Ok(()) => self.switching = Some(way.done),
                             Err(e) => drop(way.done.send(Err(e.into()))),
@@ -1595,6 +1592,18 @@ fn hear(hub: &mut Hub, last_end: &mut Option<Reason>, event: Engine<'_>) {
         Engine::Closed { conn, reason } => {
             *last_end = Some(hub.closed(now, conn, reason));
         }
+    }
+}
+
+/// Once it is clear whether the peer came to the new socket.
+fn tell_switched(
+    waiting: &mut Option<oneshot::Sender<Result<(), MeetError>>>,
+    socket: &AsyncSocket,
+) {
+    if let Some(came) = socket.switched()
+        && let Some(done) = waiting.take()
+    {
+        let _ = done.send(came.then_some(()).ok_or(MeetError::NoWay));
     }
 }
 
@@ -2421,6 +2430,41 @@ mod tests {
             let (reply, ()) = tokio::join!(soon(call), answer);
             assert_eq!(reply.unwrap(), b"you");
         }
+    }
+
+    /// Both calls were already waiting when the node looked at them.
+    #[tokio::test]
+    async fn a_second_switch_does_not_take_the_place_of_the_first() {
+        let limits = Limits::default();
+        let (server, [mut a, mut b], [host, guest]) = three(limits).await;
+        server.introduce(host, guest).await.unwrap();
+        let (to_b, to_a) = (introduced(&mut a).await, introduced(&mut b).await);
+        let key = to_b.key();
+        let (at_a, at_b) = tokio::join!(soon(a.meet(to_b, limits)), soon(b.meet(to_a, limits)));
+        let (mut at_a, mut at_b) = (at_a.unwrap(), at_b.unwrap());
+        for node in [&mut at_a, &mut at_b] {
+            let event = soon(node.next()).await.unwrap();
+            assert!(matches!(event, Event::Connected { .. }));
+        }
+        let way = || {
+            let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let to = socket.local_addr().unwrap();
+            let (done, switched) = oneshot::channel();
+            (Way { socket, to, done }, switched)
+        };
+        let ((first, one), (second, two)) = (way(), way());
+        let both = move |hub: &mut Hub| {
+            hub.switch(key, first);
+            hub.switch(key, second);
+        };
+        at_a.handle.ask(both).await.unwrap();
+        let two = soon(two).await.unwrap();
+        assert!(
+            matches!(&two, Err(MeetError::Io(e)) if e.kind() == io::ErrorKind::ResourceBusy),
+            "{two:?}"
+        );
+        let one = soon(one).await.unwrap();
+        assert!(matches!(one, Err(MeetError::NoWay)), "{one:?}");
     }
 
     #[tokio::test]

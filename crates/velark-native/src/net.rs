@@ -670,6 +670,9 @@ mod with_tokio {
         socket: Arc<tokio::net::UdpSocket>,
         peer: SocketAddr,
         local: SocketAddr,
+        keep: bool,
+        /// Time is up, but what came meanwhile may not have been read yet.
+        last: bool,
     }
 
     /// See [`AsyncSocket::wait`].
@@ -763,6 +766,8 @@ mod with_tokio {
                 socket: self.socket.clone(),
                 peer,
                 local: self.core.local,
+                keep: self.core.rebind.keep,
+                last: false,
             });
             self.switched = None;
             self.settle(Arc::new(socket), id, remote, local);
@@ -787,7 +792,7 @@ mod with_tokio {
             self.batch.restart(&socket);
             self.socket = socket;
             match self.core.session {
-                Some(_) => self.stay(remote),
+                Some(_) => self.hold(remote),
                 None => self.core.local = local,
             }
             let now = time::Instant::now();
@@ -796,17 +801,20 @@ mod with_tokio {
         /// See whether the peer has come along. If not, go back in the end.
         #[cold]
         fn judge(&mut self, now: Instant) {
-            let Some(trial) = &self.trial else { return };
+            let Some(trial) = &mut self.trial else { return };
             let stats = self.core.endpoint.stats(trial.id);
             let came = stats.as_ref().map(|s| s.packets_received > trial.received);
             self.core.trial_at = None;
             match came {
-                Some(false) if now < trial.until => {
+                Some(false) if now < trial.until || !trial.last => {
+                    trial.last = now >= trial.until;
                     self.core.trial_at = Some(now + TRIAL_STEP);
                 }
                 Some(false) => {
                     if let Some(t) = self.trial.take() {
                         self.settle(t.socket, t.id, t.peer, t.local);
+                        self.core.local = t.local;
+                        self.core.rebind.keep = t.keep;
                     }
                     self.switched = Some(false);
                 }
@@ -819,6 +827,10 @@ mod with_tokio {
         }
         /// The socket is now connected to `remote`, and routers let just this one through.
         fn stay(&mut self, remote: SocketAddr) {
+            self.hold(remote);
+            self.core.set_auto_rebind(Some(REBIND_AFTER.into()));
+        }
+        fn hold(&mut self, remote: SocketAddr) {
             self.core.remote = Some(remote);
             self.core.source = source(self.socket.local_addr());
             // The address that it has now may be gone later.
@@ -827,7 +839,6 @@ mod with_tokio {
                 SocketAddr::V6(_) => (Ipv6Addr::UNSPECIFIED, 0).into(),
             };
             self.core.rebind.keep = true;
-            self.core.set_auto_rebind(Some(REBIND_AFTER.into()));
         }
         /// Give the socket back. Sessions end without a word to the peers.
         /// Fails with `ResourceBusy` if a [`Wait`] still holds this socket.
@@ -1085,11 +1096,13 @@ mod with_tokio {
             let now = self.core.start();
             let mut told = false;
             if self.batch.more || !self.core.at_rest(now) {
+                let trial = self.trial.is_some();
                 let sink = |e: Event<'_>| {
                     told = true;
                     sink(e);
                 };
                 self.attend(now, sink).await;
+                told |= trial && self.trial.is_none();
             }
             if told {
                 // The caller may be waiting for just this, and nothing else may ever come.
@@ -1401,6 +1414,81 @@ mod with_tokio {
             assert_eq!(back, [b"after"]);
             assert_eq!(client.local_addr().unwrap(), to_b);
             assert_eq!(server.endpoint().address(from), Some(to_b));
+        }
+
+        /// Two sockets with a session, and its number at each.
+        async fn pair() -> ([AsyncSocket; 2], [ConnId; 2]) {
+            let here: SocketAddr = "127.0.0.1:0".parse().unwrap();
+            let (c, s) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+            let channels = || vec![ChannelConfig::reliable(1)];
+            let config = Config::new(s.clone(), channels()).allow(c.public());
+            let mut server = AsyncSocket::listen(here, config).await.unwrap();
+            let at = server.local_addr().unwrap();
+            let config = Config::new(c, channels());
+            let mut client = AsyncSocket::listen(here, config).await.unwrap();
+            let id = client.dial(at, s.public()).await.unwrap();
+            let mut from = None;
+            while from.is_none() || client.endpoint().stats(id).is_none() {
+                let on_event = |e: Event<'_>| {
+                    if let Event::Connected { conn, .. } = e {
+                        from = Some(conn);
+                    }
+                };
+                tokio::select! {
+                    r = client.recv(|_| {}) => r.unwrap(),
+                    r = server.recv(on_event) => r.unwrap(),
+                }
+            }
+            ([client, server], [id, from.unwrap()])
+        }
+
+        /// The system had suspended the application, and what the peer sent waits.
+        #[tokio::test]
+        async fn who_slept_during_a_switch_reads_before_it_goes_back() {
+            let ([mut client, mut server], [id, from]) = pair().await;
+            let here: SocketAddr = "127.0.0.1:0".parse().unwrap();
+            let [a, b] = [(); 2].map(|()| UdpSocket::bind(here).unwrap());
+            let (to_a, to_b) = (a.local_addr().unwrap(), b.local_addr().unwrap());
+            client.switch(b, id, to_a).await.unwrap();
+            server.switch(a, from, to_b).await.unwrap();
+            let start = time::Instant::now();
+            while start.elapsed() < time::Duration::from_millis(2500) {
+                let wait = time::Duration::from_millis(20);
+                if let Ok(r) = tokio::time::timeout(wait, server.recv(|_| {})).await {
+                    r.unwrap();
+                }
+            }
+            assert_eq!(server.switched(), Some(true));
+            while client.switched().is_none() {
+                client.recv(|_| {}).await.unwrap();
+            }
+            assert_eq!(client.switched(), Some(true));
+            assert_eq!(client.local_addr().unwrap(), to_b);
+        }
+
+        #[tokio::test]
+        async fn who_goes_back_has_its_settings_again() {
+            let ([mut client, _server], [id, _]) = pair().await;
+            let here: SocketAddr = "127.0.0.1:0".parse().unwrap();
+            client.set_auto_rebind(None);
+            client.core.rebind.keep = false;
+            client.core.local = client.local_addr().unwrap();
+            let before = (client.local_addr().unwrap(), client.core.local);
+            let nobody = UdpSocket::bind(here).unwrap();
+            let to = nobody.local_addr().unwrap();
+            let socket = UdpSocket::bind(here).unwrap();
+            client.switch(socket, id, to).await.unwrap();
+            assert_eq!(client.core.rebind.after, None);
+            let start = time::Instant::now();
+            while client.switched().is_none() {
+                client.recv(|_| {}).await.unwrap();
+            }
+            // It is told at once, not with the next thing that happens.
+            assert!(start.elapsed() < time::Duration::from_millis(2500));
+            assert_eq!(client.switched(), Some(false));
+            assert_eq!((client.local_addr().unwrap(), client.core.local), before);
+            assert_eq!(client.core.rebind.after, None);
+            assert!(!client.core.rebind.keep);
         }
 
         /// A phone that leaves its Wi-Fi was silent for more than a second, although the system

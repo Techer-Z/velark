@@ -19,6 +19,7 @@ use crate::{
 use std::{
     collections::{HashMap, VecDeque, hash_map::RandomState},
     hash::BuildHasher,
+    io,
     net::{SocketAddr, UdpSocket},
     time::Instant,
 };
@@ -339,6 +340,11 @@ impl Hub {
     pub fn switch(&mut self, key: PublicKey, way: Way) {
         // Dropping the way tells the one who waits.
         if let Some(conn) = self.met(key) {
+            if self.way.is_some() {
+                let busy = io::Error::from(io::ErrorKind::ResourceBusy);
+                let _ = way.done.send(Err(busy.into()));
+                return;
+            }
             self.way = Some(way);
             self.actions.push_back(Action::Switch(conn));
         }
