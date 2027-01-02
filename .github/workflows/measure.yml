@@ -5,6 +5,7 @@ jobs:
   roam:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    strategy: { matrix: { round: [1, 2, 3] } }
     steps:
       - uses: actions/checkout@v4
         with: { persist-credentials: false }
@@ -18,4 +19,4 @@ jobs:
       - run: |
           sudo sysctl -qw net.core.rmem_max=4194304
           export LINES_=$'10 0 50 100\n30 0 50 100\n20 0 10 100\n20 0 2 300\n20 0 200 50\n30 10 10 100'
-          for i in 1 2 3; do for w in before new main cubic bbr; do sudo --preserve-env=LINES_ SECS=20 bash line.sh $([ -x $w ] && echo $w || echo main) $w 2>&1 | sed "s/^LINE/LINE $i/"; done; done
+          i=${{ matrix.round }}; for w in before new main cubic bbr; do sudo --preserve-env=LINES_ SECS=20 bash line.sh $([ -x $w ] && echo $w || echo main) $w 2>&1 | sed "s/^LINE/LINE $i/"; done
