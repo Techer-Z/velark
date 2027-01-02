@@ -16,4 +16,4 @@ jobs:
           git apply roam.patch; make sooner
           git apply -R roam.patch; git apply back.patch; make all
       - run: |
-          for i in 1 2 3; do for w in main oneway sooner all; do sudo CASES="back both gone same" SECS=14 NOARP=1 RUNS=$i bash roam.sh $w $w; done; done
+          for i in 1 2 3; do for w in main sooner all; do sudo STICK=1 CASES="back both" SECS=20 NOARP=1 RUNS=$i bash roam.sh $w $w; done; done

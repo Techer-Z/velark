@@ -25,12 +25,15 @@ cell() {
   # Mobile data has no ARP.
   [ -z "${NOARP:-}" ] || at c ip neigh replace 10.9.3.1 lladdr "$(at r cat /sys/class/net/tower/address)" nud permanent dev cell
 }
+# As Android, macOS and Windows: a socket stays with the network of its address.
+stick() { at c ip route add default via 10.9.3.1 dev cell table 103; at c ip rule add from 10.9.3.2 lookup 103; }
 wifi() { at c ip link set wifi up; at c ip addr add 10.9.1.2/24 dev wifi 2>/dev/null; at c ip route replace default via 10.9.1.1 dev wifi metric 100; }
 gone() { at c ip addr flush dev wifi; at c ip link set wifi down; }
 for case in ${CASES:-gone down silent between}; do
   for run in $RUNS; do
     start; [ $case = between ] || cell
     [ $case != back ] || gone
+    [ -z "${STICK:-}" ] || stick
     at s "$path" server 10.9.2.2:7000 > "$logs/s" 2>&1 & sleep 0.5
     key=$(sed -n 's/^key //p' "$logs/s")
     (sleep 5
