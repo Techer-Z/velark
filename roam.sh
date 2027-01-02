@@ -20,9 +20,13 @@ start() {
   at c tc qdisc add dev wifi root netem delay 8ms rate 50mbit limit 200; at r tc qdisc add dev left root netem delay 8ms rate 50mbit limit 200
   at c tc qdisc add dev cell root netem delay 30ms 5ms rate 10mbit limit 100; at r tc qdisc add dev tower root netem delay 30ms 5ms rate 10mbit limit 100
 }
-cell() { at c ip route add default via 10.9.3.1 dev cell metric 600; }
+cell() {
+  at c ip route add default via 10.9.3.1 dev cell metric 600
+  # Mobile data has no ARP.
+  [ -z "${NOARP:-}" ] || at c ip neigh replace 10.9.3.1 lladdr "$(at r cat /sys/class/net/tower/address)" nud permanent dev cell
+}
 gone() { at c ip addr flush dev wifi; at c ip link set wifi down; }
-for case in gone down silent between; do
+for case in ${CASES:-gone down silent between}; do
   for run in $RUNS; do
     start; [ $case = between ] || cell
     at s "$path" server 10.9.2.2:7000 > "$logs/s" 2>&1 & sleep 0.5
@@ -30,11 +34,12 @@ for case in gone down silent between; do
     (sleep 5
      case $case in
        gone) gone;;
-       down) at c ip link set wifi down;;
+       down) [ -z "${SEE:-}" ] || { at c timeout 3 tcpdump -ttt -n -i cell -c 14 > "$logs/d" 2>/dev/null & sleep 0.5; }; at c ip link set wifi down;;
        silent) at c tc qdisc change dev wifi root netem loss 100%; at r tc qdisc change dev left root netem loss 100%; sleep 3; gone;;
        between) gone; sleep 2; cell;;
      esac) &
     at c timeout 30 "$path" client 10.9.2.2:7000 "$key" 14 > "$logs/c" 2>&1
+    [ -z "${SEE:-}" ] || sed "s/^/SEE $label /" "$logs/d" | cut -c1-150
     echo "ROW $label $case $run gap $(awk '$1+0>=5 && $11+0>m {m=$11} END {print m+0}' "$logs/c") ms, seconds: $(awk '$1+0>=5 {printf "%s:%s/%s/%s ", $1, $2, $8, $11}' "$logs/c") $(grep -iE 'closed|error' "$logs/c")"
   done
 done
