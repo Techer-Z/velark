@@ -14,9 +14,9 @@ jobs:
           sudo apt-get install -y iperf3 >/dev/null; sudo modprobe tcp_bbr || true
           make() { cargo build --release -p velark-native --example path; cp target/release/examples/path $1; }
           make main
-          git apply wandering.patch; make before
-          git apply -R wandering.patch; git apply both.patch; make new
+          git apply first.patch; make first
+          git apply -R first.patch; git apply both.patch; make new
       - run: |
           sudo sysctl -qw net.core.rmem_max=4194304
-          export LINES_=$'10 0 50 100\n30 0 50 100\n20 0 10 100\n20 0 2 300\n20 0 200 50\n30 10 10 100'
-          i=${{ matrix.round }}; for w in before new main cubic bbr; do sudo --preserve-env=LINES_ SECS=20 bash line.sh $([ -x $w ] && echo $w || echo main) $w 2>&1 | sed "s/^LINE/LINE $i/"; done
+          export LINES_=$'20 0 2 300\n20 0 10 100\n30 0 50 100\n20 0 200 50\n30 10 10 100\n30 0 1 300'
+          i=${{ matrix.round }}; for w in first new main bbr; do sudo --preserve-env=LINES_ SECS=20 bash line.sh $([ -x $w ] && echo $w || echo main) $w 2>&1 | sed "s/^LINE/LINE $i/"; done

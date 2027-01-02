@@ -122,7 +122,7 @@ index b47b1ba..929523f 100644
 -01564e037465737430313233343536370000000000000000000000000000000000000000000000000000000000000000000000007f442fb4ecc9dd6cde4635881fbe2bb433b67b004935c4330d21e36f681a0e1257f0ccf40781550bd1e39734af0a0cabbd0e33bbaa5f813e1a561f35f243ceadb15fdfbc6b9c417b467b36ad817211521e1caebea1e5ffea403c73921ec5c24f
 +01564e057465737430313233343536370000000000000000000000000000000000000000000000000000000000000000000000007f442fb4ecc9dd6cde4635881fbe2bb433b67b004935c4330d21e36f681a0e1257f0ccf40781550bd1e39734af0a0cabbd0e33bbaa5f813e1a561f35f243cead4d3c5d9ed202c19037997dd867c304dbc5505a11506d76fa9bff5d640e7d3a99
 diff --git a/crates/velark-native/docs/protocol.md b/crates/velark-native/docs/protocol.md
-index 6f68644..6c8c839 100644
+index 6f68644..7d1b6a4 100644
 --- a/crates/velark-native/docs/protocol.md
 +++ b/crates/velark-native/docs/protocol.md
 @@ -85,7 +85,7 @@ datagram, so its size does not reveal whether a message is inside.
@@ -163,7 +163,7 @@ index 6f68644..6c8c839 100644
  | `1x` unordered | channel (1), number (4, or 2 if bit 3 of the type is set), optional fragment or parity header, optional length, bytes |
  | `2x` latest | same as unordered |
  | `3x` reliable | channel (1), segment number (4 or 2), optional length, bytes |
-@@ -473,6 +474,29 @@ initial window. It departs from it for interactive traffic on lossy links.
+@@ -473,6 +474,32 @@ initial window. It departs from it for interactive traffic on lossy links.
    seconds ago and the limit is 25 ms, slow start goes on once, until a loss. If the queue
    becomes 50 ms longer than what the others kept, it drains again, and gives that growth
    up if the addition was its own.
@@ -175,7 +175,10 @@ index 6f68644..6c8c839 100644
 +  longer than 1000 bytes and four full packets or more of the sender's own are on their way. The
 +  sender subtracts when the packet left. What that exceeds the least such difference by is
 +  the queue on the way there, and the rest of the added round trip is the way back, which
-+  counts neither as a queue nor for the minimum RTT. Timeouts count it. This lasts until 200
++  counts neither as a queue nor for the minimum RTT. Timeouts count it. Where one packet
++  takes 3 ms or longer, the average queue on the way there counts instead of the shortest of
++  a round trip, less one packet: acknowledgements that waited come in bunches, and release
++  packets in bunches. This lasts until 200
 +  ms after the last packet of more than 1000 bytes came. The clocks need not agree. When the
 +  minimum RTT is measured again and has risen, the least difference rises by as much, so
 +  clocks that drift apart do no harm. A peer that lies about the time makes the sender
@@ -315,17 +318,45 @@ index 2572419..679a750 100644
                      len: 1,
                  });
 diff --git a/crates/velark-native/src/endpoint/fuzz.rs b/crates/velark-native/src/endpoint/fuzz.rs
-index e3ce98c..f0f9501 100644
+index e3ce98c..cf4ba24 100644
 --- a/crates/velark-native/src/endpoint/fuzz.rs
 +++ b/crates/velark-native/src/endpoint/fuzz.rs
-@@ -958,6 +958,7 @@ impl World {
+@@ -13,8 +13,8 @@ use crate::{
+     handshake::{Extension, Initiator},
+     sim::net::Rng,
+     wire::{
+-        ACK_WORDS, Ack, Data, F_CLOSE, F_LAZY, F_PATH_CHALLENGE, F_PATH_RESPONSE, F_PING,
+-        F_REBUILT, MAX_FRAGMENT, MAX_SEGMENT, Shard, Writer,
++        ACK_WORDS, Ack, Data, F_ARRIVED, F_CLOSE, F_LAZY, F_PATH_CHALLENGE, F_PATH_RESPONSE,
++        F_PING, F_REBUILT, MAX_FRAGMENT, MAX_SEGMENT, Shard, Writer,
+     },
+ };
+ use std::{
+@@ -942,7 +942,7 @@ impl World {
+                 }
+             }
+             8 => {
+-                // Acknowledgements of anything, sent or not.
++                // Acknowledgements of anything, sent or not, that arrived at any time.
+                 let mut words = [0; ACK_WORDS];
+                 for word in &mut words {
+                     *word = match d.below(3) {
+@@ -958,10 +958,15 @@ impl World {
                      },
                      short: false,
                      delay_us: d.of(&[0, 100, 25_000, u32::MAX]),
-+                    arrived: None,
++                    arrived: Some(d.0.next() as u32),
                      words,
                      len: 1 + d.below(ACK_WORDS),
                  };
+                 if w.room() > 64 {
++                    if d.chance(50) {
++                        w.put(&[F_ARRIVED]);
++                        w.put(&d.bytes(3));
++                    }
+                     ack.write(1 + d.below(256) as u64, w);
+                 }
+             }
 diff --git a/crates/velark-native/src/handshake.rs b/crates/velark-native/src/handshake.rs
 index 079bd8e..d654bd1 100644
 --- a/crates/velark-native/src/handshake.rs
@@ -367,7 +398,7 @@ index fc8489e..ceba2dc 100644
              len: 1,
          };
 diff --git a/crates/velark-native/src/recovery.rs b/crates/velark-native/src/recovery.rs
-index 5a44e81..d2bcfc9 100644
+index 5a44e81..8f7f9ae 100644
 --- a/crates/velark-native/src/recovery.rs
 +++ b/crates/velark-native/src/recovery.rs
 @@ -13,7 +13,7 @@ use crate::{
@@ -379,7 +410,16 @@ index 5a44e81..d2bcfc9 100644
  };
  use std::{cmp::Ordering, collections::VecDeque};
  
-@@ -92,6 +92,18 @@ const DEEP: Duration = Duration::from_millis(10);
+@@ -85,6 +85,8 @@ const RIVALS: Duration = Duration::from_secs(30);
+ const AHEAD: u64 = 3 * MTU;
+ /// Queueing delay that marks a loss as an overflow.
+ const QUEUE_EVIDENCE: Duration = Duration::from_millis(4);
++/// A line that takes so long for one packet is slow: a few of them are a long queue.
++const SLOW_PACKET: Duration = Duration::from_millis(3);
+ /// A queue this long shows that the buffer holds more than a few packets, so that the next
+ /// queue is noticed before anything gets lost.
+ const DEEP: Duration = Duration::from_millis(10);
+@@ -92,6 +94,18 @@ const DEEP: Duration = Duration::from_millis(10);
  const ROOM: u32 = 2;
  /// This many round trips after congestion, go no further than what the path held then.
  const SETTLED: u32 = 25;
@@ -398,7 +438,7 @@ index 5a44e81..d2bcfc9 100644
  /// Standard errors that make a dependence on load certain.
  const SURE: f64 = 3.0;
  /// The same for losses that strike while the queue is fuller than usual. At 3 some
-@@ -400,6 +412,177 @@ impl Bunches {
+@@ -400,6 +414,191 @@ impl Bunches {
      }
  }
  
@@ -510,6 +550,8 @@ index 5a44e81..d2bcfc9 100644
 +    /// How long acknowledgements waited lately.
 +    back: Duration,
 +    told_at: Option<Instant>,
++    /// The queue on the way there, on average.
++    mean: Duration,
 +    /// What the peer says of the acknowledgement that comes next.
 +    pub told: Option<u32>,
 +    /// When the last large packet of the peer arrived.
@@ -522,6 +564,7 @@ index 5a44e81..d2bcfc9 100644
 +            least: None,
 +            back: Duration::ZERO,
 +            told_at: None,
++            mean: Duration::ZERO,
 +            told: None,
 +            bulk_came: None,
 +        }
@@ -544,12 +587,14 @@ index 5a44e81..d2bcfc9 100644
 +            *least = least.wrapping_add((by.as_micros() / CLOCK_UNIT) as u32);
 +        }
 +    }
-+    /// A round trip without the queue of the way back. `least` is one without any queue.
++    /// A round trip without the queue of the way back. `least` is one without any queue, and
++    /// `packet` how long the line takes for one.
 +    fn without_back(
 +        &mut self,
 +        now: Instant,
 +        rtt: Duration,
 +        least: Duration,
++        packet: Duration,
 +        there: Option<Duration>,
 +    ) -> Duration {
 +        let lately = |t: Option<Instant>| {
@@ -559,8 +604,17 @@ index 5a44e81..d2bcfc9 100644
 +            Some(there) if lately(self.bulk_came) => {
 +                let back = rtt.saturating_sub(least + there);
 +                self.back = (self.back * 7 + back) / 8;
++                if !lately(self.told_at) {
++                    self.mean = there;
++                }
++                self.mean = (self.mean * 7 + there) / 8;
 +                self.told_at = Some(now);
-+                rtt - back
++                if packet < SLOW_PACKET {
++                    return rtt - back;
++                }
++                // Acknowledgements come in bunches, and so do the packets they release. On a
++                // slow line these are the queue, which the shortest wait of a round misses.
++                least + self.mean.saturating_sub(packet)
 +            }
 +            None if lately(self.bulk_came) && lately(self.told_at) => {
 +                rtt.saturating_sub(self.back).max(least.min(rtt))
@@ -576,7 +630,7 @@ index 5a44e81..d2bcfc9 100644
  /// Growth while somebody else fills the queue: CUBIC of RFC 9438, as most senders use it.
  /// Soon back to where it was, careful there, and then faster and faster.
  #[derive(Clone, Copy)]
-@@ -486,6 +669,8 @@ pub(crate) struct Recovery {
+@@ -486,6 +685,8 @@ pub(crate) struct Recovery {
      reorder: Duration,
      reordered_at: Instant,
      bunches: Bunches,
@@ -585,7 +639,7 @@ index 5a44e81..d2bcfc9 100644
  
      window: u64,
      /// Growth too small for a whole byte so far, in the units of `grow`.
-@@ -581,6 +766,8 @@ impl Recovery {
+@@ -581,6 +782,8 @@ impl Recovery {
              reorder: Duration::ZERO,
              reordered_at: now,
              bunches: Bunches::new(now),
@@ -594,7 +648,7 @@ index 5a44e81..d2bcfc9 100644
              window: INITIAL_WINDOW,
              unspent: 0,
              threshold: u64::MAX,
-@@ -805,6 +992,7 @@ impl Recovery {
+@@ -805,6 +1008,7 @@ impl Recovery {
          ack: &Ack,
          mut fate: impl FnMut(Segment, Fate),
      ) -> Result<(), BogusAck> {
@@ -602,7 +656,7 @@ index 5a44e81..d2bcfc9 100644
          let last = next_pn.checked_sub(1).ok_or(BogusAck)?;
          // Anything beyond `last` wraps to an impossibly old number.
          let behind = u64::from((last as u32).wrapping_sub(ack.largest));
-@@ -877,7 +1065,8 @@ impl Recovery {
+@@ -877,7 +1081,8 @@ impl Recovery {
              };
              // A late timer is no part of the round trip.
              let delay = Duration::from_micros(ack.delay_us.into()).min(meant + PEER_TIMER);
@@ -612,7 +666,7 @@ index 5a44e81..d2bcfc9 100644
              if lazy {
                  // An earlier packet did not have to wait for this acknowledgement.
                  took = took.saturating_sub(delay);
-@@ -944,6 +1133,7 @@ impl Recovery {
+@@ -944,6 +1149,7 @@ impl Recovery {
          self.earlier = self.arrival;
          self.arrival = self.round_bytes as f64 / took.as_secs_f64().max(1e-6);
          (self.round_start, self.round_bytes) = (now, 0);
@@ -620,7 +674,7 @@ index 5a44e81..d2bcfc9 100644
          self.look_for_room(self.round_rtt[0]);
          self.steer(now, self.round_rtt[0]);
          self.round_rtt = [Duration::MAX, self.round_rtt[0]];
-@@ -964,7 +1154,7 @@ impl Recovery {
+@@ -964,7 +1170,7 @@ impl Recovery {
          let (since, bytes) = self.lately;
          let took = now.saturating_duration_since(since);
          // Where packets come in bunches, the delay always goes up and down.
@@ -629,7 +683,7 @@ index 5a44e81..d2bcfc9 100644
          let every = if quick { GLANCE } else { COLLAPSE };
          if took < every || bytes < 8 * MTU {
              return;
-@@ -989,7 +1179,7 @@ impl Recovery {
+@@ -989,7 +1195,7 @@ impl Recovery {
          };
          let holds = self.holds(rate, spare).max(INITIAL_WINDOW);
          if self.samples < 8
@@ -638,7 +692,7 @@ index 5a44e81..d2bcfc9 100644
              || !slower
              || holds as f64 * factor > self.window as f64
              || self.contended(now)
-@@ -1020,15 +1210,28 @@ impl Recovery {
+@@ -1020,15 +1226,28 @@ impl Recovery {
          self.round_rtt[0] = Duration::MAX;
          (self.round_start, self.round_bytes) = (now, 0);
      }
@@ -658,7 +712,7 @@ index 5a44e81..d2bcfc9 100644
      /// What the path holds at this rate, with so much of a queue.
      fn holds(&self, rate: f64, spare: Duration) -> u64 {
 -        (rate * (self.min_rtt.0 + self.bunches.held + spare).as_secs_f64()) as u64
-+        (rate * (self.min_rtt.0 + self.held() + self.ways.back + spare).as_secs_f64()) as u64
++        (rate * (self.min_rtt.0 + self.held() + spare).as_secs_f64()) as u64
      }
  
      /// How much of a round trip a queue took. The least one ever seen met an opening of the
@@ -669,7 +723,7 @@ index 5a44e81..d2bcfc9 100644
      }
  
      fn look_for_room(&mut self, round_rtt: Duration) {
-@@ -1041,8 +1244,9 @@ impl Recovery {
+@@ -1041,8 +1260,9 @@ impl Recovery {
              self.empty = 0;
          }
          // It was the line that held packets back, and not a queue, that ended slow start. One
@@ -681,7 +735,7 @@ index 5a44e81..d2bcfc9 100644
          if known
              && !self.deep
              && queue.is_zero()
-@@ -1053,7 +1257,13 @@ impl Recovery {
+@@ -1053,7 +1273,13 @@ impl Recovery {
          }
      }
  
@@ -696,7 +750,7 @@ index 5a44e81..d2bcfc9 100644
          let mut least = rtt;
          let mut ack_delay = ack_delay;
          if ack_delay > MAX_ACK_DELAY {
-@@ -1062,7 +1272,6 @@ impl Recovery {
+@@ -1062,7 +1288,6 @@ impl Recovery {
              least = rtt.saturating_sub(ack_delay);
              ack_delay = rtt - least;
          }
@@ -704,7 +758,7 @@ index 5a44e81..d2bcfc9 100644
          if least <= self.min_rtt.0 {
              self.min_rtt = (least, now);
          } else if least - self.min_rtt.0 <= GRANULARITY.max(self.min_rtt.0 / 32) + self.reorder / 2
-@@ -1070,22 +1279,30 @@ impl Recovery {
+@@ -1070,22 +1295,32 @@ impl Recovery {
              // Close enough to confirm it.
              self.min_rtt.1 = now;
          }
@@ -714,11 +768,13 @@ index 5a44e81..d2bcfc9 100644
          } else {
              rtt
          };
-+        let adjusted = self.ways.without_back(now, whole, self.min_rtt.0, there);
++        let packet = Duration::from_secs_f64((MTU as f64 / self.arrival.max(1.0)).min(1.0));
++        let ways = &mut self.ways;
++        let adjusted = ways.without_back(now, whole, self.min_rtt.0, packet, there);
 +        if there.is_some() && adjusted <= self.min_rtt.0 + GRANULARITY {
 +            self.min_rtt.1 = now;
 +        }
-+        self.latest = rtt - (whole - adjusted);
++        self.latest = (rtt + adjusted).saturating_sub(whole);
          self.round_rtt[0] = self.round_rtt[0].min(adjusted);
 +        self.wandering.longest = self.wandering.longest.max(adjusted);
 +        self.wandering.seen += 1;
@@ -740,18 +796,7 @@ index 5a44e81..d2bcfc9 100644
              }
          });
      }
-@@ -1284,7 +1501,9 @@ impl Recovery {
-         self.threshold = self.window;
-         self.drain = None;
-         // What the path itself held: the rest was in the queue.
--        let share = self.min_rtt.0.as_secs_f64() / self.latest.max(self.min_rtt.0).as_secs_f64();
-+        let back = self.ways.back;
-+        let share = (self.min_rtt.0 + back).as_secs_f64()
-+            / (self.latest.max(self.min_rtt.0) + back).as_secs_f64();
-         let held = (before as f64 * share) as u64;
-         // On a path that holds little, one packet for each round trip is quick enough.
-         self.climb =
-@@ -1305,10 +1524,10 @@ impl Recovery {
+@@ -1305,10 +1540,10 @@ impl Recovery {
              self.threshold = self.threshold.max(threshold);
          }
      }
@@ -765,7 +810,7 @@ index 5a44e81..d2bcfc9 100644
      }
  
      /// Once per round trip: measure the path without our own queue now and then,
-@@ -1327,6 +1546,7 @@ impl Recovery {
+@@ -1327,6 +1562,7 @@ impl Recovery {
              let queue = self.queue(d.floor);
              self.drain = None;
              if d.refresh {
@@ -773,7 +818,7 @@ index 5a44e81..d2bcfc9 100644
                  self.min_rtt = (d.floor, now);
                  self.window = self.window.max(d.window);
              } else if d.floor < d.ours.0 && self.arrival > d.ours.1 {
-@@ -1379,6 +1599,7 @@ impl Recovery {
+@@ -1379,6 +1615,7 @@ impl Recovery {
          let refresh = now.saturating_duration_since(self.min_rtt.1) >= MIN_RTT_WINDOW;
          if refresh && queue <= QUEUE_EVIDENCE {
              // The path itself changed a little. No need to look closer.
@@ -781,19 +826,16 @@ index 5a44e81..d2bcfc9 100644
              self.min_rtt = (round_rtt, now);
              return;
          }
-@@ -1391,8 +1612,9 @@ impl Recovery {
+@@ -1391,7 +1628,7 @@ impl Recovery {
                      .cubic
                      .is_some_and(|c| queue > c.level + DELAY_TARGET * 2))
          {
 -            let share = (self.min_rtt.0 + self.bunches.held + QUEUE_EVIDENCE).as_secs_f64()
--                / round_rtt.as_secs_f64();
-+            let share = (self.min_rtt.0 + self.held() + self.ways.back + QUEUE_EVIDENCE)
-+                .as_secs_f64()
-+                / (round_rtt + self.ways.back).as_secs_f64();
++            let share = (self.min_rtt.0 + self.held() + QUEUE_EVIDENCE).as_secs_f64()
+                 / round_rtt.as_secs_f64();
              (used as f64 * share.max(0.4)) as u64
          } else {
-             return;
-@@ -1792,6 +2014,7 @@ mod tests {
+@@ -1792,6 +2029,7 @@ mod tests {
          *now += after;
          let ack = Ack {
              delay_us: held.as_micros() as u32,
@@ -801,7 +843,7 @@ index 5a44e81..d2bcfc9 100644
              ..ack(pn as u32, 1)
          };
          r.on_ack(*now, pn + 1, &ack, |_, _| {}).unwrap();
-@@ -1817,6 +2040,7 @@ mod tests {
+@@ -1817,6 +2055,7 @@ mod tests {
          now = sent + ms(16);
          let ack = Ack {
              delay_us: 15_000,
@@ -809,7 +851,7 @@ index 5a44e81..d2bcfc9 100644
              ..ack(50, 1)
          };
          r.on_ack(now, 51, &ack, |_, _| {}).unwrap();
-@@ -1867,6 +2091,7 @@ mod tests {
+@@ -1867,6 +2106,7 @@ mod tests {
              largest,
              short: false,
              delay_us: 0,
@@ -817,7 +859,7 @@ index 5a44e81..d2bcfc9 100644
              words: [bits, 0, 0, 0],
              len: 1,
          }
-@@ -2175,4 +2400,32 @@ mod tests {
+@@ -2175,4 +2415,32 @@ mod tests {
              }
          }
      }
