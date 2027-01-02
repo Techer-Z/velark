@@ -85,6 +85,11 @@ async fn server(at: SocketAddr) -> Result<(), Error> {
             // The session may have ended meanwhile.
             let _ = socket.send(conn, PING, &reply).await;
         }
+        if std::env::var("BOTH").is_ok() {
+            for &conn in bytes.keys() {
+                while socket.send(conn, BULK, &[7; 16 * 1024]).await.is_ok() {}
+            }
+        }
     }
 }
 
@@ -100,7 +105,7 @@ async fn client(to: SocketAddr, key: [u8; 32], secs: u32) -> Result<(), Error> {
     let mut tick = interval(Duration::from_millis(20));
     tick.set_missed_tick_behavior(MissedTickBehavior::Burst);
     let (mut before, mut sent_before, mut lost_before) = (0, 0, 0);
-    let mut delivered = 0;
+    let (mut delivered, mut came, mut came_before) = (0, 0, 0);
     let mut heard = start;
     for second in 1..=secs {
         let end = tokio::time::Instant::from_std(start + SECOND * second);
@@ -110,6 +115,7 @@ async fn client(to: SocketAddr, key: [u8; 32], secs: u32) -> Result<(), Error> {
             // Keep the queue filled. A full one is no error here.
             while socket.send(id, BULK, &[7; 16 * 1024]).await.is_ok() {}
             let mut on_event = |e: Event<'_>| match e {
+                Event::Message { payload, channel: BULK, .. } => came += payload.len() as u64,
                 Event::Message { payload, .. } => {
                     let number =
                         |i: usize| payload[i..i + 8].try_into().map_or(0, u64::from_be_bytes);
@@ -138,7 +144,7 @@ async fn client(to: SocketAddr, key: [u8; 32], secs: u32) -> Result<(), Error> {
         let ms = |i: usize| ages.get(i).map_or(-1.0, |&a| a as f64 / 1000.0);
         let stats = socket.endpoint().stats(id).ok_or("no session")?;
         println!(
-            "{second} {:.1} {} {:.1} {} {} {pings} {} {:.1} {:.1} {:.0}",
+            "{second} {:.1} {} {:.1} {} {} {pings} {} {:.1} {:.1} {:.0} {:.1}",
             (delivered - before) as f64 * 8e-6,
             stats.datagram_size,
             stats.smoothed_rtt.unwrap_or_default().as_secs_f64() * 1e3,
@@ -148,7 +154,9 @@ async fn client(to: SocketAddr, key: [u8; 32], secs: u32) -> Result<(), Error> {
             ms(ages.len() / 2),
             ms(ages.len().saturating_sub(1)),
             gap.max(heard.elapsed()).as_secs_f64() * 1e3,
+            (came - came_before) as f64 * 8e-6,
         );
+        came_before = came;
         (before, sent_before, lost_before) = (delivered, stats.packets_sent, stats.packets_lost);
     }
     socket.close(id, 0).await?;

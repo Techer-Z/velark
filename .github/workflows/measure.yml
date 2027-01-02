@@ -1,5 +1,5 @@
-name: From Wi-Fi to mobile data
-on: { push: { branches: [measure-line] } }
+name: Much data both ways
+on: { push: { branches: [measure-both] } }
 permissions: { contents: read }
 jobs:
   roam:
@@ -13,9 +13,9 @@ jobs:
           sudo apt-get install -y iperf3 >/dev/null; sudo modprobe tcp_bbr || true
           make() { cargo build --release -p velark-native --example path; cp target/release/examples/path $1; }
           make main
-          git apply wandering.patch; make new
-          git apply -R wandering.patch; git apply --exclude=Cargo.lock allkit.patch; make all
+          git apply wandering.patch; make before
+          git apply -R wandering.patch; git apply both.patch; make new
       - run: |
           sudo sysctl -qw net.core.rmem_max=4194304
-          export LINES_=$'30 10 10\n30 5 50\n10 5 50\n10 0 50'
-          for i in 1 2; do for w in main new all cubic bbr; do sudo --preserve-env=LINES_ LOSS=1 SECS=18 bash line.sh $([ -x $w ] && echo $w || echo all) $w 2>&1 | sed "s/^LINE/LINE $i/"; done; done
+          export LINES_=$'10 0 50 100\n30 0 50 100\n20 0 10 100\n20 0 2 300\n20 0 200 50\n30 10 10 100'
+          for i in 1 2 3; do for w in before new main cubic bbr; do sudo --preserve-env=LINES_ SECS=20 bash line.sh $([ -x $w ] && echo $w || echo main) $w 2>&1 | sed "s/^LINE/LINE $i/"; done; done
