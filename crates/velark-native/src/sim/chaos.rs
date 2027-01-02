@@ -51,6 +51,7 @@ impl Pick {
             delay: MS * self.of(&[0, 1, 5, 20, 100, 300]) + Duration::from_micros(50),
             jitter: MS * self.of(&[0, 0, 3, 50]),
             early: 0.0,
+            wander: Duration::ZERO,
             bunches: self
                 .of(&[false, false, false, true])
                 .then(|| (5 * MS, 25 * MS)),

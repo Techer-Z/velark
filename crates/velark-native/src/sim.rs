@@ -26,6 +26,7 @@ fn every_mode_keeps_its_promise_on_a_terrible_link() {
             delay: 20 * MS,
             jitter: 30 * MS,
             early: 0.0,
+            wander: Duration::ZERO,
             bunches: None,
             loss: Loss::Random(20.0),
             duplicate: 10.0,
