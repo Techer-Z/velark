@@ -355,6 +355,10 @@ After 100 ms and two round trips without such a reply, it asks the system from w
 it would send now, and again every 100 ms. If that is not the one of its socket, it rebinds
 without waiting for the second to end.
 
+While all is well it asks the same every 5 s, if a timer runs anyway, and moves if the answer
+differs. So it returns to a better network. After each such move it waits twice as long, up
+to 80 s.
+
 ## Datagram size
 
 Handshakes, interactive traffic and unreliable fragments keep to 1200 bytes. A reliable
